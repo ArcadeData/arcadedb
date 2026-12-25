@@ -1850,6 +1850,16 @@ public enum Type {
     return value instanceof Double d && d.isInfinite() || value instanceof Float f && f.isInfinite();
   }
 
+  /**
+   * The BOOLEAN reading of a number, the one {@code convert(..., Boolean.class)} applies: 0 is false and every other
+   * number true, compared by the number's own type (never {@code intValue()}, which keeps the low 32 bits of a LONG and
+   * truncates the fraction of a DOUBLE), NaN is false. Every other reader of a number as a boolean shares it, so the same
+   * number answers alike whichever way it is asked (issue #15241).
+   */
+  public static boolean isNonZero(final Number number) {
+    return !isZero(number, null);
+  }
+
   private static boolean isZero(final Number number, final Property property) {
     if (isNaN(number)) {
       if (property == null)
@@ -3319,13 +3329,76 @@ public enum Type {
       final String dateFormat) {
     if (FileUtils.isLong(value))
       return new Date(Long.parseLong(value));
-    final Date fromDateTimeFormat = parseFully(dateTimeFormat, value);
+    final Date fromDateTimeFormat = parseWithDateTimeFormat(dateTimeFormat, value);
     if (fromDateTimeFormat != null)
       return fromDateTimeFormat;
     final Date fromDateFormat = parseFully(dateFormat, value);
     if (fromDateFormat != null)
       return fromDateFormat;
     return dateFromSharedChain(database, value);
+  }
+
+  /**
+   * The schema's date-time pattern, read so that it also takes the fractional second the JSON serializer renders into it (issue
+   * #15444): {@code .123} after the seconds of a pattern that has no fraction field, 6 or 9 digits in a {@code SSS} field. Neither
+   * is something {@code SimpleDateFormat} can read: it has no optional field, and its {@code S} is a COUNT of milliseconds, so it
+   * reads {@code 10:30:00.123456} as 10:32:03.456 and {@code 10:30:00.5} as 5 ms past the second. The fraction is read by the
+   * pattern's fraction-tolerant {@code java.time} formatter ({@link DateUtils#getFractionTolerantFormatter}), as a decimal
+   * fraction:
+   * <ul>
+   *   <li>a pattern with an {@code S} field is read by it first, because {@code SimpleDateFormat} does not refuse the digits it
+   *   misreads. A text it refuses (the strict resolver refuses a 30th of February the lenient {@code SimpleDateFormat} moves on)
+   *   still goes to {@code SimpleDateFormat};</li>
+   *   <li>any other pattern is read by {@code SimpleDateFormat} first, as always, and by the fraction-tolerant formatter only
+   *   when it refuses the text, so a text it reads costs nothing more.</li>
+   * </ul>
+   */
+  private static Date parseWithDateTimeFormat(final String pattern, final String value) {
+    final boolean spellsFraction = DateUtils.scanSecondFields(pattern).hasFractionField();
+    if (spellsFraction) {
+      final Date withFraction = parseFractionTolerant(pattern, value);
+      if (withFraction != null)
+        return withFraction;
+    }
+    final Date exact = parseFully(pattern, value);
+    return exact != null || spellsFraction ? exact : parseFractionTolerant(pattern, value);
+  }
+
+  private static Date parseFractionTolerant(final String pattern, final String value) {
+    final Temporal parsed = DateUtils.parseWithFractionTolerantPattern(value, pattern);
+    return parsed != null ? toDateAsSimpleDateFormatReadsIt(parsed) : null;
+  }
+
+  /**
+   * The instant {@code SimpleDateFormat} would give the fields of {@code parsed}: the same calendar ({@link GregorianCalendar},
+   * Julian before its 1582 cutover, where {@code java.time} is proleptic Gregorian), anchored to the same zone (the offset the
+   * text named, otherwise the JVM's default, which a {@code SimpleDateFormat} built without one uses), so a text with a fraction
+   * reads as the instant its whole second reads as, plus the fraction. The sub-millisecond digits are dropped, as a {@link Date}
+   * cannot hold them.
+   */
+  private static Date toDateAsSimpleDateFormatReadsIt(final Temporal parsed) {
+    final LocalDateTime local;
+    final TimeZone zone;
+    if (parsed instanceof OffsetDateTime offset) {
+      local = offset.toLocalDateTime();
+      zone = TimeZone.getTimeZone(offset.getOffset());
+    } else {
+      local = (LocalDateTime) parsed;
+      zone = TimeZone.getDefault();
+    }
+    final GregorianCalendar calendar = new GregorianCalendar(zone, Locale.ENGLISH);
+    calendar.clear();
+    // java.time's proleptic year 0 is 1 BC, -1 is 2 BC, and so on
+    final int year = local.getYear();
+    calendar.set(Calendar.ERA, year > 0 ? GregorianCalendar.AD : GregorianCalendar.BC);
+    calendar.set(Calendar.YEAR, year > 0 ? year : 1 - year);
+    calendar.set(Calendar.MONTH, local.getMonthValue() - 1);
+    calendar.set(Calendar.DAY_OF_MONTH, local.getDayOfMonth());
+    calendar.set(Calendar.HOUR_OF_DAY, local.getHour());
+    calendar.set(Calendar.MINUTE, local.getMinute());
+    calendar.set(Calendar.SECOND, local.getSecond());
+    calendar.set(Calendar.MILLISECOND, local.getNano() / 1_000_000);
+    return calendar.getTime();
   }
 
   /**

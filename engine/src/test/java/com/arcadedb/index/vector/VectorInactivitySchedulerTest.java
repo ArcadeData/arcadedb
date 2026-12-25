@@ -184,7 +184,7 @@ class VectorInactivitySchedulerTest extends TestHelper {
     final CountDownLatch building = new CountDownLatch(1);
     final CountDownLatch release = new CountDownLatch(1);
     // Held once the build has read what it covers: the late write is for the next one
-    index.setAfterLiveSetReadForTest(() -> hold(building, release));
+    index.graphBuilder().setAfterLiveSetReadForTest(() -> hold(building, release));
     final StallAwareStopwatch stopwatch;
     try {
       write("Doc", 50);

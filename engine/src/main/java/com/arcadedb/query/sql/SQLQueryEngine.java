@@ -28,6 +28,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.ReadOnlyScope;
 import com.arcadedb.database.StatementSavepoint;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.CommandSQLParsingException;
@@ -312,7 +313,13 @@ public class SQLQueryEngine implements QueryEngine {
    * it (issue #8307): the caller binds {@link Lookup#parameters()} with its own.
    */
   private Lookup<Statement> parseParameterized(final String query) {
-    return database.getStatementCache().getParameterized(query);
+    try {
+      return database.getStatementCache().getParameterized(query);
+    } catch (final CommandParsingException e) {
+      // The refusal of the text the caller sent, which a surface that conceals the engine's text may answer in full (issue #15765)
+      e.setCompiledStatement(query);
+      throw e;
+    }
   }
 
   /** Positional parameters keyed the way every statement keys them: by their position, as a string. */
@@ -571,8 +578,18 @@ public class SQLQueryEngine implements QueryEngine {
     return methods.createMethod(name);
   }
 
+  /**
+   * Parses {@code query} through the statement cache of {@code database}, without running it: what a surface that prepares a
+   * statement ahead of its execution calls (the PostgreSQL wire, at Parse). A text that does not parse is the refusal of the text
+   * the caller sent, marked as {@link #command} marks it (issue #15774, after #15765).
+   */
   public Statement parse(final String query, final DatabaseInternal database) {
-    return database.getStatementCache().get(query);
+    try {
+      return database.getStatementCache().get(query);
+    } catch (final CommandParsingException e) {
+      e.setCompiledStatement(query);
+      throw e;
+    }
   }
 
   /**

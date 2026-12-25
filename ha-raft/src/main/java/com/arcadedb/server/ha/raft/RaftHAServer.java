@@ -318,6 +318,10 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   // catches the RejectedExecutionException and decides what a drop means for it) instead of running on the caller,
   // so it can never stall replica classification - the invariant the off-thread move buys.
   final ThreadPoolExecutor        channelRecoveryExecutor = createChannelRecoveryExecutor();
+  /** Which outbound channels point at an address their peer no longer has (issue #15637). */
+  private final StalePeerChannelDetector stalePeerChannels = new StalePeerChannelDetector();
+  /** Whether a look at the outbound channels is queued or running on {@link #channelRecoveryExecutor}. */
+  private final AtomicBoolean            outboundChannelRefreshInFlight = new AtomicBoolean();
   // Issue #10299: runs the self-dial probes. Deliberately NOT the channel-recovery worker: a probe blocks for up to the Raft
   // request timeout (10 s) when the member does not answer, and any sender can cause one per member and interval by
   // writing this node's id, so on the shared worker a black-holed member plus a flood of claims would hold back every
@@ -2268,6 +2272,24 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   /** Serialises {@link #prepareForShutdown()}: a second caller waits for the hand-off the first one runs, then finds it done. */
   private final Object shutdownPreparationLock = new Object();
   private       boolean shutdownPrepared;
+  /**
+   * Whether the last shutdown hand-off had a follower to transfer to, so a failure of it cost (part of) the budget. Written by
+   * the hand-off thread, and at worst by one that was abandoned at its bound: that costs a skipped second attempt, no more.
+   */
+  private volatile boolean shutdownHandOffTried;
+
+  /**
+   * How long the shutdown hand-off waits for a follower to become eligible, when none is yet because this node has just
+   * been elected (issue #15802). Many round trips, and well under the election timeout the hand-off saves; at most half of
+   * a shorter budget.
+   */
+  static final long SHUTDOWN_HAND_OFF_TARGET_GRACE_MS = 2_000L;
+
+  /**
+   * How long the shutdown hand-off waits for the index this leader is creating again after a truncate (issue #15797), so its schema
+   * entry is published while this node still leads. Taken out of the hand-off budget, at most a quarter of it.
+   */
+  static final long SHUTDOWN_INDEX_BUILD_GRACE_MS = 2_000L;
 
   /** What the hand-off of the last {@link #stop()} did; {@code null} before the first stop. Package-private for tests. */
   ShutdownHandOff getShutdownHandOff() {
@@ -2287,8 +2309,9 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    * Run again only when it has something left to do, so the outcome of the early hand-off is not overwritten by the one
    * {@code stop()} would run next, which finds this node a follower: when this node is the leader again (Raft stays up
    * until {@code stop()} closes it, so a follower can win an election while the plugins stop), and the earlier attempt
-   * did not already spend the budget without finding a follower to take the leadership (a second wait of the same
-   * length would double the shutdown for nothing). Never throws.
+   * did not already try the eligible followers in vain (a second round of the same length would double the shutdown for
+   * nothing). An attempt that found no eligible follower tried nobody and is run again (issue #15802): it is cheap, and
+   * one may be eligible by now. Never throws.
    */
   void prepareForShutdown() {
     shutdownRequested = true;
@@ -2298,7 +2321,7 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
 
   private void handOffLeadershipOnShutdownUnlessDone() {
     synchronized (shutdownPreparationLock) {
-      if (shutdownPrepared && (shutdownHandOff == ShutdownHandOff.NOT_HANDED_OFF || !isLeader()))
+      if (shutdownPrepared && (shutdownHandOff == ShutdownHandOff.NOT_HANDED_OFF && shutdownHandOffTried || !isLeader()))
         return;
       shutdownPrepared = true;
       handOffLeadershipOnShutdown();
@@ -2312,16 +2335,18 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    * <p>
    * The targeted path only ({@code transferLeadership(budget, false)}: the candidates of
    * {@link StepDownTargets#selectStepDownTargets}, each with a slice of the budget): a bare step-down is the leaderless
-   * election timeout this exists to avoid (#8557). It moves the leadership and nothing else: the node stays a member of
-   * the configuration (#5275). When no follower is eligible or the budget runs out, it logs and returns, and the
-   * shutdown goes on as it would without it.
+   * election timeout this exists to avoid (#8557). A leader elected moments ago first waits, up to
+   * {@link #SHUTDOWN_HAND_OFF_TARGET_GRACE_MS} of the budget, for a follower to answer it (issue #15802). It moves the
+   * leadership and nothing else: the node stays a member of the configuration (#5275). When no follower is
+   * eligible or the budget runs out, it logs and returns, and the shutdown goes on as it would without it.
    */
   ShutdownHandOff handOffLeadershipOnShutdown() {
     final long budgetMs = configuration.getValueAsLong(GlobalConfiguration.HA_LEADER_HAND_OFF_ON_SHUTDOWN_TIMEOUT_MS);
     final ShutdownHandOff outcome;
+    shutdownHandOffTried = false;
     if (!configuration.getValueAsBoolean(GlobalConfiguration.HA_LEADER_HAND_OFF_ON_SHUTDOWN) || budgetMs <= 0)
       outcome = ShutdownHandOff.DISABLED;
-    else if (raftServer == null || raftClient == null || !isLeader())
+    else if (getClient() == null || !isLeader()) // isLeader() is false without a Raft server
       outcome = ShutdownHandOff.NOT_LEADER;
     else if (isSoleVoter())
       outcome = ShutdownHandOff.SOLE_VOTER;
@@ -2332,7 +2357,7 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
       // The budget plus the settle waits the transfer may add after it (one in the targeted transfer, one in the
       // candidate loop), which is the bound the setting's description promises.
       final long boundMs = budgetMs + 2 * clusterManager.leaderConfirmGraceMs;
-      final Boolean handedOff = runHandOffWithinBound(() -> transferLeadership(budgetMs, false), boundMs);
+      final Boolean handedOff = runHandOffWithinBound(() -> handOffToEligibleFollower(budgetMs), boundMs);
       if (handedOff == null) {
         outcome = ShutdownHandOff.NOT_HANDED_OFF;
         LogManager.instance().log(this, Level.WARNING,
@@ -2345,12 +2370,29 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
       } else {
         outcome = ShutdownHandOff.NOT_HANDED_OFF;
         LogManager.instance().log(this, Level.WARNING,
-            "Could not hand off the leadership before shutdown within %d ms (no caught-up, reachable follower took it): "
-                + "the followers elect a new leader after their election timeout", budgetMs);
+            "Could not hand off the leadership before shutdown, gave up after %d ms of a budget of %d ms (%s): "
+                + "the followers elect a new leader after their election timeout", System.currentTimeMillis() - start, budgetMs,
+            shutdownHandOffTried ? "no eligible follower took it" : "no follower was caught up and reachable");
       }
     }
     shutdownHandOff = outcome;
     return outcome;
+  }
+
+  /**
+   * The body of {@link #handOffLeadershipOnShutdown()}: waits for the index this leader is creating again, if any (issue #15797), and
+   * for an eligible follower when this leader is too fresh to have one, then runs the targeted transfer with what is left of the budget.
+   */
+  private boolean handOffToEligibleFollower(final long budgetMs) {
+    final long start = System.nanoTime();
+    final ArcadeStateMachine sm = stateMachine;
+    if (sm != null)
+      sm.indexRecovery.awaitRunningBuild(Math.min(budgetMs / 4, SHUTDOWN_INDEX_BUILD_GRACE_MS));
+    if (!clusterManager.awaitStepDownTarget(Math.min(budgetMs / 2, SHUTDOWN_HAND_OFF_TARGET_GRACE_MS)))
+      // Leadership can also have moved on its own meanwhile, which is all the hand-off is for once it settled
+      return !isLeader() && leadershipMovedAway();
+    shutdownHandOffTried = true;
+    return transferLeadership(budgetMs - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start), false);
   }
 
   /**
@@ -2798,6 +2840,25 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
       LogManager.instance().log(this, Level.WARNING,
           "Cannot schedule the materialized view recovery of database '%s' after its open: run REFRESH MATERIALIZED VIEW on its "
               + "per-record views: %s", e, databaseName, e.getMessage());
+    }
+  }
+
+  /**
+   * Called by the database wrapper for every database the server opens (issue #14339): on the leader, the open creates again the
+   * indexes a truncate dropped and did not create again, which the leadership hook could not because the database was not open when
+   * it ran. On another node it does nothing: the leader creates them through the replicated schema.
+   */
+  void recoverPendingIndexRebuildsOfOpenedDatabase(final String databaseName, final DatabaseInternal database) {
+    final ArcadeStateMachine sm = getStateMachine();
+    if (raftServer == null || shutdownRequested || sm == null)
+      return;
+    try {
+      sm.recoverPendingIndexRebuildsOfOpenedDatabase(databaseName, database);
+    } catch (final RuntimeException e) {
+      // The open itself must not fail for the recovery: the next leader, or REBUILD INDEX, creates the indexes
+      LogManager.instance().log(this, Level.WARNING,
+          "Cannot schedule the creation of the indexes a truncate dropped in database '%s' after its open: REBUILD INDEX creates "
+              + "them: %s", e, databaseName, e.getMessage());
     }
   }
 
@@ -3929,8 +3990,12 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     return builder.build();
   }
 
+  /**
+   * Transfers leadership to {@code targetPeerId}, which must be a follower this leader has proof it reaches (issue
+   * #15637): see {@link RaftClusterManager#transferLeadershipToNamedPeer(String, long)}.
+   */
   public void transferLeadership(final String targetPeerId, final long timeoutMs) {
-    clusterManager.transferLeadership(targetPeerId, timeoutMs);
+    clusterManager.transferLeadershipToNamedPeer(targetPeerId, timeoutMs);
   }
 
   /**
@@ -4677,6 +4742,10 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     capabilityMonitor.invalidateFixedWidthFloatArraysCapability();
   }
 
+  public boolean canWriteDownsampledGranularity() {
+    return capabilityMonitor.canWriteDownsampledGranularity();
+  }
+
   public boolean canWriteFixedWidthFloatArrays() {
     return capabilityMonitor.canWriteFixedWidthFloatArrays();
   }
@@ -4898,5 +4967,59 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     transport.reconcileAllowlistMembership(getCommittedPeersOrNull());
 
     filter.proactiveRefresh();
+  }
+
+  /**
+   * Rebuilds this node's outbound Raft channel to every peer whose host stopped resolving to any address it had (issue
+   * #15637). Invoked from the health monitor tick on every node; see {@link StalePeerChannelDetector} for why a node
+   * that does not lead needs it, and why a leader is left to {@link PeerChannelRecovery#resetPeerReplicationChannel}.
+   * <p>
+   * The membership is read here and the rest runs on {@link #channelRecoveryExecutor}: a name lookup and the close of a
+   * channel both block, and the caller is the health tick. One look at a time, so a name server that does not answer
+   * holds one queued task rather than one per tick; a saturated worker drops the look, and the next tick asks again.
+   */
+  @Override
+  public void refreshOutboundPeerChannels() {
+    if (raftServer == null || shutdownRequested)
+      return;
+    // Below WARNING: refreshPeerAllowlist() has just reported, on this same tick, a configuration that cannot be read.
+    final Collection<RaftPeer> peers = readCommittedPeers(Level.FINE);
+    if (peers == null || peers.size() < 2 || !outboundChannelRefreshInFlight.compareAndSet(false, true))
+      return;
+    try {
+      channelRecoveryExecutor.execute(() -> {
+        try {
+          rebuildChannelsToReplacedPeers(peers, stalePeerChannels);
+        } finally {
+          outboundChannelRefreshInFlight.set(false);
+        }
+      });
+    } catch (final RejectedExecutionException e) {
+      outboundChannelRefreshInFlight.set(false);
+    }
+  }
+
+  /**
+   * Rebuilds the channel to every peer {@code detector} reports. Package-private, and the detector a parameter, so a
+   * test can drive it on a live cluster with a resolver of its own.
+   *
+   * @return how many channels were rebuilt
+   */
+  int rebuildChannelsToReplacedPeers(final Collection<RaftPeer> peers, final StalePeerChannelDetector detector) {
+    int rebuilt = 0;
+    for (final RaftPeerId peerId : detector.peersWithReplacedAddress(peers, localPeerId, isLeader())) {
+      final RaftServer server = raftServer;
+      if (server == null || shutdownRequested)
+        break;
+      final boolean reset = resetPeerAppenderChannel(server.getServerRpc(), peerId);
+      if (reset)
+        rebuilt++;
+      LogManager.instance().log(this, Level.INFO,
+          "The address of peer '%s' changed (it now resolves to %s): %s (issue #15637)", peerId,
+          detector.addressesOf(peerId),
+          reset ? "rebuilt this node's Raft channel to it, so a request to it does not wait on the address it had"
+              : "the Raft server RPC is not proxy-based, so this node's channel to it could not be rebuilt");
+    }
+    return rebuilt;
   }
 }

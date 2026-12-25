@@ -63,26 +63,34 @@ final class MongoProjection {
   }
 
   /**
-   * @throws IllegalArgumentException for a projection operator, or an inclusion mixed with an exclusion
-   * @throws MongoServerError         for a path collision
+   * @throws IllegalArgumentException for a projection operator or expression, whose value is anything but a number or a boolean: mongod
+   *                                  reads a string, a null or an object there as a computed field, which this plugin does not
+   *                                  compute, and a flag it silently took them for would answer another projection
+   * @throws MongoServerError         for a path collision, an empty field name, or an inclusion mixed with an exclusion (31254 when
+   *                                  the first field of the projection is an inclusion, 31253 when it is an exclusion)
    */
   MongoProjection(final Document fields) {
-    boolean included = false;
-    boolean excluded = false;
+    Boolean firstIsInclusion = null;
     for (final Map.Entry<String, Object> entry : fields.entrySet()) {
       final Object flag = entry.getValue();
       if (flag instanceof Document || flag instanceof List)
         throw new IllegalArgumentException("Projection operator on '" + entry.getKey() + "' is not supported");
+      if (!(flag instanceof Boolean || flag instanceof Number))
+        throw new IllegalArgumentException(
+            "Projection expression on '" + entry.getKey() + "' is not supported: a field is projected with 1, 0, true or false");
       // the _id never conflicts: it can be excluded from an inclusion and included in an exclusion
       if (ID.equals(entry.getKey()))
         continue;
-      if (Utils.isTrue(flag))
-        included = true;
-      else
-        excluded = true;
+      final boolean on = Utils.isTrue(flag);
+      if (firstIsInclusion == null)
+        firstIsInclusion = on;
+      else if (firstIsInclusion != on)
+        throw on ?
+            new MongoServerError(31253, "Location31253", "Cannot do inclusion on field " + entry.getKey() + " in exclusion projection") :
+            new MongoServerError(31254, "Location31254", "Cannot do exclusion on field " + entry.getKey() + " in inclusion projection");
     }
-    if (included && excluded)
-      throw new IllegalArgumentException("Cannot do exclusion on a field in an inclusion projection");
+    final boolean included = Boolean.TRUE.equals(firstIsInclusion);
+    final boolean excluded = Boolean.FALSE.equals(firstIsInclusion);
     // only the _id given: {_id: 1} answers the _id alone, {_id: 0} everything else
     this.inclusion = included || (!excluded && fields.containsKey(ID) && Utils.isTrue(fields.get(ID)));
     this.implicitId = inclusion && !fields.containsKey(ID);
@@ -101,11 +109,18 @@ final class MongoProjection {
   }
 
   private void add(final String path) {
+    // mongod checks the whole path before any of its names, so '.' and 'a..' end with a dot before they hold an empty name
+    if (path.isEmpty())
+      throw new MongoServerError(40352, "Location40352", "FieldPath cannot be constructed with empty string");
+    if (path.charAt(path.length() - 1) == '.')
+      throw new MongoServerError(40353, "Location40353", "FieldPath must not end with a '.'.");
     Node node = root;
     int start = 0;
     while (true) {
       final int dot = path.indexOf('.', start);
       final String segment = dot < 0 ? path.substring(start) : path.substring(start, dot);
+      if (segment.isEmpty())
+        throw new MongoServerError(15998, "Location15998", "FieldPath field names may not be empty strings.");
       // the positional projection ({'items.$': 1}) is an operator, not a field named "$"
       if (segment.startsWith("$"))
         throw new IllegalArgumentException("Projection operator in '" + path + "' is not supported");

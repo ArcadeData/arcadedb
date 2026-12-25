@@ -150,7 +150,7 @@ public class Exporter {
       if (context.skippedEdges.get() > 0) {
         result.put("skippedEdges", context.skippedEdges.get());
         logger.logLine(0,
-            "Database export left out %,d edge(s) with a vertex that is not in the file: created after the vertices were exported (the database was being written to), or left out by a type filter",
+            "Database export left out %,d edge(s) with a vertex that is not in the file: created after the vertices were exported (the database was being written to), or left out by a type filter or by includeRecords",
             context.skippedEdges.get());
       }
       if (skippedRecords > 0)

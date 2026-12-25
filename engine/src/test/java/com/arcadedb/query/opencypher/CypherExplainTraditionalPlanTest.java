@@ -76,7 +76,7 @@ class CypherExplainTraditionalPlanTest {
     parameters.put("sourceId", aliceRid);
     parameters.put("targetId", bobRid);
 
-    final String plan = explain("WITH 1 AS one MATCH (a),(b) WHERE ID(a) = $sourceId AND ID(b) = $targetId RETURN a, b", parameters);
+    final String plan = explain("CALL { RETURN 1 AS one } MATCH (a),(b) WHERE ID(a) = $sourceId AND ID(b) = $targetId RETURN a, b", parameters);
 
     assertThat(plan)
         .contains("Using Traditional Execution (Non-Optimized)")
@@ -96,7 +96,7 @@ class CypherExplainTraditionalPlanTest {
     final Map<String, Object> parameters = new HashMap<>();
     parameters.put("sourceId", aliceRid);
 
-    assertThat(explain("WITH 1 AS one MATCH (a) WHERE ID(a) = $sourceId RETURN a", parameters)).contains("[id: " + aliceRid + "]");
+    assertThat(explain("CALL { RETURN 1 AS one } MATCH (a) WHERE ID(a) = $sourceId RETURN a", parameters)).contains("[id: " + aliceRid + "]");
   }
 
   /**

@@ -24,6 +24,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.utility.ScanPressureReporter;
 
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -287,6 +288,8 @@ public final class PhysicalOrderRidFetcher {
   }
 
   public void close() {
+    // STOPPED BEFORE THE END (A LIMIT, A FAILURE): THE READ-AHEAD GOES BACK TO THE POOL NOW, NOT WHEN THE SCAN IS COLLECTED
+    ScanPressureReporter.release(records);
     if (chunkSource != null) {
       chunkSource.close();
       chunkSource = null;

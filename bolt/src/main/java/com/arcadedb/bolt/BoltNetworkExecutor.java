@@ -147,7 +147,8 @@ public class BoltNetworkExecutor extends Thread {
   // Encoding: [unused(8)][range(8)][minor(8)][major(8)] — major = value & 0xFF, minor = (value >> 8) & 0xFF
   static final int[] SUPPORTED_VERSIONS = {
       0x00000405, 0x00000305, 0x00000205, 0x00000105, 0x00000005, // v5.4, v5.3, v5.2, v5.1, v5.0
-      0x00000404, 0x00000004, 0x00000003                          // v4.4, v4.0, v3.0
+      0x00000404, 0x00000304, 0x00000204, 0x00000104, 0x00000004, // v4.4, v4.3, v4.2, v4.1, v4.0
+      0x00000003                                                  // v3.0
   };
 
   // Server states
@@ -1080,7 +1081,7 @@ public class BoltNetworkExecutor extends Thread {
         // ProcedureNotFound as outside READ mode and as Neo4j answers it, by the failure handling below (issue #13564). Only
         // on this way out, and from the cached parse: a statement whose names all resolve is refused as before
         OpenCypherQueryEngine.checkCalledNamesResolve(
-            ((DatabaseInternal) database).getCypherStatementCache().getParameterized(query).statement(), database);
+            ((DatabaseInternal) database).getCypherStatementCache().getParameterized(query).statement(), database, query);
         stream.close(this, "RUN failure");
         sendFailure(BoltErrorCodes.ACCESS_MODE_ERROR, "Writing in read access mode not allowed");
         state = State.FAILED;
@@ -1146,7 +1147,7 @@ public class BoltNetworkExecutor extends Thread {
       // to be drained first), so its identifiers are filled in here. Reading them from a connection-wide field
       // at build time, as this used to, meant the plan carried whatever the PREVIOUS query returned.
       if (stream.planMetadata != null)
-        stream.planMetadata.put("identifiers", stream.fields);
+        fillPlanColumns(stream.planMetadata, stream.fields);
 
       if (debug) {
         LogManager.instance().log(this, Level.FINE, "BOLT query fields=%s firstResult=%s", stream.fields,
@@ -1177,7 +1178,7 @@ public class BoltNetworkExecutor extends Thread {
       closeFailedRun(stream, admission);
       final String parseMsg = failureText(e, "Query parsing error");
       // Through the category, as the system-query catch does (issue #10553)
-      sendExecutionFailure(classifyExecutionError(e, BoltErrorCodes.DATABASE_ERROR), clientMessage(parseMsg, e), e);
+      sendExecutionFailure(classifyExecutionError(e, BoltErrorCodes.DATABASE_ERROR), clientMessage(parseMsg, e, query), e);
       state = State.FAILED;
     } catch (final Exception e) {
       closeFailedRun(stream, admission);
@@ -1191,7 +1192,7 @@ public class BoltNetworkExecutor extends Thread {
       // so log them at FINE to avoid flooding WARNING with normal, recoverable flow; genuine errors stay WARNING.
       LogManager.instance().log(this, isRetryableConflict(e) ? Level.FINE : Level.WARNING, "BOLT query error", e);
       final String errorMsg = failureText(e, "Database error");
-      sendExecutionFailure(classifyExecutionError(e, BoltErrorCodes.DATABASE_ERROR), loggedClientMessage(errorMsg), e);
+      sendExecutionFailure(classifyExecutionError(e, BoltErrorCodes.DATABASE_ERROR), loggedClientMessage(errorMsg, e, query), e);
       state = State.FAILED;
     } catch (final StackOverflowError e) {
       // A statement whose evaluation needs more stack than the thread has is a failed statement like any other: released first,
@@ -2488,28 +2489,58 @@ public class BoltNetworkExecutor extends Thread {
       }
     }
 
+    // Neo4j's plan is a tree whose root is ProduceResults, and that operator's Details argument names what the statement returns: tools read it
+    // to learn the identifier of a query (issue #13874). The engine's own plan is the child, with the textual representation both carry.
+    final Map<String, Object> engine = new LinkedHashMap<>();
+    engine.put("operatorType", profileMode ? "ArcadeDB.OpenCypher.ProfilePlan" : "ArcadeDB.OpenCypher.Plan");
+    engine.put("identifiers", List.<String>of());
+    engine.put("args", new LinkedHashMap<>(args));
+    engine.put("children", List.<Map<String, Object>>of());
+
     final Map<String, Object> root = new LinkedHashMap<>();
-    root.put("operatorType", profileMode ? "ArcadeDB.OpenCypher.ProfilePlan" : "ArcadeDB.OpenCypher.Plan");
+    root.put("operatorType", PRODUCE_RESULTS);
     // Placeholder: the caller overwrites this with the query's own column list once it is known (the map keeps
     // the key's position). The plan has to be captured before the EXPLAIN rows are drained, i.e. before the
     // columns can be read off the result set.
     root.put("identifiers", List.<String>of());
     root.put("args", args);
-    root.put("children", List.<Map<String, Object>>of());
+    root.put("children", List.of(engine));
 
     if (profileMode) {
       // ProfilePlan inherits Plan and adds dbHits/rows/pageCacheHits/etc. We do not yet
       // collect per-operator stats, so report 0 instead of leaving the fields absent —
       // some drivers (e.g. neo4j-go-driver) check field presence and would otherwise
       // surface "no profile" even though we returned one.
-      root.put("dbHits", 0L);
-      root.put("rows", 0L);
-      root.put("pageCacheMisses", 0L);
-      root.put("pageCacheHits", 0L);
-      root.put("pageCacheHitRatio", 0.0d);
-      root.put("time", 0L);
+      for (final Map<String, Object> operator : List.of(root, engine)) {
+        operator.put("dbHits", 0L);
+        operator.put("rows", 0L);
+        operator.put("pageCacheMisses", 0L);
+        operator.put("pageCacheHits", 0L);
+        operator.put("pageCacheHitRatio", 0.0d);
+        operator.put("time", 0L);
+      }
     }
     return root;
+  }
+
+  private static final String PRODUCE_RESULTS = "ProduceResults";
+
+  /**
+   * Puts the columns of the statement into its plan: the identifiers of every operator, and the {@code Details} of the root, the text
+   * Neo4j writes there: the names separated by a comma, each in backticks when it is not a plain identifier ({@code `p.name`, `p.age`}).
+   */
+  @SuppressWarnings("unchecked")
+  static void fillPlanColumns(final Map<String, Object> root, final List<String> columns) {
+    root.put("identifiers", columns);
+    final StringBuilder details = new StringBuilder();
+    for (final String column : columns) {
+      if (details.length() > 0)
+        details.append(", ");
+      details.append(column.matches("[A-Za-z_][A-Za-z0-9_]*") ? column : "`" + column.replace("`", "``") + "`");
+    }
+    ((Map<String, Object>) root.get("args")).put("Details", details.toString());
+    for (final Map<String, Object> child : (List<Map<String, Object>>) root.get("children"))
+      child.put("identifiers", columns);
   }
 
   /**
@@ -2658,7 +2689,16 @@ public class BoltNetworkExecutor extends Thread {
    * refused credential, a database name) does not go through here.
    */
   private String clientMessage(final String message, final Throwable cause) {
-    return ErrorConcealment.clientMessage(ErrorConcealment.isConcealing(server), this, "BOLT", message, cause);
+    return clientMessage(message, cause, null);
+  }
+
+  /**
+   * {@link #clientMessage(String, Throwable)} for the failure of {@code statement}, the text a RUN handed the engine: the refusal of
+   * that statement at compilation (a syntax error, an unknown function or procedure, an undefined variable) is answered in full in
+   * every mode (issue #15765). It names the client's own text, which is what it needs to fix it.
+   */
+  private String clientMessage(final String message, final Throwable cause, final String statement) {
+    return ErrorConcealment.clientMessage(ErrorConcealment.isConcealing(server, cause, statement), this, "BOLT", message, cause);
   }
 
   /** {@link #withLeaderRedirect(String, Throwable, HAServerPlugin)} against this server's cluster view. */
@@ -2692,6 +2732,11 @@ public class BoltNetworkExecutor extends Thread {
   /** {@link #clientMessage} for a failure the handler has already logged with its stack trace: nothing is logged twice. */
   private String loggedClientMessage(final String message) {
     return ErrorConcealment.loggedClientMessage(ErrorConcealment.isConcealing(server), message);
+  }
+
+  /** {@link #loggedClientMessage(String)} for the failure of {@code statement}: see {@link #clientMessage(String, Throwable, String)}. */
+  private String loggedClientMessage(final String message, final Throwable cause, final String statement) {
+    return ErrorConcealment.loggedClientMessage(ErrorConcealment.isConcealing(server, cause, statement), message);
   }
 
   /**

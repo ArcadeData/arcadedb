@@ -802,4 +802,117 @@ class CypherVariableScopeTest {
       }
     }
   }
+
+  // Regression: #15404
+  /**
+   * A {@code CREATE} or {@code MERGE} inside a {@code FOREACH} body was never held to the rebinding check, so a pattern of the
+   * body could declare again a node an earlier pattern of the same body (or the statement) had declared, and its labels and
+   * properties were silently dropped: {@code FOREACH (i IN [1] | CREATE (n:Foo)-[:T1]->(), (n:Bar)-[:T2]->())} created no
+   * {@code :Bar} node. Neo4j refuses all of them ("The variable is already declared in this context"), as the same statement is
+   * refused outside a {@code FOREACH} (TCK Create1 [15]). A bound node used as a bare endpoint is still the way to attach to it.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class ForeachBodyRedeclaration extends TestHelper {
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> database.command("opencypher", "CREATE (:P {id: 1})-[:K]->(:P {id: 2})").close());
+    }
+
+    @Test
+    void aNodeDeclaredByAnEarlierPatternOfTheBodyCannotBeDeclaredAgain() {
+      assertRefused("FOREACH (i IN [1] | CREATE (n:Foo)-[:T1]->(), (n:Bar)-[:T2]->())");
+      assertRefused("FOREACH (i IN [1] | CREATE (n:Foo)-[:T1]->(), (n {v: i})-[:T2]->())");
+      assertRefused("FOREACH (i IN [1] | CREATE (n:Foo) CREATE (n:Bar)-[:T]->())");
+      assertRefused("FOREACH (i IN [1] | CREATE (n:Foo) CREATE (n))");
+      assertRefused("FOREACH (i IN [1] | MERGE (n:Foo)-[:T1]->() MERGE (n:Bar)-[:T2]->())");
+      assertRefused("FOREACH (i IN [1] | MERGE (n:Foo) MERGE (n:Bar))");
+      assertRefused("FOREACH (i IN [1] | CREATE (n:Foo) MERGE (n {v: 1})-[:T]->())");
+      assertRefused("FOREACH (i IN [1] | CREATE (n:Foo) FOREACH (j IN [1] | CREATE (n:Bar)-[:T]->()))");
+      assertThat(count("MATCH (n:Foo) RETURN count(n) AS c")).isZero();
+      assertThat(count("MATCH (n:Bar) RETURN count(n) AS c")).isZero();
+    }
+
+    @Test
+    void aNameOfTheStatementCannotBeDeclaredAgainInTheBody() {
+      assertRefused("MATCH (n:P {id: 1}) FOREACH (x IN [1] | CREATE (n:L)-[:T]->())");
+      assertRefused("MATCH (n:P {id: 1}) FOREACH (x IN [1] | CREATE (n {v: x})-[:T]->())");
+      assertRefused("MATCH (n:P {id: 1}) FOREACH (x IN [1] | CREATE (n))");
+      assertRefused("MATCH (n:P {id: 1}) FOREACH (x IN [1] | MERGE (n:L)-[:T]->())");
+      assertRefused("MATCH (n:P {id: 1}) FOREACH (x IN [1] | MERGE (n))");
+      assertRefused("MATCH (n:P {id: 1}) FOREACH (x IN [1] | FOREACH (y IN [1] | CREATE (n:L)-[:T]->()))");
+      assertRefused("MATCH (a)-[r:K]->(b) FOREACH (x IN [1] | CREATE (a)-[r:S]->(b))");
+      assertRefused("MATCH (a)-[r:K]->(b) FOREACH (x IN [1] | MERGE (a)-[r:K]->(b))");
+      assertRefused("MATCH p = (a)-[:K]->(b) FOREACH (x IN [1] | CREATE p = (a)-[:S]->(b))");
+      assertRefused("FOREACH (x IN [1] | CREATE (a)-[r:Z]->(b), (c)-[r:Z]->(d))");
+      assertRefused("MATCH (n:P {id: 1}) FOREACH (x IN [n] | CREATE (x:L)-[:T]->())");
+      assertThat(count("MATCH (n:L) RETURN count(n) AS c")).isZero();
+      assertThat(count("MATCH ()-[r]->() RETURN count(r) AS c")).isEqualTo(1);
+    }
+
+    @Test
+    void aBoundNodeUsedAsABareEndpointStaysValid() {
+      assertThat(run("MATCH (n:P {id: 1}) FOREACH (x IN [1, 2] | CREATE (n)-[:T]->(:Q {v: x})) RETURN count(*) AS c")).isEqualTo(1);
+      assertThat(run("MATCH (n:P {id: 1}) FOREACH (x IN [1] | MERGE (n)-[:M]->(:Q {v: 9})) RETURN count(*) AS c")).isEqualTo(1);
+      assertThat(run("MATCH (n:P) WITH collect(n) AS ns FOREACH (x IN ns | CREATE (x)-[:L]->(:Q {v: x.id})) RETURN count(*) AS c"))
+          .isEqualTo(1);
+      assertThat(run("FOREACH (i IN [1] | CREATE (n:F {v: i}) CREATE (n)-[:T]->(:G) MERGE (n)-[:U]->(:H)) RETURN count(*) AS c"))
+          .isEqualTo(1);
+      assertThat(run("FOREACH (i IN [1] | CREATE (n:S)-[:T]->(n)) RETURN count(*) AS c")).isEqualTo(1);
+      assertThat(run("FOREACH (i IN [1] | CREATE (n:F2) FOREACH (j IN [1, 2] | CREATE (n)-[:T]->(:G2 {j: j}))) RETURN count(*) AS c"))
+          .isEqualTo(1);
+
+      assertThat(count("MATCH (:P {id: 1})-[:T]->(q:Q) RETURN count(q) AS c")).isEqualTo(2);
+      assertThat(count("MATCH (:P {id: 1})-[:M]->(q:Q) RETURN count(q) AS c")).isEqualTo(1);
+      assertThat(count("MATCH (:P)-[:L]->(q:Q) RETURN count(q) AS c")).isEqualTo(2);
+      assertThat(count("MATCH (:F)-[:T]->(:G) RETURN count(*) AS c")).isEqualTo(1);
+      assertThat(count("MATCH (:F)-[:U]->(:H) RETURN count(*) AS c")).isEqualTo(1);
+      assertThat(count("MATCH (n:S)-[:T]->(n) RETURN count(n) AS c")).isEqualTo(1);
+      assertThat(count("MATCH (:F2)-[:T]->(g:G2) RETURN count(g) AS c")).isEqualTo(2);
+    }
+
+    @Test
+    void theSameNameInTwoSiblingBodiesIsTwoDeclarations() {
+      assertThat(run("FOREACH (i IN [1] | CREATE (n:F {v: i})) FOREACH (i IN [2] | CREATE (n:F {v: i})) RETURN count(*) AS c"))
+          .isEqualTo(1);
+      assertThat(run("FOREACH (i IN [1] | FOREACH (j IN [1] | CREATE (n:F {v: 3})) FOREACH (j IN [1] | CREATE (n:F {v: 4}))) "
+          + "RETURN count(*) AS c")).isEqualTo(1);
+      assertThat(count("MATCH (n:F) RETURN count(n) AS c")).isEqualTo(4);
+    }
+
+    /**
+     * After a {@code CALL ... YIELD *} of a call with no declared signature every name is taken as defined (issue #12124). The
+     * {@code FOREACH} body read a copy of the scope that had lost that, so a yielded column read in the body was refused.
+     */
+    @Test
+    void aFunctionBackedYieldAllStaysOpenInsideTheBody() {
+      database.command("sql", "DEFINE FUNCTION math.triple \"SELECT :x * 3\" PARAMETERS [x] LANGUAGE sql");
+      assertThat(run("CALL math.triple(4) YIELD * FOREACH (x IN [1] | CREATE (:Y {v: value})) RETURN count(*) AS c")).isEqualTo(1);
+      assertThat(count("MATCH (y:Y {v: 12}) RETURN count(y) AS c")).isEqualTo(1);
+    }
+
+    private void assertRefused(final String query) {
+      assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", query).close()))
+          .as(query)
+          .isInstanceOf(CommandParsingException.class)
+          .hasMessageContaining("VariableAlreadyBound");
+    }
+
+    private long run(final String query) {
+      final long[] count = new long[1];
+      database.transaction(() -> {
+        try (final ResultSet resultSet = database.command("opencypher", query)) {
+          count[0] = ((Number) resultSet.next().getProperty("c")).longValue();
+        }
+      });
+      return count[0];
+    }
+
+    private long count(final String query) {
+      try (final ResultSet resultSet = database.query("opencypher", query)) {
+        return ((Number) resultSet.next().getProperty("c")).longValue();
+      }
+    }
+  }
 }

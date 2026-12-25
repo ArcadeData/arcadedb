@@ -34,7 +34,8 @@ import java.util.NoSuchElementException;
  * {@code MATCH (a:A) WITH a MATCH (a)-[:R]->(b)} (#15769). It hands each row of that clause on as it is, every value of it included,
  * when each node the MATCH reads from the row is a node, of one of the labels the MATCH writes on it. A row whose node is null, is a
  * value of another kind (a relationship, a map, a number) or a node without the label matches nothing and is dropped, as the steps
- * drop it: the expansions above cast the bound value to a vertex.
+ * drop it: the expansions above cast the bound value to a vertex. A run whose pattern holds no node of the row checks nothing and
+ * hands every row on (#15778).
  * <p>
  * The plan is cached and shared by every execution of the statement, so the operator holds no row: the step that runs the plan leaves
  * the rows of one execution in its context with {@link #feed}, keyed by the clause the run of MATCH clauses starts at, and
@@ -42,6 +43,12 @@ import java.util.NoSuchElementException;
  */
 public class InputRows extends AbstractPhysicalOperator {
   private static final String KEY_PREFIX = "cypher.inputRows.";
+  /**
+   * The rows a segment whose pattern holds no node of the input is costed for (#15778): nothing before it has an estimate to hand on,
+   * and no label bounds the rows. It only weighs a hash join against a product and orders the parts joined onto the input: a key the
+   * row gives to an index is sought whatever the estimate.
+   */
+  public static final long ROWS_WITHOUT_ESTIMATE = 100;
 
   private final int            segment;
   private final String         key;

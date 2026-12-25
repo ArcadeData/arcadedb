@@ -41,6 +41,7 @@ import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.DatabaseIdleCloser.KeepOpen;
 import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
@@ -248,10 +249,16 @@ public class SnapshotHttpHandler implements HttpHandler {
    * detail two calls away, not of this handler. Validating first makes the guarantee local, at the cost of a
    * malformed name answering 400 instead of 404 on the checksums route.
    * <p>
-   * The name rule is deliberately stricter than the engine's own {@code checkDatabaseNameIsValid}: this reads a name
-   * straight out of a URL, so anything that could escape the databases directory or smuggle a control character is
-   * refused before a name is ever resolved. Package-private and static so the whole decision is testable without an
-   * HTTP exchange.
+   * The name rule is the server's own, {@link ArcadeDBServer#checkDatabaseNameIsWellFormed}, and no stricter one (issue
+   * #15643). It used to refuse every character outside printable ASCII, so a follower could never download the copy of a
+   * database the server had let a user create ({@code caffè}), and that copy could not be reinstalled from the leader
+   * once it diverged or fell behind the retained log. What could escape the databases directory is still refused before a
+   * name is ever resolved: a separator, a {@code ..}, a null byte. A control character other than the null byte is accepted
+   * because the server accepts it in a name, and it reaches nothing here that interprets it: the name is matched exactly
+   * against the databases this node holds before anything is opened or logged, it is echoed only in a body sent as plain
+   * text, and the one header that carries it ({@code Content-Disposition}) is written from a sanitised copy.
+   * {@link #handleRequest} then asks the server for the check of the resolved path. Package-private and static so the whole
+   * decision is testable without an HTTP exchange.
    */
   static Route resolveRoute(final String relativePath) {
     final String path = relativePath.startsWith("/") ? relativePath.substring(1) : relativePath;
@@ -262,9 +269,7 @@ public class SnapshotHttpHandler implements HttpHandler {
     if (databaseName.isEmpty())
       return new Route(null, checksums, "Missing database name in path");
 
-    if (databaseName.contains("/") || databaseName.contains("\\")
-        || databaseName.contains("..") || databaseName.contains("\0")
-        || !databaseName.chars().allMatch(c -> c >= 0x20 && c < 0x7F))
+    if (!ArcadeDBServer.isDatabaseNameWellFormed(databaseName))
       return new Route(null, checksums, "Invalid database name");
 
     return new Route(databaseName, checksums, null);
@@ -319,6 +324,7 @@ public class SnapshotHttpHandler implements HttpHandler {
       exchange.getResponseSender().send("{\"error\":\"Too many concurrent snapshots\"}");
       return;
     }
+    KeepOpen keepOpen = null;
     try {
       final Route route = resolveRoute(exchange.getRelativePath());
       if (route.error() != null) {
@@ -328,15 +334,24 @@ public class SnapshotHttpHandler implements HttpHandler {
       }
 
       final String databaseName = route.databaseName();
+      // The rest of the server's rule, which needs its configuration: the name resolves inside the databases directory
+      if (!PostVerifyDatabaseHandler.isServedDatabaseName(httpServer.getServer(), databaseName)) {
+        exchange.setStatusCode(400);
+        exchange.getResponseSender().send("Invalid database name");
+        return;
+      }
+      // Streaming or hashing the files can last longer than the idle timeout and moves no activity count (issue #15621)
+      keepOpen = httpServer.getServer().getDatabaseIdleCloser().keepOpen(databaseName);
       if (route.checksums()) {
         handleChecksums(exchange, databaseName);
         return;
       }
 
       final var server = httpServer.getServer();
-      if (!server.existsDatabase(databaseName)) {
-        exchange.setStatusCode(404);
-        exchange.getResponseSender().send("Database '" + databaseName + "' not found");
+      // One closed because nobody used it is held, and opened again below (issue #15621): a 404 tells the follower that the
+      // cluster's leader lost it
+      if (!server.isDatabaseOpenOrIdle(databaseName)) {
+        sendNotFound(exchange, databaseName);
         return;
       }
 
@@ -441,6 +456,8 @@ public class SnapshotHttpHandler implements HttpHandler {
           configuredFallbackLock.unlock();
       }
     } finally {
+      if (keepOpen != null)
+        keepOpen.close();
       concurrencySemaphore.release();
     }
   }
@@ -660,11 +677,20 @@ public class SnapshotHttpHandler implements HttpHandler {
     }
   }
 
+  /**
+   * Answers 404 for a name this node holds no database under. The name is the caller's own text, so the body is declared
+   * plain text: nothing that reads the answer takes it for markup.
+   */
+  private static void sendNotFound(final HttpServerExchange exchange, final String databaseName) {
+    exchange.setStatusCode(404);
+    exchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "text/plain; charset=UTF-8");
+    exchange.getResponseSender().send("Database '" + databaseName + "' not found", StandardCharsets.UTF_8);
+  }
+
   private void handleChecksums(final HttpServerExchange exchange, final String databaseName) throws Exception {
     final var server = httpServer.getServer();
-    if (!server.existsDatabase(databaseName)) {
-      exchange.setStatusCode(404);
-      exchange.getResponseSender().send("Database '" + databaseName + "' not found");
+    if (!server.isDatabaseOpenOrIdle(databaseName)) {
+      sendNotFound(exchange, databaseName);
       return;
     }
 

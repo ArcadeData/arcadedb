@@ -60,6 +60,7 @@ import com.arcadedb.server.http.RequestBodyTooLargeException;
 import com.arcadedb.server.http.RequestStillInFlightException;
 import com.arcadedb.server.http.ResultSetTooLargeException;
 import com.arcadedb.server.http.RetryLaterException;
+import com.arcadedb.server.http.UnsupportedContentEncodingException;
 import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
 import io.undertow.io.Sender;
@@ -618,6 +619,8 @@ class HttpErrorStatusMappingTest {
           new MappedFailure("RequestTooBigException", 413, () -> new UncheckedIOException(new RequestTooBigException("too big"))),
           new MappedFailure("ResultSetTooLargeException", 413, () -> new ResultSetTooLargeException("too many rows", 10)),
           new MappedFailure("RequestBodyTooLargeException", 413, () -> new RequestBodyTooLargeException("too big decoded", 20)),
+          new MappedFailure("UnsupportedContentEncodingException", 415,
+              () -> new UnsupportedContentEncodingException("deflate", "gzip")),
           new MappedFailure("HttpSessionException", 404, () -> new HttpSessionException("session gone")),
           new MappedFailure("DatabaseOperationInProgressException", 409,
               () -> new DatabaseOperationInProgressException("backup running")),

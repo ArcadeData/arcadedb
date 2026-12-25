@@ -60,6 +60,7 @@ import com.arcadedb.server.http.RequestStillInFlightException;
 import com.arcadedb.server.http.RequestBodyTooLargeException;
 import com.arcadedb.server.http.ResultSetTooLargeException;
 import com.arcadedb.server.http.RetryLaterException;
+import com.arcadedb.server.http.UnsupportedContentEncodingException;
 import com.arcadedb.server.monitor.DroppedDatabaseMetrics;
 import com.arcadedb.server.security.ApiTokenConfiguration;
 import com.arcadedb.server.ServerControlPlane;
@@ -90,6 +91,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
@@ -156,6 +158,12 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * the client wants it in the text it typed: it is rebased onto this one before it is sent (issue #15691).
    */
   public static final AttachmentKey<String> COMMAND_TEXT = AttachmentKey.create(String.class);
+  /**
+   * The command text as the server handed it to the engine, put when the handler changed what the caller sent: a script gets
+   * the closing semicolon it lacks. A failure of that statement names this text, not {@link #COMMAND_TEXT}, and is still the
+   * refusal of the caller's own statement (issue #15765).
+   */
+  public static final AttachmentKey<String> ENGINE_COMMAND_TEXT = AttachmentKey.create(String.class);
   /**
    * The id the statement of this request has on the cluster peer that forwarded it here, from
    * {@link LeaderForwardContext#FORWARDED_QUERY_HEADER} under a valid cluster token (issue #9689).
@@ -500,6 +508,14 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
       throw new RequestRefusedBeforeExecutionException("Field '" + field + "' must be an integer");
     final double magnitude = n.doubleValue();
     if (Double.isNaN(magnitude) || magnitude > Integer.MAX_VALUE || magnitude < Integer.MIN_VALUE)
+      throw unusableLimit(field, null);
+    // A limit with a fraction is not an integer either: intValue() cut 5.5 to 5 and answered the page of a limit nobody wrote, while
+    // the same value in the query string of GET /query ("?limit=5.5") is refused. 5.0 is the integer 5 and stays accepted.
+    // A token with more digits than a double holds (5.00000000000000001) arrives as a BigDecimal, whose double value is the integral
+    // 5.0: its fraction is read from the decimal itself. Stripping its zeros is bounded by the JSON decoder, which builds a decimal
+    // only from a token of at most 1000 characters (JSONObject.isSafeBigNumber). A fraction in a token of up to 17 significant digits
+    // (5.0000000000000001) is rounded away by the decoder, which hands over the double 5.0: nothing is left to refuse here.
+    if (n instanceof BigDecimal decimal ? decimal.stripTrailingZeros().scale() > 0 : magnitude != Math.rint(magnitude))
       throw unusableLimit(field, null);
     return n.intValue();
   }
@@ -1393,6 +1409,18 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
           "Request body too large once decoded (" + GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_DECOMPRESSED_MAX_SIZE.getKey()
               + ")", bodyTooLarge, String.valueOf(bodyTooLarge.getMaxSize()), ErrorLogKind.USER);
     }
+
+    // 415 Unsupported Media Type: the body declared a Content-Encoding the route does not decode (issue #11509),
+    // which is the status RFC 9110 gives it. Independent of every other arm, like the two above. The codings the
+    // route does decode go in the label, and the one that was declared in exceptionArgs: 'detail' - where the full
+    // sentence lives - is concealed in production mode, and a caller told only "unsupported" cannot correct its
+    // client.
+    final UnsupportedContentEncodingException unsupportedEncoding = firstOf(e, cause,
+        UnsupportedContentEncodingException.class);
+    if (unsupportedEncoding != null)
+      return new ErrorClassification(415,
+          "Unsupported Content-Encoding (this endpoint accepts only " + unsupportedEncoding.getSupported() + ")",
+          unsupportedEncoding, unsupportedEncoding.getDeclared(), ErrorLogKind.USER);
 
     // Before the NeedRetryException arm below, which it extends: the refusal names the leader the caller has to
     // dial instead of merely saying "try again", and the forwarding peer rebuilds the typed exception from it
@@ -3288,6 +3316,18 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   }
 
   /**
+   * Whether the body of the failure {@code e} of this request carries the free-form {@code detail}: outside production mode, and
+   * in it when {@code e} is the refusal of the statement the request sent at compilation (it did not parse, or names a function,
+   * a procedure or a variable nothing answers, issue #15765). That message is built from the caller's own text and says what
+   * the caller needs to fix it, so it is answered in every mode, as {@link CommandParsingException#hasPosition the position} of
+   * a syntax error is. A failure raised while the statement runs is not one and stays concealed.
+   */
+  protected boolean isVerbose(final HttpServerExchange exchange, final Throwable e) {
+    return !isProductionMode() || ErrorConcealment.isCompileRefusal(e, exchange.getAttachment(COMMAND_TEXT))
+        || ErrorConcealment.isCompileRefusal(e, exchange.getAttachment(ENGINE_COMMAND_TEXT));
+  }
+
+  /**
    * The arithmetic error - a 64-bit overflow or a division by zero (issue #5602) - anywhere in the cause chain, or
    * {@code null} when there is none. Returning the exception itself rather than a boolean lets the caller report
    * ArcadeDB's message ({@code long overflow}) instead of whatever the wrapper happened to say.
@@ -3320,7 +3360,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // Reuse the correlation id already echoed in the response header so operators can cross-reference a
     // concealed production error with the detailed server log entry.
     final String correlationId = exchange.getResponseHeaders().getFirst(REQUEST_ID_HEADER);
-    final String body = buildErrorBody(!isProductionMode(), errorMessage, e, exceptionArgs, correlationId);
+    final String body = buildErrorBody(isVerbose(exchange, e), errorMessage, e, exceptionArgs, correlationId);
 
     if (afterResponse == null) {
       exchange.getResponseSender().send(body);
@@ -3399,7 +3439,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   protected JSONObject buildStreamedErrorLine(final HttpServerExchange exchange, final ErrorClassification classification) {
     rebaseSyntaxErrorPosition(exchange, classification.reported());
-    final JSONObject error = new JSONObject(buildErrorBody(!isProductionMode(), classification.message(),
+    final JSONObject error = new JSONObject(buildErrorBody(isVerbose(exchange, classification.reported()), classification.message(),
         classification.reported(), classification.exceptionArgs(), getCorrelationId(exchange)))
         .put("status", classification.status());
     if (classification.retryAfter() != null)

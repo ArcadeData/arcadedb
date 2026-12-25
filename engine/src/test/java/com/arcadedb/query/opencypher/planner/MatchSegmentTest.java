@@ -34,6 +34,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 import java.util.Map;
@@ -96,19 +97,28 @@ class MatchSegmentTest extends TestHelper {
         Arguments.of("MATCH (a:A) WITH a MATCH (a) RETURN a",
             List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
         Arguments.of("UNWIND [1, 1] AS x MATCH (a:A) WITH x, a MATCH (a)-[:R]->(b) RETURN x, b",
-            List.of(segment(1, 1, 1, Set.of(), LegacyRoute.MATCH_WITHOUT_BOUND_NODE), segment(3, 3, 1, Set.of("a"), null))),//
+            List.of(segment(1, 1, 1, Set.of(), null), segment(3, 3, 1, Set.of("a"), null))),//
         // two parts of the pattern, each with a node of the input
         Arguments.of("MATCH (a:A), (c:C) WITH a, c MATCH (a)-[:R]->(b), (c)-[:S]->(d) RETURN b, d",
             List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a", "c"), null))),//
-        // a part of the pattern with no node of the input
+        // a part of the pattern with no node of the input, joined onto the input rows (#15778)
         Arguments.of("UNWIND $rows AS r MATCH (n:A {id: r.id}) RETURN n",
-            List.of(segment(1, 1, 1, Set.of(), LegacyRoute.MATCH_WITHOUT_BOUND_NODE))),//
-        Arguments.of("WITH 1 AS x MATCH (a:A) RETURN a, x", List.of(segment(1, 1, 1, Set.of(), LegacyRoute.MATCH_WITHOUT_BOUND_NODE))),//
+            List.of(segment(1, 1, 1, Set.of(), null))),//
+        Arguments.of("WITH 1 AS x MATCH (a:A) RETURN a, x", List.of(segment(1, 1, 1, Set.of(), null))),//
         Arguments.of("MATCH (a:A) WITH a MATCH (a)-[:R]->(b), (c:C)-[:S]->(d) RETURN b, d",
-            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.MATCH_WITHOUT_BOUND_NODE))),//
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
+        // a range the input row bounds on a property an ordered index covers keeps the steps (#15778); a constant one does not
+        Arguments.of("UNWIND [1] AS x MATCH (n:A) WHERE n.id > x RETURN n",
+            List.of(segment(1, 1, 1, Set.of(), LegacyRoute.RANGE_FROM_THE_INPUT_ROW))),//
+        Arguments.of("UNWIND ['a'] AS p MATCH (n:A) WHERE n.id STARTS WITH p RETURN n",
+            List.of(segment(1, 1, 1, Set.of(), LegacyRoute.RANGE_FROM_THE_INPUT_ROW))),//
+        Arguments.of("UNWIND [1] AS x MATCH (n:A) WHERE n.id > 3 RETURN n", List.of(segment(1, 1, 1, Set.of(), null))),//
+        Arguments.of("UNWIND [1] AS x MATCH (n:B) WHERE n.id > x RETURN n", List.of(segment(1, 1, 1, Set.of(), null))),//
+        Arguments.of("MATCH (a:A) WITH a MATCH (a)-[:R]->(b:A) WHERE b.id > a.id RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
         // a statement that writes
         Arguments.of("MATCH (a:A) WITH a MATCH (a)-[:R]->(b) SET b.x = 1",
-            List.of(segment(0, 0, 1, Set.of(), LegacyRoute.STATEMENT_WRITES), segment(2, 2, 1, Set.of("a"), LegacyRoute.STATEMENT_WRITES))),//
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
         // a relationship an earlier clause bound
         Arguments.of("MATCH (a:A)-[r:R]->(b) WITH r MATCH ()-[r]->(c) RETURN c",
             List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of(), LegacyRoute.RELATIONSHIP_BOUND_BEFORE))),//
@@ -143,6 +153,56 @@ class MatchSegmentTest extends TestHelper {
       assertThat(segment.boundNodes()).as(query + " bound nodes of segment " + i).containsExactlyInAnyOrderElementsOf(wanted.boundNodes());
       assertThat(planner.segmentRoute(segment)).as(query + " route of segment " + i).isEqualTo(wanted.route());
     }
+  }
+
+  /** The route of the first segment of a statement that writes (#15799). */
+  static Stream<Arguments> routesOfAWrite() {
+    return Stream.of(//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) SET n.x = k", null),//
+        Arguments.of("MATCH (a:A) WITH a SET a.x = 1", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) CREATE (n)-[:R]->(:B)", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) CALL (n) { MATCH (n)-[:R]->(b) RETURN count(b) AS c } SET n.x = c", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) CALL merge.node(['B'], {id: k}) YIELD node RETURN node", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) FOREACH (x IN [n] | DELETE x)", LegacyRoute.WRITES_IN_A_BODY),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) CALL (n) { SET n.x = 1 } RETURN k", LegacyRoute.WRITES_IN_A_BODY),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) SET n.x = my.own(k)", LegacyRoute.WRITES_IN_A_BODY),//
+        // a DELETE waits for the rows after it, behind a WITH or not (#15817)
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n DELETE n", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n AS m, k DETACH DELETE m", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n, k UNWIND [1] AS x DELETE n", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n LOAD CSV FROM 'f' AS x DELETE n", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (a:A {id: k})-[r:R]->(b) WITH r DELETE r", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (a:A {id: k})-[r:R]->(b) WITH r, k MATCH (m:B {id: k}) DELETE r", null),//
+        Arguments.of("MATCH (a:A) WITH a MATCH (b:B {id: a.id}) WITH a, b DELETE b", null),//
+        Arguments.of("MATCH (a:A)-[r:R]->(b)-[:R]->(c) WITH r DELETE r", null),//
+        Arguments.of("MATCH (n:A) WITH n DELETE n", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) DELETE n", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n, k MATCH (m:B {id: k}) DELETE m", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n, count(*) AS c DELETE n", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n ORDER BY n.id DELETE n", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k})-[:R]->(b) WITH n DETACH DELETE n", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) MERGE (:B {id: k}) MERGE (:C {id: k})", null),//
+        // what keeps a segment of a statement that only reads on the steps keeps these too
+        Arguments.of("UNWIND [1] AS k MATCH (n:A) WHERE n.id > k SET n.x = k", LegacyRoute.RANGE_FROM_THE_INPUT_ROW),//
+        Arguments.of("UNWIND [1] AS k MATCH p = (n:A {id: k})-[:R]->(b) SET n.x = k", LegacyRoute.PATH_VARIABLE),//
+        Arguments.of("UNWIND [1] AS k CALL (k) { CREATE (:B {id: k}) } MATCH (n:A {id: k}) SET n.x = k", LegacyRoute.CALL_OR_FOREACH));
+  }
+
+  @ParameterizedTest
+  @MethodSource("routesOfAWrite")
+  void segmentsOfAStatementThatWrites(final String query, final LegacyRoute route) {
+    final CypherStatement statement = parse(query);
+    assertThat(planner(statement, query).segmentRoute(MatchSegment.of(statement).getFirst())).as(query).isEqualTo(route);
+  }
+
+  /** A segment reads for each input row what a write before it left for that row: it keeps the steps, and the segment before does not. */
+  @ParameterizedTest
+  @ValueSource(strings = { "CREATE (:B {id: a.id})", "MERGE (:B {id: a.id})", "SET a.x = 1", "REMOVE a.x", "DELETE a", "DETACH DELETE a" })
+  void aSegmentAfterAWriteKeepsTheSteps(final String write) {
+    final String query = "UNWIND [1] AS k MATCH (a:A {id: k}) " + write + " WITH k MATCH (b:B {id: k}) RETURN b";
+    final CypherStatement statement = parse(query);
+    assertThat(MatchSegment.of(statement).stream().map(planner(statement, query)::segmentRoute).toList()).as(query)
+        .containsExactly(null, LegacyRoute.MATCH_AFTER_WRITE);
   }
 
   @Test
