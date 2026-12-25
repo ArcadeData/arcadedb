@@ -407,6 +407,29 @@ class RemoveSuperTypeIndexedPropertyTest extends TestHelper {
     assertThat(database.getSchema().existsIndex("P[k]")).isTrue();
   }
 
+  @Test
+  void setSuperTypesRefusedForTheNewSuperTypeKeepsTheOldOnes() {
+    // issue #15980: the removals run before the additions, so a new super type refused for a property declared
+    // with another kind left the type without the super types it had
+    database.command("sql", "CREATE DOCUMENT TYPE P");
+    database.command("sql", "CREATE DOCUMENT TYPE R");
+    database.command("sql", "CREATE DOCUMENT TYPE Q");
+    database.command("sql", "CREATE PROPERTY Q.code INTEGER");
+    database.command("sql", "CREATE DOCUMENT TYPE C EXTENDS P, R");
+    database.command("sql", "CREATE PROPERTY C.code STRING");
+
+    final DocumentType type = database.getSchema().getType("C");
+    assertThatThrownBy(() -> type.setSuperTypes(List.of(database.getSchema().getType("Q"))))//
+        .isInstanceOf(SchemaException.class)//
+        .hasMessageContaining("'code'");
+
+    assertThat(superTypeNames("C")).containsExactly("P", "R");
+    assertThat(database.getSchema().getType("P").getSubTypes()).extracting(DocumentType::getName).contains("C");
+    assertThat(database.getSchema().getType("R").getSubTypes()).extracting(DocumentType::getName).contains("C");
+    reopenDatabase();
+    assertThat(superTypeNames("C")).containsExactly("P", "R");
+  }
+
   private List<String> superTypeNames(final String type) {
     return database.getSchema().getType(type).getSuperTypes().stream().map(DocumentType::getName).toList();
   }
