@@ -230,8 +230,8 @@ public enum PostgresType {
       .append(POSTGRES_TIMETZ_OUTPUT).toFormatter();
   // PostgreSQL's uuid, which only a bound parameter carries here: no column is announced under it (issue #11838)
   private static final int               UUID_CODE                   = 2950;
-  // The zeros the plain text of a decimal may have besides its own digits before they are counted
-  private static final int               MAX_UNCOUNTED_ZEROS         = 1024;
+  // The characters the plain text of a decimal may have before they are counted
+  private static final int               MAX_UNCOUNTED_CHARACTERS    = 1024;
 
   /**
    * Renders a record, a row, a map or a path of a json column as the HTTP API does (issue #11958), vertex edge counts left out as
@@ -1697,9 +1697,10 @@ public enum PostgresType {
       zeros = value.signum() == 0 ? 0L : -scale;
     else
       zeros = scale - value.precision() + 1;
-    if (zeros > MAX_UNCOUNTED_ZEROS) {
+    final long uncounted = Math.max(0L, zeros) + (digitsCounted ? 0L : value.precision());
+    if (uncounted > MAX_UNCOUNTED_CHARACTERS) {
       heap.beginValue();
-      heap.text(digitsCounted ? zeros : zeros + value.precision());
+      heap.text(uncounted);
       heap.endValue();
     }
     return value.toPlainString();

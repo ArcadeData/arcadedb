@@ -301,8 +301,8 @@ public class PostgresNetworkExecutor extends Thread {
   // same portal name re-bound without a new Parse) never share mutable per-execution state. `portals` above
   // holds only the independent, already-bound portals that describeCommand('P')/executeCommand() operate on.
   private final Map<String, PostgresPortal> preparedStatements    = new HashMap<>();
-  // The statement of the current simple query, once the engine ran it in a transaction of its own; null until then
-  private String                            committedStatement;
+  // True once the engine ran the statement of the current simple query in a transaction of its own
+  private boolean                           statementCommitted;
   // What this connection holds on the heap: its prepared statements, its portals, the rows read ahead of the client
   private final PostgresSessionHeap         heap                  = new PostgresSessionHeap();
   // Assigned in the constructor from the SERVER's configuration, not at field initialisation off the
@@ -1631,7 +1631,7 @@ public class PostgresNetworkExecutor extends Thread {
     QueryAdmissionGate.Ticket admission = null;
     // The registry entry a CancelRequest stops, over the same window as the slot (issue #9689)
     RunningStatement statement = null;
-    committedStatement = null;
+    statementCommitted = false;
     // What the rows held until they are written are charged
     final PostgresSessionHeap.Charge rowsCharge = heap.newCharge(ROWS_OPERATION);
     try {
@@ -1784,7 +1784,7 @@ public class PostgresNetworkExecutor extends Thread {
               statement = startStatement(query.language, query.query);
             }
             resultSet = database.command(query.language, toEngineText(query.language, query.query), server.getConfiguration());
-            noteCommitted(query.query);
+            statementCommitted = !database.isTransactionActive();
           }
         }
       }
@@ -1831,7 +1831,7 @@ public class PostgresNetworkExecutor extends Thread {
       failSimpleQuery(e.getMessage(), e.sqlState);
     } catch (final Exception e) {
       String sqlState = sqlStateFor(e);
-      if (committedStatement != null && SQLSTATE_SERIALIZATION_FAILURE.equals(sqlState) && !isReadOnly(query.language, committedStatement))
+      if (statementCommitted && SQLSTATE_SERIALIZATION_FAILURE.equals(sqlState) && !isReadOnly(query.language, query.query))
         // The write is applied and only its answer was refused: a driver must not run it again
         sqlState = SQLSTATE_PROGRAM_LIMIT_EXCEEDED;
       failSimpleQuery(statementErrorMessage("executing", e, query != null ? query.language : null, query != null ? query.query : null),
@@ -3741,7 +3741,7 @@ public class PostgresNetworkExecutor extends Thread {
       }
     } else
       resultSet = database.command(language, toEngineText(language, queryText), server.getConfiguration(), parameters);
-    noteCommitted(queryText);
+    statementCommitted = !database.isTransactionActive();
 
     // From here to the end the result set is owned by this method and closed on every exit - a refusal below, a
     // failure while streaming - and NOT closed twice: browseAndCacheBoundedResultSet closes what it materializes.
@@ -6349,16 +6349,11 @@ public class PostgresNetworkExecutor extends Thread {
       errorInTransaction = true;
   }
 
-  /** The engine ran the statement of a simple query: with no transaction open, what it wrote is already committed. */
-  private void noteCommitted(final String text) {
-    if (!database.isTransactionActive())
-      committedStatement = text;
-  }
-
-  /** Whether the engine can tell that a statement writes nothing. */
+  /** Whether the engine can tell that a statement, or the one a COPY runs, writes nothing. */
   private boolean isReadOnly(final String language, final String text) {
     try {
-      return database.getQueryEngine(language).analyze(toEngineText(language, text)).isIdempotent();
+      final String statement = PostgresCopyStatement.isCopy(text) ? PostgresCopyStatement.parse(text).getQuery() : text;
+      return database.getQueryEngine(language).analyze(toEngineText(language, statement)).isIdempotent();
     } catch (final Exception e) {
       return false;
     }

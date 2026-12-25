@@ -129,6 +129,14 @@ class PostgresRowHeapTest {
   }
 
   @Test
+  void theDigitsOfADecimalAreCountedWhateverItsScale() {
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1);
+    // built from its bits: a million digits are not worth parsing
+    final BigDecimal integer = new BigDecimal(BigInteger.ONE.shiftLeft(5_000_000));
+    assertRefused(heap -> PostgresType.NUMERIC.toText(PostgresType.NUMERIC, integer, heap));
+  }
+
+  @Test
   void theColumnsOfARowAddUp() {
     GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(8);
     final String text = "x".repeat(1024 * 1024);
