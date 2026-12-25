@@ -493,6 +493,9 @@ public class TransactionContext implements Transaction {
   // #15007: vertices this transaction named by a RID it read and wrote a relationship to, which must still be the vertex it read at the
   // commit: a vertex deleted since the transaction began can have left its RID to another one, and the relationship would join that
   private       RidHashSet                           verticesReadByRid;
+  // #15840: the vertices whose edge lists this transaction appended to, whichever way the append is committed: each must still be
+  // the vertex it read. Not in the lock set of the commit, see refuseAppendsToVerticesDeletedSinceBegin
+  private       RidHashSet                           edgeListOwners;
   // #10588: TransactionManager.getIndexRegistrationSequence() when this transaction began. An index bound to a type after it owes
   // this transaction's writes to the buckets it covers an entry each, made up at the commit
   private       long                                 indexRegistrationSequenceAtBegin;
@@ -1056,7 +1059,18 @@ public class TransactionContext implements Transaction {
       return;
     if (immediateWrites == null)
       immediateWrites = new RidHashSet();
-    immediateWrites.add(rid);
+    if (immediateWrites.add(rid) && statement != null)
+      statement.immediateWriteAdded(rid);
+  }
+
+  /**
+   * Remembers that this transaction wrote or deleted the EXTERNAL value at {@code rid}, so the value is not taken for one a
+   * concurrent transaction changed when an image of the record read before is asked for it (issue #15897). Only a
+   * {@code REPEATABLE_READ} transaction refuses such a read, so the others remember nothing.
+   */
+  public void trackExternalValueWrite(final RID rid) {
+    if (isRepeatableRead())
+      trackImmediateWrite(rid);
   }
 
   /**
@@ -1503,6 +1517,33 @@ public class TransactionContext implements Transaction {
         kept.add(bucketId, offset);
     });
     deletedRecordsInTx = kept;
+  }
+
+  /** The statement that named these vertices was taken back: the commit does not depend on them any more (#15840). */
+  void restoreVerticesReadByRid(final RidHashSet toRemove) {
+    verticesReadByRid = without(verticesReadByRid, toRemove);
+  }
+
+  /** The statement that wrote these records at once was taken back, and their pages hold again what the transaction read (#15897). */
+  void restoreImmediateWrites(final RidHashSet toRemove) {
+    immediateWrites = without(immediateWrites, toRemove);
+  }
+
+  /** The statement that appended to the edge lists of these vertices was taken back: see {@link #restoreVerticesReadByRid}. */
+  void restoreEdgeListOwners(final RidHashSet toRemove) {
+    edgeListOwners = without(edgeListOwners, toRemove);
+  }
+
+  /** The set has no removal: it is rebuilt without {@code toRemove}, or dropped when nothing is left. */
+  private static RidHashSet without(final RidHashSet set, final RidHashSet toRemove) {
+    if (set == null || set.size() <= toRemove.size())
+      return null;
+    final RidHashSet kept = new RidHashSet(16);
+    set.forEach((bucketId, offset) -> {
+      if (!toRemove.contains(bucketId, offset))
+        kept.add(bucketId, offset);
+    });
+    return kept;
   }
 
   /** The set has no removal: it is rebuilt without the targets the statement added. */
@@ -2416,14 +2457,6 @@ public class TransactionContext implements Transaction {
     this.replicationBasePosition = replicationBasePosition;
   }
 
-  /**
-   * Whether a property write on a record read in this transaction is refused when a concurrent transaction committed a
-   * change to that record since the read ({@link GlobalConfiguration#TX_STALE_READ_CHECK}, issue #8610).
-   */
-  public boolean isStaleReadCheck() {
-    return staleReadCheck;
-  }
-
   public void assureIsActive() {
     if (!isActive())
       throw new TransactionException("Transaction not begun");
@@ -2497,7 +2530,7 @@ public class TransactionContext implements Transaction {
     // #8610: modify() reloaded this record because a concurrent transaction committed a change to it after this
     // transaction read it; assigning properties now would write values computed from the older read over that change. A
     // change to a vertex edge lists only (edge creation) assigns no property and goes through.
-    if (record instanceof MutableDocument document && document.isBasedOnStaleRead() && document.arePropertiesAssigned())
+    if (staleReadCheck && record instanceof MutableDocument document && document.isBasedOnStaleRead() && document.arePropertiesAssigned())
       throw new ConcurrentModificationException("Record " + rid + " was modified by a concurrent transaction after it was "
           + "read in this transaction. Please retry the operation");
 
@@ -2641,6 +2674,11 @@ public class TransactionContext implements Transaction {
     return getPageHeldByTransaction(pageId);
   }
 
+  /** Whether {@link #getPinnedPage} can answer a page at all: spares a caller the page id when the transaction holds none. */
+  public boolean holdsPages() {
+    return !immutablePages.isEmpty() || modifiedPages != null && !modifiedPages.isEmpty() || newPages != null && !newPages.isEmpty();
+  }
+
   /**
    * Releases an immutable page pinned by {@code REPEATABLE_READ} so the next {@link #getPage} pins the newest committed
    * copy. Only for a page no earlier read of this transaction relied on: a multi-page record read that pinned it itself
@@ -2722,10 +2760,18 @@ public class TransactionContext implements Transaction {
   private void forgetSnapshotChunkChain(final RID rid) {
     if (rid == null)
       return;
-    if (snapshotChunkChains != null)
-      snapshotChunkChains.remove(rid);
-    if (snapshotRecordContents != null)
-      snapshotRecordContents.remove(rid);
+    final long[] chain = snapshotChunkChains != null ? snapshotChunkChains.remove(rid) : null;
+    final byte[] content = snapshotRecordContents != null ? snapshotRecordContents.remove(rid) : null;
+    if (statement != null && (chain != null || content != null))
+      statement.snapshotForgotten(rid, chain, content);
+  }
+
+  /** The statement that wrote or deleted the record was taken back: later reads answer what the earlier ones did (#15897). */
+  void restoreSnapshot(final RID rid, final long[] chain, final byte[] content) {
+    if (chain != null)
+      setSnapshotChunkChain(rid, chain);
+    if (content != null)
+      setSnapshotRecordContent(rid, content);
   }
 
   /**
@@ -3802,6 +3848,54 @@ public class TransactionContext implements Transaction {
     releaseMeasuredPages();
   }
 
+  /**
+   * Adds a page a commit-time merge rebuilt to the pages of the commit, unless the replay changed nothing on it, as for a record
+   * this transaction both created and deleted (issue #15843). Such a page leaves the commit, as a page that was never modified
+   * does: the WAL record carries the modified ranges of a page and this one has none, so publishing it would advance its version on
+   * this node only, and the followers would refuse the next commit to the page as a WAL version gap.
+   */
+  private void addRebasedPage(final MutablePage rebased, final List<MutablePage> pages) throws IOException {
+    if (rebased.getModifiedRangeCount() == 0) {
+      // the rebase loaded it through getPageToModify, which registered it again
+      modifiedPages.remove(rebased.getPageId());
+      accountFreeSpaceOfUnchangedPage(rebased);
+      return;
+    }
+    database.getPageManager().checkPageVersion(rebased, false);
+    pages.add(rebased);
+  }
+
+  /**
+   * Settles the measurements {@link #deferFreeSpaceAccounting} kept for a page the commit does not publish because its rebase changed
+   * nothing (issue #15843). The one taken on the image the rebase replaced describes a page nobody will read, and is forgotten. The
+   * one taken on {@code page} describes the committed page, so it is stated now: it takes back what the inserts of this transaction
+   * claimed on the page.
+   */
+  private void accountFreeSpaceOfUnchangedPage(final MutablePage page) {
+    int kept = 0;
+    for (int i = 0; i < measuredPageCount; i++) {
+      if (measuredPages[i] == page)
+        measuredPageBuckets[i].accountPublishedPage(page, measuredPageFreeSpace[i]);
+      else if (!measuredPages[i].getPageId().equals(page.getPageId())) {
+        measuredPageBuckets[kept] = measuredPageBuckets[i];
+        measuredPages[kept] = measuredPages[i];
+        measuredPageFreeSpace[kept++] = measuredPageFreeSpace[i];
+      }
+    }
+    for (int i = kept; i < measuredPageCount; i++) {
+      measuredPageBuckets[i] = null;
+      measuredPages[i] = null;
+    }
+    measuredPageCount = kept;
+  }
+
+  private static boolean everyPageHasChanges(final List<MutablePage> pages) {
+    for (final MutablePage page : pages)
+      if (page.getModifiedRangeCount() == 0)
+        return false;
+    return true;
+  }
+
   /** Forgets the measurements of {@link #deferFreeSpaceAccounting}, stated or not: on every transaction teardown path. */
   private void releaseMeasuredPages() {
     if (measuredPageBuckets == null)
@@ -4106,9 +4200,14 @@ public class TransactionContext implements Transaction {
         return false;
       // a scan of the page read every slot of it, the ones it did not find included
       final int scanned = wholePage ? Math.max(bucket.getSlotCountInPage(page), bucket.getSlotCountInPage(committed)) : 0;
-      for (int slot = 0; slot < scanned; slot++)
+      for (int slot = 0; slot < scanned; slot++) {
+        if (!page.isUnusedSlotsRead() && !page.isSlotRead(slot) && bucket.isSlotUnused(page, slot))
+          // #15892: a scan read this slot from the committed page, so a record there is one it returned, or one committed after it: the
+          // phantom READ_COMMITTED allows, as when the image was not stale yet (#13572)
+          continue;
         if (!isReplayedSlot(bucket, pageId, buffer, slot) && !isReadSlotCurrent(bucket, page, committed, slot))
           return false;
+      }
       for (int slot = page.nextSlotRead(scanned); slot >= 0; slot = page.nextSlotRead(slot + 1))
         if (!isReplayedSlot(bucket, pageId, buffer, slot) && !isReadSlotCurrent(bucket, page, committed, slot))
           return false;
@@ -4269,14 +4368,20 @@ public class TransactionContext implements Transaction {
       ++ownImageReads;
       if (edgeAppendDepth > 0)
         deferRead(mutable, slot);
-      else {
-        if (slot < 0)
-          mutable.markWholePageRead();
-        else
-          mutable.markSlotRead(slot);
-        noteReadStaleness(mutable);
-      }
+      else
+        recordReadOf(mutable, slot);
     }
+  }
+
+  /** @param slot the slot read, {@link #WHOLE_PAGE} or {@link #ALL_RECORDS} */
+  private void recordReadOf(final MutablePage image, final int slot) {
+    if (slot == ALL_RECORDS)
+      image.markAllRecordsRead();
+    else if (slot == WHOLE_PAGE)
+      image.markWholePageRead();
+    else
+      image.markSlotRead(slot);
+    noteReadStaleness(image);
   }
 
   /**
@@ -4365,12 +4470,25 @@ public class TransactionContext implements Transaction {
     return vertex.isEdgeListHeadRead(out) || isHeadReadFromOwnImage(vertex.getIdentity(), out);
   }
 
-  /** {@link #trackReadFromPage(BasePage, int)} for a read of the page as a whole, as a scan of it is (#11590). */
+  /**
+   * {@link #trackReadFromPage(BasePage, int)} for a scan of the page (#11590), which reads the slots the image has no record in from the
+   * committed page (#15892): the caller asked {@code LocalBucket.committedPageHiddenByImage} for it, BEFORE this call. In that order a
+   * commit landing between the two is noted as a stale read of the records of the image; in the other one the scan could return a record
+   * of that commit next to the records it replaced, and nothing would tell the commit of this transaction.
+   */
   public boolean trackScanOfPage(final BasePage page) {
     final long ownImageReadsBefore = ownImageReads;
-    trackReadFromPage(page, -1);
+    trackReadFromPage(page, ALL_RECORDS);
     // #12320: whether the scan reads the page from the transaction's own image, which the records built from it carry
     return ownImageReads != ownImageReadsBefore;
+  }
+
+  /**
+   * Records on {@code image} the reads of a scan that goes on with a page it took before the transaction wrote it (#11590): a slot with
+   * no record is read from that page too, not from the committed one.
+   */
+  public void trackScanOfKeptPage(final MutablePage image) {
+    trackReadFromPage(image, WHOLE_PAGE);
   }
 
   /**
@@ -4421,13 +4539,8 @@ public class TransactionContext implements Transaction {
       final MutablePage page = deferredReadPages[i];
       final int slot = deferredReadSlots[i];
       deferredReadPages[i] = null;
-      if (slot < 0) {
-        page.markWholePageRead();
-        noteReadStaleness(page);
-      } else if (!isChunkAppendedInWindow(page.getPageId(), slot)) {
-        page.markSlotRead(slot);
-        noteReadStaleness(page);
-      }
+      if (slot < 0 || !isChunkAppendedInWindow(page.getPageId(), slot))
+        recordReadOf(page, slot);
     }
     deferredReads = 0;
     for (int i = 0; i < deferredChunkReads; ++i) {
@@ -5208,6 +5321,7 @@ public class TransactionContext implements Transaction {
       vertexPageAppliesAtChecks = database.getTransactionManager().getVertexPageAppliesStarted();
       if (verticesReadByRid != null)
         verticesReadByRid.forEach((bucketId, position) -> refuseVertexChangedSinceBegin(new RID(bucketId, position), isLeader));
+      refuseAppendsToVerticesDeletedSinceBegin(isLeader);
       if (updatedRecords != null) {
         overflowFilledEdgeChunks(isLeader);
         mergeEdgeListHeads(isLeader);
@@ -5266,8 +5380,11 @@ public class TransactionContext implements Transaction {
       // different index files, so no version check sees it: both committed the key. lockFilesFromChanges names the files the
       // deferred updates write (the EXTERNAL-property buckets), so this re-lock is the exception; the one check made before it that
       // no version check backs is repeated under the new set.
-      if (relockForLateJoiningFiles(explicitLockMode))
+      if (relockForLateJoiningFiles(explicitLockMode)) {
         checkUnidirectionalEdgesAgainstConcurrentDeletes();
+        // #15840: a vertex can have been deleted while no lock was held
+        refuseAppendsToVerticesDeletedSinceBegin(isLeader);
+      }
 
       // COMMIT INDEX CHANGES: always, on whichever node originates this commit (#6964) - see the note on
       // indexChangesReplayed above.
@@ -5360,18 +5477,12 @@ public class TransactionContext implements Transaction {
       // because that re-run is what makes compressPage's COVERAGE_ALL_MERGES declaration true. Do not lift it back up
       // here: see the note on those two methods.
       if (pagesToRebase != null)
-        for (final MutablePage ownPage : pagesToRebase) {
-          final MutablePage rebased = rebaseEdgeAppends(ownPage);
-          pageManager.checkPageVersion(rebased, false);
-          pages.add(rebased);
-        }
+        for (final MutablePage ownPage : pagesToRebase)
+          addRebasedPage(rebaseEdgeAppends(ownPage), pages);
 
       if (slotPagesToRebase != null)
-        for (final MutablePage ownPage : slotPagesToRebase) {
-          final MutablePage rebased = rebaseSlots(ownPage);
-          pageManager.checkPageVersion(rebased, false);
-          pages.add(rebased);
-        }
+        for (final MutablePage ownPage : slotPagesToRebase)
+          addRebasedPage(rebaseSlots(ownPage), pages);
 
       if (newPages != null)
         for (final MutablePage p : newPages.values()) {
@@ -5562,6 +5673,7 @@ public class TransactionContext implements Transaction {
             "Cannot commit: the database is fenced after a failure past the WAL commit point, close and reopen it to run recovery");
 
       final List<MutablePage> pagesToPublish = database.getPageManager().validateAndBumpVersions(newPages, modifiedPages);
+      assert everyPageHasChanges(pagesToPublish) : "the commit publishes a page without changes, which its WAL record does not carry";
 
       // Spec 6.2: one volatile read for a database with no COLUMNAR index and no watched file, which then skips every step below
       final ColumnarIndexManager columnar = columnarMarkTarget();
@@ -6277,6 +6389,7 @@ public class TransactionContext implements Transaction {
     inHeadsReadFromOwnImage = null;
     mergedEdgeListBases = null;
     verticesReadByRid = null;
+    edgeListOwners = null;
     vertexDeleteChecked = false;
     edgeListHeadMergeRefused = false;
     newRecords.clear();
@@ -7042,6 +7155,19 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * #15840: refuses the commit when a vertex this transaction appended a relationship to was deleted since it began. The slot of the
+   * chunk can by then hold the first chunk of another vertex, and neither the version check (the append came after the delete) nor
+   * the slot merge (the two chunks can hold the same bytes) tells them apart.
+   * <p>
+   * Needs no lock on the vertex's bucket, which would serialize the writers of a hub: the append wrote the chunk or the stripe
+   * directory, whose file this commit holds, and the delete frees both and records itself before it releases that same file.
+   */
+  private void refuseAppendsToVerticesDeletedSinceBegin(final boolean isLeader) {
+    if (edgeListOwners != null)
+      edgeListOwners.forEach((bucketId, position) -> refuseVertexChangedSinceBegin(new RID(bucketId, position), isLeader));
+  }
+
+  /**
    * The refusal of {@link #refuseVertexChangedSinceBegin}, worded for its cause (#12123): a follower whose peers only updated the
    * vertex is refused because a replicated apply wrote its page, and telling it the vertex "was deleted" points at a delete that
    * never happened. The exception and its retry are the same for every cause.
@@ -7232,6 +7358,10 @@ public class TransactionContext implements Transaction {
       return null;
     return pageManager.getImmutablePage(pageId, pageSize, false, false);
   }
+
+  // What trackReadFromPage records instead of one slot: the page as a whole, or the records of the image only (#15892)
+  private static final int WHOLE_PAGE  = -1;
+  private static final int ALL_RECORDS = -2;
 
   private static final int VERTEX_OUT_HEAD_OFFSET = Binary.BYTE_SERIALIZED_SIZE;
   private static final int VERTEX_IN_HEAD_OFFSET  = VERTEX_OUT_HEAD_OFFSET + Binary.INT_SERIALIZED_SIZE + Binary.LONG_SERIALIZED_SIZE;
@@ -7954,7 +8084,19 @@ public class TransactionContext implements Transaction {
   public void requireVertexNotDeletedSinceBegin(final RID rid) {
     if (verticesReadByRid == null)
       verticesReadByRid = new RidHashSet(16);
-    verticesReadByRid.add(rid);
+    if (verticesReadByRid.add(rid) && statement != null)
+      statement.vertexReadByRidAdded(rid);
+  }
+
+  /**
+   * #15840: called for every append to an edge list of {@code owner}, so the commit is refused when that vertex was deleted since
+   * this transaction began (see {@link #refuseAppendsToVerticesDeletedSinceBegin}). One probe of a primitive set per append.
+   */
+  public void noteEdgeListOwner(final RID owner) {
+    if (edgeListOwners == null)
+      edgeListOwners = new RidHashSet(16);
+    if (edgeListOwners.add(owner) && statement != null)
+      statement.edgeListOwnerAdded(owner);
   }
 
   /**

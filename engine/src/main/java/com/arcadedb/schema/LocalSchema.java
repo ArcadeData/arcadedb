@@ -27,6 +27,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.ExternalValueRecord;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.ReadOnlyScope;
 import com.arcadedb.database.Record;
@@ -47,9 +48,11 @@ import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.OwnTransaction;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.engine.PaginatedComponentFile;
+import com.arcadedb.engine.RenamedFilesManifest;
 import com.arcadedb.engine.TransactionManager;
 import com.arcadedb.engine.timeseries.TimeSeriesBucket;
 import com.arcadedb.engine.timeseries.TimeSeriesMaintenanceScheduler;
+import com.arcadedb.engine.timeseries.TimeSeriesSealedStore;
 import com.arcadedb.engine.timeseries.TimeSeriesTagDictionary;
 import com.arcadedb.event.*;
 import com.arcadedb.exception.AlreadyExistsException;
@@ -410,6 +413,14 @@ public class LocalSchema implements Schema {
   private final       List<Thread>                           indexSwapThreads              = new ArrayList<>(2);
   // The files the manifest on disk lists, which the next open deletes: no file may be created at one of them. Guarded by this monitor
   private final       Set<Path>                              dropsInManifest               = new HashSet<>();
+  // #15775: the moves of the files of the type renames the schema on disk does not name yet, in the order they were listed, and the
+  // checksum of that schema: what the manifest of renamed files lists. Empty exactly when there is no manifest. Guarded by
+  // renamedFilesLock, never by this monitor: a file moves under the database write lock, which a holder of this monitor can wait for
+  private final       Object                                 renamedFilesLock              = new Object();
+  private final       List<RenamedFilesManifest.Entry>       renamedFiles                  = new ArrayList<>();
+  private             String                                 renamedFilesSchemaChecksum;
+  // The moves a rename listed in one write before it made any of them, and has not made yet. Guarded by renamedFilesLock
+  private final       Set<RenamedFilesManifest.Entry>        announcedRenames              = new HashSet<>();
   // #10046: per type, the definitions of the bucket indexes whose file the last load refused for a missing header page,
   // keyed by file name. Re-emitted by LocalDocumentType.toJSON() so a save does not lose them, see readConfiguration().
   private volatile    Map<String, Map<String, JSONObject>>   unavailableIndexDefinitions   = Map.of();
@@ -3166,6 +3177,7 @@ public class LocalSchema implements Schema {
             "Cannot create bucket '" + bucketName + "' because already exists");
 
       publishDropsInTheWayOf(bucketName);
+      publishRenamesThatLeft(bucketName);
 
       try {
         final File parent = new File(dir);
@@ -3904,8 +3916,8 @@ public class LocalSchema implements Schema {
     final boolean upgradeCandidate = newMode == MaterializedViewRefreshMode.INCREMENTAL && !registered.isPerRecord()
         && MaterializedViewQueryClassifier.isPerRecord(registered.getQuery(), database);
 
-    // The failure of the upgrade pass, caught inside the frame and reported after it (issue #11475)
-    final AtomicReference<RuntimeException> upgradePassFailure = new AtomicReference<>();
+    // The failure of the upgrade or catch-up pass, caught inside the frame and reported after it (issue #11475)
+    final AtomicReference<RuntimeException> passFailure = new AtomicReference<>();
     try (final AsyncQuiesce asyncPaused = upgradeCandidate ? database.quiesceAsync() : null) {
       recordFileChanges(() -> {
         final MaterializedViewImpl oldView;
@@ -3924,14 +3936,20 @@ public class LocalSchema implements Schema {
         }
 
         final boolean upgrade = upgradeCandidate && !newView.isPerRecord();
+        // A view that was MANUAL or PERIODIC missed every commit since it left INCREMENTAL, and a per-record view only ever
+        // re-reads the records a later commit reports: without a full pass here it kept the old rows and said VALID (#15043). That
+        // pass alone builds no index and never waits for the async workers, so it needs no quiescence: only the upgrade takes one
+        final boolean catchUp = upgrade || (newMode == MaterializedViewRefreshMode.INCREMENTAL
+            && oldView.getRefreshMode() != MaterializedViewRefreshMode.INCREMENTAL);
         if (upgrade) {
           // Before the new view is registered: a refusal here leaves the old one in place, maintained as before
           MaterializedViewPerRecordRefresher.addLink(this, newView);
           newView.setPerRecord(true);
-          // The schema saved below carries the flag before any row carries the link: BUILDING, as at creation, makes a crash in
-          // between reopen as STALE with a full pass owed, instead of a VALID per-record view over unlinked rows
-          newView.setStatus(MaterializedViewStatus.BUILDING);
         }
+        // The schema saved below says INCREMENTAL before the full pass has run: BUILDING, as at creation, makes a crash in between
+        // reopen as STALE with a full pass owed, instead of a VALID view over unlinked or missed rows
+        if (catchUp)
+          newView.setStatus(MaterializedViewStatus.BUILDING);
 
         synchronized (this) {
           adoptEveryReadType(newView);
@@ -3950,23 +3968,28 @@ public class LocalSchema implements Schema {
         saveConfiguration();
 
         try {
-          // One full pass writes the link on every row, matching rows by it from then on. Under the write lock, before the
-          // listeners exist, so no commit of a source lands between the pass and the registration
-          if (upgrade) {
+          // One full pass writes the link on every row, matching rows by it from then on, and applies what a MANUAL or PERIODIC
+          // view missed. Under the write lock, before the listeners exist, so no commit of a source lands between the pass and
+          // the registration
+          if (catchUp) {
             try {
               MaterializedViewRefresher.fullRefresh(database, newView);
               saveConfiguration();
             } catch (final RuntimeException e) {
-              // The link, its index and the flag are in the schema already, and the failed pass left the view in ERROR with a
-              // recovery full pass owed, persisted. The frame must still end normally: under HA a frame that throws ships
-              // nothing (RaftReplicatedDatabase.recordFileChanges), and the followers would lack the index file the leader's
-              // next pass writes pages of. The failure is reported once the frame is over
-              upgradePassFailure.set(e);
+              // The new mode (and on an upgrade the link, its index and the flag) are in the schema already, and the failed
+              // pass left the view in ERROR with a recovery full pass owed, persisted. The frame must still end normally: under
+              // HA a frame that throws ships nothing (RaftReplicatedDatabase.recordFileChanges), and the followers would lack
+              // the index file the leader's next pass writes pages of. The failure is reported once the frame is over
+              passFailure.set(new SchemaException("Materialized view '" + viewName + "' was switched to REFRESH INCREMENTAL"
+                  + (upgrade ? " and carries the " + MaterializedViewPerRecordRefresher.SOURCE_RID + " link, but the full pass that "
+                  + "writes the link on every row failed" : ", but the full pass that applies the changes made meanwhile failed")
+                  + ": the view is in ERROR until its next full pass, which the next commit on a source type starts, or run "
+                  + "REFRESH MATERIALIZED VIEW " + viewName + ". Cause: " + e.getMessage(), e));
             }
           }
         } finally {
-          // Set up new refresh infrastructure, also after a failed upgrade pass: the view then owes a recovery full pass, which
-          // the next commit hands to the scheduler, rather than being left with no listener at all
+          // Set up new refresh infrastructure, also after a failed upgrade or catch-up pass: the view then owes a recovery
+          // full pass, which the next commit hands to the scheduler, rather than being left with no listener at all
           if (newMode == MaterializedViewRefreshMode.INCREMENTAL)
             MaterializedViewBuilder.registerListeners(this, newView, newView.getSourceTypeNames());
           if (newMode == MaterializedViewRefreshMode.PERIODIC && newIntervalMs > 0)
@@ -3977,12 +4000,9 @@ public class LocalSchema implements Schema {
       });
     }
 
-    final RuntimeException failure = upgradePassFailure.get();
+    final RuntimeException failure = passFailure.get();
     if (failure != null)
-      throw new SchemaException("Materialized view '" + viewName + "' was switched to REFRESH INCREMENTAL and carries the "
-          + MaterializedViewPerRecordRefresher.SOURCE_RID + " link, but the full pass that writes the link on every row failed: "
-          + "the view is in ERROR and owes a recovery full pass, which the next commit on a source type hands to the scheduler, "
-          + "or run REFRESH MATERIALIZED VIEW " + viewName + ". Cause: " + failure.getMessage(), failure);
+      throw failure;
   }
 
   @Override
@@ -4791,12 +4811,12 @@ public class LocalSchema implements Schema {
       // stays in the schema, and its records still point into its pair
       final Integer externalBucketId = type.externalBucketIdByPrimaryBucketId.remove(b.getFileId());
       type.removeBucket(b);
-      dropBucket(b.getName());
+      dropBucket(b.getName(), false);
 
       if (externalBucketId != null) {
         final LocalBucket external = getBucketByIdIfExists(externalBucketId);
         if (external != null)
-          dropBucket(external.getName());
+          dropBucket(external.getName(), false);
       }
     }
 
@@ -5652,6 +5672,14 @@ public class LocalSchema implements Schema {
 
   @Override
   public void dropBucket(final String bucketName) {
+    dropBucket(bucketName, true);
+  }
+
+  /**
+   * @param withExternalPair false when {@code DROP TYPE} drops the buckets of the type: it drops the pairs of the type itself, after it
+   *                         probed their files with every other one, so none is looked for here, half way through its changes
+   */
+  private void dropBucket(final String bucketName, final boolean withExternalPair) {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
 
     final Bucket bucket = getBucketByName(bucketName);
@@ -5692,6 +5720,9 @@ public class LocalSchema implements Schema {
         final List<Bucket> edgeListBuckets = edgeListBucketsToDropWith(bucket);
         for (final Bucket edgeList : edgeListBuckets)
           filesOfTheDrop.add(edgeList.getFileId());
+        final List<Bucket> externalBuckets = withExternalPair ? externalBucketsToDropWith(bucket) : List.of();
+        for (final Bucket external : externalBuckets)
+          filesOfTheDrop.add(external.getFileId());
 
         executeDroppingFiles("drop the bucket '" + bucketName + "'", filesOfTheDrop, indexFileIds, bucketIndexes, () -> {
           for (final String indexName : indexNames)
@@ -5702,6 +5733,13 @@ public class LocalSchema implements Schema {
           // this one could be refused, and leave them behind a bucket that is gone
           for (final Bucket edgeList : edgeListBuckets)
             deleteBucketFile(edgeList);
+
+          // No type pairs a bucket that is gone (issue #13165): the type the bucket was detached from kept the entry for the
+          // records still in the bucket, and a file id is handed out again, so the entry would pair the next bucket that gets it
+          for (final LocalDocumentType type : typeMap().values())
+            type.externalBucketIdByPrimaryBucketId.remove(bucket.getFileId());
+          for (final Bucket external : externalBuckets)
+            deleteBucketFile(external);
 
           // it can be a bucket a type involves without owning it (an edge-list, external or stripe bucket)
           bucketMembershipChanged();
@@ -5742,16 +5780,70 @@ public class LocalSchema implements Schema {
       if (idx.getAssociatedBucketId() == edgeList.getFileId())
         return;
 
-    // One record tells: a bucket holds the records of one kind of owner, so the first one found is enough and the scan stops on it
+    // Every record is looked at, up to the first one of another kind: a type can be created on this bucket once nothing owns it, and
+    // its documents then follow the records the bucket already held
     final boolean[] holdsOtherRecords = new boolean[1];
     edgeList.scan((rid, view) -> {
       final byte recordType = view.size() > 0 ? view.getByte(0) : -1;
       holdsOtherRecords[0] = recordType != EdgeSegment.RECORD_TYPE && recordType != StripeDirectory.RECORD_TYPE;
+      return !holdsOtherRecords[0];
+    }, (rid, exception) -> {
+      // A record that cannot be read may be the user's
+      holdsOtherRecords[0] = true;
       return false;
-    }, null);
+    });
 
     if (!holdsOtherRecords[0])
       result.add(edgeList);
+  }
+
+  /**
+   * The paired external-property bucket of {@code bucket}, which goes with it (issue #13165): it holds the EXTERNAL values of the
+   * records of {@code bucket} only, so nothing reads it once the bucket is dropped. As {@code DROP TYPE} drops it for the buckets
+   * the type owns (issue #12995). Only a bucket no type owns can be dropped, so the pair is the one a type the bucket was detached
+   * from still maps to it, or, when that type is gone too and the mapping with it, the bucket with the name of the pair. One that
+   * a type owns, that another bucket is paired with, that an index is built on or that holds something else than EXTERNAL values
+   * is left alone, as an edge-list bucket is ({@link #edgeListBucketsToDropWith}): it is user data.
+   */
+  private List<Bucket> externalBucketsToDropWith(final Bucket bucket) {
+    final List<Bucket> result = new ArrayList<>(1);
+    for (final LocalDocumentType type : typeMap().values()) {
+      final Integer externalBucketId = type.getExternalBucketIdFor(bucket.getFileId());
+      if (externalBucketId != null)
+        addExternalBucketToDropWith(result, bucket, getBucketByIdIfExists(externalBucketId));
+    }
+    addExternalBucketToDropWith(result, bucket, lookupBucket(InternalBucketNaming.externalPropertyBucketName(bucket.getName())));
+    return result;
+  }
+
+  private void addExternalBucketToDropWith(final List<Bucket> result, final Bucket primary, final Bucket external) {
+    if (external == null || external.getFileId() == primary.getFileId() || result.contains(external)
+        || getBucketOwner(external.getFileId()) != null)
+      return;
+
+    for (final LocalDocumentType type : typeMap().values())
+      for (final Map.Entry<Integer, Integer> pair : type.externalBucketIdByPrimaryBucketId.entrySet())
+        if (pair.getValue() == external.getFileId() && pair.getKey() != primary.getFileId())
+          return;
+
+    for (final IndexInternal idx : indexMap.values())
+      if (idx.getAssociatedBucketId() == external.getFileId())
+        return;
+
+    // Every record is looked at, up to the first one of another kind: a type can be created on this bucket once nothing owns it, and
+    // its documents then follow the records the bucket already held
+    final boolean[] holdsOtherRecords = new boolean[1];
+    external.scan((rid, view) -> {
+      holdsOtherRecords[0] = view.size() == 0 || view.getByte(0) != ExternalValueRecord.RECORD_TYPE;
+      return !holdsOtherRecords[0];
+    }, (rid, exception) -> {
+      // A record that cannot be read may be the user's
+      holdsOtherRecords[0] = true;
+      return false;
+    });
+
+    if (!holdsOtherRecords[0])
+      result.add(external);
   }
 
   /** Deletes the file of {@code bucket} and takes the bucket out of the schema. The caller probed the file and holds what the drop needs. */
@@ -8123,6 +8215,9 @@ public class LocalSchema implements Schema {
     // charset, which was asymmetric with the reader on any platform whose default is not UTF-8 (issue #6114).
     primaryPublishedAtomically = FileUtils.atomicWriteSharedFile(configurationFile, latestSchema);
 
+    // #15775: THE SCHEMA ON DISK NAMES THE FILES AS THEY ARE NOW, SO THE MOVES A RENAME LISTED ARE PUBLISHED
+    forgetPublishedFileRenames();
+
     // Only after the bytes are on disk: a failed publication must not leave the in-memory version claiming a
     // generation that no file holds.
     versionSerial.set(newVersion);
@@ -8225,10 +8320,11 @@ public class LocalSchema implements Schema {
   private void forgetDeletedDrops() {
     final Set<Path> queued = new HashSet<>(database.getFileManager().getPendingDrops());
     final Set<Path> directories = new HashSet<>();
+    final Path databaseDirectory = absoluteDatabasePath();
     for (final Iterator<Path> paths = publishedDrops.keySet().iterator(); paths.hasNext(); ) {
       final Path path = paths.next();
-      // Not Files.exists, which answers false too when the directory denies access
-      if (!queued.contains(path) && Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) {
+      // Not Files.exists, which answers false too when the directory denies access, and not a file of a directory that is not there
+      if (!queued.contains(path) && DroppedFilesManifest.isKnownToBeGone(databaseDirectory, path)) {
         directories.add(path.getParent());
         paths.remove();
       }
@@ -8726,6 +8822,159 @@ public class LocalSchema implements Schema {
   }
 
   /**
+   * Lists in one write the moves a rename is about to make, before the first of them (issue #15775): the files whose component
+   * takes another name, and the sealed file a TIMESERIES bucket carries with it. A move that is not listed here is still listed
+   * before it is made, by {@link #journalFileRename}, at the cost of a write of its own.
+   *
+   * @param newComponentNames file id to the component name the file is about to take
+   *
+   * @throws IOException when the manifest cannot be written: nothing was listed, and nothing must move
+   */
+  public void announceComponentRenames(final Map<Integer, String> newComponentNames) throws IOException {
+    final FileManager fileManager = database.getFileManager();
+    final Path directory = absoluteDatabasePath();
+    final List<RenamedFilesManifest.Entry> moves = new ArrayList<>(newComponentNames.size());
+    for (final Map.Entry<Integer, String> rename : newComponentNames.entrySet()) {
+      if (!(fileManager.getFileIfExists(rename.getKey()) instanceof PaginatedComponentFile file) || rename.getValue()
+          .equals(file.getComponentName()))
+        continue;
+      final Path from = Path.of(file.getFilePath()).toAbsolutePath().normalize();
+      moves.add(RenamedFilesManifest.Entry.of(directory, from, from.resolveSibling(file.fileNameOfComponent(rename.getValue()))));
+
+      if (getFileByIdIfExists(rename.getKey()) instanceof TimeSeriesBucket) {
+        final Path sealed = directory.resolve(file.getComponentName() + TimeSeriesSealedStore.FILE_EXTENSION);
+        if (!Files.notExists(sealed, LinkOption.NOFOLLOW_LINKS))
+          moves.add(RenamedFilesManifest.Entry.of(directory, sealed,
+              directory.resolve(rename.getValue() + TimeSeriesSealedStore.FILE_EXTENSION)));
+      }
+    }
+    if (moves.isEmpty())
+      return;
+
+    synchronized (renamedFilesLock) {
+      listFileRenames(directory, moves);
+      announcedRenames.addAll(moves);
+    }
+  }
+
+  /** The rename that announced its moves is over, made or not: a later move of one of those files is listed on its own. */
+  public void endAnnouncedRenames() {
+    synchronized (renamedFilesLock) {
+      announcedRenames.clear();
+    }
+  }
+
+  /**
+   * Lists the move of {@code from} to {@code to} in the manifest of renamed files before it is made (issue #15775), so the open that
+   * follows a crash can move the file back under the name the schema on disk knows it by. On disk when this returns.
+   * <p>
+   * Nothing is written for a move that was announced, nor for one that takes a file back where a listed move took it from: the open
+   * undoes only a move it finds made, so a file that is back under its old name is left there.
+   * Any other move costs one forced write of the manifest: a rename announces the moves it knows of to pay it once.
+   *
+   * @throws IOException when the manifest cannot be written: the file must not move
+   */
+  public void journalFileRename(final Path from, final Path to) throws IOException {
+    final Path directory = absoluteDatabasePath();
+    final RenamedFilesManifest.Entry move = RenamedFilesManifest.Entry.of(directory, from.toAbsolutePath().normalize(),
+        to.toAbsolutePath().normalize());
+    if (move.from().equals(move.to()))
+      return;
+
+    synchronized (renamedFilesLock) {
+      if (announcedRenames.remove(move))
+        return;
+      if (renamedFiles.contains(new RenamedFilesManifest.Entry(move.to(), move.from())) && DroppedFilesManifest.schemaChecksum(directory)
+          .equals(renamedFilesSchemaChecksum))
+        return;
+      listFileRenames(directory, List.of(move));
+    }
+  }
+
+  /**
+   * Under {@link #renamedFilesLock}: writes the manifest with {@code moves} after the ones it lists already. The checksum is the one
+   * of the schema on disk now. The moves listed under another schema are left out: that schema was replaced by a route that is not a
+   * save of this one (a copy of the leader's installed in place), and the one on disk names those files as they are. Nothing changes
+   * in memory when the write fails.
+   */
+  private void listFileRenames(final Path directory, final List<RenamedFilesManifest.Entry> moves) throws IOException {
+    final String schemaOnDisk = DroppedFilesManifest.schemaChecksum(directory);
+    final List<RenamedFilesManifest.Entry> listed = new ArrayList<>(renamedFiles.size() + moves.size());
+    if (schemaOnDisk.equals(renamedFilesSchemaChecksum))
+      listed.addAll(renamedFiles);
+    listed.addAll(moves);
+
+    RenamedFilesManifest.write(directory, schemaOnDisk, listed);
+
+    renamedFiles.clear();
+    renamedFiles.addAll(listed);
+    renamedFilesSchemaChecksum = schemaOnDisk;
+  }
+
+  /**
+   * Publishes the renames made since the last save before a component is created under a name one of them left (issue #15775):
+   * the schema on disk still knows the renamed file by that name, and the open that follows a crash would move it back beside the
+   * new one, two files for one component. Saved even with a transaction open or inside a multiple update, as a drop in the way is.
+   * A rename onto such a name needs none of it: its files move, and move back, in order.
+   */
+  void publishRenamesThatLeft(final String componentName) {
+    final String prefix = componentName + ".";
+    synchronized (renamedFilesLock) {
+      boolean left = false;
+      for (final RenamedFilesManifest.Entry move : renamedFiles)
+        if (Path.of(move.from()).getFileName().toString().startsWith(prefix)) {
+          left = true;
+          break;
+        }
+      if (!left)
+        return;
+    }
+    try {
+      publishPendingDrops();
+    } catch (final IOException e) {
+      throw new SchemaException(
+          "Cannot create '" + componentName + "': the schema with the rename that left that name could not be saved", e);
+    }
+  }
+
+  /**
+   * The schema on disk was just replaced by one that names every file as it is now: the manifest of renamed files goes. A manifest
+   * that cannot be removed is left to the next open, which finds it written against another schema than the one on disk and
+   * removes it without moving a file.
+   */
+  private void forgetPublishedFileRenames() {
+    synchronized (renamedFilesLock) {
+      if (renamedFiles.isEmpty())
+        return;
+      renamedFiles.clear();
+      announcedRenames.clear();
+      renamedFilesSchemaChecksum = null;
+      try {
+        RenamedFilesManifest.remove(absoluteDatabasePath());
+      } catch (final IOException e) {
+        LogManager.instance().log(this, Level.WARNING,
+            "Cannot remove the manifest of renamed files of database '%s': the next open removes it", e, database.getName());
+      }
+    }
+  }
+
+  /**
+   * Runs {@code moves}, the file moves of a type rename, with every save of the schema postponed (issue #15775). A rename saves the
+   * schema once its document part moved, and a kind of type that moves more files after that (the engine of a TIMESERIES type, the
+   * edge buckets of a vertex type) was saved under its new name with those files still under the old one: a crash there opened the
+   * type without them. Called inside a frame only, so under the database write lock; the caller saves once the last file moved.
+   */
+  void runPostponingSaves(final Runnable moves) {
+    final boolean previousMultipleUpdate = multipleUpdate;
+    multipleUpdate = true;
+    try {
+      moves.run();
+    } finally {
+      multipleUpdate = previousMultipleUpdate;
+    }
+  }
+
+  /**
    * Saves the schema, and deletes the files it no longer names, even with a transaction open or inside a multiple update. Called
    * inside a frame only, so under the database write lock.
    */
@@ -8763,10 +9012,22 @@ public class LocalSchema implements Schema {
     // What kept it there may be over since
     if (!hasUnpublishedDrops())
       database.getFileManager().deletePendingDrops();
+    deleteLeftoverOfAnEarlierOpen(path.toAbsolutePath().normalize());
     forgetDeletedDrops();
     if (isDroppedFile(path))
       throw new NeedRetryException("Cannot use the file name '" + path.getFileName()
           + "' because the dropped file of that name could not be cleaned up yet. Retry the statement later. Nothing was changed");
+  }
+
+  /** A file an earlier open dropped and could not delete is in the manifest only, no queue retries it (issue #15871). */
+  private void deleteLeftoverOfAnEarlierOpen(final Path path) {
+    if (!publishedDrops.containsKey(path) || database.getFileManager().isPendingDrop(path))
+      return;
+    try {
+      Files.deleteIfExists(path);
+    } catch (final IOException e) {
+      LogManager.instance().log(this, Level.WARNING, "Cannot delete the dropped file '%s'", e, path);
+    }
   }
 
   /**
@@ -8825,7 +9086,7 @@ public class LocalSchema implements Schema {
         dropsInManifest.clear();
         LogManager.instance().log(this, Level.WARNING,
             "Removed the manifest of dropped files of database '%s', which could not be updated: a crash before the next schema change "
-                + "leaves the files it listed on disk", e, database.getName());
+                + "leaves the files it listed on disk, to be removed by hand: %s", e, database.getName(), publishedDrops.keySet());
       }
     database.getFileManager().forgetSideFile(absolutePath);
   }
@@ -8906,7 +9167,8 @@ public class LocalSchema implements Schema {
     try {
       publishPendingDrops();
     } catch (final IOException e) {
-      throw new SchemaException("Cannot create '" + name + "': the schema without the dropped component of that name could not be saved", e);
+      throw new SchemaException("Cannot use the name '" + name + "': the schema without the dropped component of that name could not be saved",
+          e);
     }
   }
 
@@ -9121,7 +9383,8 @@ public class LocalSchema implements Schema {
 
       return index;
 
-    } catch (final NeedRetryException e) {
+    } catch (final NeedRetryException | ValidationException e) {
+      // A build refused over the stored data reaches the caller as the refusal it is (issue #15035), not wrapped as a failed build
       dropIndexInternal(indexName);
       throw e;
     } catch (final Exception e) {

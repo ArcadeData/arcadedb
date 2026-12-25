@@ -4539,6 +4539,12 @@ public class TimeSeriesSealedStore implements AutoCloseable {
         this::readCheckedColumns);
 
     refuseSwapOfClosedStore();
+    try {
+      stampTempFile(tempPath, newDirectory);
+    } catch (final IOException | RuntimeException e) {
+      deleteTempFileIfExists();
+      throw e;
+    }
 
     // Atomic file swap: close handles first (required on Windows), then atomically replace.
     // If the move fails, reopen the original file so the store remains usable.
@@ -5079,6 +5085,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
     directoryLock.writeLock().lock();
     try {
       refuseSwapOfClosedStore();
+      stampTempFile(tempPath, newBlockDirectory);
 
       // Atomic file swap: close handles first (required on Windows), then atomically replace.
       // If the move fails, reopen the original file so the store remains usable.
@@ -5355,6 +5362,12 @@ public class TimeSeriesSealedStore implements AutoCloseable {
       }
 
       refuseSwapOfClosedStore();
+      try {
+        stampTempFile(tempPath, newDirectory);
+      } catch (final IOException | RuntimeException e) {
+        deleteTempFileIfExists();
+        throw e;
+      }
 
       // Atomic file swap: close handles first (required on Windows), then atomically replace.
       // If the move fails, reopen the original file so the store remains usable.
@@ -6855,18 +6868,59 @@ public class TimeSeriesSealedStore implements AutoCloseable {
     readExactly(indexChannel, versionBuf, 4, "the header version");
     final int onDisk = versionBuf.get(0) & 0xFF;
     final ByteBuffer buf = ByteBuffer.allocate(LEGACY_HEADER_SIZE);
-    putSharedHeader(buf, onDisk >= OWNED_HEADER_VERSION ? ownedVersion() : LAST_UNOWNED_VERSION, columns.size(), blockDirectory.size(),
+    putSharedHeader(buf, onDisk >= OWNED_HEADER_VERSION ? ownedVersion(blockDirectory) : LAST_UNOWNED_VERSION, columns.size(), blockDirectory.size(),
         globalMinTs, globalMaxTs);
     buf.flip();
     writeHeaderOnce(buf, false);
   }
 
+  /**
+   * Writes the final header of a rewritten file, whose blocks are {@code directory}, and forces the file to disk, BEFORE it is moved
+   * over the live one (issue #12669). The placeholder {@link #openTempFileForRewrite} wrote says version 4: a file installed with it,
+   * because the header write that follows the move failed or the process died before it, would hold TSB5 blocks an older build does not
+   * expect, and that build ends its directory scan at the first of them without an error.
+   */
+  private void stampTempFile(final String tempPath, final List<BlockEntry> directory) throws IOException {
+    // "rw" would create a file that is gone, and the move would then install it as an empty store
+    if (!new File(tempPath).isFile())
+      throw new NoSuchFileException(tempPath);
+
+    long minTs = Long.MAX_VALUE;
+    long maxTs = Long.MIN_VALUE;
+    for (final BlockEntry block : directory) {
+      minTs = Math.min(minTs, block.minTimestamp);
+      maxTs = Math.max(maxTs, block.maxTimestamp);
+    }
+    final ByteBuffer buf = ByteBuffer.allocate(LEGACY_HEADER_SIZE);
+    putSharedHeader(buf, ownedVersion(directory), columns.size(), directory.size(), minTs, maxTs);
+    buf.flip();
+    try (final RandomAccessFile tempFile = openTempFile(tempPath)) {
+      final FileChannel channel = channelOf(tempFile);
+      FileUtils.writeFully(channel, buf, 0);
+      FileUtils.force(channel, false);
+    }
+  }
+
   /** The version of a file with the owner in its header: the lowest one a build has to know to read every block of it. */
-  private int ownedVersion() {
-    for (final BlockEntry block : blockDirectory)
+  private static int ownedVersion(final List<BlockEntry> directory) {
+    return holdsGranularityRecord(directory) ? CURRENT_VERSION : OWNED_HEADER_VERSION;
+  }
+
+  private static boolean holdsGranularityRecord(final List<BlockEntry> directory) {
+    for (final BlockEntry block : directory)
       if (block.granularityOnDisk)
-        return CURRENT_VERSION;
-    return OWNED_HEADER_VERSION;
+        return true;
+    return false;
+  }
+
+  /**
+   * Whether a rewritten file whose blocks are {@code directory} may still be installed and shipped: false when it holds a TSB5 block
+   * and a peer that does not read it has shown up since the block was written (issue #12669). A rewrite prepared without holding a lock
+   * can take long, so it asks again right before the install, and is dropped on a no: the next one writes TSB4. May ask the peers over
+   * the network, so not to be called holding a lock the readers of the shard wait for.
+   */
+  boolean isReadByEveryPeer(final List<BlockEntry> directory) {
+    return !holdsGranularityRecord(directory) || downsampledGranularityWritable.getAsBoolean();
   }
 
   /**

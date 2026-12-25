@@ -153,6 +153,20 @@ public class CSVImporterFormat extends AbstractImporterFormat {
   }
 
   /**
+   * A quoted value keeps its NUL characters. For a quote escaped by itself univocity leaves the character escaping the
+   * escape undefined, that is {@code '\0'}, and then drops every NUL of a value that also holds an escaped quote or crosses
+   * the end of its read buffer (issue #15964). Set to the quote, such a value reads the same and nothing is dropped. With
+   * another escape character it is already defined.
+   * <p>
+   * Only for the load, which knows the quote in force by then: the analysis sets its parser up before detecting it.
+   */
+  private static void keepNulCharacters(final CsvParserSettings parserSettings) {
+    final CsvFormat format = parserSettings.getFormat();
+    if (format.getQuote() == format.getQuoteEscape())
+      format.setCharToEscapeQuoteEscaping(format.getQuote());
+  }
+
+  /**
    * Configures {@code parserSettings} with the delimiter in force, the ONE way, so the schema analysis and the row
    * load cannot split the same file into different columns.
    * <p>
@@ -1561,6 +1575,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       // After setFormat() above, which brings the comment character of the detected format along.
       disableComments(csvParserSettings);
       keepLineBreaksInQuotes(csvParserSettings);
+      keepNulCharacters(csvParserSettings);
       return new CsvParser(csvParserSettings);
     }
 

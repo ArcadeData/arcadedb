@@ -38,6 +38,7 @@ import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.index.EmptyIndexCursor;
+import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.IndexBuildTestHooks;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexCursorEntry;
@@ -166,15 +167,19 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
    * Called by the factory handler, before any file is created, as {@code HashIndexBucket.checkSupportedKeyTypes} is for HASH.
    * The load path deliberately does not call it: an index already on disk keeps opening, so it can still be dropped. Every
    * NEW sub-index of such an index (a bucket added to its type, a rebuild) is refused by the same check.
+   * <p>
+   * The refusal is an {@link IndexBuildRefusedException}, an {@link IndexException}: the definition is the caller's to correct
+   * (HTTP 400), not a server fault (issue #15439).
    */
   static void checkSupportedKeyTypes(final String indexName, final Type[] keyTypes) {
     if (keyTypes == null)
       return;
     for (final Type keyType : keyTypes)
       if (keyType == Type.EMBEDDED)
-        throw new IndexException("Cannot create index '" + indexName + "' of type LSM_TREE because the key type " + keyType.name()
-            + " cannot be used as an LSM_TREE index key: an embedded document has no order. Index a field of it (a nested path"
-            + " such as 'p.x') instead");
+        throw new IndexBuildRefusedException(
+            "Cannot create index '" + indexName + "' of type LSM_TREE because the key type " + keyType.name()
+                + " cannot be used as an LSM_TREE index key: an embedded document has no order. Index a field of it (a nested path"
+                + " such as 'p.x') instead");
   }
 
   /**
@@ -545,44 +550,63 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
 
   @Override
   public boolean compact() throws IOException, InterruptedException {
-    checkIsValid();
-    final DatabaseInternal database = getDatabase();
-
-    if (database.getMode() == ComponentFile.MODE.READ_ONLY)
-      throw new DatabaseIsReadOnlyException("Cannot update the index '" + getName() + "'");
-
-    if (database.getPageManager().isPageFlushingSuspended(database))
-      // POSTPONE COMPACTING (DATABASE BACKUP IN PROGRESS?)
-      return false;
-
-    if (!status.compareAndSet(INDEX_STATUS.COMPACTION_SCHEDULED, INDEX_STATUS.COMPACTION_IN_PROGRESS))
-      // COMPACTION NOT SCHEDULED
-      return false;
-
+    // Every exit before the status moves to COMPACTION_IN_PROGRESS hands the reservation scheduleCompaction() took back, as
+    // LSMVectorIndex.compact() does: left COMPACTION_SCHEDULED, the index would never compact again (scheduleCompaction() only
+    // moves AVAILABLE) and refuse every DROP INDEX until the database is reopened (issue #14504). A finally rather than a catch,
+    // so an Error or any later early return cannot skip the release either. Cleared as soon as this attempt settles its own
+    // reservation, so the finally never takes back one that another thread made meanwhile
+    boolean reservationHeld = true;
     try {
-      if (mutable.getDetachedSubIndex() != null) {
-        // Issue #12348: a compaction merges what the index serves into a new sub-index and points a new mutable file at it, so on
-        // an index whose sub-index could not be attached it would write the partial index out as the whole one and drop the only
-        // trace of the loss. Held until REBUILD INDEX (or CHECK DATABASE FIX) replaces the index
-        LogManager.instance().log(this, Level.FINE, "Compaction of index '%s' skipped: %s", null, getName(), mutable.getDetachedSubIndex());
+      checkIsValid();
+      final DatabaseInternal database = getDatabase();
+
+      if (database.getMode() == ComponentFile.MODE.READ_ONLY)
+        throw new DatabaseIsReadOnlyException("Cannot update the index '" + getName() + "'");
+
+      if (database.getPageManager().isPageFlushingSuspended(database)) {
+        // POSTPONE COMPACTING (DATABASE BACKUP IN PROGRESS?). The reservation is given back before the index is queued, or the worker
+        // that takes it from the queue could not schedule it again (issue #15871)
+        reservationHeld = false;
+        if (status.compareAndSet(INDEX_STATUS.COMPACTION_SCHEDULED, INDEX_STATUS.AVAILABLE))
+          ((LocalDatabase) database.getEmbedded()).postponeCompaction(this);
         return false;
       }
-      // A mark left on this thread by a compaction that did not take it
+
+      reservationHeld = false;
+      if (!status.compareAndSet(INDEX_STATUS.COMPACTION_SCHEDULED, INDEX_STATUS.COMPACTION_IN_PROGRESS))
+        // COMPACTION NOT SCHEDULED
+        return false;
+
+      // A mark left on this thread by a compaction that did not take it: before any exit, the finally below reads it
       ((LocalDatabase) database.getEmbedded()).takeCompactionDeferredToTheSessionEnd();
-      return database.getWrappedDatabaseInstance().runWithCompactionReplication(
-          () -> new LSMTreeIndexCompactor().compact(this));
-    } catch (final TimeoutException e) {
-      // IGNORE IT, WILL RETRY LATER
-      LogManager.instance().log(this, Level.FINE, "Compaction of index '%s' postponed: %s", null, getName(), e.getMessage());
-      return false;
+      try {
+        if (mutable.getDetachedSubIndex() != null) {
+          // Issue #12348: a compaction merges what the index serves into a new sub-index and points a new mutable file at it, so on
+          // an index whose sub-index could not be attached it would write the partial index out as the whole one and drop the only
+          // trace of the loss. Held until REBUILD INDEX (or CHECK DATABASE FIX) replaces the index
+          LogManager.instance().log(this, Level.FINE, "Compaction of index '%s' skipped: %s", null, getName(), mutable.getDetachedSubIndex());
+          return false;
+        }
+        return database.getWrappedDatabaseInstance().runWithCompactionReplication(
+            () -> new LSMTreeIndexCompactor().compact(this));
+      } catch (final TimeoutException e) {
+        // IGNORE IT, WILL RETRY LATER
+        LogManager.instance().log(this, Level.FINE, "Compaction of index '%s' postponed: %s", null, getName(), e.getMessage());
+        return false;
+      } finally {
+        final LocalDatabase local = (LocalDatabase) database.getEmbedded();
+        // Both taken: a session that deferred the round schedules it again when it ends, like a writer that refused the swap
+        final boolean retry = local.takeCompactionDeferredToTheSessionEnd() | swapRefused;
+        swapRefused = false;
+        status.set(INDEX_STATUS.AVAILABLE);
+        if (retry)
+          local.retryCompaction(this);
+      }
     } finally {
-      final LocalDatabase local = (LocalDatabase) database.getEmbedded();
-      // Both taken: a session that deferred the round schedules it again when it ends, like a writer that refused the swap
-      final boolean retry = local.takeCompactionDeferredToTheSessionEnd() | swapRefused;
-      swapRefused = false;
-      status.set(INDEX_STATUS.AVAILABLE);
-      if (retry)
-        local.retryCompaction(this);
+      if (reservationHeld)
+        // Never reached COMPACTION_IN_PROGRESS: give back the reservation this attempt was going to use. A status that moved on
+        // (another caller's compaction, a rebuild) is left as it is
+        status.compareAndSet(INDEX_STATUS.COMPACTION_SCHEDULED, INDEX_STATUS.AVAILABLE);
     }
   }
 
@@ -770,7 +794,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
    * compaction leaves them in that state for a moment, and a read resolving them then failed the statement instead of planning
    * it again (issue #13728).
    */
-  private IndexCursor readLive(final Callable<IndexCursor> read) {
+  private <T> T readLive(final Callable<T> read) {
     try {
       return lock.executeInReadLock(read);
     } catch (final IllegalArgumentException | ConcurrentModificationException e) {
@@ -792,10 +816,10 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     return new IndexReplacedException("Index '" + indexName + "' was replaced while it was read: its file is retired", e);
   }
 
-  /** Whether file {@code fileId} has left the database, or is on its way out: a drop closes it before it unlists it. */
+  /** Whether file {@code fileId} has left the database, or is on its way out: a drop purges its pages and closes it before it unlists it. */
   private static boolean isRetired(final LSMTreeIndexMutable read, final int fileId) {
     final ComponentFile file = read.getDatabase().getFileManager().getFileIfExists(fileId);
-    return file == null || file.isDropped();
+    return file == null || file.isRetired();
   }
 
   @Override
@@ -1138,7 +1162,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
       }
     }
 
-    return lock.executeInReadLock(() -> mutable.getPostings(convertedKeys));
+    return readLive(() -> mutable.getPostings(convertedKeys));
   }
 
   /**
@@ -1156,8 +1180,10 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   @Override
   public void put(final Object[] keys, final RID[] rids) {
     checkIsValid();
-    final Object[] convertedKeys = convertKeys(keys);
+    putConverted(convertKeys(keys), rids);
+  }
 
+  private void putConverted(final Object[] convertedKeys, final RID[] rids) {
     if (getDatabase().getTransaction().getStatus() == TransactionContext.STATUS.BEGUN) {
       // KEY ADDED AT COMMIT TIME (IN A LOCK)
       final TransactionContext tx = getDatabase().getTransaction();
@@ -1583,7 +1609,13 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
 
       db.scanBucket(db.getSchema().getBucketById(metadata.associatedBucketId).getName(), record -> {
         final Document source = IndexInternal.buildSourceRecord(db, record, sharesCallerTransaction);
-        db.getIndexer().addToIndex(LSMTreeIndex.this, record.getIdentity(), source);
+        // what DocumentIndexer#addToIndex and put() do, with the keys converted as the ones of a stored record (issue #15035). The
+        // isMaintainedInTransaction guard of addToIndex only turns away a COLUMNAR index, which this class never is
+        final RID rid = record.getIdentity();
+        db.getIndexer().forEachIndexKey(LSMTreeIndex.this, source, keys -> {
+          checkIsValid();
+          putConverted(normalizeKeysForBulkBuild(keys, rid), new RID[] { rid });
+        });
         total.incrementAndGet();
         IndexBuildTestHooks.recordIndexed(LSMTreeIndex.this, record.getIdentity());
 
@@ -1622,8 +1654,14 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     return total.get();
   }
 
-  Object[] normalizeKeysForBulkBuild(final Object[] keys) {
-    return convertKeys(keys);
+  /** The keys of the stored record {@code rid} as a build writes them: a value the key type cannot read is refused naming the record. */
+  Object[] normalizeKeysForBulkBuild(final Object[] keys, final RID rid) {
+    try {
+      return convertKeys(keys);
+    } catch (final IllegalArgumentException e) {
+      // the conversion to the key type (Type#convert) raises it for a value it cannot read and for nothing else
+      throw IndexInternal.unreadableStoredKey(this, rid, e);
+    }
   }
 
   @Override

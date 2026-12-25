@@ -56,6 +56,9 @@ import java.util.PriorityQueue;
  * that record; only a row carrying just a RID is loaded here. Such a RID whose record disappeared between stage 1
  * and rerank (deleted, schema removed) is silently dropped, so a transient inconsistency cannot crash the query.
  * <p>
+ * A candidate whose score is not a number (its vector holds a NaN or an infinite element) has no rank and is dropped too, so the
+ * result can hold fewer than {@code k} rows. A query vector that is not finite is refused.
+ * <p>
  * Only the best {@code k} candidates are kept while scanning, and output rows are built for those alone, so the
  * cost beyond reading each candidate's embedding does not grow with the candidate count (issue #10129).
  *
@@ -97,6 +100,10 @@ public class SQLFunctionVectorRerank extends SQLFunctionVectorAbstract {
     if (queryRaw == null)
       throw new CommandSQLParsingException(NAME + " query vector cannot be null");
     final float[] queryVector = toFloatArray(queryRaw);
+    // It would score every candidate NaN and so answer nothing: refused, as the vector index refuses it (issue #15786)
+    for (final float component : queryVector)
+      if (!Float.isFinite(component))
+        throw new CommandSQLParsingException(NAME + " query vector components must be finite numbers: got " + component);
 
     if (!(params[2] instanceof String embeddingProperty) || embeddingProperty.isEmpty())
       throw new CommandSQLParsingException(NAME + " 3rd argument must be the embedding property name");
@@ -140,7 +147,13 @@ public class SQLFunctionVectorRerank extends SQLFunctionVectorAbstract {
             + " has embedding dimension " + candVec.length + ", expected " + expectedDim
             + " (matching the query vector)");
 
-      final Scored candidate = new Scored(rec, VectorUtils.cosineSimilarity(queryVector, candVec), sequence++);
+      final float score = VectorUtils.cosineSimilarity(queryVector, candVec);
+      // A NaN score (a NaN or infinite element in the re-read vector) is not a ranking:
+      // Float.compare orders NaN above every number, so the candidate would win the top-k heap and
+      // evict the real best rows. Skip it, like a candidate whose vector cannot be read (issue #15786).
+      if (Float.isNaN(score))
+        continue;
+      final Scored candidate = new Scored(rec, score, sequence++);
       if (best.size() < k)
         best.add(candidate);
       else if (EVICTION_ORDER.compare(candidate, best.peek()) > 0) {

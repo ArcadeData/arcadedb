@@ -2250,12 +2250,7 @@ public class ArcadeDBServer {
    * @throws IllegalArgumentException if the name is empty, would escape the database directory or holds a refused character
    */
   public void checkDatabaseNameIsValid(final String databaseName) {
-    if (databaseName == null || databaseName.trim().isEmpty())
-      throw new IllegalArgumentException("Database name is empty");
-
-    if (databaseName.indexOf('/') > -1 || databaseName.indexOf('\\') > -1 || databaseName.indexOf('\0') > -1
-        || databaseName.indexOf('*') > -1 || databaseName.equals(".") || databaseName.equals("..") || databaseName.contains(".."))
-      throw new IllegalArgumentException("Database name '" + databaseName + "' contains invalid characters");
+    checkDatabaseNameIsWellFormed(databaseName);
 
     // Defence in depth: resolve the final path and verify it does not escape the configured base directory.
     final Path base = Paths.get(configuration.getValueAsString(GlobalConfiguration.SERVER_DATABASE_DIRECTORY))
@@ -2263,6 +2258,34 @@ public class ArcadeDBServer {
     final Path resolved = base.resolve(databaseName).normalize();
     if (!resolved.startsWith(base))
       throw new IllegalArgumentException("Database name '" + databaseName + "' resolves outside the database directory");
+  }
+
+  /**
+   * The part of {@link #checkDatabaseNameIsValid} that reads the name alone and needs no server: the name is not empty and holds
+   * no path separator, parent-directory reference, null byte or {@code *}. It is the one statement of which names the server
+   * accepts, so that an endpoint with no server instance at hand (a static route resolver, a relay to a peer) refuses exactly
+   * the names the server refuses, and none it serves (issue #15643). A caller that holds a server asks
+   * {@link #checkDatabaseNameIsValid}, which adds the check of the resolved path.
+   *
+   * @throws IllegalArgumentException if the name is empty or holds a refused character
+   */
+  public static void checkDatabaseNameIsWellFormed(final String databaseName) {
+    if (databaseName == null || databaseName.trim().isEmpty())
+      throw new IllegalArgumentException("Database name is empty");
+
+    if (databaseName.indexOf('/') > -1 || databaseName.indexOf('\\') > -1 || databaseName.indexOf('\0') > -1
+        || databaseName.indexOf('*') > -1 || databaseName.equals(".") || databaseName.equals("..") || databaseName.contains(".."))
+      throw new IllegalArgumentException("Database name '" + databaseName + "' contains invalid characters");
+  }
+
+  /** Whether {@link #checkDatabaseNameIsWellFormed} accepts the name. */
+  public static boolean isDatabaseNameWellFormed(final String databaseName) {
+    try {
+      checkDatabaseNameIsWellFormed(databaseName);
+      return true;
+    } catch (final IllegalArgumentException e) {
+      return false;
+    }
   }
 
   /**
@@ -2344,15 +2367,21 @@ public class ArcadeDBServer {
   }
 
   public void removeDatabase(final String databaseName) {
-    removeDatabase(databaseName, false);
+    removeDatabase(databaseName, null);
   }
 
   /**
-   * Deregisters a database a {@code close database} command has closed, and keeps its mark: the registry and the mark change
-   * together under {@link #databasesLock}, so no request can reopen it between the two (issue #10234).
+   * Deregisters {@code closed}, the instance a {@code close database} command has closed, and keeps its mark: the registry and
+   * the mark change together under {@link #databasesLock}, so no request can reopen it between the two (issue #10234).
+   * <p>
+   * Only that instance (issue #15060). The command closes it outside the lock, so an operator's step that resolved the name once
+   * the close had released the files opened them again and registered a new instance before this runs. That one is open and
+   * serves the name, as it would had the step come after the command, and it is left registered and unmarked: deregistering it
+   * left it open and holding the files with nothing serving it, and the name refused to every client as closed. Another handle
+   * that is not open is deregistered like {@code closed}: {@link #rewrapDatabases()} replaces the handle of the same instance.
    */
-  public void removeClosedDatabase(final String databaseName) {
-    removeDatabase(databaseName, true);
+  public void removeClosedDatabase(final String databaseName, final ServerDatabase closed) {
+    removeDatabase(databaseName, closed);
   }
 
   /**
@@ -2419,9 +2448,22 @@ public class ArcadeDBServer {
     }
   }
 
-  private void removeDatabase(final String databaseName, final boolean keepClosedByCommandMark) {
+  /**
+   * @param closedInstance the instance a {@code close database} command closed, whose mark is kept and which is deregistered
+   *                       unless another one that is open has taken its place, or {@code null} for a drop or a deregistration,
+   *                       which ends the mark and removes whatever is registered
+   */
+  private void removeDatabase(final String databaseName, final ServerDatabase closedInstance) {
+    final boolean keepClosedByCommandMark = closedInstance != null;
     final ServerDatabase removed;
     synchronized (databasesLock) {
+      if (keepClosedByCommandMark) {
+        final ServerDatabase registered = databases.get(databaseName);
+        // Reopened since the close (#15060): the open cleared the mark when it registered its instance, and both stay
+        if (registered != null && registered != closedInstance && registered.isOpen())
+          return;
+      }
+
       // The mark goes up BEFORE the entry leaves the registry: isDatabaseHeld() is read without this lock, after existsDatabase(), and a
       // reader that finds the entry gone then finds the mark. In the other order there was an instant where a database a close command
       // is closing was neither registered nor held (issue #10553)
@@ -2929,8 +2971,9 @@ public class ArcadeDBServer {
             embDatabase = (DatabaseInternal) activeDatabase;
           else {
             // A name with no directory is answered here, with the name alone: the engine's own message carries the absolute
-            // database directory of the server, which gRPC and Bolt handed to their client (issue #12830)
-            if (!databaseDirectory.exists())
+            // database directory of the server, which gRPC and Bolt handed to their client (issue #12830). The same for a
+            // directory that holds no database, which the engine now refuses too instead of creating a database in it (issue #14365)
+            if (!holdsDatabase(databaseDirectory))
               throw new DatabaseNotFoundException("Database '" + databaseName + "' does not exist");
             // OPEN A NEW DATABASE. THIS IS MOSTLY FOR TESTS WHERE MULTIPLE SERVERS SHARE THE SAME JVM
             embDatabase = (DatabaseInternal) factory.open(defaultDbMode);

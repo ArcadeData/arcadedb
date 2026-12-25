@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.ast;
 
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.utility.CollectionUtils;
 
@@ -43,7 +44,7 @@ public class MapExpression implements Expression {
 
   @Override
   public Object evaluate(final Result result, final CommandContext context) {
-    return evaluateWith(value -> OpenCypherQueryEngine.getExpressionEvaluator().evaluate(value, result, context));
+    return evaluateWith(value -> OpenCypherQueryEngine.getExpressionEvaluator().evaluate(value, result, context), context);
   }
 
   /**
@@ -52,7 +53,7 @@ public class MapExpression implements Expression {
    * to carry its own copy of this loop, which skipped the single-entry fast path below and so answered the same
    * expression with a different Map implementation depending on whether it sat under an aggregation (issue #6354).
    */
-  public Object evaluateWith(final SubEvaluator subEvaluator) {
+  public Object evaluateWith(final SubEvaluator subEvaluator, final CommandContext context) {
     // Fast path for single-entry maps (common for duration({seconds: value}))
     if (entries.size() == 1) {
       final Map.Entry<String, Expression> entry = entries.entrySet().iterator().next();
@@ -63,6 +64,7 @@ public class MapExpression implements Expression {
     final Map<String, Object> map = new LinkedHashMap<>();
     for (final Map.Entry<String, Expression> entry : entries.entrySet())
       map.put(entry.getKey(), subEvaluator.evaluate(entry.getValue()));
+    ExpressionHeapLimit.checkLiteral(context, "map literal", map.values());
     return map;
   }
 

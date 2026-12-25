@@ -24,6 +24,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.Property;
 
@@ -87,6 +88,7 @@ public class Json extends SimpleNode {
       doc.put(name, value);
     }
 
+    ExpressionHeapLimit.checkLiteral(context, "map literal", doc.values());
     return doc;
   }
 
@@ -101,6 +103,7 @@ public class Json extends SimpleNode {
       doc.put(name, value);
     }
 
+    ExpressionHeapLimit.checkLiteral(context, "map literal", doc.values());
     return doc;
   }
 
