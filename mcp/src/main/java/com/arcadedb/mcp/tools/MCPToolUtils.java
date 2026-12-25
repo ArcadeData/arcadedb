@@ -25,6 +25,12 @@ import java.util.function.Consumer;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.TransactionContext;
+import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.exception.QueryHeapBudgetExceededException;
+import com.arcadedb.exception.QueryTerminatedException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.mcp.MCPToolArgumentException;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -34,7 +40,9 @@ import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ServerDatabase;
+import com.arcadedb.server.http.handler.ResponseHeap;
 import com.arcadedb.mcp.MCPConfiguration;
+import com.arcadedb.mcp.MCPRefusalException;
 import com.arcadedb.mcp.MCPPermissions;
 import com.arcadedb.mcp.MCPScopedDatabaseUser;
 import com.arcadedb.server.security.DatabaseUserContext;
@@ -78,7 +86,7 @@ public class MCPToolUtils {
   public static QueryEngine analyzableQueryEngine(final Database database, final String language) {
     final QueryEngine engine = database.getQueryEngine(language);
     if (engine.analysisEvaluatesQuery())
-      throw new SecurityException("Language '" + language + "' is not available through MCP: it cannot be checked without running it");
+      throw new MCPRefusalException("Language '" + language + "' is not available through MCP: it cannot be checked without running it");
     return engine;
   }
 
@@ -100,7 +108,7 @@ public class MCPToolUtils {
         || !server.isDatabaseAvailable(databaseName))
       throw unknownDatabase(server, user, databaseName, config, requireRead);
     if (requireRead && !permissions.isAllowReads())
-      throw new SecurityException("Read operations are not allowed by MCP configuration");
+      throw new MCPRefusalException("Read operations are not allowed by MCP configuration");
 
     final ServerDatabase database = server.getDatabaseForClient(databaseName);
     bindCurrentUser(database, user, permissions);
@@ -155,7 +163,7 @@ public class MCPToolUtils {
    */
   public static void checkServerAdmin(final ServerSecurityUser user, final String operation) {
     if (user == null || !"root".equals(user.getName()))
-      throw new SecurityException("Only the root user is authorized to execute the server administration operation '"
+      throw new MCPRefusalException("Only the root user is authorized to execute the server administration operation '"
           + operation + "'");
   }
 
@@ -304,7 +312,8 @@ public class MCPToolUtils {
    * a combination, a {@link JSONException} for a member of the wrong shape - is a statement about the request and not engine
    * text. The wrapper sits at the one place that calls them, so the shared code does not have to know about MCP. Do NOT wrap
    * a call that reads the schema or runs a query: the text that raises is the engine's, which production mode conceals (issue
-   * #8749).
+   * #8749). The one check that reads the schema and is wrapped all the same, {@code VectorLeg.validateQueryAgainstIndex}, is
+   * written for it: it raises a single refusal, which names no schema object (issue #15496).
    */
   public static void validateArguments(final Runnable validator) {
     try {
@@ -324,13 +333,16 @@ public class MCPToolUtils {
       final String variable, final String typeName, final JSONObject matchKeys, final String paramPrefix) {
     cypher.append("MERGE (").append(variable).append(':')
         .append(quoteIdentifier("type name", typeName)).append(" {");
+    // The values as Java objects, a list as a List: a JSONArray bound as it is never equals the list a property holds, so a
+    // match key that is a list found no node and every call created another one
+    final Map<String, Object> keyValues = matchKeys.toMap();
     int i = 0;
-    for (final String key : matchKeys.keySet()) {
+    for (final Map.Entry<String, Object> entry : keyValues.entrySet()) {
       if (i > 0)
         cypher.append(", ");
       final String p = paramPrefix + i;
-      cypher.append(quoteIdentifier("match key", key)).append(": $").append(p);
-      params.put(p, matchKeys.get(key));
+      cypher.append(quoteIdentifier("match key", entry.getKey())).append(": $").append(p);
+      params.put(p, entry.getValue());
       i++;
     }
     cypher.append("})");
@@ -365,7 +377,7 @@ public class MCPToolUtils {
    * write/read tools use.
    */
   public static JSONObject executeParameterizedWrite(final Database database, final String cypher,
-      final Map<String, Object> params, final MCPPermissions permissions) {
+      final Map<String, Object> params, final MCPPermissions permissions, final ResponseHeap heap) {
     final QueryEngine engine = database.getQueryEngine("cypher");
     final QueryEngine.AnalyzedQuery analyzed = engine.analyze(cypher);
     ExecuteCommandTool.checkPermission(analyzed.getOperationTypes(), permissions);
@@ -375,10 +387,10 @@ public class MCPToolUtils {
         .setUseCollectionSize(false)
         .setUseCollectionSizeForEdges(false);
 
-    final JSONArray records = collectInTransaction(database, attemptRecords -> {
+    final JSONArray records = collectInTransaction(database, heap, attemptRecords -> {
       try (final ResultSet resultSet = database.command("cypher", cypher, params)) {
         while (resultSet.hasNext())
-          attemptRecords.put(serializer.serializeResult(database, resultSet.next()));
+          attemptRecords.put(serializer.serializeResult(database, resultSet.next(), heap.encodingBudget(database)));
       }
     });
 
@@ -403,16 +415,38 @@ public class MCPToolUtils {
    * Any per-attempt bound - {@code execute_command}'s {@code limit} - must be counted on the array handed in
    * here, not on a local of the block, for the same reason: a local restarts at 0 on every attempt while the
    * rows it was meant to cap do not.
+   *
+   * @param heap what the collector charges the rows to: an attempt gives back what the one before it charged
    */
-  public static JSONArray collectInTransaction(final Database database, final Consumer<JSONArray> collector) {
+  public static JSONArray collectInTransaction(final Database database, final ResponseHeap heap, final Consumer<JSONArray> collector) {
     final JSONArray[] committed = new JSONArray[1];
-    database.transaction(() -> {
-      // Opened by this server around one tool call: an implicit transaction, where CALL { ... } IN TRANSACTIONS runs (issue #11588)
-      ((DatabaseInternal) database).getTransaction().setImplicit(true);
-      final JSONArray attemptRecords = new JSONArray();
-      collector.accept(attemptRecords);
-      committed[0] = attemptRecords;
-    });
+    final long heldBefore = heap.heldBytes();
+    final TransactionContext[] transaction = new TransactionContext[1];
+    final long[] commitsBefore = new long[1];
+    try {
+      database.transaction(() -> {
+        // The rows of an attempt that did not commit are dropped before their charge is given back
+        committed[0] = null;
+        heap.giveBackTo(heldBefore);
+        heap.beginStatement();
+        // Opened by this server around one tool call: an implicit transaction, where CALL { ... } IN TRANSACTIONS runs (issue #11588)
+        final TransactionContext current = ((DatabaseInternal) database).getTransaction();
+        current.setImplicit(true);
+        if (transaction[0] != current) {
+          transaction[0] = current;
+          commitsBefore[0] = current.getCommitCount();
+        }
+        final JSONArray attemptRecords = new JSONArray();
+        collector.accept(attemptRecords);
+        committed[0] = attemptRecords;
+      });
+    } catch (final HeapLimitExceededException | QueryHeapBudgetExceededException | TimeoutException | QueryTerminatedException e) {
+      // An answer can be refused after the statement committed batches of its own: the caller must not read it as "nothing was done"
+      if (TransactionContext.isPartiallyCommitted(transaction[0], commitsBefore[0]))
+        throw new CommandExecutionException(e.getMessage()
+            + ". Part of the command was already committed: check what was applied before running it again", e);
+      throw e;
+    }
     return committed[0];
   }
 }

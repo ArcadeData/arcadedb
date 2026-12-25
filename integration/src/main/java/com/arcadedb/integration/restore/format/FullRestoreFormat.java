@@ -20,12 +20,19 @@ package com.arcadedb.integration.restore.format;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.integration.importer.ConsoleLogger;
 import com.arcadedb.integration.restore.RestoreException;
 import com.arcadedb.integration.restore.RestoreSettings;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.IPAddressBlocklist;
 import com.arcadedb.utility.SafeHttpFetcher;
@@ -42,11 +49,20 @@ import javax.crypto.spec.SecretKeySpec;
 
 import java.net.HttpURLConnection;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryIteratorException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.spec.KeySpec;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.logging.Level;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -59,6 +75,14 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
 
   /** The salt and the IV an encrypted archive opens with are 16 bytes each, written by {@code FullBackupFormat.encryptFile}. */
   private static final int ENCRYPTION_HEADER_FIELD_SIZE = 16;
+
+  /**
+   * The file of a bucket, {@code <bucket>.<fileId>.<pageSize>.v<version>.bucket}, with the bucket name as group 1. The version
+   * segment is optional as it is for {@code PaginatedComponentFile}: the files written before 21.10.2 have none. DOTALL because
+   * a bucket name is not restricted to what {@code .} matches by default: a line separator in it must not make its file invisible.
+   */
+  private static final Pattern BUCKET_FILE_NAME = Pattern.compile("(.+)\\.\\d+\\.\\d+(?:\\.v\\d+)?\\." + LocalBucket.BUCKET_EXT,
+      Pattern.DOTALL);
 
   private interface RestoreCallback {
     ParallelZipExtractor.ExtractStats restore(ZipInputStream zipFile, ZipArchiveTail.TailCapturingInputStream archiveStream)
@@ -142,11 +166,17 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
       throw new RestoreException(
           "The database directory '%s' already exist and '-o' setting is false".formatted(settings.databaseDirectory));
 
+    if (settings.overwriteDestination && databaseDirectory.exists())
+      checkOverwriteReplacesADatabase(databaseDirectory);
+
     final File parentDirectory = databaseDirectory.getParentFile();
     if (parentDirectory == null)
       // A FILESYSTEM ROOT HAS NO SIBLING TO STAGE IN, AND IS NOT A DATABASE DIRECTORY ANYWAY
       throw new RestoreException("Error on restoring database: '%s' is not a valid database directory".formatted(settings.databaseDirectory));
-    final File stagingDirectory = new File(parentDirectory, "." + databaseDirectory.getName() + ".restore-" + System.nanoTime());
+    // THE STAGED COPY IS OPENED UNDER THIS NAME (checkRestoredDirectoryOpens), AND A DATABASE NAME CANNOT HOLD "..": A TARGET THAT
+    // IS ITSELF DOT-PREFIXED, AS THE SERVER'S RESERVED TEMPORARY DIRECTORY IS, OR THAT ENDS WITH A DOT, WOULD MAKE ONE
+    final File stagingDirectory = new File(parentDirectory,
+        ("." + databaseDirectory.getName() + ".restore-" + System.nanoTime()).replaceAll("\\.{2,}", "."));
     try {
       Files.createDirectories(parentDirectory.toPath());
       Files.createDirectory(stagingDirectory.toPath());
@@ -174,6 +204,46 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
       FileUtils.deleteRecursively(stagingDirectory);
       throw t;
     }
+  }
+
+  /**
+   * Refuses a {@code -o} restore onto something that is not a database (issue #14279). {@code -o} replaces the destination, and
+   * {@code moveIntoPlace()} deletes what it replaced: whatever was at a wrong {@code -d} - a directory of unrelated files, or a
+   * regular file - was renamed aside and deleted after a successful restore. An empty directory is still replaced, as there
+   * is nothing in it to lose.
+   * <p>
+   * A database is recognised by the files {@code DatabaseFactory.exists()} looks for, {@code schema.prev.json} included (it is
+   * what the schema loads from when the primary is missing), or by its {@code configuration.json}. Like the check before it,
+   * this is an early answer against an operator's mistake, not a lock: it runs before anything is staged, so a refused restore
+   * leaves nothing behind.
+   */
+  private void checkOverwriteReplacesADatabase(final File databaseDirectory) {
+    if (!databaseDirectory.isDirectory())
+      throw new RestoreException(
+          "The path '%s' is not a directory: it will not be replaced by the restore, even with '-o'".formatted(
+              settings.databaseDirectory));
+
+    // isFile(), NOT exists(): A SUBDIRECTORY THAT HAPPENS TO CARRY ONE OF THESE NAMES DOES NOT MAKE ITS PARENT A DATABASE
+    if (new File(databaseDirectory, LocalSchema.SCHEMA_FILE_NAME).isFile()
+        || new File(databaseDirectory, LocalSchema.SCHEMA_PREV_FILE_NAME).isFile()
+        || new File(databaseDirectory, LocalDatabase.CONFIGURATION_FILE_NAME).isFile())
+      return;
+
+    // ONLY WHETHER THERE IS A FIRST ENTRY MATTERS: NO NEED TO LIST A DIRECTORY THAT MAY HOLD MILLIONS OF FILES
+    final boolean empty;
+    try (final DirectoryStream<Path> entries = Files.newDirectoryStream(databaseDirectory.toPath())) {
+      empty = !entries.iterator().hasNext();
+    } catch (final IOException | DirectoryIteratorException e) {
+      // A DIRECTORY THAT CANNOT BE READ CANNOT BE SHOWN TO BE EMPTY
+      throw new RestoreException(
+          "The directory '%s' cannot be read: it will not be replaced by the restore, even with '-o'".formatted(
+              settings.databaseDirectory), e);
+    }
+
+    if (!empty)
+      throw new RestoreException(
+          "The directory '%s' is not empty and does not hold a database: it will not be replaced by the restore, even with '-o'".formatted(
+              settings.databaseDirectory));
   }
 
   /**
@@ -241,7 +311,44 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
       throw new RestoreException("Unable to perform restore");
 
     checkRestoredDirectoryIsADatabase(directory);
+    checkRestoredDirectoryOpens(directory);
     return stats;
+  }
+
+  /**
+   * Refuses a restore whose extracted copy does not open as a database (issue #14829). The checks above read the schema file and
+   * the names of the bucket files, which an archive can pass and still not open: one without its dictionary file, with a page
+   * file cut short or of a version this build does not read. Moved into place, such a copy was a directory under a database's name
+   * that every open refuses: the CLI reported success, the server failed at its first open, after the swap, and its next start
+   * aborted on the directory. With {@code -o} the database it replaced was gone by then.
+   * <p>
+   * Opened where it was extracted, before anything is moved or replaced, so the caller's cleanup of the staging directory is all a
+   * refusal needs. {@code READ_ONLY}, because that open writes nothing to the directory and takes no lock on it: the copy that
+   * lands is byte for byte the one that was extracted, and the open that follows the restore is still its first writable one.
+   * <p>
+   * The reason travels in the message and as a suppressed exception rather than as the cause: a {@code RestoreException} with no
+   * cause is how the server recognises an archive that is not a usable backup, the caller's bad input rather than its own fault.
+   */
+  private void checkRestoredDirectoryOpens(final File databaseDirectory) {
+    final Database opened;
+    try {
+      opened = new DatabaseFactory(databaseDirectory.getPath()).open(ComponentFile.MODE.READ_ONLY);
+    } catch (final RuntimeException e) {
+      // THE WHOLE CHAIN: THE OPEN WRAPS ITS FAILURE, AND THE OUTER MESSAGE ALONE ("Error on creating new database instance") NAMES
+      // NOTHING AN OPERATOR CAN ACT ON
+      final StringBuilder reason = new StringBuilder();
+      for (Throwable t = e; t != null && reason.length() < 2_000; t = t.getCause()) {
+        if (!reason.isEmpty())
+          reason.append(" -> ");
+        reason.append(t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+      }
+      final RestoreException refusal = new RestoreException(
+          "Restore of '%s' aborted: the content of the archive cannot be opened as a database (%s)".formatted(settings.inputFileURL,
+              reason));
+      refusal.addSuppressed(e);
+      throw refusal;
+    }
+    opened.close();
   }
 
   /**
@@ -267,15 +374,89 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
    * will not restore, years after #7464 stops meaning anything to anyone. The reference lives here instead.
    */
   private void checkRestoredDirectoryIsADatabase(final File databaseDirectory) {
-    if (isUsable(new File(databaseDirectory, LocalSchema.SCHEMA_FILE_NAME))
-        || isUsable(new File(databaseDirectory, LocalSchema.SCHEMA_PREV_FILE_NAME)))
+    final File schemaFile = new File(databaseDirectory, LocalSchema.SCHEMA_FILE_NAME);
+    final File previousSchemaFile = new File(databaseDirectory, LocalSchema.SCHEMA_PREV_FILE_NAME);
+    final boolean primaryUsable = isUsable(schemaFile);
+    final boolean previousUsable = isUsable(previousSchemaFile);
+    if (primaryUsable || previousUsable) {
+      // THE SAME CHOICE AS LocalSchema.readConfiguration(): THE PRIMARY, AND THE PREVIOUS COPY WHEN THE PRIMARY IS MISSING, EMPTY
+      // OR DOES NOT PARSE. THE BUCKETS THAT MUST BE THERE ARE THE ONES OF THE SCHEMA THE OPEN WILL LOAD
+      JSONObject schema = primaryUsable ? readSchema(schemaFile) : null;
+      if (schema == null && previousUsable)
+        schema = readSchema(previousSchemaFile);
+      if (schema != null)
+        checkEveryDeclaredBucketHasItsFile(databaseDirectory, schema);
       return;
+    }
 
     throw new RestoreException(
         ("Restore of '%s' aborted: the archive carries no usable '%s' (nor the '%s' ArcadeDB falls back to), so "
             + "the restored directory would not be recognised as a database. It was produced by a backup that "
             + "skipped the file and reported success").formatted(settings.inputFileURL,
             LocalSchema.SCHEMA_FILE_NAME, LocalSchema.SCHEMA_PREV_FILE_NAME));
+  }
+
+  /**
+   * The schema document in {@code file}, or null when it cannot be read or parsed. A schema the open will refuse or repair itself
+   * is not the restore's to judge, so the failure is only logged.
+   */
+  private JSONObject readSchema(final File file) {
+    try {
+      return new JSONObject(FileUtils.readFileAsString(file));
+    } catch (final IOException | RuntimeException e) {
+      LogManager.instance()
+          .log(this, Level.FINE, "Restore: the schema file '%s' does not parse, its buckets are not checked: %s", null, file, e.toString());
+      return null;
+    }
+  }
+
+  /**
+   * Refuses a restore whose archive lacks the page file of a bucket the schema declares. A database opened on such a directory does
+   * not fail: it logs "Cannot find bucket ... removing it from type configuration", drops the bucket from the type, and the next
+   * schema save makes the loss permanent, after a restore that reported success. The backup archives every registered page file, so
+   * a bucket without its file means the archive was cut down, assembled by hand or damaged.
+   * <p>
+   * Only a type's {@code buckets} are checked, the list the open resolves by name and prunes. The buckets of external properties
+   * are declared apart, under {@code externalBuckets}, and are not part of this check.
+   */
+  private void checkEveryDeclaredBucketHasItsFile(final File databaseDirectory, final JSONObject schema) {
+    final List<String> missing = new ArrayList<>();
+    try {
+      final JSONObject types = schema.getJSONObject("types", null);
+      if (types == null)
+        return;
+
+      // THE BUCKETS THE STAGED DIRECTORY HOLDS, PARSED ONCE: A SCHEMA CAN DECLARE THOUSANDS OF THEM
+      final Set<String> present = new HashSet<>();
+      final String[] names = databaseDirectory.list();
+      if (names != null) {
+        final Matcher matcher = BUCKET_FILE_NAME.matcher("");
+        for (final String name : names)
+          if (matcher.reset(name).matches())
+            present.add(matcher.group(1));
+      }
+
+      for (final String typeName : types.keySet()) {
+        final JSONArray buckets = types.getJSONObject(typeName).getJSONArray("buckets", null);
+        if (buckets == null)
+          continue;
+        for (int i = 0; i < buckets.length(); i++) {
+          final String bucket = buckets.getString(i);
+          if (!present.contains(bucket))
+            missing.add(bucket);
+        }
+      }
+    } catch (final RuntimeException e) {
+      // A SCHEMA OF ANOTHER SHAPE THAN THE ONE THE OPEN READS: THE OPEN REFUSES IT, AND SAYS WHY BETTER THAN THIS CHECK COULD. THE
+      // BUCKETS ALREADY FOUND MISSING ARE STILL REPORTED BELOW
+      LogManager.instance()
+          .log(this, Level.FINE, "Restore: the schema does not read as one, the rest of its buckets is not checked: %s", null,
+              e.toString());
+    }
+
+    if (!missing.isEmpty())
+      throw new RestoreException(("Restore of '%s' aborted: the archive carries no page file for the bucket(s) %s that its schema "
+          + "declares, so the restored database would lose their records").formatted(settings.inputFileURL, missing));
   }
 
   private static boolean isUsable(final File file) {

@@ -47,7 +47,8 @@ import java.util.stream.Stream;
  * <ul>
  *   <li>maxIterations (int, default 10): maximum number of optimization iterations</li>
  *   <li>tolerance (double, default 0.0001): minimum modularity improvement to continue</li>
- *   <li>weightProperty (string, default null): edge property to use as weight</li>
+ *   <li>weightProperty (string, default null): edge property to use as weight; every weight must be finite and
+ *       non-negative, or the call is refused</li>
  * </ul>
  * </p>
  * <p>
@@ -66,6 +67,12 @@ public class AlgoLouvain extends AbstractAlgoProcedure {
 
   /** The keys the config map may hold: any other is refused, so a misspelt one cannot fall back to its default (issue #11145). */
   private static final Set<String> CONFIG_KEYS = Set.of("maxIterations", "tolerance", "weightProperty");
+
+  /**
+   * The most the weighted degrees may sum to (2m): the gain multiplies two of them, each at most 2m, before it divides by 2m, so
+   * 2m must stay below the square root of the largest double, with room left for the resolution factor (issue #13634).
+   */
+  private static final double DEGREE_SUM_LIMIT = Math.scalb(1.0, 500);
 
   @Override
   public String getName() {
@@ -101,7 +108,8 @@ public class AlgoLouvain extends AbstractAlgoProcedure {
         extractInt(n, "maxIterations", 1) : 10;
     final double tolerance = config != null && config.get("tolerance") instanceof Number n ?
         n.doubleValue() : 0.0001;
-    final String weightProperty = config != null ? (String) config.get("weightProperty") : null;
+    requireNonNegativeFinite("tolerance", tolerance);
+    final String weightProperty = configString(config, "weightProperty");
 
     final Database db = context.getDatabase();
     final WorkGuard guard = newWorkGuard(context);
@@ -113,13 +121,22 @@ public class AlgoLouvain extends AbstractAlgoProcedure {
     if (n == 0)
       return Stream.empty();
     final GraphData.WeightedAdjacency adjacency = graph.weightedAdjacency(guard, Vertex.DIRECTION.BOTH, weightProperty);
+    // one NaN or infinite weight made the degrees, the total weight and so the modularity NaN (issue #12957)
+    if (weightProperty != null)
+      requireFiniteNonNegativeWeights(adjacency, weightProperty, guard);
 
     // doubles: weighted degree, community total degree, candidate weights and the two modularity accumulators; ints:
     // the community and the candidate list (reused for the renumbering); the touched flags
     graph.memory().reserve(saturatingProduct(n, 5 * DOUBLE_BYTES + 2 * INT_BYTES + BOOLEAN_BYTES), "the community working set",
         n + " nodes");
 
-    final Communities communities = detect(adjacency.neighbors(), adjacency.weights(), maxIterations, tolerance, guard);
+    // finite weights can still sum to more than a double holds, and the gain multiplies two degrees before it divides by 2m:
+    // brought to a scale where neither overflows, which changes no digit of the partition or the modularity (issue #13634).
+    // Unit weights sum to the entry count, far below the limit.
+    final double[][] weights = weightProperty != null ?
+        weightsSummingWithin(adjacency.weights(), DEGREE_SUM_LIMIT, graph.memory(), guard).weights() :
+        adjacency.weights();
+    final Communities communities = detect(adjacency.neighbors(), weights, maxIterations, tolerance, guard);
     final int[] communityId = communities.community();
     final double finalModularity = communities.modularity();
 
