@@ -309,8 +309,8 @@ public final class ForwardedRequestIdContext {
    * The answer is the leader's own rendering of the statement this node forwarded. When that forward was the client's whole request
    * with its key relayed it is the client's own body, and exactly what the client asked for; otherwise the body is the one rebuilt
    * from the statement, so a {@code serializer}, {@code limit} or {@code typeHints} of the client is not applied to it. It is
-   * a correct acknowledgement of the write, in the default shape, which is better than a failure the client answers by
-   * writing again.
+   * a correct acknowledgement of the write, in the default shape with every row up to the response ceiling, which is better than
+   * a failure the client answers by writing again.
    */
   public static String takeCommittedWriteAnswer() {
     final State state = STATE.get();

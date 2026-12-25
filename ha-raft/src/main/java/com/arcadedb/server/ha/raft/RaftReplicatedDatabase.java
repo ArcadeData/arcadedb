@@ -6750,7 +6750,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         null;
 
     final String requestBody = wholeRequest != null ? wholeRequest.clientBody() : rebuildForwardBody(language, query, mapArgs,
-        positionalArgs);
+        positionalArgs, forwardedRowLimit());
 
     // Built once and used for both the request and the failure messages below: a TLS handshake error reported
     // against the plain-HTTP address the request was never sent to is the message an operator would take to a
@@ -6931,7 +6931,15 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           }
         });
 
-      final ResultSet resultSet = parseResultSetFromJson(response.body());
+      final JSONObject answer = new JSONObject(response.body());
+      // A client's own body is cut by its own 'limit'. A rebuilt one only by the ceiling, and the write may be committed:
+      // said in the log, not thrown (issue #15996)
+      if (wholeRequest == null && answer.getBoolean("truncated", false))
+        LogManager.instance().log(this, Level.WARNING,
+            "The leader cut the answer to a command forwarded on database '%s' at %d rows (%s): the command itself was not limited",
+            getName(), answer.getInt("returned", -1), GlobalConfiguration.SERVER_HTTP_QUERY_MAX_RESULT_ROWS.getKey());
+
+      final ResultSet resultSet = parseResultSetFromJson(answer);
       // The answer to the client's own body, in the rendering it asked for (issue #8359): the handler sends it as it is.
       // Parsed as well, for a caller that reads the result set, but only a 'record'-shaped body parses to its rows.
       if (wholeRequest != null)
@@ -7040,14 +7048,25 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   }
 
   /**
+   * The row limit a rebuilt forward states, so the leader does not apply the default of its HTTP endpoint to a caller that
+   * stated none (issue #15996). The ceiling itself rather than -1: the leader cuts an answer at a stated limit, and refuses
+   * it, rolling the write back, only when the ceiling lowered that limit. -1 when the ceiling is disabled.
+   */
+  private int forwardedRowLimit() {
+    final int ceiling = server.getConfiguration().getValueAsInteger(GlobalConfiguration.SERVER_HTTP_QUERY_MAX_RESULT_ROWS);
+    return ceiling > 0 ? ceiling : -1;
+  }
+
+  /**
    * The body of a forward that is not the client's whole request: rebuilt from the statement and its arguments. Built
    * only when it is posted - a whole-request forward posts the client's own body instead (issue #8359).
    */
   private static String rebuildForwardBody(final String language, final String query, final Map<String, Object> mapArgs,
-      final Object[] positionalArgs) {
+      final Object[] positionalArgs, final int rowLimit) {
     final JSONObject body = new JSONObject();
     body.put("language", language);
     body.put("command", query);
+    body.put("limit", rowLimit);
     if (mapArgs != null && !mapArgs.isEmpty())
       body.put("params", new JSONObject(mapArgs));
     else if (positionalArgs != null && positionalArgs.length > 0) {
@@ -7148,7 +7167,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * from a local projection with a column of that name, which the gRPC service needs (issues #4688, #12519).
    */
   static ResultSet parseResultSetFromJson(final String json) {
-    final JSONObject responseJson = new JSONObject(json);
+    return parseResultSetFromJson(new JSONObject(json));
+  }
+
+  private static ResultSet parseResultSetFromJson(final JSONObject responseJson) {
     final InternalResultSet resultSet = new InternalResultSet();
 
     if (responseJson.has("result")) {
