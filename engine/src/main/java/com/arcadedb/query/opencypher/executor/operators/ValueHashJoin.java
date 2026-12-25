@@ -146,8 +146,8 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
    * Keeps the table of the right input for the next executions in the same context (#15593): the plan of a subquery body runs again
    * for every row of the enclosing statement, which would read the whole right input each time. The first run pairs its rows as
    * without it, so a body run once pays for no table; the second builds the table, as the steps hash a scan from its second pass on.
-   * The rows are held by record id, up to {@value #MAX_KEPT_ROWS}. Only for a statement that writes nothing, whose right input reads
-   * nothing of the left one.
+   * The table holds the keys, and the rows by record id where the record can be read again, for up to {@value #MAX_KEPT_ROWS} rows.
+   * Only for a statement that writes nothing, whose right input reads nothing of the left one.
    */
   public void setKeepTable(final boolean keepTable) {
     this.keepTable = keepTable;
@@ -266,7 +266,7 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
             // A probe input of one row, as the planner knows it, needs no table: a second row builds it, unexpected
             if (!oneLeftRow)
               newTable();
-            rightAgain = oneLeftRow ? streamRightToOneRow() : right.execute(context, nRecords);
+            rightAgain = oneLeftRow && keepTable ? streamRightToOneRow() : right.execute(context, nRecords);
           }
           return;
         }
@@ -276,7 +276,7 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
           finish();
       }
 
-      /** The right input for the first probe row alone: a scan compares a key it can read on the vertex before it makes a row of it. */
+      /** The right input for the one probe row of a run of a subquery body: a scan compares a key it can read on the vertex before it makes a row of it. */
       private ResultSet streamRightToOneRow() {
         if (right instanceof NodeByLabelScan scan && keyComparisons != null)
           for (int i = 0; i < keys.length; i++)

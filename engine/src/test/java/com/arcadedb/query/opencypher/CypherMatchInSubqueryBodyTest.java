@@ -274,7 +274,7 @@ class CypherMatchInSubqueryBodyTest extends TestHelper {
     database.command("sql", "CREATE PROPERTY D.v STRING");
     database.transaction(() -> {
       for (int i = 0; i < 100; i++) {
-        database.newVertex("N").set("v", i).set("few", i % 3).save();
+        database.newVertex("N").set("v", i).set("few", i % 3).set("some", i % 20).save();
         database.newVertex("D").set("v", "" + i).save();
       }
       database.newVertex("N").set("v", 5.0d).set("few", 1).save();
@@ -291,7 +291,7 @@ class CypherMatchInSubqueryBodyTest extends TestHelper {
       database.newVertex("P").set("id", keys.length).save();
     });
     for (final String type : new String[] { "N", "D" })
-      for (final String key : new String[] { "v", "few" }) {
+      for (final String key : new String[] { "v", "few", "some" }) {
         final String tail = " RETURN p.id, COUNT { MATCH (n:" + type + " {" + key + ": p.x}) WHERE n.v <> 7 } AS c, "
             + "COLLECT { MATCH (n:" + type + ") WHERE p.x = n." + key + " RETURN n.v } AS l";
         BothPaths.assertBothPathsAgree(database, "MATCH (p:P)" + tail, Map.of());
@@ -423,6 +423,35 @@ class CypherMatchInSubqueryBodyTest extends TestHelper {
     }
   }
 
+  /** The parts a count over disconnected patterns is the product of are no bodies: made again for each execution, they keep the steps. */
+  @Test
+  void thePartsOfADisconnectedCountStayOnTheSteps() {
+    for (final String query : new String[] { "MATCH (a:A)-[:R*1..2]->(b), (c:T) RETURN count(*) AS c",
+        "MATCH (a:A) WHERE a.id > 1 MATCH (c:T) WHERE c.code > 0 RETURN count(*) AS c",
+        "MATCH (a:A)-[:R]->(b) WHERE b.id > a.id MATCH (c:T) RETURN count(*) AS c" }) {
+      assertThat(bodyRoutes(query)).as(query).isEmpty();
+      BothPaths.assertBothPathsAgree(database, query, Map.of());
+    }
+  }
+
+  /** A predicate that answers differently each time is asked for every outer row, which a table kept for them would not do. */
+  @Test
+  void aBodyWithANondeterministicPredicateStaysOnTheSteps() {
+    assertThat(bodyPlan("MATCH (a:A), (n) WHERE n.code = a.code AND n.id < rand() RETURN n", "a")).isEmpty();
+    assertThat(bodyPlan("MATCH (a:A), (n:T) WHERE n.code = a.code AND n.id < rand() RETURN n", "a")).isEmpty();
+  }
+
+  /** A body reads the variable of a list predicate or a comprehension as it reads one of the outer row. */
+  @Test
+  void aBodyReadsTheVariableOfAListExpression() {
+    for (final String query : new String[] { "MATCH (a:A) WHERE any(x IN [a.code, 99] WHERE EXISTS { MATCH (t:T) WHERE t.code = x }) RETURN a.id",
+        "MATCH (a:A) RETURN a.id, [x IN [a.code, a.code + 1] | COUNT { MATCH (t:T {code: x}) }] AS l",
+        "MATCH (a:A) RETURN a.id, [x IN [a] WHERE EXISTS { MATCH (x)-[:R]->(b) WHERE b.id > x.id } | x.id] AS l" }) {
+      assertThat(rows(query)).as(query).isNotEmpty();
+      BothPaths.assertBothPathsAgree(database, query, Map.of());
+    }
+  }
+
   /** An EXISTS stops at its first row: it does not read the label its body scans. */
   @Test
   void anExistsStopsAtItsFirstRow() {
@@ -434,7 +463,7 @@ class CypherMatchInSubqueryBodyTest extends TestHelper {
     final long before = readRecords();
     assertThat(rows("UNWIND range(1, 100) AS x WITH x WHERE EXISTS { MATCH (n:N) WHERE n.v >= 0 } RETURN count(x) AS c")).containsExactly(
         "100");
-    assertThat(readRecords() - before).isLessThan(250_000);
+    assertThat(readRecords() - before).isLessThan(150_000);
   }
 
   /**
@@ -484,8 +513,11 @@ class CypherMatchInSubqueryBodyTest extends TestHelper {
         assertThatThrownBy(() -> rows(restricted, query)).as(query).isInstanceOf(SecurityException.class);
         BothPaths.assertBothPathsAgree(restricted, query, Map.of());
       }
-      for (final String query : expand)
+      for (final String query : expand) {
+        // no label names the type: refused when the plan the other user left in the cache reads it, as on the steps
+        assertThatThrownBy(() -> rows(restricted, query)).as(query).isInstanceOf(SecurityException.class);
         BothPaths.assertBothPathsAgree(restricted, query, Map.of());
+      }
       assertThat(rows(restricted, answered)).containsExactlyInAnyOrder("0", "1", "1");
       BothPaths.assertBothPathsAgree(restricted, answered, Map.of());
     } finally {

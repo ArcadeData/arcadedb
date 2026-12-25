@@ -240,6 +240,12 @@ public class CypherExecutionPlan {
   private SubqueryBodyPlanner bodyPlanner = SubqueryBodyPlanner.DEFAULT;
 
   /**
+   * Whether this plan counts a part of a disconnected pattern, which runs with a seed row as a body does and is none: its statement is
+   * made again for each execution, so planning it would cost each of them and leave a plan in the cache nothing finds again.
+   */
+  private boolean countPart;
+
+  /**
    * Sets who plans the subquery bodies of the statement, before the plan is run.
    *
    * @return this plan
@@ -972,7 +978,7 @@ public class CypherExecutionPlan {
     if (clausesInOrder != null && !clausesInOrder.isEmpty())
       rootStep = stepBuilder.buildExecutionStepsWithOrder(context, clausesInOrder, seedStep, correlation, seedNames,
           seedGlobalToBody ? seedStep::currentSeed : null,
-          subqueryPlans != null ? () -> seededPlan(subqueryPlans.getBodyPlanner(), seedNames) : null);
+          subqueryPlans != null && !countPart ? () -> seededPlan(subqueryPlans.getBodyPlanner(), seedNames) : null);
     else
       rootStep = seedStep; // Fallback: just return the seed
 
@@ -2462,6 +2468,7 @@ public class CypherExecutionPlan {
     for (final CypherStatement part : parts) {
       final CypherExecutionPlan partPlan = new CypherExecutionPlan(database, part, parameters, configuration, null,
           expressionEvaluator);
+      partPlan.countPart = true;
       CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.DISCONNECTED_COUNT_PART, part);
       counted.add(new ProductCountStep.Part() {
         @Override
