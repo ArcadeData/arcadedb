@@ -1807,7 +1807,8 @@ public class PostgresNetworkExecutor extends Thread {
         // THE SLOT GOES BACK ONCE THE COLUMNS ARE RESOLVED - THEIR PROBE MAY REPLAY THE QUERY - AND BEFORE ANY ROW IS WRITTEN
         if (admission != null)
           admission.close();
-        if (statement != null)
+        // The entry stays when there are writes to commit: a cancel accepted meanwhile stops the commit
+        if (statement != null && !database.isTransactionActive())
           statement.close();
         writeRowDescription(columns);
         writeDataRows(cachedResultSet, columns);
@@ -1959,15 +1960,15 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   /**
-   * Reads the content of the records of a row that were only located so far, as the ones an edge leads to: their columns and their
-   * encoding read it anyway, and a row is sized with it.
+   * Reads what a row only refers to so far, the content of a record an edge leads to or the elements of a lazy multi-value: its
+   * columns and its encoding read them anyway, and the row is sized with them.
    */
   private static void loadRecords(final Result row) {
     if (row.isElement())
       loadRecord(row.getElement().orElse(null));
     else
       for (final String name : row.getPropertyNames())
-        loadRecord(row.getProperty(name));
+        loadRecord(propertyOf(row, name));
   }
 
   private static void loadRecord(final Object value) {

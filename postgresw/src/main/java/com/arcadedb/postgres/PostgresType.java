@@ -1678,11 +1678,17 @@ public enum PostgresType {
 
   /** {@link BigDecimal#toPlainString()}, whose length follows the exponent and not the digits the number holds. */
   private static String toPlainText(final BigDecimal value, final PostgresRowHeap heap) {
-    // a zero with a negative scale is written as 0
-    final long zeros = value.signum() == 0 && value.scale() < 0 ? 0L : Math.abs((long) value.scale());
+    final long scale = value.scale();
+    final long zeros;
+    if (scale < 0)
+      // a zero with a negative scale is written as 0
+      zeros = value.signum() == 0 ? 0L : -scale;
+    else
+      zeros = scale - value.precision() + 1;
+    // the digits are counted with the value
     if (zeros > MAX_UNCOUNTED_ZEROS) {
       heap.beginValue();
-      heap.text(zeros + value.precision());
+      heap.text(zeros);
       heap.endValue();
     }
     return value.toPlainString();

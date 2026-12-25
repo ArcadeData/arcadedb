@@ -85,6 +85,7 @@ class PostgresRowHeapTest {
     GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(budgetMB);
     final BigDecimal large = new BigDecimal("1E+1000000000");
     assertRefused(heap -> PostgresType.NUMERIC.toText(PostgresType.NUMERIC, large, heap));
+    assertRefused(heap -> PostgresType.NUMERIC.toText(PostgresType.NUMERIC, new BigDecimal("1E-1000000000"), heap));
     assertRefused(heap -> PostgresType.ARRAY_NUMERIC.toText(PostgresType.ARRAY_NUMERIC, List.of(large), heap));
 
     try (final PostgresRowHeap heap = new PostgresRowHeap(session)) {
@@ -100,6 +101,10 @@ class PostgresRowHeapTest {
     try (final PostgresRowHeap heap = new PostgresRowHeap(session)) {
       assertThat(PostgresType.ARRAY_NUMERIC.toText(PostgresType.ARRAY_NUMERIC,
           Collections.nCopies(elements, new BigDecimal("0E+2000")), heap)).hasSize(2 * elements + 1);
+      // the digits of a decimal are counted once, whatever its scale: 60 million characters fit the limit of 100
+      final BigDecimal digits = new BigDecimal("7".repeat(75) + "." + "7".repeat(1025));
+      assertThat(PostgresType.ARRAY_NUMERIC.toText(PostgresType.ARRAY_NUMERIC, Collections.nCopies(elements, digits), heap))
+          .hasSize(elements * (1101 + 1) + 1);
     }
   }
 

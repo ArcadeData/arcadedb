@@ -184,6 +184,28 @@ class PostgresSessionHeapIT extends PostgresWireProtocolTestBase {
   }
 
   @Test
+  void theNeighboursAColumnHoldsAreCharged() throws Exception {
+    final Database database = getServerDatabase(0, getDatabaseName());
+    database.transaction(() -> {
+      database.getSchema().createVertexType("HeldHub");
+      database.getSchema().createEdgeType("HeldLink");
+      final MutableVertex hub = database.newVertex("HeldHub").save();
+      for (int i = 0; i < 20_000; i++)
+        hub.newEdge("HeldLink", hub);
+    });
+    withConnection((out, in) -> {
+      simple(out, in, "BEGIN");
+      sendParse(out, "", "SELECT out('HeldLink') AS neighbours FROM HeldHub");
+      sendBind(out, "P", "");
+      sendDescribe(out, 'P', "P");
+      assertThat(types(sync(out, in))).contains('T').doesNotContain('E');
+      assertThat(QueryHeapBudget.getReservedBytes()).isGreaterThan(baseline);
+      simple(out, in, "ROLLBACK");
+      assertReleased();
+    });
+  }
+
+  @Test
   void aResultLargerThanTheBudgetIsRefusedOnEveryPath() throws Exception {
     GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(baseline / MB + 2);
     withConnection((out, in) -> {
