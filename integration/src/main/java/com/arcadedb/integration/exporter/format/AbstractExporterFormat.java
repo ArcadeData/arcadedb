@@ -111,7 +111,10 @@ public abstract class AbstractExporterFormat {
    * <p>
    * Delete it with {@link #deleteTempExportFile(File)} when the export does not commit: a leftover temporary is
    * not a valid archive under any name, and leaving one behind on every failure would fill the exports directory
-   * with anonymous partial files.
+   * with anonymous partial files. A JVM that dies mid-export (killed, or power lost) cannot run that delete, so
+   * its {@code .arcadedb-export-*.tmp} stays behind: it is deliberately not swept by the next export, because the
+   * fixed prefix is shared by every target in the directory and a sweep could remove the staged file of an
+   * export still in flight - an operator removes stale temporaries by hand, and one is never a valid archive.
    */
   protected final File createTempExportFile(final File exportFile) throws IOException {
     final File parent = exportFile.getParentFile();
@@ -130,7 +133,10 @@ public abstract class AbstractExporterFormat {
    * the filesystem allows it (issue #15976). With {@code overwriteFile} the rename replaces a previous export,
    * after copying that export's POSIX permissions onto the temporary, so an overwrite keeps the permissions the
    * file already had - truncating it in place, as the pre-#15976 code did, never changed them, while a fresh
-   * temporary carries the umask-derived ones of {@link #createTempExportFile(File)}.
+   * temporary carries the umask-derived ones of {@link #createTempExportFile(File)}. The rename replaces a
+   * symbolic-link target itself rather than writing through it, as truncating it in place did before issue
+   * #15976: an overwritten export that was a symlink to a file elsewhere is now a regular file at the requested
+   * name, and the file it pointed at is untouched.
    * <p>
    * Without {@code overwriteFile} the commit must refuse when a file is at the target, and a rename cannot promise
    * that: {@code ATOMIC_MOVE} without {@code REPLACE_EXISTING} is documented as implementation-specific, and on

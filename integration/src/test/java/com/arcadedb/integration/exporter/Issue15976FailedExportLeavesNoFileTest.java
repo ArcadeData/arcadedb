@@ -21,8 +21,12 @@ package com.arcadedb.integration.exporter;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.integration.TestHelper;
+import com.arcadedb.integration.exporter.format.JsonlExporterFormat;
+import com.arcadedb.integration.importer.ConsoleLogger;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
@@ -33,6 +37,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -146,6 +151,64 @@ class Issue15976FailedExportLeavesNoFileTest {
     Files.setPosixFilePermissions(exportFile.toPath(), restricted);
     newExporter().exportDatabase();
     assertThat(Files.getPosixFilePermissions(exportFile.toPath())).as("permissions of an overwritten export").isEqualTo(restricted);
+  }
+
+  /**
+   * A failure that is an {@link Error} rather than an {@link Exception} - an {@link OutOfMemoryError} half way through a large
+   * export, for example - must run the same cleanup as any other failure: a {@code catch (Exception)} never sees it, so the
+   * {@code .exporting} lock and the staged temp stayed behind and blocked the next export to the same name, and
+   * {@code exportedVertices} was never cleared. The GraphML and GraphSON exporters already clean up from a {@code finally};
+   * the JSONL one does too now (issue #15976 review).
+   */
+  @Test
+  void errorDuringExportLeavesNoLockNoTempAndClearsExportedVertices() throws Exception {
+    createVertexPeople("Ann", "Bob");
+
+    final ExporterSettings settings = new ExporterSettings();
+    settings.file = "exports/" + exportName;
+    settings.overwriteFile = true;
+    final FailingWithErrorExporter failing = new FailingWithErrorExporter((DatabaseInternal) database, settings,
+        new ExporterContext(), new ConsoleLogger(0));
+
+    assertThatThrownBy(failing::exportDatabase).as("the injected Error").isInstanceOf(OutOfMemoryError.class);
+
+    assertThat(exportFile.exists()).as("the half-written archive under the requested name").isFalse();
+    assertThat(leftovers()).as("temp and lock files of the failed export").isEmpty();
+    final Field exportedVertices = JsonlExporterFormat.class.getDeclaredField("exportedVertices");
+    exportedVertices.setAccessible(true);
+    assertThat(exportedVertices.get(failing)).as("exportedVertices after an Error").isNull();
+
+    // THE SAME NAME WORKS AGAIN: THE LEFTOVER LOCK MUST NOT BLOCK THE NEXT EXPORT
+    newExporter().exportDatabase();
+    assertThat(exportedContent()).contains("Ann").contains("Bob");
+  }
+
+  /**
+   * A JSONL exporter that fails with an {@link Error} on the first vertex line: by then the temp file exists, the claim is
+   * held, the writer is open and {@code exportedVertices} has been allocated, which is exactly the state a cleanup that
+   * only catches {@link Exception} leaves behind.
+   */
+  private static class FailingWithErrorExporter extends JsonlExporterFormat {
+    FailingWithErrorExporter(final DatabaseInternal database, final ExporterSettings settings, final ExporterContext context,
+        final ConsoleLogger logger) {
+      super(database, settings, context, logger);
+    }
+
+    @Override
+    protected void writeJsonLine(final String type, final JSONObject json) throws IOException {
+      if ("v".equals(type))
+        throw new OutOfMemoryError("injected failure during export (issue #15976 test)");
+      super.writeJsonLine(type, json);
+    }
+  }
+
+  private void createVertexPeople(final String... names) {
+    if (!database.getSchema().existsType("Person"))
+      database.getSchema().createVertexType("Person");
+    database.transaction(() -> {
+      for (final String name : names)
+        database.newVertex("Person").set("name", name).save();
+    });
   }
 
   private Exporter newExporter() {
