@@ -242,11 +242,10 @@ class DatabaseListenersSkipEdgeListRecordsTest extends TestHelper {
     }
   }
 
-  /** The value of an EXTERNAL property is a record of the engine: the listener is asked about the document that holds it. */
+  /** The value of an EXTERNAL property is the application's data: a listener that filters the reads is asked about it and can hide it. */
   @Test
-  void readListenersAreNotToldOfTheValuesOfExternalProperties() {
-    final DocumentType article = database.getSchema().buildDocumentType().withName("Article").withTotalBuckets(1).create();
-    article.createProperty("body", Type.STRING).setExternal(true);
+  void aReadListenerCanHideTheValuesOfExternalProperties() {
+    final DocumentType article = externalArticles();
     // The second one does not fit one page: its value is read as a chain of chunks
     final String[] bodies = { "short", "x".repeat(600_000) };
     final List<RID> rids = new ArrayList<>();
@@ -260,12 +259,79 @@ class DatabaseListenersSkipEdgeListRecordsTest extends TestHelper {
     database.getEvents().registerListener(onlyArticles);
     try {
       database.transaction(() -> {
-        for (int i = 0; i < bodies.length; i++)
-          assertThat(database.lookupByRID(rids.get(i), true).asDocument().getString("body")).isEqualTo(bodies[i]);
+        for (final RID rid : rids)
+          assertThat(database.lookupByRID(rid, true).asDocument().getString("body")).isNull();
       });
     } finally {
       database.getEvents().unregisterListener(onlyArticles);
     }
+
+    database.transaction(() -> {
+      for (int i = 0; i < bodies.length; i++)
+        assertThat(database.lookupByRID(rids.get(i), true).asDocument().getString("body")).isEqualTo(bodies[i]);
+    });
+  }
+
+  /**
+   * A record another transaction committed on a page this one has written is not on this transaction's image of the page: the scan reads
+   * it from the committed state (issue #15892), and asks the listeners about it once, as about any other record.
+   */
+  @Test
+  void aScanAsksTheListenersOnceAboutARecordTheOwnImageOfThePageHides() throws Exception {
+    final DocumentType article = externalArticles();
+    final AtomicReference<RID> mine = new AtomicReference<>();
+    database.transaction(() -> mine.set(database.newDocument("Article").set("body", "mine").save().getIdentity()));
+    final Bucket external = database.getSchema().getBucketByName(article.getBuckets(false).getFirst().getName() + "_ext");
+
+    final List<RID> asked = Collections.synchronizedList(new ArrayList<>());
+    final AtomicReference<Boolean> answer = new AtomicReference<>(true);
+    final BeforeRecordReadListener listener = rid -> {
+      if (rid.getBucketId() == external.getFileId())
+        asked.add(rid);
+      return answer.get() || rid.getBucketId() != external.getFileId();
+    };
+
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+    try {
+      // This transaction has its own image of the page of the values from here on
+      database.lookupByRID(mine.get(), true).asDocument().modify().set("body", "MINE").save();
+
+      final AtomicReference<Throwable> failure = new AtomicReference<>();
+      final Thread other = new Thread(() -> {
+        try {
+          // The second one does not fit one page
+          database.transaction(() -> {
+            database.newDocument("Article").set("body", "theirs").save();
+            database.newDocument("Article").set("body", "x".repeat(600_000)).save();
+          });
+        } catch (final Throwable e) {
+          failure.set(e);
+        }
+      });
+      other.start();
+      other.join();
+      assertThat(failure.get()).isNull();
+
+      database.getEvents().registerListener(listener);
+      final List<RID> scanned = new ArrayList<>();
+      external.iterator().forEachRemaining(record -> scanned.add(record.getIdentity()));
+      assertThat(scanned).as("the value of this transaction and the two the other one committed").hasSize(3);
+      assertThat(asked).containsExactlyElementsOf(scanned);
+
+      asked.clear();
+      answer.set(false);
+      assertThat(external.iterator().hasNext()).as("the listener hides every one of them").isFalse();
+      assertThat(asked).containsExactlyElementsOf(scanned);
+    } finally {
+      database.getEvents().unregisterListener(listener);
+      database.rollback();
+    }
+  }
+
+  private DocumentType externalArticles() {
+    final DocumentType article = database.getSchema().buildDocumentType().withName("Article").withTotalBuckets(1).create();
+    article.createProperty("body", Type.STRING).setExternal(true);
+    return article;
   }
 
   /** The edge lists of a vertex bucket detached from its type belong to no type any more, and are still the engine's. */

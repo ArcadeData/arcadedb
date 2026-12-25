@@ -78,6 +78,12 @@ final class LocalCommitRegistry {
     return true;
   }
 
+  /** Whether the transaction is registered: neither claimed by the apply thread nor withdrawn by its committing thread. */
+  boolean isRegistered(final String databaseName, final long walTxId) {
+    final ConcurrentHashMap<Long, LocalCommit> commits = byDatabase.get(databaseName);
+    return commits != null && commits.containsKey(walTxId);
+  }
+
   /** Whether any transaction of {@code databaseName} is registered. */
   boolean hasCommitsOf(final String databaseName) {
     final ConcurrentHashMap<Long, LocalCommit> commits = byDatabase.get(databaseName);

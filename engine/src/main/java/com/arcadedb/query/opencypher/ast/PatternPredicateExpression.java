@@ -31,6 +31,7 @@ import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.executor.steps.BoundNodeCheckStep;
+import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
 import com.arcadedb.query.opencypher.traversal.GraphTraverser;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.opencypher.traversal.VariableLengthPathTraverser;
@@ -63,6 +64,9 @@ import java.util.List;
 public class PatternPredicateExpression implements BooleanExpression {
   // Entries of an edge list walked between two checks of the statement's deadline and termination, one less than a power of two
   private static final long GUARD_INTERVAL_MASK = 1023L;
+  // The inline WHERE true of a relationship, as the parser builds it
+  private static final BooleanExpression ACCEPTS_EVERY_RELATIONSHIP =
+      new BooleanCoercionExpression(new LiteralExpression(Boolean.TRUE, "true"));
 
   private final PathPattern pathPattern;
   private final boolean isNegated;
@@ -74,8 +78,9 @@ public class PatternPredicateExpression implements BooleanExpression {
   // THE NAMED NODE AND RELATIONSHIP VARIABLES OF THE PATTERN, DECIDED ONCE (issues #13124, #13534)
   private final String[] namedNodeVariables;
   private final String[] namedRelationshipVariables;
-  // The EXISTS { MATCH <pattern> } the predicate stands for when the edge walk cannot answer it, built once on first use (issue #14169)
-  private volatile ExistsExpression existsSubquery;
+  // The body of the EXISTS { MATCH <pattern> } the predicate stands for when the edge walk cannot answer it, built once on first
+  // use (issue #14169)
+  private volatile CypherStatement existsBody;
   // What the permission check of the types answered is kept under, for the rows of one execution only: the next may be another user's
   private final String readableTypesKey;
 
@@ -189,6 +194,15 @@ public class PatternPredicateExpression implements BooleanExpression {
     return false;
   }
 
+  /**
+   * Whether the row binds the relationship variable of a one-hop, fixed-length pattern. The row holding the name is what makes
+   * it bound, as for the hop of a MATCH.
+   */
+  private boolean bindsTheRelationshipOfTheHop(final Result result) {
+    final RelationshipPattern relationship = pathPattern.getRelationship(0);
+    return !relationship.isVariableLength() && GraphTraverser.isBoundRelationshipList(result, relationship.getVariable());
+  }
+
   private Boolean evaluateParenthesizedVariable(final Result result) {
     final String variable = pathPattern.getFirstNode().getVariable();
     final Object value = result.getProperty(variable);
@@ -221,7 +235,10 @@ public class PatternPredicateExpression implements BooleanExpression {
     // variable are not handled by the in-memory single-edge fast path. Delegate
     // to the EXISTS subquery infrastructure so that the WHERE-pattern semantics
     // mirror EXISTS { MATCH <pattern> } (Cypher spec).
-    if (pathPattern.getRelationshipCount() > 1 || isUncorrelatedStart(result))
+    // A relationship variable the row binds to an edge is that edge and no other: the edge walk below compares no edge with the
+    // binding, so the pattern runs as the EXISTS { } it stands for, whose hop takes the bound edge only (issue #13930). A
+    // variable-length hop matches its bound list in evaluateVLPPattern
+    if (pathPattern.getRelationshipCount() > 1 || isUncorrelatedStart(result) || bindsTheRelationshipOfTheHop(result))
       return evaluateAsSubquery(result, context);
 
     // Get the start node
@@ -650,17 +667,13 @@ public class PatternPredicateExpression implements BooleanExpression {
    * bound: the vertex types the first node can be of, the relationship types the pattern names, and for one that names none the
    * relationships it would match. The plan starts from the bound node and reads neither the first node nor the relationship (issue
    * #15730), so left to itself it would tell a user who may not read a type whether a vertex has a neighbour or a relationship of
-   * that type (issue #11891). A pattern the step-based plan still answers loads what it walks, which asks by itself.
+   * that type (issue #11891). Asked for a pattern with an inline {@code WHERE} too: the body runs from the row (issue #13967), so
+   * no plan of it scans the first node's types. Labels only the row decides can name any type, so every type is asked for them.
    */
   private void checkScanOfTheFirstNodeReadable(final Result result, final CommandContext context) {
     if (result == null || !isUncorrelatedStart(result) || !bindsANode(result))
       return;
     final NodePattern first = pathPattern.getNode(0);
-    if (first.hasDynamicLabels() || first.hasWhereExpression())
-      return;
-    for (int i = 0; i < pathPattern.getRelationshipCount(); i++)
-      if (pathPattern.getRelationship(i).hasWhereExpression())
-        return;
     final DatabaseInternal database = context.getDatabase();
     if (SecurityHelper.currentUser(database) == null)
       return;
@@ -683,7 +696,7 @@ public class PatternPredicateExpression implements BooleanExpression {
   private boolean checkTypesReadable(final DatabaseInternal database, final NodePattern first) {
     final Schema schema = database.getSchema();
     for (final DocumentType type : schema.getTypes())
-      if (type instanceof VertexType && (!first.hasLabels() || Labels.matches(type, first.getLabels(), first.isLabelDisjunction())))
+      if (type instanceof VertexType && (namesNoLabel(first) || Labels.matches(type, first.getLabels(), first.isLabelDisjunction())))
         checkReadable(database, type);
 
     boolean untyped = false;
@@ -740,10 +753,15 @@ public class PatternPredicateExpression implements BooleanExpression {
           edge.getOut() :
           edge.getIn();
       // A light edge has no record to read
-      if (edge.getIdentity().getPosition() >= 0 && (!first.hasLabels()
+      if (edge.getIdentity().getPosition() >= 0 && (namesNoLabel(first)
           || Labels.matches(schema.getTypeByBucketId(far.getBucketId()), first.getLabels(), first.isLabelDisjunction())))
         database.checkPermissionsOnFile(edge.getIdentity().getBucketId(), SecurityDatabaseUser.ACCESS.READ_RECORD);
     }
+  }
+
+  /** Whether the labels written on the node leave any vertex type possible: there are none, or only the row knows some of them. */
+  private static boolean namesNoLabel(final NodePattern node) {
+    return !node.hasLabels() || node.hasDynamicLabels();
   }
 
   private static void checkReadable(final DatabaseInternal database, final DocumentType type) {
@@ -759,32 +777,61 @@ public class PatternPredicateExpression implements BooleanExpression {
   }
 
   /**
-   * Evaluates the pattern predicate by delegating to a Cypher {@code EXISTS { MATCH ... }}
-   * subquery. Outer-row variables referenced inside the pattern are pinned via parameters,
-   * matching the semantics used by {@link ExistsExpression}.
+   * Evaluates the pattern predicate as the {@code EXISTS { MATCH <pattern> }} it stands for. The body is the pattern itself and
+   * the row is its seed row, as for an {@code EXISTS { }} the query wrote: every variable of the row is bound in the body to the
+   * value the row holds, under its own name.
+   * <p>
+   * It used to run as a text query, {@code MATCH <pattern> RETURN 1 LIMIT 1}, correlated by editing the text. That decided
+   * which outer variables the pattern reads by looking for their names in the text, and pinned each graph element with a node
+   * pattern: a bound relationship variable refused itself with VariableTypeConflict (issue #14169), an outer relationship whose
+   * name was only a property key, a type or a word of a string literal of the pattern made the predicate false for every row
+   * (issue #13931), and a name that needs backticks was spliced in bare, a syntax error (issue #13932).
+   * <p>
+   * A pattern predicate asks the user's permission to read the relationships it walks (issue #11891), which the text query
+   * did by loading them. So the body is run, never answered off the edge list as an {@link ExistsExpression} answers a one-hop
+   * body, and its hops load their relationships ({@link #patternLoadingItsRelationships}).
    */
   private boolean evaluateAsSubquery(final Result result, final CommandContext context) {
-    if (!bindsARelationshipVariable(result)) {
-      if (patternText == null || patternText.isEmpty())
-        return false;
+    // A row that binds a relationship of the pattern loads it, which asks by itself
+    if (!bindsARelationshipVariable(result))
       checkScanOfTheFirstNodeReadable(result, context);
-      final ExistsExpression exists = new ExistsExpression("MATCH " + patternText + " RETURN 1 LIMIT 1", getText());
-      return Boolean.TRUE.equals(exists.evaluate(result, context));
-    }
 
-    // A pattern that names a relationship variable of the row runs from the pattern itself, with the row as the seed row, as an
-    // EXISTS { } body is. The text query above pins every outer variable it names with a node pattern, so a bound relationship
-    // variable refused itself with VariableTypeConflict (issue #14169)
-    ExistsExpression exists = existsSubquery;
-    if (exists == null) {
-      final MatchClause match = new MatchClause(new ArrayList<>(List.of(pathPattern)), false);
+    CypherStatement body = existsBody;
+    if (body == null) {
+      // Normalized as the parser normalizes a MATCH: the steps read the inline WHERE of a node, which a dynamic label is as well, from
+      // the WHERE of the clause
+      final MatchClause match = CypherASTBuilder.newMatchClause(new ArrayList<>(List.of(patternLoadingItsRelationships())), false, null);
       final List<ClauseEntry> clauses = new ArrayList<>(List.of(new ClauseEntry(ClauseEntry.ClauseType.MATCH, match, 0)));
       final String text = "MATCH " + (patternText != null && !patternText.isEmpty() ? patternText : pathPattern.toString());
-      final CypherStatement body = new SimpleCypherStatement(text, new ArrayList<>(List.of(match)), null, null, null, null, null, null,
+      existsBody = body = new SimpleCypherStatement(text, new ArrayList<>(List.of(match)), null, null, null, null, null, null,
           null, null, null, new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), clauses, false, false, false, false);
-      existsSubquery = exists = new ExistsExpression(text + " RETURN true", getText(), body);
     }
-    return Boolean.TRUE.equals(exists.evaluate(result, context));
+    // One row is asked for, as the LIMIT 1 of the text query did: the walk stops at the first match
+    return CorrelatedSubqueryRunner.hasRows(body, result, context);
+  }
+
+  /**
+   * The pattern with an inline {@code WHERE true} on every anonymous fixed-length relationship that carries no property map
+   * and no predicate of its own. A hop whose relationship nothing reads is expanded over the adjacency of its vertex: no
+   * relationship record is read, so no permission to read one is asked. An inline predicate is evaluated on the relationship,
+   * so the hop reads it, and one that accepts every relationship changes no answer.
+   */
+  private PathPattern patternLoadingItsRelationships() {
+    if (pathPattern.getClass() != PathPattern.class)
+      return pathPattern;
+    List<RelationshipPattern> relationships = null;
+    for (int i = 0; i < pathPattern.getRelationshipCount(); i++) {
+      final RelationshipPattern relationship = pathPattern.getRelationship(i);
+      final String variable = relationship.getVariable();
+      if (relationship.getClass() != RelationshipPattern.class || relationship.isVariableLength() || relationship.hasProperties()
+          || relationship.hasWhereExpression() || (variable != null && !variable.isEmpty()))
+        continue;
+      if (relationships == null)
+        relationships = new ArrayList<>(pathPattern.getRelationships());
+      relationships.set(i, new RelationshipPattern(null, relationship.getTypes(), relationship.getDirection(), null,
+          relationship.getPropertiesParameterName(), relationship.getMinHops(), relationship.getMaxHops(), ACCEPTS_EVERY_RELATIONSHIP));
+    }
+    return relationships == null ? pathPattern : pathPattern.withElements(pathPattern.getNodes(), relationships);
   }
 
   @Override

@@ -19,6 +19,8 @@
 package com.arcadedb.function.map;
 
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
+import com.arcadedb.query.sql.executor.WorkGuard;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -58,21 +60,29 @@ public class MapFlatten extends AbstractMapFunction {
       return new LinkedHashMap<>();
 
     final Map<String, Object> result = new LinkedHashMap<>();
-    flatten("", map, delimiter, result);
+    flatten("", map, delimiter, result, context, WorkGuard.forCommandDeadline(context), new int[1], new long[1],
+        new ExpressionHeapLimit.TextGrowth(context, getName() + "()"));
     return result;
   }
 
   @SuppressWarnings("unchecked")
   private void flatten(final String prefix, final Map<String, Object> map,
-                        final String delimiter, final Map<String, Object> result) {
+                        final String delimiter, final Map<String, Object> result, final CommandContext context,
+                        final WorkGuard guard, final int[] steps, final long[] keyLength, final ExpressionHeapLimit.TextGrowth keys) {
     for (final Map.Entry<String, Object> entry : map.entrySet()) {
+      // A map held more than once is flattened every time, so the walk can be far larger than what the query holds
+      guard.checkPeriodically(steps[0]++);
       final String key = prefix.isEmpty() ? entry.getKey() : prefix + delimiter + entry.getKey();
       final Object value = entry.getValue();
 
       if (value instanceof Map) {
-        flatten(key, (Map<String, Object>) value, delimiter, result);
+        flatten(key, (Map<String, Object>) value, delimiter, result, context, guard, steps, keyLength, keys);
       } else {
+        keyLength[0] += key.length();
+        keys.check(keyLength[0]);
         result.put(key, value);
+        if (result.size() % ExpressionHeapLimit.SMALL_ELEMENTS == 0)
+          ExpressionHeapLimit.checkElements(context, getName() + "()", result.size());
       }
     }
   }
