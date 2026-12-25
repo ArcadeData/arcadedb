@@ -20,6 +20,8 @@ package com.arcadedb.integration.importer;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -109,6 +111,17 @@ class JsonlImportCommitEveryTest {
 
     // Two more commits while loading the records, and two more while reconciling their links
     assertThat(batchesOf100 - oneBatch).isEqualTo(4);
+
+    // Each link names the next vertex by its new record id
+    try (final Database database = new DatabaseFactory(DATABASE_PATH).open(); //
+        final ResultSet links = database.query("sql", "SELECT id, next.id AS nextId FROM Person ORDER BY id")) {
+      for (int i = 0; i < VERTICES; ++i) {
+        final Result person = links.next();
+        assertThat(person.<Integer>getProperty("id")).isEqualTo(i);
+        assertThat(person.<Integer>getProperty("nextId")).isEqualTo(i < VERTICES - 1 ? i + 1 : null);
+      }
+      assertThat(links.hasNext()).isFalse();
+    }
   }
 
   private long verticesLeftBySqlImport(final String with) {
@@ -135,7 +148,10 @@ class JsonlImportCommitEveryTest {
     writeSource(VERTICES, forwardLinks, failingLastRecord);
   }
 
-  /** Vertices, each optionally linking to the next one, and optionally an edge from a vertex that is not in the file. */
+  /**
+   * Vertices, each optionally linking to the next one, and optionally an edge from a vertex that is not in the file. Their record ids
+   * start at 100,000, so that none is the id that the import gives.
+   */
   private static void writeSource(final int vertices, final boolean forwardLinks, final boolean failingLastRecord)
       throws IOException {
     final StringBuilder lines = new StringBuilder("""
@@ -146,11 +162,11 @@ class JsonlImportCommitEveryTest {
     for (int i = 0; i < vertices; ++i) {
       lines.append("{\"t\":\"v\",\"c\":{\"p\":{\"id\":").append(i);
       if (forwardLinks && i < vertices - 1)
-        lines.append(",\"next\":\"#1:").append(i + 1).append('"');
-      lines.append("},\"r\":\"#1:").append(i).append("\",\"t\":\"Person\",\"o\":[],\"i\":[]}}\n");
+        lines.append(",\"next\":\"#1:").append(100_000 + i + 1).append('"');
+      lines.append("},\"r\":\"#1:").append(100_000 + i).append("\",\"t\":\"Person\",\"o\":[],\"i\":[]}}\n");
     }
     if (failingLastRecord)
-      lines.append("{\"t\":\"e\",\"c\":{\"p\":{},\"r\":\"#4:0\",\"t\":\"Knows\",\"o\":\"#1:9999\",\"i\":\"#1:0\"}}\n");
+      lines.append("{\"t\":\"e\",\"c\":{\"p\":{},\"r\":\"#4:0\",\"t\":\"Knows\",\"o\":\"#1:9999\",\"i\":\"#1:100000\"}}\n");
     Files.writeString(SOURCE.toPath(), lines, StandardCharsets.UTF_8);
   }
 }
