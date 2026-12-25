@@ -176,6 +176,60 @@ class GroupByProjectionTest {
   }
 
   /**
+   * An UNWIND of a property that is neither projected nor a GROUP BY key read null when there is no aggregate, so each group answered one
+   * row. The property is a value of a record of the group, as it is when it is projected or when there is an aggregate.
+   */
+    // Regression: #15992
+  @Nested
+  class UnwindOfANonKeyWithoutAggregate extends TestHelper {
+    @BeforeEach
+    void createData() {
+      database.command("sql", "CREATE DOCUMENT TYPE P");
+      database.transaction(() -> database.command("sql",
+          "INSERT INTO P CONTENT [{\"k\":1,\"tags\":[\"a\",\"b\"]},{\"k\":2,\"tags\":[\"c\"]}]"));
+    }
+
+    @Test
+    void aliasedOperand() {
+      assertThat(rows("SELECT k FROM P GROUP BY k UNWIND tags AS t", "t")).containsExactly("1:a", "1:b", "2:c");
+      assertThat(rows("SELECT k FROM P GROUP BY k UNWIND tags AS t LIMIT 2", "t")).containsExactly("1:a", "1:b");
+      assertThat(rows("SELECT k FROM P GROUP BY k UNWIND [k, tags.size()] AS t", "t")).containsExactly("1:1", "1:2", "2:2", "2:1");
+    }
+
+    @Test
+    void bareField() {
+      assertThat(rows("SELECT k FROM P GROUP BY k UNWIND tags", "k")).containsExactly("1:1", "1:1", "2:2");
+    }
+
+    @Test
+    void operandThatReadsAProjectionAliasAndANonKey() {
+      assertThat(rows("SELECT k, k AS z FROM P GROUP BY k UNWIND [z, tags[0]] AS t", "t"))
+          .containsExactly("1:1", "1:a", "2:2", "2:c");
+      assertThat(rows("SELECT k FROM P GROUP BY k UNWIND tags AS t, [t, k] AS u", "u"))
+          .containsExactly("1:a", "1:1", "1:b", "1:1", "2:c", "2:2");
+    }
+
+    @Test
+    void sameRowsAsWithAnAggregate() {
+      for (final String clause : List.of("GROUP BY k UNWIND tags AS t", "GROUP BY k, tags UNWIND tags AS t", "GROUP BY k UNWIND k AS t",
+          "GROUP BY k ORDER BY k DESC UNWIND tags AS t"))
+        assertThat(rows("SELECT k FROM P " + clause, "t")).as(clause)
+            .isEqualTo(rows("SELECT k, count(*) AS c FROM P " + clause, "t"));
+    }
+
+    private List<String> rows(final String sql, final String name) {
+      final List<String> values = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql", sql)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          values.add(row.getProperty("k") + ":" + row.getProperty(name));
+        }
+      }
+      return values;
+    }
+  }
+
+  /**
    * An aggregate inside a parenthesised condition ({@code (count(*) = 3)}, {@code IS NULL}, {@code IN}, {@code CONTAINS},
    * {@code BETWEEN}, {@code AND}/{@code OR}/{@code NOT}) or inside a {@code CASE} was not aggregated: the condition was evaluated per
    * record and the CASE answered null. Each query must answer what the same expression answers over the aggregate computed first in a
