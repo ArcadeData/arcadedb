@@ -25,7 +25,10 @@ import org.junit.jupiter.api.Test;
 
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Base64;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -108,7 +111,7 @@ class ExportBackupAuthorizationIT extends BaseGraphServerTest {
         assertThat(command(serverIndex, token, "BACKUP DATABASE")).isEqualTo(200);
 
         for (final String refused : new String[] { "IMPORT DATABASE file://nowhere.csv",
-            "EXPORT DATABASE file://backup-token-export.jsonl.tgz WITH `overwrite` = true", "INSERT INTO Guarded SET value = 1",
+            "EXPORT DATABASE", "INSERT INTO Guarded SET value = 1",
             "CREATE DOCUMENT TYPE NotAllowed", "ALTER DATABASE `arcadedb.dateFormat` 'yyyy'",
             "DEFINE FUNCTION my.f \"return 1\" LANGUAGE js" })
           assertThat(command(serverIndex, token, refused)).as(refused).isEqualTo(403);
@@ -119,10 +122,58 @@ class ExportBackupAuthorizationIT extends BaseGraphServerTest {
       final String reader = "Bearer " + createToken(serverIndex, "backup-reader-token", new JSONArray().put("readRecord"),
           new JSONArray().put("backupDatabase"));
       try {
-        assertThat(command(serverIndex, reader, "EXPORT DATABASE file://backup-token-export.jsonl.tgz WITH `overwrite` = true"))
-            .isEqualTo(200);
+        assertThat(command(serverIndex, reader, "EXPORT DATABASE")).isEqualTo(200);
       } finally {
         deleteToken(serverIndex, "backup-reader-token");
+      }
+    });
+  }
+
+  /**
+   * Issue #11334: every database of the server exports into the same directory, so {@code overwrite} can replace the export of a
+   * database the user has no access to. {@code backupDatabase} creates new files only, whatever way the setting is written.
+   */
+  @Test
+  void backupPermissionCannotReplaceAnExistingExport() throws Exception {
+    testEachServer(serverIndex -> {
+      final String fileName = "overwrite-" + UUID.randomUUID() + ".jsonl.tgz";
+      final Path exported = Path.of("exports", fileName);
+      final String export = "EXPORT DATABASE file://" + fileName;
+
+      final String token = "Bearer " + createToken(serverIndex, "overwrite-token", new JSONArray().put("readRecord"),
+          new JSONArray().put("backupDatabase"));
+      try {
+        assertThat(command(serverIndex, token, export + " WITH overwrite = false")).isEqualTo(200);
+
+        final byte[] marker = "the export of another database".getBytes();
+        Files.write(exported, marker);
+
+        for (final String overwrite : new String[] { "overwrite = true", "`overwrite` = true", "'overwrite' = true",
+            "\"overwrite\" = true", "overwrite = 'true'", "overwrite = 'TRUE'", "overwrite = false, `overwrite` = true" }) {
+          final HttpURLConnection connection = post(serverIndex, token, export + " WITH " + overwrite);
+          try {
+            final int status = connection.getResponseCode();
+            assertThat(Files.readAllBytes(exported)).as(overwrite).isEqualTo(marker);
+            // A SPELLING THE PARSER DOES NOT TAKE IS A 400, THE OTHERS ARE REFUSED FOR THE PERMISSION
+            if (status != 400)
+              assertThat(status).as(overwrite).isEqualTo(403);
+            if (overwrite.equals("overwrite = true"))
+              assertThat(readError(connection)).contains("'overwrite'").contains("'updateSecurity' database permission");
+          } finally {
+            connection.disconnect();
+          }
+        }
+
+        // NO overwrite: THE EXISTING FILE STAYS
+        assertThat(command(serverIndex, token, export)).isNotEqualTo(200);
+        assertThat(Files.readAllBytes(exported)).isEqualTo(marker);
+
+        // updateSecurity STILL REPLACES IT
+        assertThat(adminCommand(serverIndex, export + " WITH overwrite = true")).isEqualTo(200);
+        assertThat(Files.readAllBytes(exported)).isNotEqualTo(marker);
+      } finally {
+        deleteToken(serverIndex, "overwrite-token");
+        Files.deleteIfExists(exported);
       }
     });
   }
