@@ -20,7 +20,14 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.function.graph.IdFunction;
+import com.arcadedb.index.RangeIndex;
+import com.arcadedb.query.sql.parser.AndBlock;
+import com.arcadedb.query.sql.parser.ContainsCondition;
+import com.arcadedb.query.sql.parser.Expression;
+import com.arcadedb.query.sql.parser.Identifier;
+import com.arcadedb.query.sql.parser.ValueExpression;
 import org.assertj.core.api.SoftAssertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -37,6 +44,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A DECIMAL that {@code =} calls equal to a DOUBLE (or FLOAT) bound is neither below nor above that bound, and a DECIMAL index
@@ -930,6 +938,77 @@ class DecimalDoubleBoundTest extends TestHelper {
         softly.assertThat(ids(type, "l CONTAINS ?", 9007199254740992L)).as(type + " exact long").containsExactly(2);
       }
     });
+  }
+
+  // Regression: #15882
+  @Test
+  void aSortTheIndexCoversIsKeptWhenTheEqualityReadsSeveralDecimals() {
+    for (final String type : new String[] { "OI", "OL" }) {
+      database.command("sql", "CREATE VERTEX TYPE " + type);
+      database.command("sql", "CREATE PROPERTY " + type + ".m DECIMAL");
+      database.command("sql", "CREATE PROPERTY " + type + ".j INTEGER");
+      database.command("sql", "CREATE PROPERTY " + type + ".l LIST OF STRING");
+    }
+    database.command("sql", "CREATE INDEX ON OI (m, j) NOTUNIQUE");
+    database.command("sql", "CREATE INDEX ON OL (m, l BY ITEM) NOTUNIQUE");
+    final BigDecimal low = new BigDecimal("0.3");
+    final BigDecimal high = new BigDecimal("0.30000000000000001");
+    database.transaction(() -> {
+      for (final String type : new String[] { "OI", "OL" }) {
+        database.newVertex(type).set("id", 1, "m", low, "j", 2, "l", List.of("b")).save();
+        database.newVertex(type).set("id", 2, "m", high, "j", 1, "l", List.of("a")).save();
+        database.newVertex(type).set("id", 3, "m", low, "j", 4, "l", List.of("a")).save();
+        database.newVertex(type).set("id", 4, "m", high, "j", 3, "l", List.of("b")).save();
+      }
+    });
+    // one statement text: the plan of one bound must not be reused for the other
+    final String byNext = "SELECT j AS v FROM OI WHERE m = ? ORDER BY j";
+    assertThat(values(byNext, low)).containsExactly(2, 4);
+    assertThat(values(byNext, 0.3d)).containsExactly(1, 2, 3, 4);
+    assertThat(values(byNext + " LIMIT 2", 0.3d)).containsExactly(1, 2);
+    assertThat(values("SELECT j AS v FROM OI WHERE m = 0.3 ORDER BY j DESC LIMIT 2")).containsExactly(4, 3);
+    assertThat(values(byNext, low)).containsExactly(2, 4);
+    assertThat(sqlProfile(byNext, low)).doesNotContain("ORDER BY");
+    assertThat(sqlProfile(byNext, 0.3d)).contains("ORDER BY");
+
+    assertThat(values("SELECT m AS v FROM OL WHERE m = ? AND l CONTAINSANY ['a', 'b'] ORDER BY m LIMIT 2", 0.3d)).containsExactly(low, low);
+    assertThat(values("SELECT m AS v FROM OI WHERE m = ? AND j IN [1, 2, 3, 4] ORDER BY m LIMIT 2", 0.3d)).containsExactly(low, low);
+  }
+
+  // Regression: #15882
+  @Test
+  void aSeekThatRejectsEveryEntryStopsAtTheDeadline() {
+    database.command("sql", "CREATE VERTEX TYPE Q");
+    database.command("sql", "CREATE PROPERTY Q.l LIST OF DECIMAL");
+    database.command("sql", "CREATE INDEX ON Q (l BY ITEM) NOTUNIQUE");
+    // narrows to 0.3 but has more than 17 digits: read around 0.3 and not equal to it
+    final BigDecimal rejected = new BigDecimal("0.300000000000000010001");
+    database.transaction(() -> {
+      for (int i = 0; i < 3_000; i++)
+        database.newVertex("Q").set("id", i, "l", List.of(rejected)).save();
+    });
+    assertThat(ids("Q", "l CONTAINS 0.3")).isEmpty();
+
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    final ContainsCondition contains = new ContainsCondition();
+    contains.left = new Expression(new Identifier("l"));
+    contains.right = new ValueExpression(0.3d);
+    final AndBlock key = new AndBlock();
+    key.getSubBlocks().add(contains);
+    final RangeIndex index = (RangeIndex) database.getSchema().getIndexByName("Q[lbyitem]");
+    context.setCommandDeadline(System.currentTimeMillis() - 1, "the test");
+    assertThatThrownBy(() -> new FetchFromIndexStep(index, key, null, context).syncPull(context, 10).hasNext())
+        .isInstanceOf(TimeoutException.class);
+  }
+
+  private List<Object> values(final String query, final Object... parameters) {
+    final List<Object> values = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql", query, parameters)) {
+      while (rs.hasNext())
+        values.add(rs.next().getProperty("v"));
+    }
+    return values;
   }
 
   private int affected(final String command, final Object... parameters) {

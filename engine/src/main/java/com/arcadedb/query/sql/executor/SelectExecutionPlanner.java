@@ -32,6 +32,7 @@ import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexCursor;
@@ -6737,7 +6738,7 @@ public class SelectExecutionPlanner {
     if (sortKey == null)
       return null;
     try {
-      if (chosen.keyCondition instanceof AndBlock key && fullySorted(info, key, chosen.getIndex()))
+      if (chosen.keyCondition instanceof AndBlock key && fullySorted(info, key, chosen.getIndex(), context))
         return null;
     } catch (final IndexException e) {
       logSkippedIndex(chosen.getIndex(), e);
@@ -6775,7 +6776,7 @@ public class SelectExecutionPlanner {
           nullsIndexed = false;
         final IndexSearchDescriptor candidate = buildIndexSearchDescriptor(context, index, block, type);
         if (candidate == null || !(candidate.keyCondition instanceof AndBlock key) || key.getSubBlocks().size() != 1
-            || candidate.requiresMultipleIndexLookups() || !fullySorted(info, key, index))
+            || candidate.requiresMultipleIndexLookups() || !fullySorted(info, key, index, context))
           continue;
         // the fewer properties the index holds, the more entries a page fits in
         if (walk == null || properties.size() < walkProperties) {
@@ -7072,7 +7073,7 @@ public class SelectExecutionPlanner {
         filterClusterIds = clazz.getBucketIds(true);
       }
       final boolean indexOrderApplied = orderAsc != null && info.orderBy != null && !info.subTypesConcatenated
-          && fullySorted(info, (AndBlock) desc.keyCondition, desc.getIndex());
+          && fullySorted(info, (AndBlock) desc.keyCondition, desc.getIndex(), context);
       final GetValueFromIndexEntryStep.ScanFallback decimalScan = decimalScanFor(desc, clazz, filterClusters);
       result.add(new GetValueFromIndexEntryStep(context, filterClusterIds,
           decimalScan != null || indexOrderApplied ? decimalScan : scanFallbackFor(desc, clazz, filterClusters, info, context),
@@ -7215,7 +7216,39 @@ public class SelectExecutionPlanner {
     return item.getAlias() != null ? resolveOrderByProperty(item, info) : item.getName();
   }
 
-  private boolean fullySorted(final QueryPlanningInfo info, final AndBlock conditions, final Index idx) {
+  /** Whether the entries of a search come in the order of the ORDER BY, so that no sort step is needed. */
+  private boolean fullySorted(final QueryPlanningInfo info, final AndBlock conditions, final Index idx, final CommandContext context) {
+    return keysCoverSort(info, conditions, idx) && !readsSeveralKeysOfAnEquality(conditions, idx, context);
+  }
+
+  /**
+   * Whether an equality of the key can select more than one key: a DOUBLE or a FLOAT looked up in a DECIMAL key equals every decimal that
+   * narrows to it (issue #14700). The slots after it are then in order only within each of those keys, and so are the entries of a list of
+   * values looked up after it (issue #15882). It depends on the value, so a plan made for a parameter is not reused for another one.
+   */
+  private boolean readsSeveralKeysOfAnEquality(final AndBlock conditions, final Index idx, final CommandContext context) {
+    final Type[] keyTypes = idx instanceof IndexInternal internal ? internal.getKeyTypes() : null;
+    if (!FetchFromIndexStep.holdsDecimal(keyTypes))
+      return false;
+    final List<BooleanExpression> slots = conditions.getSubBlocks();
+    for (int i = 0; i < slots.size() && i < keyTypes.length; i++) {
+      if (keyTypes[i] != Type.DECIMAL || !(slots.get(i) instanceof BinaryCondition condition)
+          || !(condition.getOperator() instanceof EqualsCompareOperator))
+        continue;
+      final Expression right = condition.getRight();
+      if (!right.isLiteral()) {
+        if (!isBareInputParameter(right))
+          // known only when the search runs
+          return true;
+        planDependsOnInputParameters = true;
+      }
+      if (FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, right.execute((Result) null, context)))
+        return true;
+    }
+    return false;
+  }
+
+  private boolean keysCoverSort(final QueryPlanningInfo info, final AndBlock conditions, final Index idx) {
     if (!idx.supportsOrderedIterations() || keysOrderOtherThanValues(idx))
       return false;
 

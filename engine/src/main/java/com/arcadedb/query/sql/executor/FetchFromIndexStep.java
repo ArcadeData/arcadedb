@@ -155,6 +155,9 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
    * only the cursors that read more keys than their bounds select are here (null for every run with none, issue #15882).
    */
   private         Map<IndexCursor, SeekBounds>                   seekBounds;
+  /** The deadline of the statement, checked on the entries read and not handed on, and how many of them there were. */
+  private         WorkGuard                                      rejectedGuard;
+  private         int                                            rejectedEntries;
   /** The row {@link #keysSatisfyCondition} fills for each entry, one per run, and the property names it is filled with. */
   private         ResultInternal                                 keyRow;
   private         List<String>                                   keyPropertyNames;
@@ -554,8 +557,13 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
         while (cursor.hasNext()) {
           final Object value = cursor.next();
           final Object[] keys = cursor.getKeys();
-          if ((verifyKeys && !keysSatisfyCondition(keys)) || (bounds != null && !bounds.select(keys)))
+          if ((verifyKeys && !keysSatisfyCondition(keys)) || (bounds != null && !bounds.select(keys))) {
+            // no row of the step to check the deadline on: a seek can read any number of entries that are no match
+            if (rejectedGuard == null)
+              rejectedGuard = WorkGuard.forCommandDeadline(context);
+            rejectedGuard.checkPeriodically(++rejectedEntries);
             continue;
+          }
           if (widenedEntries != null && value instanceof Identifiable entry && !widenedEntries.add(entry.getIdentity()))
             continue;
           nextEntry = new Pair(keys, value);
@@ -1717,7 +1725,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   /** Two bounds next to each other can be widened to one range and still select different entries of it (#15882). */
   private static boolean selectSameKeys(final Object[][] a, final Object[][] b) {
     if (a[3] == null || b[3] == null)
-      return a[3] == b[3];
+      return a[3] == null && b[3] == null;
     return ((SeekBounds) a[3][0]).sameAs((SeekBounds) b[3][0]);
   }
 
@@ -2220,6 +2228,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     floatingKeys = FLOATING_KEYS_UNKNOWN;
     widenedEntries = null;
     seekBounds = null;
+    rejectedGuard = null;
+    rejectedEntries = 0;
     keyRow = null;
     keyPropertyNames = null;
     checkedKey = NOT_CHECKED;
