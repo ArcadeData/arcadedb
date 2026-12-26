@@ -119,7 +119,7 @@ final class CommitOrderGate {
       }
       return;
     }
-    drain(sink);
+    drain(sink, place);
     awaitHandled(place, sink);
   }
 
@@ -128,7 +128,7 @@ final class CommitOrderGate {
    */
   void abandon(final Place place, final Consumer<TxDelta> sink) {
     if (place.state.compareAndSet(PENDING, READY))
-      drain(sink);
+      drain(sink, place);
   }
 
   /** The number of places not yet released, for tests. */
@@ -136,12 +136,13 @@ final class CommitOrderGate {
     return line.size();
   }
 
-  private void drain(final Consumer<TxDelta> sink) {
+  private void drain(final Consumer<TxDelta> sink, final Place stopAfter) {
     while (true) {
       if (!delivering.compareAndSet(false, true))
         // Whoever is delivering looks at the head again before it stops, and finds this place ready
         return;
       boolean any = false;
+      Error error = null;
       try {
         Place head;
         while ((head = line.peek()) != null && head.state.get() != PENDING) {
@@ -153,10 +154,21 @@ final class CommitOrderGate {
           } catch (final RuntimeException e) {
             // One change the view cannot take must not hold back the ones behind it
             LogManager.instance().log(this, Level.WARNING, "Cannot deliver a committed change to the Graph Analytical View", e);
+          } catch (final Error e) {
+            // An Error is not contained like a RuntimeException, but it must not strand the ready places behind the one that
+            // raised it either: this thread may be delivering the change of another commit on behalf of its own waiting place,
+            // and that other caller has already seen its place handled and left, so nobody would be left to deliver this
+            // thread's change. Keep draining up to this thread's own place, then throw the first Error
+            if (error == null)
+              error = e;
+            else if (e != error)
+              error.addSuppressed(e);
           } finally {
             head.handled = true;
             any = true;
           }
+          if (error != null && stopAfter.handled)
+            break;
         }
       } finally {
         delivering.set(false);
@@ -166,6 +178,8 @@ final class CommitOrderGate {
             waitLock.notifyAll();
           }
       }
+      if (error != null)
+        throw error;
       // A place may have become ready between the last look at the head and the release: it was left to this thread
       final Place head = line.peek();
       if (head == null || head.state.get() == PENDING)
@@ -185,7 +199,7 @@ final class CommitOrderGate {
     long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs);
     while (!place.handled) {
       // Also takes over the delivery a thread left half done when an Error escaped the view: the places it did not reach are ready
-      drain(sink);
+      drain(sink, place);
       if (place.handled)
         return;
       if (isHeldBackByThisThread())
@@ -226,7 +240,7 @@ final class CommitOrderGate {
     LogManager.instance().log(this, Level.WARNING,
         "A transaction did not report its change to the Graph Analytical View in %d ms after it committed: the commits behind it go"
             + " ahead, and its change is delivered out of order if it comes (setting arcadedb.gavCommitOrderMaxWait)", waitMs);
-    drain(sink);
+    drain(sink, waiter);
     return true;
   }
 }
