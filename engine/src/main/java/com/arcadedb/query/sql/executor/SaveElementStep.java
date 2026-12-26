@@ -42,6 +42,7 @@ import com.arcadedb.schema.ContinuousAggregateRefresher;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 
 import java.io.IOException;
 import java.time.Instant;
@@ -164,6 +165,12 @@ public class SaveElementStep extends AbstractExecutionStep {
               cachedTypeName = docType.getName();
               cachedUniqueIndexes = docType.getAllIndexes(true).stream().filter(TypeIndex::isUniqueIfPresent).toList();
             }
+            if (modifiableDoc.getIdentity() == null && isKeyFromDefault(modifiableDoc, cachedUniqueIndexes)) {
+              // the record is asked about as it is going to be saved. The save finds the values there and does not evaluate their
+              // defaults again. The grant to create is asked first, as the save asks it before it evaluates anything (issue #9305)
+              SecurityHelper.checkAccessOnType((DatabaseInternal) context.getDatabase(), docType, SecurityDatabaseUser.ACCESS.CREATE_RECORD);
+              docType.applyDefaultValues(modifiableDoc);
+            }
             final DuplicateKeyConflict conflict = findDuplicateKeyConflict(modifiableDoc, cachedUniqueIndexes);
             if (conflict != null)
               return skippedResult(modifiableDoc, conflict);
@@ -176,6 +183,20 @@ public class SaveElementStep extends AbstractExecutionStep {
         return result;
       }
     };
+  }
+
+  /**
+   * Whether the save is going to give the record a part of a unique key from a default. For any other record the probe needs no
+   * default, and a skipped record evaluates none.
+   */
+  private static boolean isKeyFromDefault(final MutableDocument doc, final List<TypeIndex> uniqueIndexes) {
+    final Set<String> withDefault = doc.getType().getPolymorphicPropertiesWithDefaultDefined();
+    if (!withDefault.isEmpty())
+      for (final TypeIndex index : uniqueIndexes)
+        for (final String property : index.getPropertyNames())
+          if (withDefault.contains(property) && !doc.has(property))
+            return true;
+    return false;
   }
 
   /**
