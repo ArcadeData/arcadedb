@@ -6049,7 +6049,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     for (int examined = 0; length < 1 && ids.hasNext() && examined < DIMENSIONS_DERIVATION_LIMIT; examined++) {
       try {
         final RID rid = locations.getRid(ids.nextInt());
-        if (rid == null || !(IndexMaintenanceReads.lookupByRID(getDatabase(), rid, false) instanceof Document doc))
+        if (rid == null || !(IndexMaintenanceReads.lookupByRID(getDatabase(), rid) instanceof Document doc))
           continue;
         final Object value = doc.get(vectorProperty);
         if (value != null)

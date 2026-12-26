@@ -434,7 +434,7 @@ public class ArcadePageVectorValues implements RandomAccessVectorValues {
         }
       }
 
-      final Record record = graphBuilding ? IndexMaintenanceReads.lookupByRID(database, rid, false) : database.lookupByRID(rid, false);
+      final Record record = graphBuilding ? IndexMaintenanceReads.lookupByRID(database, rid) : database.lookupByRID(rid, false);
 
       final Document doc = (Document) record;
       final Object vectorObj = doc.get(vectorPropertyName);

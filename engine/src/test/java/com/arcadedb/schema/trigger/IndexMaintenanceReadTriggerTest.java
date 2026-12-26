@@ -20,6 +20,9 @@ package com.arcadedb.schema.trigger;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Document;
+import com.arcadedb.database.IndexMaintenanceReads;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.event.AfterRecordReadListener;
@@ -44,19 +47,20 @@ import static org.assertj.core.api.Assertions.assertThat;
 class IndexMaintenanceReadTriggerTest extends TestHelper {
   private static final int RECORDS = 50;
 
-  /** How many times a READ trigger ran; static because the trigger is instantiated by class name. */
-  static final AtomicInteger RAN = new AtomicInteger();
+  /** How many times each READ trigger ran; static because the trigger is instantiated by class name. */
+  static final AtomicInteger RAN_BEFORE = new AtomicInteger();
+  static final AtomicInteger RAN_AFTER  = new AtomicInteger();
 
   public static class CountingTrigger implements JavaTrigger {
     @Override
     public boolean execute(final Database database, final Record record, final Record oldRecord) {
-      RAN.incrementAndGet();
+      RAN_AFTER.incrementAndGet();
       return true;
     }
 
     @Override
     public boolean executeBeforeRead(final Database database, final RID rid) {
-      RAN.incrementAndGet();
+      RAN_BEFORE.incrementAndGet();
       return true;
     }
   }
@@ -69,7 +73,7 @@ class IndexMaintenanceReadTriggerTest extends TestHelper {
 
     buildVectorGraph();
 
-    assertThat(RAN.get()).isZero();
+    assertNoTriggerRan();
     assertThat(listened.get()).as("the scan still reaches the records").isGreaterThanOrEqualTo(RECORDS);
     assertAUserReadRunsTheTriggers("Item");
   }
@@ -87,7 +91,7 @@ class IndexMaintenanceReadTriggerTest extends TestHelper {
     builder.join();
 
     assertThat(failures.get()).isZero();
-    assertThat(RAN.get()).isZero();
+    assertNoTriggerRan();
     assertThat(listened.get()).isGreaterThanOrEqualTo(RECORDS);
   }
 
@@ -112,9 +116,47 @@ class IndexMaintenanceReadTriggerTest extends TestHelper {
         }
 
     assertThat(recounted).isEqualTo(1);
-    assertThat(RAN.get()).isZero();
+    assertNoTriggerRan();
     assertThat(listened.get()).isGreaterThanOrEqualTo(RECORDS);
     assertAUserReadRunsTheTriggers("Article");
+  }
+
+  @Test
+  void aRecordReadForAnIndexIsLoadedInsideTheCall() {
+    createVectors();
+    createTriggers("Item");
+    final RID rid = database.query("sql", "SELECT @rid AS rid FROM Item LIMIT 1").next().getProperty("rid");
+    database.setTransactionIsolationLevel(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+    RAN_BEFORE.set(0);
+    RAN_AFTER.set(0);
+
+    database.transaction(() -> {
+      final Record record = IndexMaintenanceReads.lookupByRID((DatabaseInternal) database, rid);
+      assertThat(((Document) record).has("embedding")).isTrue();
+    });
+    assertNoTriggerRan();
+  }
+
+  @Test
+  void aProgressCallbackOfTheApplicationReadsAsAUser() {
+    createVectors();
+    database.command("sql", "CREATE DOCUMENT TYPE Other").close();
+    final RID[] other = new RID[1];
+    database.transaction(() -> other[0] = database.newDocument("Other").set("name", "x").save().getIdentity());
+    createTriggers("Other");
+
+    final AtomicInteger called = new AtomicInteger();
+    for (final TypeIndex index : database.getSchema().getType("Item").getAllIndexes(false))
+      for (final IndexInternal bucketIndex : index.getIndexesOnBuckets())
+        if (bucketIndex instanceof LSMVectorIndex vector)
+          vector.buildVectorGraphNow((phase, processed, total, accesses) -> {
+            if (called.getAndIncrement() == 0)
+              database.lookupByRID(other[0], true);
+          });
+
+    assertThat(called.get()).isPositive();
+    assertThat(RAN_BEFORE.get()).isEqualTo(1);
+    assertThat(RAN_AFTER.get()).isEqualTo(1);
   }
 
   private void createVectors() {
@@ -141,7 +183,8 @@ class IndexMaintenanceReadTriggerTest extends TestHelper {
     for (final String timing : new String[] { "BEFORE", "AFTER" })
       database.command("sql", "CREATE TRIGGER " + timing.toLowerCase() + "Read " + timing + " READ ON TYPE " + type + " EXECUTE JAVA '"
           + CountingTrigger.class.getName() + "'").close();
-    RAN.set(0);
+    RAN_BEFORE.set(0);
+    RAN_AFTER.set(0);
   }
 
   private AtomicInteger listen() {
@@ -159,6 +202,12 @@ class IndexMaintenanceReadTriggerTest extends TestHelper {
         rows.stream().forEach(row -> row.getPropertyNames());
       }
     });
-    assertThat(RAN.get()).isGreaterThanOrEqualTo(RECORDS);
+    assertThat(RAN_BEFORE.get()).isGreaterThanOrEqualTo(RECORDS);
+    assertThat(RAN_AFTER.get()).isGreaterThanOrEqualTo(RECORDS);
+  }
+
+  private void assertNoTriggerRan() {
+    assertThat(RAN_BEFORE.get()).isZero();
+    assertThat(RAN_AFTER.get()).isZero();
   }
 }

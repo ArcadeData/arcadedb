@@ -31,13 +31,16 @@ public final class IndexMaintenanceReads {
   private IndexMaintenanceReads() {
   }
 
-  /** {@link Database#lookupByRID(RID, boolean)} without the READ triggers. */
-  public static Record lookupByRID(final DatabaseInternal database, final RID rid, final boolean loadContent) {
+  /**
+   * {@link Database#lookupByRID(RID, boolean)} without the READ triggers. The content is loaded here: a record that loads it at its
+   * first property would do it after the end of this call, and run the triggers.
+   */
+  public static Record lookupByRID(final DatabaseInternal database, final RID rid) {
     final DatabaseContext.DatabaseContextTL context = contextOf(database);
     final boolean previous = context.isIndexMaintenanceRead();
     context.setIndexMaintenanceRead(true);
     try {
-      return database.lookupByRID(rid, loadContent);
+      return database.lookupByRID(rid, true);
     } finally {
       context.setIndexMaintenanceRead(previous);
     }
@@ -58,6 +61,18 @@ public final class IndexMaintenanceReads {
     context.setIndexMaintenanceRead(true);
     try {
       return body.get();
+    } finally {
+      context.setIndexMaintenanceRead(previous);
+    }
+  }
+
+  /** Runs code of the application called by the index in the middle of its work: what it reads is a read of a user again. */
+  public static void runApplicationCode(final DatabaseInternal database, final Runnable body) {
+    final DatabaseContext.DatabaseContextTL context = contextOf(database);
+    final boolean previous = context.isIndexMaintenanceRead();
+    context.setIndexMaintenanceRead(false);
+    try {
+      body.run();
     } finally {
       context.setIndexMaintenanceRead(previous);
     }

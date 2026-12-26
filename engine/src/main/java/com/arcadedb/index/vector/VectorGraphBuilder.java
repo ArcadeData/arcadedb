@@ -138,8 +138,11 @@ final class VectorGraphBuilder {
 
   void buildGraphFromScratchExclusively(final GraphBuildCallback graphCallback, final boolean compactDataFile,
       final boolean releaseResidentGraphFirst, final int buildCacheCapacityCap) {
+    final GraphBuildCallback progress = graphCallback == null ? null : (phase, processed, total, accesses) ->
+        IndexMaintenanceReads.runApplicationCode(index.getDatabase(),
+            () -> graphCallback.onGraphBuildProgress(phase, processed, total, accesses));
     IndexMaintenanceReads.run(index.getDatabase(),
-        () -> buildFromScratch(graphCallback, compactDataFile, releaseResidentGraphFirst, buildCacheCapacityCap));
+        () -> buildFromScratch(progress, compactDataFile, releaseResidentGraphFirst, buildCacheCapacityCap));
   }
 
   private void buildFromScratch(final GraphBuildCallback graphCallback, final boolean compactDataFile,
@@ -985,7 +988,7 @@ final class VectorGraphBuilder {
     } else {
       // Without quantization: validate by reading from document.
       try {
-        final Record record = IndexMaintenanceReads.lookupByRID(index.getDatabase(), vectorRid, false);
+        final Record record = IndexMaintenanceReads.lookupByRID(index.getDatabase(), vectorRid);
 
         final Document doc = (Document) record;
         final Object vectorObj = doc.get(validation.vectorProperty);

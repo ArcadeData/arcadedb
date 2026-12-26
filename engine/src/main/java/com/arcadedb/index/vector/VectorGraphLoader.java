@@ -250,7 +250,7 @@ final class VectorGraphLoader {
             final RID rid = validationLocations.getRid(id);
             if (rid == null)
               return false;
-            final Record record = IndexMaintenanceReads.lookupByRID(index.getDatabase(), rid, false);
+            final Record record = IndexMaintenanceReads.lookupByRID(index.getDatabase(), rid);
             if (record == null)
               return false;
             final Document doc = (Document) record;
