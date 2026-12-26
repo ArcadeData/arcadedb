@@ -68,7 +68,7 @@ class OffsetDateTimeAsDateKeyTest extends TestHelper {
   }
 
   private long count(final String name, final String condition, final Object value) {
-    try (final ResultSet rows = database.query("sql", "SELECT count(*) AS n FROM " + name + " WHERE " + condition, value)) {
+    try (final ResultSet rows = database.query("sql", "SELECT count(@rid) AS n FROM " + name + " WHERE " + condition, value)) {
       return rows.next().<Long>getProperty("n");
     }
   }
