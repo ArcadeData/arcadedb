@@ -112,7 +112,7 @@ ArcadeDB understands multiple languages:
 
 - [SQL](https://docs.arcadedb.com#sql) (from OrientDB SQL)
 - Neo4j [Cypher (Open Cypher)](https://docs.arcadedb.com#cypher)
-- [Apache Gremlin (Apache Tinkerpop v3.7.x)](https://docs.arcadedb.com#gremlin-api)
+- [Apache Gremlin (Apache Tinkerpop v3.8.x)](https://docs.arcadedb.com#gremlin-api)
 - [GraphQL Language](https://docs.arcadedb.com#graphql)
 - [MongoDB Query Language](https://docs.arcadedb.com#mongodb-query-language)
 
@@ -197,13 +197,11 @@ start the server with `bin/server.sh` or `bin/server.bat` for Windows.
 
 ### Releases
 
-There are four variants of (about monthly) releases:
+There are two variants of (about monthly) releases (the `minimal` and `headless` packages are no longer built, see `package/pom.xml`):
 
 - `full` - this is the complete package including all modules
-- `minimal` - this package excludes the `gremlin`, `redisw`, `mongodbw`, `graphql` modules
-- `headless` - this package excludes the `gremlin`, `redisw`, `mongodbw`, `graphql`, `studio` modules
-- `base` - core engine, server, and network only — excludes all optional modules (`console`, `gremlin`, `studio`, `redisw`,
-  `mongodbw`, `postgresw`, `grpcw`, `graphql`, `metrics`)
+- `base` - core engine, server, and network only — excludes all optional modules (`console`, `gremlin`, `bolt`, `studio`,
+  `redisw`, `mongodbw`, `postgresw`, `grpcw`, `graphql`, `metrics`, `tracing`)
 
 The nightly builds of the repository head can be
 found [here](https://central.sonatype.com/service/rest/repository/browse/maven-snapshots/com/arcadedb/arcadedb-package/).
@@ -216,7 +214,7 @@ curl -fsSL https://github.com/ArcadeData/arcadedb/releases/download/26.3.1/arcad
   bash -s -- --version=26.3.1 --modules=gremlin,studio
 ```
 
-Available optional modules: `console`, `gremlin`, `studio`, `redisw`, `mongodbw`, `postgresw`, `grpcw`, `graphql`, `metrics`. The
+Available optional modules: `console`, `gremlin`, `studio`, `redisw`, `mongodbw`, `postgresw`, `grpcw`, `graphql`, `metrics`, `tracing`, `mcp`. The
 builder supports interactive mode, Docker image generation, and offline builds from local Maven repositories.
 
 An experimental GraalVM **native-image** build (fast startup, low RAM, no JVM required) is also available - see
