@@ -50,6 +50,11 @@ final class LSMTreeIndexDeadRuns {
   static final         int MIN_DEAD_KEYS = 16;
   private static final int MAX_RUNS      = 4_096;
 
+  private final LSMTreeIndexMutable index;
+  private final Map<Bound, Run>     runs = new ConcurrentHashMap<>();
+  // for tests only
+  private final LongAdder           keysPassed = new LongAdder();
+
   private record Bound(boolean ascending, boolean inclusive, List<Object> keys) {
   }
 
@@ -101,11 +106,6 @@ final class LSMTreeIndexDeadRuns {
    */
   private record Run(Object[] reached, int[] entries) {
   }
-
-  private final LSMTreeIndexMutable index;
-  private final Map<Bound, Run>     runs = new ConcurrentHashMap<>();
-  // for tests only
-  private final LongAdder           keysPassed = new LongAdder();
 
   LSMTreeIndexDeadRuns(final LSMTreeIndexMutable index) {
     this.index = index;
