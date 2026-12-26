@@ -627,6 +627,20 @@ class VectorSearchPlansTest {
     }, guard))).isInstanceOf(QueryTerminatedException.class);
   }
 
+  // Regression: #15910
+  @Test
+  void aTerminatedStatementStopsTheRowsOfAScanFromBeingGrouped() {
+    create("NONE", "", ROWS);
+    final int[] calls = new int[1];
+    // At the default beam every row is scored first, then offered to the caps, which one group leaves open to the last row
+    assertThatThrownBy(() -> terminating((guard, terminate) -> index().findNeighborsFromVectorGrouped(query(), 2, 1, -1, null, rid -> {
+      if (++calls[0] == TERMINATED_AT)
+        terminate.run();
+      return "all";
+    }, guard))).isInstanceOf(QueryTerminatedException.class);
+    assertThat(calls[0]).isBetween(TERMINATED_AT, TERMINATED_AT + CHECKED_EVERY);
+  }
+
   @Test
   void aTerminatedStatementGetsNoSearchAtAll() {
     // Too few rows for any loop of the search to ask the guard

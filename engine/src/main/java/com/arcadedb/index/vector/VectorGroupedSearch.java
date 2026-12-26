@@ -721,7 +721,10 @@ final class VectorGroupedSearch {
       final GroupedCandidates rerankCandidates, final WorkGuard guard) {
     final GroupedSearchState state = new GroupedSearchState(limit, groupSize, onlyGroups, maxDistance, maxRows, members,
         groupKeyResolver, scorer, deltaSnapshot, rerankCandidates, guard);
+    int offered = 0;
     for (final Pair<RID, Float> candidate : scored) {
+      // The group key of each candidate costs a record read
+      guard.checkPeriodically(++offered);
       if (state.isFull() || candidate.getSecond() >= maxDistance)
         break;
       state.drainDeltaUpTo(candidate.getSecond());
