@@ -289,6 +289,44 @@ a:visited {
   background-color: var(--bg-hover-alt) !important;
 }
 
+/* Graph toolbar: spaced, evenly sized buttons in three groups (view | selection | import/export) */
+#tab-graph .navbar-nav {
+  gap: 6px;
+}
+#tab-graph .navbar-nav > .nav-item {
+  margin: 0;
+}
+/* Below lg the navbar collapses and Bootstrap stacks the menu in a column: leave that alone. */
+@media (min-width: 992px) {
+  #tab-graph .navbar-nav {
+    flex-direction: row;
+    align-items: center;
+  }
+  #tab-graph .navbar-nav > .nav-item.toolbar-group-start {
+    margin-left: 10px;
+  }
+}
+#tab-graph .navbar-nav .nav-item > .btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.35rem 0.75rem;
+  line-height: 1.25;
+  white-space: nowrap;
+  border: 1px solid var(--border-main);
+  border-radius: 6px;
+}
+#tab-graph .navbar-nav .nav-item > .btn-secondary:hover {
+  border-color: var(--color-brand-border);
+}
+#tab-graph .navbar-nav .nav-item > .btn-secondary.active {
+  color: var(--color-brand);
+  border-color: var(--color-brand-border);
+}
+#tab-graph .navbar-nav .nav-item > .btn-secondary.dropdown-toggle::after {
+  margin-left: 0.15rem;
+}
+
 a.vertical-tab.nav-link.active.show {
   background-color: var(--bg-active-tab);
   border-right-color: var(--bg-active-tab);
