@@ -585,6 +585,7 @@ public class ContinuousAggregateImpl implements ContinuousAggregate, TypeNameDep
 
   @Override
   public void refresh() {
+    CreatorScope.checkMayAskForRefresh(database, creator, backingTypeName);
     ContinuousAggregateRefresher.incrementalRefresh(database, this);
   }
 

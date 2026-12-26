@@ -84,6 +84,19 @@ final class CreatorScope implements AutoCloseable {
     return user != null ? user.getName() : null;
   }
 
+  /**
+   * Refuses a refresh asked by a user who may not update the rows it writes. The refresh itself runs as the creator, so without this
+   * any user of the database could start one. Nothing is checked with no creator recorded: the refresh is then the caller's own work,
+   * checked record by record.
+   */
+  static void checkMayAskForRefresh(final Database database, final String creator, final String backingTypeName) {
+    if (!isRecorded(creator) || !database.getSchema().existsType(backingTypeName))
+      return;
+    final DatabaseInternal internal = (DatabaseInternal) database;
+    for (final Bucket bucket : database.getSchema().getType(backingTypeName).getBuckets(false))
+      internal.checkPermissionsOnFile(bucket.getFileId(), SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
+  }
+
   /** Whether the user of this scope may read all the records of {@code typeNames} and of their sub types. True when none is bound. */
   boolean mayReadEveryRecordOf(final List<String> typeNames) {
     if (context == null)

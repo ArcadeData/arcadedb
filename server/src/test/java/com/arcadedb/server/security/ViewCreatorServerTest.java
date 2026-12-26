@@ -142,6 +142,42 @@ class ViewCreatorServerTest extends BaseGraphServerTest {
   }
 
   @Test
+  void incrementalViewsAreNotValidWhenTheirCreatorCannotReadASubTypeAnyMore() {
+    database.command("sql", "CREATE DOCUMENT TYPE Special EXTENDS " + SOURCE).close();
+    database.transaction(() -> database.newDocument("Special").set("name", "s").set("amount", 9).save());
+    asCreator("CREATE MATERIALIZED VIEW R AS SELECT name, amount FROM " + SOURCE + " REFRESH INCREMENTAL");
+    asCreator("CREATE MATERIALIZED VIEW G AS SELECT name, count(*) AS n FROM " + SOURCE + " GROUP BY name REFRESH INCREMENTAL");
+    assertThat(count("R")).isEqualTo(2);
+
+    ServerSecurityTestAccess.databaseGroups(security, getDatabaseName()).getJSONObject(GROUP).getJSONObject("types").put("Special", access());
+    security.saveGroups();
+    security.updateSchema(database);
+    insert("b", 2);
+    assertThat(viewStatus("R")).isNotEqualTo("VALID");
+    assertThat(viewStatus("G")).isNotEqualTo("VALID");
+    assertThat(count("R")).isEqualTo(2);
+    assertThat(count("G")).isEqualTo(2);
+  }
+
+  @Test
+  void onlyAUserWhoMayUpdateTheRowsOfAViewCanAskForItsRefresh() {
+    database.command("sql", "CREATE TIMESERIES TYPE Sample TIMESTAMP ts TAGS (h STRING) FIELDS (v DOUBLE)").close();
+    asCreator("CREATE MATERIALIZED VIEW V AS SELECT name, amount FROM " + SOURCE);
+    asCreator("CREATE CONTINUOUS AGGREGATE A AS SELECT ts.timeBucket('1h', ts) AS hr, sum(v) AS total FROM Sample GROUP BY hr");
+    final JSONObject permissions = new JSONObject().put("types", new JSONObject().put("*", access("readRecord")));
+    final ServerSecurityUser reader = security.authenticateByApiToken(
+        security.getApiTokenConfiguration().createToken("reader", getDatabaseName(), 0, permissions).getString("token"));
+    insert("b", 2);
+
+    assertThatThrownBy(() -> as(reader, "REFRESH MATERIALIZED VIEW V")).hasStackTraceContaining("not allowed to update");
+    assertThatThrownBy(() -> as(reader, "REFRESH CONTINUOUS AGGREGATE A")).hasStackTraceContaining("not allowed to update");
+    assertThat(count("V")).isEqualTo(1);
+    assertThat(viewStatus("V")).isEqualTo("VALID");
+    asCreator("REFRESH MATERIALIZED VIEW V");
+    assertThat(count("V")).isEqualTo(2);
+  }
+
+  @Test
   void continuousAggregateRefreshesWithThePermissionsOfItsCreator() {
     database.command("sql", "CREATE TIMESERIES TYPE Sample TIMESTAMP ts TAGS (h STRING) FIELDS (v DOUBLE)").close();
     database.command("sql", "INSERT INTO Sample SET ts = 1700000000000, h = 'x', v = 1.0").close();

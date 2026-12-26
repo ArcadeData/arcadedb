@@ -781,6 +781,7 @@ public class MaterializedViewImpl implements MaterializedView, TypeNameDependant
 
   @Override
   public void refresh() {
+    CreatorScope.checkMayAskForRefresh(database, creator, backingTypeName);
     MaterializedViewRefresher.fullRefresh(database, this);
   }
 

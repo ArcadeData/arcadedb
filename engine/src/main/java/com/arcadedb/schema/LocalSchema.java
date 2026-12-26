@@ -7112,7 +7112,7 @@ public class LocalSchema implements Schema {
           if (!replaceExisting)
             // Whoever imports a file creates what is in it: the name in the file is of a user of another server
             view.setCreator(CreatorScope.current(database));
-          else if (view.getRefreshMode() != MaterializedViewRefreshMode.MANUAL)
+          else
             warnAboutMissingCreator("Materialized view", viewName, view.getCreator());
           adoptEveryReadType(view);
 
