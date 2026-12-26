@@ -23,8 +23,11 @@ import com.arcadedb.event.BeforeRecordCreateListener;
 import com.arcadedb.event.BeforeRecordUpdateListener;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
+import com.arcadedb.function.sql.SQLFunctionAbstract;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Type;
@@ -155,6 +158,38 @@ class RecordWriteGrantOrderTest {
 
     assertThat(typeCreateEvents.get()).isZero();
     assertThat(databaseCreateEvents.get()).isZero();
+  }
+
+  /** {@code ON DUPLICATE KEY SKIP} sets the defaults of a key before the save, and asks the grant before that. */
+  @Test
+  void aRefusedInsertThatSkipsDuplicatesAnswersTheGrantBeforeTheDefaults() {
+    final AtomicInteger evaluated = new AtomicInteger();
+    final SQLFunctionAbstract code = new SQLFunctionAbstract("code_of_a_test") {
+      @Override
+      public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
+          final CommandContext context) {
+        evaluated.incrementAndGet();
+        return "ABC";
+      }
+
+      @Override
+      public String getSyntax() {
+        return "code_of_a_test()";
+      }
+    };
+    DefaultSQLFunctionFactory.getInstance().register(code);
+    try {
+      gated.getProperty("code").setDefaultValue("code_of_a_test()");
+      database.transaction(() -> database.command("sql", "CREATE INDEX ON Gated (code) UNIQUE").close());
+      refuse(gated, SecurityDatabaseUser.ACCESS.CREATE_RECORD);
+      evaluated.set(0);
+
+      assertThat(catchThrowable(() -> database.transaction(
+          () -> database.command("sql", "INSERT INTO Gated SET size = 1 ON DUPLICATE KEY SKIP").close()))).isInstanceOf(SecurityException.class);
+      assertThat(evaluated.get()).isZero();
+    } finally {
+      DefaultSQLFunctionFactory.getInstance().unregister(code.getName());
+    }
   }
 
   @Test
