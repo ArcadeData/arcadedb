@@ -23,6 +23,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Document;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.GAVVertex;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
@@ -242,6 +243,60 @@ class CypherSegmentViewWriteTest {
     assertThat(records.rows()).contains("{i=B{g=2, id=5, v=995, x=5}}");
     assertThat(run(View.EVERY_TYPE, statement)).isEqualTo(records);
     assertThat(explain(statement)).doesNotContain("+ GAV");
+  }
+
+  /**
+   * The same on the steps, which look the view up when they run (#15997): one hop, a walk of any length, a nested plan, a UNION that
+   * is the body of a CALL, and the one-hop scan of an aggregation, which replaces a plan of the optimizer that walks the records.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "$C MATCH (a:A)-[:R]->(n) RETURN n AS i UNION ALL $W RETURN 1 AS i",
+      "$C MATCH (a:A)-[:R]->(n) RETURN n AS i UNION $W RETURN 1 AS i",
+      "$C MATCH (a:A)-[:R]->(n) RETURN collect(n) AS i UNION ALL $W RETURN 1 AS i",
+      "$C MATCH (a:A)-[:R]->(b)-[:R]->(n) RETURN b AS j, n AS i UNION ALL $W RETURN 1 AS j, 1 AS i",
+      "$C MATCH (a:A)-[:R]-(n) RETURN n AS i UNION ALL $W RETURN 1 AS i",
+      "$C MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(n) RETURN n AS i UNION ALL $W RETURN 1 AS i",
+      "$C MATCH (a:A)-[:R]->(n) WHERE n.v > 0 RETURN n AS i UNION ALL MATCH (a:A {id: 5}) DETACH DELETE a RETURN 1 AS i",
+      "$C MATCH (a:A)-[:R]->(n) RETURN n AS i UNION ALL MATCH (p:P) RETURN p AS i UNION ALL $W RETURN 1 AS i",
+      "$C MATCH (a:A)-[:R]->(n) CREATE (:L {id: n.id}) RETURN n AS i UNION ALL $W RETURN 1 AS i",
+      "CALL { MATCH (a:A {id: 4})-[:R*1..3]->(n) RETURN DISTINCT n } RETURN n AS i UNION ALL $W RETURN 1 AS i",
+      "CALL { MATCH (a:A {id: 4})-[:R*1..3]->(n) RETURN DISTINCT n } RETURN n AS i UNION ALL MATCH (a:A {id: 5}) DETACH DELETE a RETURN 1 AS i",
+      "MATCH (a:A {id: 4})-[:R*1..3]->(n) RETURN DISTINCT n AS i UNION ALL $W RETURN 1 AS i",
+      "MATCH (a:A) CALL (a) { MATCH (a)-[:R]->(n) RETURN n } RETURN n AS i UNION ALL $W RETURN 1 AS i",
+      "MATCH (a:A) RETURN COLLECT { MATCH (a)-[:R]->(n) RETURN n } AS i UNION ALL $W RETURN 1 AS i",
+      "CALL { MATCH (a:A)-[:R]->(n) RETURN n AS i UNION ALL $W RETURN 1 AS i } RETURN i",
+      "CALL { MATCH (a:A {id: 4})-[:R*1..3]->(n) RETURN DISTINCT n AS i UNION ALL $W RETURN 1 AS i } RETURN i",
+      "{ $C MATCH (a:A)-[:R]->(n) RETURN n AS i UNION ALL MATCH (p:P) RETURN p AS i } UNION $W RETURN 1 AS i",
+      "UNWIND [1] AS k CALL (k) { MATCH (a:A)-[:R]->(n) RETURN n AS i UNION ALL $W RETURN k AS i } RETURN i",
+      "MATCH (a:A)-[:R]->(n) RETURN n AS i, count(*) AS c UNION ALL $W RETURN 1 AS i, 1 AS c",
+      "MATCH (a:A)-[:R]->(n) RETURN collect(n) AS i UNION ALL $W RETURN 1 AS i" })
+  void aRowOfAnEarlierBranchOnTheStepsIsAnsweredAsItWasRead(final String text) {
+    final String statement = text.replace("$C ", STEPS).replace("$W", "MATCH (a:A {id: 5}) SET a.x = -1, a.v = -1");
+    final Outcome records = run(View.NONE, statement);
+    assertThat(records.rows()).as("the node as the branch read it").anyMatch(row -> row.contains("B{g=2, id=5, v=995, x=5}"));
+    assertThat(run(View.EVERY_TYPE, statement)).isEqualTo(records);
+  }
+
+  /** On the steps too, a view serves a UNION that only reads, and the only branch that writes. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "$C MATCH (a:A)-[:R]->(n) RETURN n AS i UNION ALL $C MATCH (a:A)<-[:R]-(n) RETURN n AS i",
+      "CALL { MATCH (a:A {id: 4})-[:R*1..3]->(n) RETURN DISTINCT n } RETURN n AS i UNION ALL $C MATCH (a:A)-[:R]->(n) RETURN n AS i",
+      "CALL { MATCH (a:A)-[:R]->(n) RETURN n AS i UNION ALL MATCH (a:A)<-[:R]-(n) RETURN n AS i } RETURN i",
+      "$C MATCH (a:A)-[:R]->(n) CREATE (:L {id: n.id}) RETURN n AS i UNION ALL MATCH (p:P) WHERE p.id > 100 RETURN p AS i",
+      "MATCH (p:P) WHERE p.id > 100 RETURN p AS i UNION ALL $C MATCH (a:A)-[:R]->(n) CREATE (:L {id: n.id}) RETURN n AS i",
+      "$C MATCH (a:A)-[:R]->(n) CREATE (:L {id: n.id}) RETURN n AS i" })
+  void aBranchOnTheStepsReadsTheViewWhenNoOtherWrites(final String text) {
+    setUp(View.EVERY_TYPE);
+    database.transaction(() -> {
+      int rows = 0;
+      try (final ResultSet rs = database.command("opencypher", text.replace("$C ", STEPS))) {
+        for (; rs.hasNext(); rows++)
+          assertThat(rs.next().<Object>getProperty("i")).isInstanceOf(GAVVertex.class);
+      }
+      assertThat(rows).isPositive();
+    });
   }
 
   @Test

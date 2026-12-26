@@ -65,7 +65,10 @@ public class CypherExecutionPlanner {
   private final String              queryText;
   /** Why the optimizer had no plan, for the {@link CypherPlanningObserver}; null after a plan or when optimize() is overridden. */
   private       OptimizerDecline decline;
-  /** False for a branch of a UNION another branch of which writes: no hop of it is planned over a Graph Analytical View (#15961). */
+  /**
+   * False for a branch of a UNION another branch of which writes: no hop of it is planned over a Graph Analytical View (#15961), and
+   * the steps of its plan take no node from one when they run (#15997).
+   */
   private       boolean          readsViews = true;
 
   public CypherExecutionPlanner(final DatabaseInternal database, final CypherStatement statement,
@@ -151,7 +154,7 @@ public class CypherExecutionPlanner {
           physicalPlan == null ? decline : null, optimizerFailure != null, physicalPlan);
 
     return new CypherExecutionPlan(database, statement, parameters, configuration, physicalPlan, expressionEvaluator,
-        optimizerFailure);
+        optimizerFailure).withViewNodes(readsViews);
   }
 
   /**
@@ -396,7 +399,7 @@ public class CypherExecutionPlanner {
     final List<CypherExecutionPlan> subqueryPlans = new ArrayList<>();
     for (final CypherStatement subquery : unionStatement.getQueries()) {
       final CypherExecutionPlanner branch = branchPlanner(subquery);
-      branch.readsViews = readsViews && !anotherBranchWrites(unionStatement, subquery);
+      branch.readsViews = readsViews && !unionStatement.anotherBranchWrites(subquery);
       subqueryPlans.add(branch.buildExecutionPlan(configuration));
     }
 
@@ -405,21 +408,7 @@ public class CypherExecutionPlanner {
 
     // Return a special execution plan for UNION
     return new CypherExecutionPlan(database, unionStatement, parameters, configuration, null, expressionEvaluator,
-        subqueryPlans, removeDuplicates);
-  }
-
-  /**
-   * Whether a branch of the UNION other than {@code branch} writes (#15961). The branches are all planned before the first one runs, so
-   * a view found for a later branch does not hold what an earlier one wrote; and a row of an earlier branch, kept until the statement
-   * ends, would look its nodes up after a later branch deleted them.
-   */
-  private static boolean anotherBranchWrites(final UnionStatement unionStatement, final CypherStatement branch) {
-    if (unionStatement.isReadOnly())
-      return false;
-    for (final CypherStatement other : unionStatement.getQueries())
-      if (other != branch && !other.isReadOnly()) // NOPMD: by identity, the same text may be written twice
-        return true;
-    return false;
+        subqueryPlans, removeDuplicates).withViewNodes(readsViews);
   }
 
   /** The planner of one branch of a UNION. */
