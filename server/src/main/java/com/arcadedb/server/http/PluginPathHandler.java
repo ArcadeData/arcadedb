@@ -58,12 +58,21 @@ final class PluginPathHandler extends PathHandler {
    * (issue #12410).
    */
   PluginPathHandler(final HttpHandler next) {
+    this(next, null);
+  }
+
+  /** @param originPolicy what {@link PluginRoutes} asks for a handler that does not apply it itself, null to ask nothing */
+  PluginPathHandler(final HttpHandler next, final RequestOriginPolicy originPolicy) {
     super(next);
+    this.originPolicy = originPolicy;
   }
 
   PluginPathHandler() {
     super();
+    this.originPolicy = null;
   }
+
+  private final RequestOriginPolicy       originPolicy;
 
   private final PluginRoutes.RouteTable   routeTable   = new PluginRoutes.RouteTable();
   // Normalized path -> who registered it as an exact path and as a prefix ("the server" or "plugin 'name'"). One table for both
@@ -72,6 +81,10 @@ final class PluginPathHandler extends PathHandler {
   // The routes the server answers through a router mounted under a prefix: a plugin path that fills one of them shadows it
   private final List<ServerRoute>         serverRoutes = new ArrayList<>();
   private       String                    registeringPlugin;
+
+  RequestOriginPolicy getOriginPolicy() {
+    return originPolicy;
+  }
 
   /** A route of the server's: its path split in segments, how many of them are the router's mount, and how it is named. */
   private record ServerRoute(String[] segments, int mountLength, String description) {
