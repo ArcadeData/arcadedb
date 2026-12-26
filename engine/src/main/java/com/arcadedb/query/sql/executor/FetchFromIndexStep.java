@@ -39,6 +39,7 @@ import com.arcadedb.index.IntegralKeyBound.RangeBound;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.fulltext.FullTextKeyCheck;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.parser.AndBlock;
@@ -169,6 +170,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   private         Object                                         checkedKey = NOT_CHECKED;
   private         Object[]                                       checkedLookupKey;
   private         KeyMatcher                                     keyMatcher;
+  /** What {@link #isStillInRange} asks for a full-text index, for the key of the last entry it checked. */
+  private         FullTextKeyCheck                               fullTextCheck;
   /** Package-private for the same reason as {@link #nextCursors}. */
   IndexCursor                                                    cursor;
   private         MultiIterator<Map.Entry<Object, Identifiable>> customIterator;
@@ -380,8 +383,16 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
    * it still satisfies the condition of the seek. A record a commit moved out of the range is not a row of the statement; one it
    * moved to another key of the range stays a row. Where the keys cannot be checked on the record (a case-insensitive or a
    * by-item index) the record is served as loaded, as before.
+   * <p>
+   * The key of a full-text entry is the text searched for, and the condition evaluated on a record is not the search of the index:
+   * the record is held to the postings the index writes for it (issue #16049).
    */
   boolean isStillInRange(final Document record, final Object entryKey) {
+    if (condition instanceof AndBlock && index.getType() == Schema.INDEX_TYPE.FULL_TEXT && entryKey instanceof Object[] searched) {
+      if (fullTextCheck == null || !fullTextCheck.isLookupOf(searched))
+        fullTextCheck = new FullTextKeyCheck((DatabaseInternal) context.getDatabase(), index, searched);
+      return fullTextCheck.matches(record);
+    }
     if (isKeyOf(record, entryKey) || !canVerifyKeys() || mayBeKeyOf(record, entryKey))
       return true;
     return new SeekCheck(condition, additionalRangeCondition).matches(record, context);
@@ -2267,6 +2278,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     keyPropertyNames = null;
     checkedKey = NOT_CHECKED;
     checkedLookupKey = null;
+    fullTextCheck = null;
     pointLookup = null;
     customIterator = null;
     nextEntry = null;

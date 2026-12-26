@@ -694,7 +694,7 @@ final class CypherStepBuilder {
    */
   AbstractExecutionStep buildExecutionStepsWithOrder(final CommandContext context,
       final List<ClauseEntry> clausesInOrder) {
-    return buildExecutionStepsWithOrder(context, clausesInOrder, null, SeedCorrelation.UNCORRELATED, Set.of(), null);
+    return buildExecutionStepsWithOrder(context, clausesInOrder, null, SeedCorrelation.UNCORRELATED, Set.of(), null, null);
   }
 
   /**
@@ -717,18 +717,20 @@ final class CypherStepBuilder {
    *                           and a WITH that does not list them leaves them readable (issue #14315); null otherwise. A WITH of
    *                           the body then gives its projected rows those names again, and the names stay bound for the clauses
    *                           after it, so a MATCH of such a name starts at the outer row's value and not over the whole graph.
+   * @param seededPlan         the plans of the runs of MATCH clauses of a seeded body (#15593), asked for at the first MATCH, once no
+   *                           count push-down answered; null when they stay on the steps
    */
   AbstractExecutionStep buildExecutionStepsWithOrder(final CommandContext context,
       final List<ClauseEntry> clausesInOrder,
       final AbstractExecutionStep initialStep, final SeedCorrelation correlation, final Set<String> seedVariableNames,
-      final Supplier<Result> seedSource) {
+      final Supplier<Result> seedSource, final Supplier<PhysicalPlan> seededPlan) {
     final Set<String> previousNames = bodySeedNames;
     final Supplier<Result> previousSeed = bodySeed;
     // seedSource: the outer row the body runs for, when its names are global to the body (CypherExecutionPlan#withSeedGlobalToBody)
     bodySeedNames = seedSource != null ? seedVariableNames : Set.of();
     bodySeed = seedSource;
     try {
-      return buildSeededSteps(context, clausesInOrder, initialStep, correlation, seedVariableNames);
+      return buildSeededSteps(context, clausesInOrder, initialStep, correlation, seedVariableNames, seededPlan);
     } finally {
       bodySeedNames = previousNames;
       bodySeed = previousSeed;
@@ -737,7 +739,8 @@ final class CypherStepBuilder {
 
   private AbstractExecutionStep buildSeededSteps(final CommandContext context,
       final List<ClauseEntry> clausesInOrder,
-      final AbstractExecutionStep initialStep, final SeedCorrelation correlation, final Set<String> seedVariableNames) {
+      final AbstractExecutionStep initialStep, final SeedCorrelation correlation, final Set<String> seedVariableNames,
+      final Supplier<PhysicalPlan> seededPlan) {
     AbstractExecutionStep currentStep = initialStep;
 
     // Get function factory from evaluator for steps that need it
@@ -856,9 +859,11 @@ final class CypherStepBuilder {
     AbstractExecutionStep semiJoinOuter = null;
     SemiJoinStep.ChainInputStep semiJoinInput = null;
 
-    // The plans of the runs of MATCH clauses the optimizer planned on their own, for the clauses of the statement itself, never for
-    // a seeded body, whose seed binds names the plans do not know of (#15769)
-    final boolean segmentPlans = physicalPlan != null && initialStep == null && clausesInOrder == statement.getClausesInOrder();
+    // The plans of the runs of MATCH clauses the optimizer planned on their own, for the clauses of the statement itself (#15769). A
+    // seeded body has its own, made for the names of its seed (#15593), asked for at its first MATCH
+    final boolean ownClauses = clausesInOrder == statement.getClausesInOrder();
+    PhysicalPlan segmentPlans = ownClauses && initialStep == null ? physicalPlan : null;
+    boolean seededPlanPending = ownClauses && initialStep != null && seededPlan != null;
     // The last clause of the planned run of MATCH clauses the chain is in, -1 when there is none
     int plannedSegmentEnd = -1;
     // The write that hands its rows out one at a time to the write clause still to come, see streamsOneRowAtATime()
@@ -982,7 +987,11 @@ final class CypherStepBuilder {
           }
         }
         // A run of MATCH clauses the optimizer planned on its own (#15769) is one step, put in the place of its first clause's steps
-        final PhysicalPlan segmentPlan = segmentPlans ? physicalPlan.getSegment(entryIndex) : null;
+        if (seededPlanPending) {
+          segmentPlans = seededPlan.get();
+          seededPlanPending = false;
+        }
+        final PhysicalPlan segmentPlan = segmentPlans != null ? segmentPlans.getSegment(entryIndex) : null;
         if (segmentPlan != null) {
           final OptimizedSegmentStep segmentStep = new OptimizedSegmentStep(segmentPlan, entryIndex, context);
           if (currentStep != null)
@@ -1309,7 +1318,7 @@ final class CypherStepBuilder {
         // A step that started a source of its own instead of reading the row it was handed would answer the same for
         // every input row: plan the statement again without the semi-join rather than risk it
         semiJoinDisabled = true;
-        return buildSeededSteps(context, clausesInOrder, initialStep, correlation, seedVariableNames);
+        return buildSeededSteps(context, clausesInOrder, initialStep, correlation, seedVariableNames, seededPlan);
       }
       final SemiJoinStep semiJoinStep = new SemiJoinStep(semiJoinInput, currentStep, semiJoin.distinctKey(),
           semiJoin.memoKey(), context);

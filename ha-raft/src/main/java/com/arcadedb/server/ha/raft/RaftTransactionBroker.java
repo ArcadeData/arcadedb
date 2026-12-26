@@ -112,7 +112,7 @@ public class RaftTransactionBroker {
       final Map<Integer, Integer> bucketDeltas, final long preparedAtIndex,
       final List<FullTextCorpusDeltas.CorpusDelta> corpusDeltas) {
     final ByteString entry = RaftLogEntryCodec.encodeTxEntry(dbName, walData, bucketDeltas, preparedAtIndex, corpusDeltas);
-    return groupCommitter.submitAndWait(entry.toByteArray());
+    return groupCommitter.submitAndWait(entry);
   }
 
   /**
@@ -240,14 +240,14 @@ public class RaftTransactionBroker {
   }
 
   private void submitAndWait(final ByteString entry, final Runnable onEntryCommitted) {
-    submitEntry(entry.toByteArray());
+    submitEntry(entry);
     if (onEntryCommitted != null)
       onEntryCommitted.run();
   }
 
   /** Hands one encoded schema entry to the log and waits for its outcome. */
   // @VisibleForTesting
-  void submitEntry(final byte[] entry) {
+  void submitEntry(final ByteString entry) {
     groupCommitter.submitAndWait(entry);
   }
 
@@ -278,7 +278,7 @@ public class RaftTransactionBroker {
           appendBufferSize + 8 bytes.""",
           chunk.fileName(), dbName, chunk.offset(), entry.size(), cap));
 
-    groupCommitter.submitAndWait(entry.toByteArray());
+    groupCommitter.submitAndWait(entry);
   }
 
   /**
@@ -547,7 +547,7 @@ public class RaftTransactionBroker {
    */
   public long replicateInstallDatabase(final String dbName, final boolean forceSnapshot, final long restoreFenceTerm) {
     final ByteString entry = RaftLogEntryCodec.encodeInstallDatabaseEntry(dbName, forceSnapshot, restoreFenceTerm);
-    return groupCommitter.submitAndWait(entry.toByteArray());
+    return groupCommitter.submitAndWait(entry);
   }
 
   /**
@@ -567,7 +567,7 @@ public class RaftTransactionBroker {
    */
   public long replicateDropDatabase(final String dbName, final long restoreFenceTerm) {
     final ByteString entry = RaftLogEntryCodec.encodeDropDatabaseEntry(dbName, restoreFenceTerm);
-    return groupCommitter.submitAndWait(entry.toByteArray());
+    return groupCommitter.submitAndWait(entry);
   }
 
   /**
@@ -579,7 +579,7 @@ public class RaftTransactionBroker {
    */
   public long replicateDatabaseConfiguration(final String dbName, final String changesJson) {
     final ByteString entry = RaftLogEntryCodec.encodeDatabaseConfigurationEntry(dbName, changesJson);
-    return groupCommitter.submitAndWait(entry.toByteArray());
+    return groupCommitter.submitAndWait(entry);
   }
 
   /**
@@ -588,7 +588,7 @@ public class RaftTransactionBroker {
    */
   public void replicateBootstrapFingerprint(final String dbName, final String fingerprint, final long lastTxId) {
     final ByteString entry = RaftLogEntryCodec.encodeBootstrapFingerprintEntry(dbName, fingerprint, lastTxId);
-    groupCommitter.submitAndWait(entry.toByteArray());
+    groupCommitter.submitAndWait(entry);
   }
 
   /**
@@ -601,7 +601,7 @@ public class RaftTransactionBroker {
    */
   public boolean replicateSecurityUsers(final String usersJson, final String expectedFingerprint) {
     final ByteString entry = RaftLogEntryCodec.encodeSecurityUsersEntry(usersJson, expectedFingerprint);
-    return wasApplied(groupCommitter.submitAndWaitForReply(entry.toByteArray()));
+    return wasApplied(groupCommitter.submitAndWaitForReply(entry));
   }
 
   /**
@@ -610,7 +610,7 @@ public class RaftTransactionBroker {
    */
   public boolean replicateSecurityGroups(final String groupsJson, final String expectedFingerprint) {
     final ByteString entry = RaftLogEntryCodec.encodeSecurityGroupsEntry(groupsJson, expectedFingerprint);
-    return wasApplied(groupCommitter.submitAndWaitForReply(entry.toByteArray()));
+    return wasApplied(groupCommitter.submitAndWaitForReply(entry));
   }
 
   /**
@@ -619,7 +619,7 @@ public class RaftTransactionBroker {
    */
   public boolean replicateSecurityApiTokens(final String apiTokensJson, final String expectedFingerprint) {
     final ByteString entry = RaftLogEntryCodec.encodeSecurityApiTokensEntry(apiTokensJson, expectedFingerprint);
-    return wasApplied(groupCommitter.submitAndWaitForReply(entry.toByteArray()));
+    return wasApplied(groupCommitter.submitAndWaitForReply(entry));
   }
 
   /**

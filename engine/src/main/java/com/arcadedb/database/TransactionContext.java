@@ -5282,7 +5282,7 @@ public class TransactionContext implements Transaction {
         final MutablePage page = getPageToModify(pageId, pageSize, isNew);
 
         // APPLY THE CHANGE TO THE PAGE
-        page.writeByteArray(p.changesFrom - BasePage.PAGE_HEADER_SIZE, p.currentContent.content);
+        p.writeTo(page);
         page.setContentSize(p.currentPageSize);
 
         if (isNew) {
@@ -7839,6 +7839,8 @@ public class TransactionContext implements Transaction {
             // validate() loads the properties of a record whose content is not decoded yet, which tells whether it is complete
             document.validate();
             document.checkContentIsComplete();
+            // computed from the values the save found, they are the ones of what the commit writes from here on (issue #12592)
+            ((LocalDocumentType) document.getType()).applyDerivedProperties(document);
           }
 
           if (indexer == null) {

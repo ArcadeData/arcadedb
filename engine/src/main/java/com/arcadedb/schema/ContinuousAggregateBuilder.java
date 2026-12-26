@@ -243,6 +243,7 @@ public class ContinuousAggregateBuilder {
       ca = new ContinuousAggregateImpl(
           databaseInternal, name, query, name, sourceTypeName,
           bucketIntervalMs, finalBucketAlias, finalTsColumn);
+      ca.setCreator(CreatorScope.current(databaseInternal));
       ca.setStatus(MaterializedViewStatus.BUILDING);
       // THE MONITOR GUARDS THE MAP AGAINST THE synchronized ACCESSORS, TAKEN UNDER THE WRITE LOCK THIS CALLBACK HOLDS -
       // THE ORDER EVERY SCHEMA SAVE USES (#7457)

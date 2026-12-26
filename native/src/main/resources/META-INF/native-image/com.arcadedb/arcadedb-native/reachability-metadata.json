@@ -685,6 +685,10 @@
       "allDeclaredFields": true
     },
     {
+      "type": "com.arcadedb.query.sql.executor.SelectExecutionPlanner$RowColumn",
+      "allDeclaredFields": true
+    },
+    {
       "type": "com.arcadedb.query.sql.parser.Alias",
       "allDeclaredFields": true
     },

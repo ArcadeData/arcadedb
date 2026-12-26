@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
@@ -2886,6 +2887,25 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     // Clear failure count on successful authentication
     tokenFailures.remove(attemptKey);
 
+    return userOfApiToken(tokenJson);
+  }
+
+  /**
+   * The user {@code name} on {@code database} with the permissions it has now, one that works through an API token included, or
+   * {@code null} when there is no such user, or no such token or an expired one.
+   */
+  @Override
+  public SecurityDatabaseUser getDatabaseUser(final DatabaseInternal database, final String name) {
+    ServerSecurityUser user = getUser(name);
+    if (user == null && name.startsWith(UserNameCheck.RESERVED_NAME_PREFIX)) {
+      final JSONObject tokenJson = apiTokenConfig.getTokenByName(name.substring(UserNameCheck.RESERVED_NAME_PREFIX.length()));
+      if (tokenJson != null)
+        user = userOfApiToken(tokenJson);
+    }
+    return user != null ? user.getDatabaseUser(database) : null;
+  }
+
+  private ServerSecurityUser userOfApiToken(final JSONObject tokenJson) {
     final String database = tokenJson.getString("database");
     final String tokenName = tokenJson.getString("name");
     final String tokenHash = tokenJson.getString("tokenHash");
@@ -2915,7 +2935,7 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
 
     // Build synthetic user configuration
     final JSONObject userConfig = new JSONObject();
-    userConfig.put("name", "apitoken:" + tokenName);
+    userConfig.put("name", UserNameCheck.RESERVED_NAME_PREFIX + tokenName);
     userConfig.put("databases", new JSONObject().put(database, new JSONArray().put(syntheticGroupName)));
 
     final ServerSecurityUser user = new ServerSecurityUser(server, userConfig);
@@ -2994,6 +3014,11 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     @Override
     public void checkBucketDetach(final DatabaseInternal database, final String bucketName, final String typeName) {
       delegate.checkBucketDetach(database, bucketName, typeName);
+    }
+
+    @Override
+    public SecurityDatabaseUser getDatabaseUser(final DatabaseInternal database, final String name) {
+      return delegate.getDatabaseUser(database, name);
     }
 
     /**

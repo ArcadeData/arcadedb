@@ -1846,6 +1846,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (beforeListened && record instanceof MutableDocument doc)
       doc.validate();
 
+    if (record instanceof MutableDocument doc)
+      ((LocalDocumentType) doc.getType()).applyDerivedProperties(doc);
+
     boolean success = false;
     final boolean implicitTransaction = checkTransactionIsActive(autoTransaction);
     try {
@@ -2088,6 +2091,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
             || ((LocalDocumentType) doc.getType()).hasBeforeCreateListeners()))
           doc.validate();
 
+        if (record instanceof MutableDocument doc)
+          ((LocalDocumentType) doc.getType()).applyDerivedProperties(doc);
+
         final RID restoredRid = restoreRecordInTransaction(record, bucket, position);
         success = true;
         countCreatedRecord(record);
@@ -2266,10 +2272,32 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   /**
+   * Sets the properties a module derives from the others on a record that is about to be updated (#12592). Under the lock of the write,
+   * which excludes a schema change: the indexes the properties are for are the ones the write then feeds.
+   */
+  private void deriveProperties(final Record record, final boolean fireEvents) {
+    if (!(record instanceof MutableDocument document))
+      return;
+    if (fireEvents ? isEdgeListHeadOnlyWrite(record) : !document.isAssignedAfterSave()
+        || !(getTransactionIfExists() instanceof TransactionContext tx) || tx.getWrittenRecord(record.getIdentity()) != record)
+      // Without events, an edge written on a vertex of this transaction takes along what was assigned to it after its save, and leaves
+      // nothing of it to the commit. A record the transaction had not written is the engine's own, stored as it is given
+      return;
+    try {
+      ((LocalDocumentType) document.getType()).applyDerivedProperties(document);
+    } catch (final RuntimeException | Error e) {
+      countRefusedUpdateOfQueuedRecord(record);
+      throw e;
+    }
+  }
+
+  /**
    * The write half of {@link #updateRecord(Record, boolean, boolean, boolean)}, after the before-update listeners let it through.
    */
   private boolean applyUpdate(final Record record, final boolean writeNow, final boolean discardRecordAfter,
       final boolean fireEvents) {
+    deriveProperties(record, fireEvents);
+
     // Whether the update is an edge-list write only, read ONCE here, before either arm writes anything (issue #11024): the write-now
     // arm reaches the page before it counts the write, and a page write that keeps the instance (discardRecordAfter false) hands it
     // the new buffer through setBuffer(), which clears the flags. Read after it, every property write of that arm was property-less.
@@ -2435,10 +2463,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       restored = false;
     }
 
-    if (restored)
-      // the indexes hold what the record holds, the state a save leaves it in
-      record.clearAssignedAfterSave();
-    else
+    if (restored) {
+      // the indexes hold what the record holds, the state a save leaves it in. Not when an indexed property is computed from others, which
+      // hold the refused values still: the commit computes and indexes it again, and is refused if they have not been changed (#12592)
+      if (!((LocalDocumentType) record.getType()).hasDerivedProperties())
+        record.clearAssignedAfterSave();
+    } else
       tx.setRollbackOnly("an index refused the update of record " + record.getIdentity() + " (" + cause.getClass().getSimpleName()
           + "), which the transaction had already updated, and the transaction cannot take the value it assigned back off the record");
   }
@@ -2946,7 +2976,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (readSlot) {
       final Binary current;
       try {
-        current = bucket.getRecordForDeleteCleanup(rid);
+        current = bucket.getRecordWithoutEvents(rid);
       } catch (final RecordNotFoundException e) {
         // THE DELETE ITSELF REPORTS IT, AS THE CONCURRENT DELETE IT IS WHEN THE RECORD WAS READ IN THIS TRANSACTION
         return document;

@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.executor.steps;
 
 import com.arcadedb.query.opencypher.planner.GatelessPlan;
 import com.arcadedb.query.opencypher.planner.CypherPlanningObserver;
+import com.arcadedb.query.opencypher.executor.SubqueryPlans;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DeferredExistenceChecks;
@@ -1051,7 +1052,8 @@ public class SubqueryStep extends AbstractExecutionStep {
       // The variables a scope clause imports are global to the body: a WITH of it that does not list them leaves them readable (issue #14315)
       innerPlan = new CypherExecutionPlan(database, subqueryClause.getInnerStatement(), parameters, context.getConfiguration(),
           null, expressionEvaluator).withSeedGlobalToBody(subqueryClause.getScopeVariables() != null);
-      CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.CALL_SUBQUERY_BODY, subqueryClause.getInnerStatement());
+      if (innerMayWrite || SubqueryPlans.of(context) == null)
+        CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.CALL_SUBQUERY_BODY, subqueryClause.getInnerStatement());
       // A write of the body is checked against the outer predicates the body can see: those reading the variables it imports.
       // A UNION branch sees only its own imports, so it is checked only against the predicates on those (issue #14991)
       if (innerMayWrite) {

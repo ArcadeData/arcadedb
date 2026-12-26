@@ -157,9 +157,11 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
   private static final Object MISSING_ELEMENT = new Object();
 
   /**
-   * Records - or TIMESERIES samples - accumulated before the periodic commit in {@link #load} fires.
+   * The batch when no {@code -commitEvery} is given. Smaller than {@link ImporterSettings#commitEvery}'s 5,000 on purpose: under HA
+   * one transaction is one replicated entry, with a size limit, so a larger default could refuse an import of large records that
+   * works today, and a caller that builds the importer without settings has no way to lower it.
    */
-  private static final int COMMIT_EVERY = 1_000;
+  private static final int DEFAULT_COMMIT_EVERY = 1_000;
 
   /** The most buckets one type creation takes: the rest of an exported type's buckets are added after it exists. */
   private static final int MAX_BUCKETS_PER_CREATION = 32;
@@ -167,6 +169,14 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
   /** How the first line of an ArcadeDB export opens after its <code>{</code>, see {@link #opensExportHeader}. */
   private static final String EXPORT_HEADER_HEAD =
       "\"t\":\"info\",\"c\":{\"description\":\"" + JsonlExporterFormat.EXPORT_DESCRIPTION + "\"";
+
+  /**
+   * The records - or TIMESERIES samples - of one transaction in "abort" mode: {@code -commitEvery} when the caller gives it, or 1
+   * when that is zero or less, which leaves no batch to fill, as for CSV and JSON. Otherwise {@link #DEFAULT_COMMIT_EVERY}.
+   * For TIMESERIES samples the count only decides when the importer's outer transaction commits:
+   * {@code TimeSeriesEngine.appendSamples} commits each {@code ts} line on its own.
+   */
+  private int commitEvery;
 
   /**
    * TIMESERIES samples appended since the last commit. One {@code "ts"} line carries a whole chunk of samples
@@ -244,6 +254,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       pendingLinkReconciliation.clear();
       discardStagedRecord();
       timeSeriesSamplesSinceCommit = 0;
+      commitEvery = settings.options.containsKey("commitEvery") ? Math.max(1, settings.commitEvery) : DEFAULT_COMMIT_EVERY;
       importedSchema = null;
       deferredDefaults.clear();
 
@@ -332,8 +343,8 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
         // runs at all when the caller already owns the active transaction (skip mode never reaches here - see the
         // guard above): a caller-managed transaction is never ours to commit piecemeal, only to accumulate into and
         // hand back to whoever owns it (issue #6561). ownsTransaction is that question, answered once above.
-        if (ownsTransaction && !skipOnRowError && (context.parsed.get() % COMMIT_EVERY == 0
-            || timeSeriesSamplesSinceCommit >= COMMIT_EVERY)) {
+        if (ownsTransaction && !skipOnRowError && (context.parsed.get() % commitEvery == 0
+            || timeSeriesSamplesSinceCommit >= commitEvery)) {
           ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
           ImporterTransactions.beginOwnTransaction(database, txOpen, ownTx);
           timeSeriesSamplesSinceCommit = 0;
@@ -1634,7 +1645,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       // same batch. Same ownsTransaction gate as load()'s own periodic commit, and for the same
       // reason (issue #6561): skip mode never reaches here when the caller owns the transaction (rejected eagerly
       // in load()), and the default mode must not commit a transaction it doesn't own either.
-      if (ownsTransaction && !skipOnRowError && ++reconciled % 1000 == 0) {
+      if (ownsTransaction && !skipOnRowError && ++reconciled % commitEvery == 0) {
         ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
         ImporterTransactions.beginOwnTransaction(database, txOpen, ownTx);
       }

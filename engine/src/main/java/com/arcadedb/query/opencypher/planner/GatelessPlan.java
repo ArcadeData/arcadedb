@@ -20,12 +20,14 @@ package com.arcadedb.query.opencypher.planner;
 
 /**
  * Where an openCypher plan is built without the optimizer gate, so its MATCH clauses always run on the legacy path (#15724). The
- * convergence of the two paths (#15593) moves these to the optimizer too.
+ * convergence of the two paths (#15593) moves these to the optimizer too: a subquery body of a statement that only reads is planned
+ * with the gate of its MATCH clauses, so what is left here of the bodies is those of a statement that writes, and those a parallel
+ * worker plans for each row.
  */
 public enum GatelessPlan {
-  /** The body of a CALL { } subquery. */
+  /** The body of a CALL { } subquery, in a statement that writes. */
   CALL_SUBQUERY_BODY,
-  /** The body of an EXISTS { }, COUNT { } or COLLECT { } subquery. */
+  /** The body of an EXISTS { }, COUNT { } or COLLECT { } subquery, planned again for each outer row. */
   EXISTS_COUNT_COLLECT_BODY,
   /** A branch of a UNION run with a seed row, inside a subquery. */
   SEEDED_UNION_BRANCH,

@@ -30,6 +30,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -169,6 +170,110 @@ class GroupByProjectionTest {
         while (rs.hasNext()) {
           final Result row = rs.next();
           values.add(row.getProperty(name));
+        }
+      }
+      return values;
+    }
+  }
+
+  /**
+   * An UNWIND of a property that is neither projected nor a GROUP BY key read null when there is no aggregate, so each group answered one
+   * row. The property is a value of a record of the group, as it is when it is projected or when there is an aggregate.
+   */
+  @Nested
+  class UnwindOfANonKeyWithoutAggregate extends TestHelper {
+    @BeforeEach
+    void createData() {
+      // one bucket: the groups, and the record of a group that is read first, follow the insertion order
+      for (final String type : List.of("P", "M"))
+        database.command("sql", "CREATE DOCUMENT TYPE " + type + " BUCKETS 1");
+      database.transaction(() -> {
+        database.command("sql", "INSERT INTO P CONTENT [{\"k\":1,\"tags\":[\"a\",\"b\"]},{\"k\":2,\"tags\":[\"c\"]}]");
+        database.command("sql", "INSERT INTO M CONTENT [{\"k\":1,\"tags\":[\"a\",\"b\"]},{\"k\":2,\"tags\":[\"c\"]},"
+            + "{\"k\":1,\"tags\":[\"d\",\"e\",\"f\"]},{\"k\":2,\"tags\":[\"g\"]}]");
+      });
+    }
+
+    // Regression: #15992
+    @Test
+    void groupOfSeveralRecordsUnwindsTheValueOfOneRecord() {
+      assertThat(rows("SELECT k FROM M GROUP BY k UNWIND tags AS t", "t")).containsExactly("1:a", "1:b", "2:c");
+      assertThat(rows("SELECT k, k AS z FROM M GROUP BY k UNWIND [z, tags[0]] AS t", "t"))
+          .containsExactly("1:1", "1:a", "2:2", "2:c");
+    }
+
+    // Regression: #15992
+    @Test
+    void noGeneratedColumnIsReturned() {
+      assertThat(columns("SELECT k FROM M GROUP BY k UNWIND tags AS t")).containsExactlyInAnyOrder("k", "t");
+      assertThat(columns("SELECT k, k AS z FROM M GROUP BY k UNWIND [z, tags[0]] AS t")).containsExactlyInAnyOrder("k", "z", "t");
+      assertThat(columns("SELECT k FROM M GROUP BY k UNWIND tags")).containsExactly("k");
+    }
+
+    // Regression: #15992
+    @Test
+    void recordAttributeOperand() {
+      final List<String> firstOfEachGroup = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql", "SELECT k, @rid AS r FROM M LIMIT 2")) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          firstOfEachGroup.add(row.getProperty("k") + ":" + row.getProperty("r"));
+        }
+      }
+      assertThat(firstOfEachGroup).hasSize(2).noneMatch(r -> r.endsWith(":null"));
+      assertThat(rows("SELECT k FROM M GROUP BY k UNWIND @rid AS t", "t")).isEqualTo(firstOfEachGroup);
+    }
+
+    // Regression: #15992
+    @Test
+    void perRecordLetOperand() {
+      assertThat(rows("SELECT k FROM M LET $x = tags GROUP BY k UNWIND $x AS t", "t")).containsExactly("1:a", "1:b", "2:c");
+    }
+
+    // Regression: #15992
+    @Test
+    void aliasedOperand() {
+      assertThat(rows("SELECT k FROM P GROUP BY k UNWIND tags AS t", "t")).containsExactly("1:a", "1:b", "2:c");
+      assertThat(rows("SELECT k FROM P GROUP BY k UNWIND tags AS t LIMIT 2", "t")).containsExactly("1:a", "1:b");
+      assertThat(rows("SELECT k FROM P GROUP BY k UNWIND [k, tags.size()] AS t", "t")).containsExactly("1:1", "1:2", "2:2", "2:1");
+    }
+
+    // Regression: #15992
+    @Test
+    void bareField() {
+      assertThat(rows("SELECT k FROM P GROUP BY k UNWIND tags", "k")).containsExactly("1:1", "1:1", "2:2");
+    }
+
+    // Regression: #15992
+    @Test
+    void operandThatReadsAProjectionAliasAndANonKey() {
+      assertThat(rows("SELECT k, k AS z FROM P GROUP BY k UNWIND [z, tags[0]] AS t", "t"))
+          .containsExactly("1:1", "1:a", "2:2", "2:c");
+      assertThat(rows("SELECT k FROM P GROUP BY k UNWIND tags AS t, [t, k] AS u", "u"))
+          .containsExactly("1:a", "1:1", "1:b", "1:1", "2:c", "2:2");
+    }
+
+    // Regression: #15992
+    @Test
+    void sameRowsAsWithAnAggregate() {
+      for (final String clause : List.of("GROUP BY k UNWIND tags AS t", "GROUP BY k, tags UNWIND tags AS t", "GROUP BY k UNWIND k AS t",
+          "GROUP BY k ORDER BY k DESC UNWIND tags AS t"))
+        assertThat(rows("SELECT k FROM P " + clause, "t")).as(clause)
+            .isEqualTo(rows("SELECT k, count(*) AS c FROM P " + clause, "t"));
+    }
+
+    private Set<String> columns(final String sql) {
+      try (final ResultSet rs = database.query("sql", sql)) {
+        return rs.next().getPropertyNames();
+      }
+    }
+
+    private List<String> rows(final String sql, final String name) {
+      final List<String> values = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql", sql)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          values.add(row.getProperty("k") + ":" + row.getProperty(name));
         }
       }
       return values;
@@ -425,6 +530,71 @@ class GroupByProjectionTest {
     @Test
     void aliasedLetKeyStillGroups() {
       assertThat(column("SELECT $x AS key, count(*) AS c FROM P LET $x = g GROUP BY $x ORDER BY key", "key")).containsExactly("a", "b");
+    }
+
+    // Regression: #15990
+    @Test
+    void letKeyKeepsItsValueUnderAnOrderByThatIsNotProjected() {
+      // THE COUNT KEEPS THE SORT ITSELF OUT OF THE TEST
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x ORDER BY k", "$x")).containsExactly("a", "b");
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x ORDER BY k DESC", "$x")).containsExactly("b", "a");
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x ORDER BY k DESC LIMIT 1", "$x")).containsExactly("b");
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x ORDER BY $x DESC, k", "$x")).containsExactly("b", "a");
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x ORDER BY max(k) DESC", "$x")).containsExactly("b", "a");
+      assertThat(column("SELECT $x FROM P LET $x = g GROUP BY $x ORDER BY k", "$x")).containsExactlyInAnyOrder("a", "b");
+    }
+
+    // Regression: #15990
+    @Test
+    void letKeyKeepsItsValueThroughAnUnwind() {
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x UNWIND [1, 2] AS u", "$x"))
+          .containsExactly("a", "a", "b", "b");
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x UNWIND k", "$x")).containsExactly("a", "b");
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x ORDER BY k DESC UNWIND [1, 2] AS u", "$x"))
+          .containsExactly("b", "b", "a", "a");
+    }
+
+    // Regression: #15990
+    @Test
+    void dollarColumnIsEvaluatedOncePerGroup() {
+      database.command("sql", "CREATE DOCUMENT TYPE M");
+      database.transaction(() -> {
+        for (int i = 0; i < 100; i++)
+          database.command("sql", "INSERT INTO M SET k = ?", i);
+      });
+      // A SECOND EVALUATION DRAWS OTHER NUMBERS, SO THE ROWS WOULD SORT ON ONE VALUE AND RETURN ANOTHER
+      for (final String clause : List.of("ORDER BY $x, k", "ORDER BY $x, k UNWIND [1] AS u"))
+        assertThat(column("SELECT count(*) + randomInt(1000000) AS $x FROM M GROUP BY k " + clause, "$x").stream()
+            .map(v -> ((Number) v).longValue()).toList()).as(clause).hasSize(100).isSorted();
+    }
+
+    // Regression: #15990
+    @Test
+    void letKeyThatIsUnwoundKeepsTheValueOfItsGroup() {
+      database.command("sql", "CREATE DOCUMENT TYPE U");
+      database.transaction(() -> {
+        for (int i = 1; i <= 3; i++)
+          database.command("sql", "INSERT INTO U SET k = ?", i);
+      });
+      assertThat(column("SELECT $x, count(*) AS c FROM U LET $x = [k, k] GROUP BY $x ORDER BY k UNWIND $x", "$x"))
+          .containsExactly(1, 1, 2, 2, 3, 3);
+    }
+
+    // Regression: #15990
+    @Test
+    void dollarColumnNamedAsALetVariableKeepsItsOwnValue() {
+      for (final String clause : List.of("ORDER BY k", "UNWIND [1] AS u", "ORDER BY k UNWIND [1] AS u"))
+        assertThat(column("SELECT count(*) + 100 AS $x FROM P LET $x = g GROUP BY g " + clause, "$x")).as(clause)
+            .containsExactlyInAnyOrder(102L, 101L);
+    }
+
+    @Test
+    void theCarriedLetKeyIsNotReturned() {
+      for (final String clause : List.of("ORDER BY k", "UNWIND k", "ORDER BY k UNWIND [1] AS c"))
+        try (final ResultSet rs = database.query("sql", "SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x " + clause)) {
+          while (rs.hasNext())
+            assertThat(rs.next().getPropertyNames()).as(clause).containsExactlyInAnyOrder("$x", "c");
+        }
     }
 
     // Regression: #14875

@@ -134,6 +134,19 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
     return unhashable ? UNHASHABLE : Arrays.asList(values);
   }
 
+  /**
+   * Whether a value of the right side may equal a value of the left one, whose canonical value is {@code leftKey}: false only when it
+   * does not. Two integers are told apart by their value, which spares the key of every other one, unless a FLOAT declaration reads
+   * them: two of them can then round to the same float.
+   */
+  boolean mayEqual(final Object left, final Object leftKey, final Object right) {
+    if (floatReading == FloatReading.NONE && (right instanceof Integer || right instanceof Long)
+        && (left instanceof Integer || left instanceof Long))
+      return ((Number) left).longValue() == ((Number) right).longValue();
+    final Object rightKey = canonicalValue(right, floatReading);
+    return rightKey == UNHASHABLE || rightKey != NO_MATCH && rightKey.equals(leftKey);
+  }
+
   /** {@link #canonicalKey} of values the keys of one side already evaluated to, in key order. */
   public static Object canonicalKeyOf(final EquiJoinKey[] keys, final Object[] values) {
     if (values.length == 1)

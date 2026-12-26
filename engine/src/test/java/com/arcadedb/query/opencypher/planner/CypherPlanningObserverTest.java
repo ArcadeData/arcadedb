@@ -166,12 +166,22 @@ class CypherPlanningObserverTest extends TestHelper {
   @Test
   void hearsACallBody() {
     rows("MATCH (a:A) CALL { WITH a MATCH (a)-->(b) RETURN b } RETURN b");
-    assertThat(events).contains("gateless:CALL_SUBQUERY_BODY");
+    assertThat(events).contains("segment 1:null:null").noneMatch(event -> event.startsWith("gateless"));
+
+    // One that writes keeps the steps
+    events.clear();
+    write("MATCH (a:A) CALL { WITH a MATCH (a)-->(b) SET b.seen = true RETURN b } RETURN b");
+    assertThat(events).contains("gateless:CALL_SUBQUERY_BODY").doesNotContain("segment 1:null:null");
   }
 
   @Test
   void hearsAnExistsBody() {
     rows("MATCH (a:A) WHERE COUNT { MATCH (a)-->(b) WITH b WHERE b.id >= 0 RETURN b } > 0 RETURN a");
+    assertThat(events).contains("segment 0:null:null").noneMatch(event -> event.startsWith("gateless"));
+
+    // In a statement that writes the body is planned for each row, on the steps
+    events.clear();
+    write("MATCH (a:A) WHERE COUNT { MATCH (a)-->(b) WITH b WHERE b.id >= 0 RETURN b } > 0 SET a.seen = true");
     assertThat(events).contains("gateless:EXISTS_COUNT_COLLECT_BODY");
   }
 

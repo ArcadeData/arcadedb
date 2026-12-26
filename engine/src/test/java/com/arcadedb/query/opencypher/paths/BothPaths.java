@@ -39,6 +39,7 @@ import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
 import com.arcadedb.query.opencypher.planner.CypherExecutionPlanner;
 import com.arcadedb.query.opencypher.planner.MatchSegment;
+import com.arcadedb.query.opencypher.planner.SubqueryBodyPlanner;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -51,12 +52,14 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -73,6 +76,14 @@ public final class BothPaths {
   private static final ThreadLocal<Boolean> COMPARING = ThreadLocal.withInitial(() -> false);
 
   private static final long NO_BUDGET = -1;
+
+  /** What may stand between two tokens: blanks and comments. */
+  private static final String BLANK = "(?:\\s|/\\*(?s:.*?)\\*/|//[^\\n]*\\n)*";
+
+  /** A subquery with a body of its own. A pattern written without MATCH counts: EXISTS { (a)-->(b) }. */
+  static final Pattern HAS_BODY = Pattern.compile("(?i)\\b(CALL|EXISTS|COUNT|COLLECT)" + BLANK + "(\\([^)]*\\)" + BLANK + ")?\\{");
+
+  private static final Pattern HAS_COLLECT_BODY = Pattern.compile("(?i)\\bCOLLECT" + BLANK + "\\{");
 
   /** How many pairs of tied nodes a comparison of shadow mode tries: only the nodes the statement creates can be tied there. */
   private static final int MAX_PAIRS_ROLLED_BACK = 20;
@@ -415,11 +426,16 @@ public final class BothPaths {
       final String query, final CypherExecutionPlanner optimizerPlanner, final long budgetMillis) {
     List<Map<String, Object>> optimized = null;
     RuntimeException optimizerFailure = null;
+    final Bodies bodies = new Bodies(false);
     try {
-      final CypherExecutionPlan plan = optimizerPlanner.createExecutionPlan(database.getConfiguration());
-      if (!isOptimized(database, statement, parameters, query, plan))
+      final CypherExecutionPlan plan = optimizerPlanner.createExecutionPlan(database.getConfiguration()).withBodyPlanner(bodies);
+      final boolean planned = isOptimized(database, statement, parameters, query, plan);
+      // The body of a subquery is planned as it runs, so a statement that has one is run to know (#15593)
+      if (!planned && !HAS_BODY.matcher(query).find())
         return new Outcome(Verdict.NOT_OPTIMIZED, "");
       optimized = rows(plan, budget(database, statement, budgetMillis));
+      if (!planned && !bodies.planned())
+        return new Outcome(Verdict.NOT_OPTIMIZED, "");
     } catch (final TimeoutException e) {
       return new Outcome(Verdict.OPTIMIZER_TIMEOUT, e.getMessage());
     } catch (final RuntimeException e) {
@@ -444,7 +460,7 @@ public final class BothPaths {
       return compareFailures(optimized, ofOptimizer, legacy, ofLegacy, () -> sameRefusal(ofOptimizer, ofLegacy));
     }
     return RowComparison.compare(legacy, optimized, statement.getOrderByClause() != null, comparesCountsOnly(statement),
-        listsAreOrdered(statement));
+        listsAreOrdered(statement) || bodies.ordered() && HAS_COLLECT_BODY.matcher(query).find());
   }
 
   /** The outcome of two runs of which one or both threw: a path that did has a failure and no rows. */
@@ -578,6 +594,42 @@ public final class BothPaths {
     return rows;
   }
 
+  /**
+   * The bodies of the subqueries of one path (#15593), planned without the plan cache: the legacy path keeps every run of their MATCH
+   * clauses on the steps, the optimizer path tells whether it planned one. A body is planned as it runs.
+   */
+  static final class Bodies extends SubqueryBodyPlanner {
+    private final boolean legacy;
+    private       boolean planned;
+    private       boolean ordered;
+
+    Bodies(final boolean legacy) {
+      this.legacy = legacy;
+    }
+
+    /** Whether the optimizer planned a run of MATCH clauses of a body that ran. */
+    boolean planned() {
+      return planned;
+    }
+
+    /** Whether a body that ran has an ORDER BY, which gives the list a COLLECT { } makes of it a defined order. */
+    boolean ordered() {
+      return ordered;
+    }
+
+    @Override
+    public PhysicalPlan plan(final DatabaseInternal database, final CypherStatement body, final Map<String, Object> parameters,
+        final Set<String> seedNames, final boolean seedsGlobal) {
+      ordered |= listsAreOrdered(body);
+      if (legacy)
+        return PhysicalPlan.ofSegments(Map.of());
+      final PhysicalPlan plan = planNow(database, body, parameters, seedNames, seedsGlobal);
+      for (int i = 0; i < body.getClausesInOrder().size() && !planned; i++)
+        planned = plan.getSegment(i) != null;
+      return plan;
+    }
+  }
+
   /** The legacy path: the optimizer has no plan, for the statement, for each of its runs of MATCH clauses and for each branch of a UNION. */
   private static final class LegacyPlanner extends CypherExecutionPlanner {
     private final DatabaseInternal    database;
@@ -593,6 +645,11 @@ public final class BothPaths {
     @Override
     protected PhysicalPlan optimize() {
       return null;
+    }
+
+    @Override
+    protected SubqueryBodyPlanner bodyPlanner() {
+      return new Bodies(true);
     }
 
     @Override

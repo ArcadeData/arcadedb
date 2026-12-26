@@ -131,7 +131,7 @@ public class CypherExecutionPlanner {
       // Each run of MATCH clauses of a statement with a MATCH, or a write, after another clause is planned on its own (#15769, #15799):
       // the plan holds one per run the optimizer plans, the others keep their steps. No fallback: a failure of the optimizer on a run
       // it owns is the answer to the statement
-      physicalPlan = optimizeSegments(observer);
+      physicalPlan = optimizeSegments(MatchSegment.of(statement), observer);
     else if (route == null) {
       try {
         physicalPlan = optimize();
@@ -154,7 +154,25 @@ public class CypherExecutionPlanner {
           physicalPlan == null ? decline : null, optimizerFailure != null, physicalPlan);
 
     return new CypherExecutionPlan(database, statement, parameters, configuration, physicalPlan, expressionEvaluator,
-        optimizerFailure).withViewNodes(readsViews);
+        optimizerFailure).withBodyPlanner(bodyPlanner()).withViewNodes(readsViews);
+  }
+
+  /** Who plans the subquery bodies of the statement as it runs. A test overrides it to keep them on the steps, or to count them. */
+  protected SubqueryBodyPlanner bodyPlanner() {
+    return queryText != null ? SubqueryBodyPlanner.DEFAULT : SubqueryBodyPlanner.UNCACHED;
+  }
+
+  /**
+   * The plan of the statement as the body of a subquery that starts from a row holding {@code seedNames} (#15593): one per run of
+   * MATCH clauses the optimizer plans, none for a run that keeps its steps, so it may hold no plan at all. As for the runs of a
+   * statement, what the optimizer throws is the answer to the statement.
+   *
+   * @param seedsGlobal see {@link MatchSegment#ofBody}
+   */
+  PhysicalPlan planAsBody(final Set<String> seedNames, final boolean seedsGlobal) {
+    final PhysicalPlan plan = optimizeSegments(MatchSegment.ofBody(statement, seedNames, seedsGlobal),
+        CypherPlanningObserver.installed());
+    return plan != null ? plan : PhysicalPlan.ofSegments(Map.of());
   }
 
   /**
@@ -183,9 +201,9 @@ public class CypherExecutionPlanner {
    * its route keeps on the steps never reaches the optimizer, and a run the optimizer declines keeps its steps; what the optimizer
    * throws on a run it owns is thrown, whatever the other runs are.
    */
-  private PhysicalPlan optimizeSegments(final CypherPlanningObserver observer) {
+  private PhysicalPlan optimizeSegments(final List<MatchSegment> segments, final CypherPlanningObserver observer) {
     Map<Integer, PhysicalPlan> plans = null;
-    for (final MatchSegment segment : MatchSegment.of(statement)) {
+    for (final MatchSegment segment : segments) {
       final LegacyRoute segmentRoute = segmentRoute(segment);
       PhysicalPlan plan = null;
       decline = null;
@@ -408,7 +426,7 @@ public class CypherExecutionPlanner {
 
     // Return a special execution plan for UNION
     return new CypherExecutionPlan(database, unionStatement, parameters, configuration, null, expressionEvaluator,
-        subqueryPlans, removeDuplicates).withViewNodes(readsViews);
+        subqueryPlans, removeDuplicates).withBodyPlanner(bodyPlanner()).withViewNodes(readsViews);
   }
 
   /** The planner of one branch of a UNION. */

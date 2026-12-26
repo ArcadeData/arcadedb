@@ -19,11 +19,13 @@
 package com.arcadedb.query.opencypher.query;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.utility.MostUsedCache;
 
 import java.util.Collections;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Frequency-based cache for OpenCypher execution plans. Caches optimized physical plans to avoid
@@ -50,7 +52,10 @@ import java.util.Map;
  */
 public class CypherPlanCache {
   private final DatabaseInternal database;
-  /** Keyed by the query string, or by {@link WithoutViews} for a plan made while the Graph Analytical Views were withheld. */
+  /**
+   * Keyed by the query string, by {@link WithoutViews} for a plan made while the Graph Analytical Views were withheld, or by {@link Body}
+   * for the plan of a subquery body.
+   */
   private final MostUsedCache<Object, PhysicalPlan> plans;
   private final Map<Object, PhysicalPlan> cache;
   /**
@@ -64,6 +69,23 @@ public class CypherPlanCache {
    * (issue #15852). That plan reads no view, while the one under the query string may, so neither can stand in for the other.
    */
   private record WithoutViews(String query) {
+  }
+
+  /**
+   * The key of the plan of a subquery body (#15593): the body as parsed, which the statement cache hands to every execution of its
+   * statement, and the names of the row it starts from.
+   */
+  private record Body(CypherStatement body, Set<String> seedNames, boolean seedsGlobal, boolean withoutViews) {
+    @Override
+    public boolean equals(final Object other) {
+      return other instanceof Body that && body == that.body // NOPMD: by identity, the plan is of this parsed body
+          && seedsGlobal == that.seedsGlobal && withoutViews == that.withoutViews && seedNames.equals(that.seedNames);
+    }
+
+    @Override
+    public int hashCode() {
+      return System.identityHashCode(body);
+    }
   }
 
   /**
@@ -123,6 +145,18 @@ public class CypherPlanCache {
    */
   public void putWithoutViews(final String query, final PhysicalPlan plan, final long planningEpoch) {
     putPlan(new WithoutViews(query), plan, planningEpoch);
+  }
+
+  /** The plan cached for a subquery body started from a row of these names, or null. */
+  public PhysicalPlan getBody(final CypherStatement body, final Set<String> seedNames, final boolean seedsGlobal,
+      final boolean withoutViews) {
+    return cache.get(new Body(body, seedNames, seedsGlobal, withoutViews));
+  }
+
+  /** As {@link #put}, for the plan of a subquery body: only {@link #getBody} returns it. */
+  public void putBody(final CypherStatement body, final Set<String> seedNames, final boolean seedsGlobal, final boolean withoutViews,
+      final PhysicalPlan plan, final long planningEpoch) {
+    putPlan(new Body(body, Set.copyOf(seedNames), seedsGlobal, withoutViews), plan, planningEpoch);
   }
 
   private synchronized void putPlan(final Object key, final PhysicalPlan plan, final long planningEpoch) {

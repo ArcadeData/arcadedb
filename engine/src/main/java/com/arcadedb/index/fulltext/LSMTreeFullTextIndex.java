@@ -72,6 +72,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -362,6 +363,32 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
       }
     }
     return result;
+  }
+
+  /**
+   * The postings {@link #get(Object[])} looks up for {@code keys}, as stored keys: a document matches when it has at least one of every
+   * set.
+   */
+  List<Set<Object>> lookupPostings(final Object[] keys) {
+    final List<Object[]> perProperty = splitPositionalKey(getPropertyNames(), keys);
+    if (perProperty == null)
+      return List.of(storedPostings(keys));
+    final List<Set<Object>> postings = new ArrayList<>(perProperty.size());
+    for (final Object[] key : perProperty)
+      postings.add(storedPostings(key));
+    return postings;
+  }
+
+  private Set<Object> storedPostings(final Object[] keys) {
+    final Set<Object> postings = new HashSet<>();
+    for (final String posting : getSimpleQueryTokenBoosts(keys).keySet())
+      postings.add(storedPosting(posting));
+    return postings;
+  }
+
+  /** The key the index holds for a posting: a property with {@code COLLATE CI} folds its case. */
+  Object storedPosting(final Object posting) {
+    return underlyingIndex.convertLookupKeys(new Object[] { posting })[0];
   }
 
   /**

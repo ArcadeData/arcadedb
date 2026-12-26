@@ -133,6 +133,7 @@ import com.arcadedb.server.http.handler.DatabaseAbstractHandler;
 import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.server.http.IdempotencyCache;
 import com.arcadedb.server.http.RequestStillInFlightException;
+import com.arcadedb.server.http.ResultSetTooLargeException;
 import com.arcadedb.server.http.RetryLaterException;
 import com.arcadedb.server.http.handler.LeaderDial;
 import com.arcadedb.utility.CallableNoReturn;
@@ -351,6 +352,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   private volatile long                                                  lastTxPreparedAtWithheldLog;
   private static final long                                              CORPUS_DELTAS_WITHHELD_LOG_THROTTLE_MS = 5 * 60_000L;
   private volatile long                                                  lastCorpusDeltasWithheldLog;
+
+  private static final long                                              FORWARDED_ANSWER_CUT_LOG_THROTTLE_MS = 5 * 60_000L;
+  private volatile long                                                  lastForwardedAnswerCutLog;
 
   /**
    * Throttle window for the "releasing entry unpublished" warning (issue #9411): during a prolonged in-place restart
@@ -980,6 +984,14 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   }
 
   /**
+   * The WAL record of a commit as an array nobody writes any more. The record is built in a buffer of its exact size, whose array is
+   * handed over as it is; one that does not fill its array is copied.
+   */
+  private static byte[] walBytes(final TransactionContext.TransactionPhase1 phase1) {
+    return phase1.result.getNotReusable().getContent();
+  }
+
+  /**
    * Whether the transaction this thread would commit is the empty one that closes a write this node forwarded to the leader (issue
    * #12889): the leader answered it ({@link TransactionContext#getWritesCommittedByAnotherNode()}, set on every transaction of the
    * thread by {@link #forwardCommandToLeaderViaRaft}) and the transaction has changed nothing
@@ -1105,7 +1117,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
             // adopt them (see FullTextIndexMetadata.adoptPersistedCounters). The session serializes the schema after this
             if (corpusDeltas != null)
               corpusDeltas.advanceEpochs();
-            final byte[] wal = phase1.result.toByteArray();
+            final byte[] wal = walBytes(phase1);
             schemaWalBuffer.get().add(wal);
             schemaBucketDeltaBuffer.get().add(new HashMap<>(tx.getBucketRecordDelta()));
             final SchemaInstalmentState state = schemaInstalments.get();
@@ -1205,7 +1217,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           // inside one) is served. Asked after the recording-session gate, which a failed session leaves only once it has
           // quarantined, so a commit that waited for it finds the quarantine
           refuseWriteWhileASchemaChangeIsUnpublished();
-          final byte[] walData = phase1.result.toByteArray();
+          final byte[] walData = walBytes(phase1);
           final Map<Integer, Integer> bucketDeltas = new HashMap<>(tx.getBucketRecordDelta());
           // Read before the commit concludes: the accumulator is released with the transaction
           final FullTextCorpusDeltas corpusDeltas = FullTextCorpusDeltas.peek(tx);
@@ -6862,10 +6874,11 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     // the client's request asks for - its 'serializer', 'limit', 'typeHints', 'profileExecution' - both for a retry
     // the client sends straight to the leader and for this forward when a direct attempt settled the key first. The
     // answer comes back in that rendering and is handed to the handler as it is, below. Under the cluster token only,
-    // like the key.
-    final ForwardedRequestIdContext.WholeRequest wholeRequest = relaysRequestId && ordinalTrusted ?
-        ForwardedRequestIdContext.wholeRequestForward(forwardOrdinal, language, query) :
-        null;
+    // like the key. A request with no id posts its own body too, with no key to relay (issue #16079).
+    final ForwardedRequestIdContext.WholeRequest wholeRequest =
+        clientRequest && ordinalTrusted && (relaysRequestId || forwardOrdinal == 0) ?
+            ForwardedRequestIdContext.wholeRequestForward(forwardOrdinal, language, query) :
+            null;
 
     final String requestBody = wholeRequest != null ? wholeRequest.clientBody() : rebuildForwardBody(language, query, mapArgs,
         positionalArgs);
@@ -6993,6 +7006,13 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       }
     }
 
+    // A body rebuilt from the statement states no limit, and the leader's default one is not for it: a caller that is no HTTP
+    // client has none, and for one that is this node applies the limit, and must see the rows past it to report the cut (issue
+    // #16079). Said in a header, so the body, and with it the leader's replay key, does not depend on this node (issue #15996)
+    final boolean noDefaultLimit = wholeRequest == null;
+    if (noDefaultLimit)
+      builder.header(LeaderForwardContext.FORWARDED_NO_DEFAULT_LIMIT_HEADER, "true");
+
     // The statement this forward is the work of, on this node (issue #9689). The leader records this node's id for it,
     // so a terminate here reaches the work there: relayed as "terminate query <this id>", which the leader resolves to
     // its own entry. Listed meanwhile as forwarded to the leader, and the client's tag travels with it. Under the cluster
@@ -7056,7 +7076,13 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           }
         });
 
-      final ResultSet resultSet = parseResultSetFromJson(response.body());
+      final JSONObject answer = new JSONObject(response.body());
+      // Cut by the leader's ceiling (by its default limit on a leader that does not read the header), and the write may be
+      // committed: said in the log, not thrown (issue #15996)
+      if (noDefaultLimit && answer.getBoolean("truncated", false))
+        logForwardedAnswerCut(answer.getInt("returned", -1));
+
+      final ResultSet resultSet = parseResultSetFromJson(answer);
       // The answer to the client's own body, in the rendering it asked for (issue #8359): the handler sends it as it is.
       // Parsed as well, for a caller that reads the result set, but only a 'record'-shaped body parses to its rows.
       if (wholeRequest != null)
@@ -7162,6 +7188,18 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       LogManager.instance().log(this, Level.WARNING, "Cannot relay the termination of query %s to the leader at %s", e,
           runningQuery.getId(), leaderServerUrl);
     }
+  }
+
+  private void logForwardedAnswerCut(final int returned) {
+    final long now = System.currentTimeMillis();
+    if (now - lastForwardedAnswerCutLog < FORWARDED_ANSWER_CUT_LOG_THROTTLE_MS)
+      return;
+    lastForwardedAnswerCutLog = now;
+    LogManager.instance().log(this, Level.WARNING,
+        "The leader cut the answer to a command forwarded on database '%s' at %d rows, the command itself being applied in full"
+            + " (see '%s'; a leader older than this node cuts at '%s')", getName(), returned,
+        GlobalConfiguration.SERVER_HTTP_QUERY_MAX_RESULT_ROWS.getKey(),
+        GlobalConfiguration.SERVER_HTTP_QUERY_DEFAULT_LIMIT.getKey());
   }
 
   /**
@@ -7273,7 +7311,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * from a local projection with a column of that name, which the gRPC service needs (issues #4688, #12519).
    */
   static ResultSet parseResultSetFromJson(final String json) {
-    final JSONObject responseJson = new JSONObject(json);
+    return parseResultSetFromJson(new JSONObject(json));
+  }
+
+  private static ResultSet parseResultSetFromJson(final JSONObject responseJson) {
     final InternalResultSet resultSet = new InternalResultSet();
 
     if (responseJson.has("result")) {
@@ -7399,6 +7440,15 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     // and answered it typed (issue #8355).
     if (RetryLaterException.class.getName().equals(exceptionClass))
       return new RetryLaterException(detail != null ? detail : message, parseRetryAfterSeconds(exceptionArgs));
+
+    // The answer the client asked for is over the leader's ceiling, and the leader rolled the command back: 413 with the ceiling
+    // here too, not a 500 (issue #16079)
+    if (ResultSetTooLargeException.class.getName().equals(exceptionClass))
+      try {
+        return new ResultSetTooLargeException(detail != null ? detail : message, Integer.parseInt(exceptionArgs));
+      } catch (final NumberFormatException ignored) {
+        // no ceiling to name: the generic fallback below
+      }
 
     // DuplicatedKeyException carries structured args (index name, keys, existing RID), so it is
     // reconstructed explicitly rather than from a plain message. The same parser the remote client uses, so a key value

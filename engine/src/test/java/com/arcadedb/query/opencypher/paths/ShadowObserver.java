@@ -125,7 +125,9 @@ public final class ShadowObserver implements CypherPlanningObserver {
       sample(key, text);
     }
 
-    if (physicalPlan == null)
+    // A statement on the steps may have a body the optimizer plans, which only a run of it tells (#15593)
+    final boolean onlyBodies = physicalPlan == null && statement.isReadOnly() && text != null && BothPaths.HAS_BODY.matcher(text).find();
+    if (physicalPlan == null && !onlyBodies)
       return;
     // The verdicts on the statements that write are counted apart from the reads
     final boolean writes = !statement.isReadOnly();
@@ -162,7 +164,11 @@ public final class ShadowObserver implements CypherPlanningObserver {
 
     try (final Footprint footprint = new Footprint(database, false)) {
       // The statement as planned: the text of a UNION branch or of a conditional branch is the whole statement
-      found(database, "", text, BothPaths.compare(database, statement, parameters, text, BUDGET_MILLIS));
+      final Outcome outcome = BothPaths.compare(database, statement, parameters, text, BUDGET_MILLIS);
+      if (!onlyBodies)
+        found(database, "", text, outcome);
+      else if (outcome.verdict() != Verdict.NOT_OPTIMIZED)
+        found(database, "BODIES:", text, outcome);
     } catch (final RuntimeException e) {
       count(verdicts, "SHADOW_ERROR");
       finding(database, "SHADOW_ERROR", text, e.toString());
@@ -286,7 +292,7 @@ public final class ShadowObserver implements CypherPlanningObserver {
     final String verdict = prefix + (differs && isRunByAUser(database) ? "DIFFERS (run by a user, not shown)" : outcome.verdict());
     count(verdicts, verdict);
     // A write both paths refuse is shown: the comparison may be what makes it fail
-    if (differs || outcome.verdict() == Verdict.BOTH_FAILED && !prefix.isEmpty())
+    if (differs || outcome.verdict() == Verdict.BOTH_FAILED && prefix.startsWith("WRITE"))
       finding(database, verdict, text, outcome.detail());
   }
 

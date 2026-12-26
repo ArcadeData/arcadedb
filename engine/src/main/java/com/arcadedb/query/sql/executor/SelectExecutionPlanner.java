@@ -1500,7 +1500,7 @@ public class SelectExecutionPlanner {
       info.projectionAfterOrderBy.setItems(new ArrayList<>());
       boolean keepsAll = false;
       for (final ProjectionItem item : info.projection.getItems()) {
-        final ProjectionItem after = projectionFromAlias(new Identifier(item.getProjectionAliasAsString()));
+        final ProjectionItem after = readBackColumn(item, info);
         // an excluded column stays excluded, rather than coming back as a null column (#12453)
         after.exclude = item.exclude;
         keepsAll |= item.isAll();
@@ -1556,6 +1556,38 @@ public class SelectExecutionPlanner {
   }
 
   /**
+   * The item by which a projection that runs after {@code info.projection} (after the ORDER BY or the UNWIND) reads the column of
+   * {@code item} back. By its name, except a {@code $} column of a GROUP BY: a {@code $} name resolves to the context variable before the
+   * column of the row, so a LET key answered the last record's value for every group. That one is read off the row.
+   */
+  private static ProjectionItem readBackColumn(final ProjectionItem item, final QueryPlanningInfo info) {
+    final String name = item.getProjectionAliasAsString();
+    if (info.groupBy == null || item.exclude || !name.startsWith("$"))
+      return projectionFromAlias(new Identifier(name));
+    return new RowColumn(new Identifier(name));
+  }
+
+  /**
+   * A column taken from the row as it is, whatever its name. Computing it a second time under another alias instead would give an ORDER BY
+   * and the result two different values of a nondeterministic item.
+   */
+  private static final class RowColumn extends ProjectionItem {
+    private RowColumn(final Identifier name) {
+      super(new Expression(name), name, null);
+    }
+
+    @Override
+    public Object execute(final Result row, final CommandContext context) {
+      return row.getProperty(getProjectionAliasAsString());
+    }
+
+    @Override
+    public ProjectionItem copy() {
+      return new RowColumn(getAlias().copy());
+    }
+  }
+
+  /**
    * Adds UNWIND fields to projections if they are not already present.
    * This ensures the UNWIND step can access the field values even when projections would otherwise exclude them.
    * <p>
@@ -1565,8 +1597,9 @@ public class SelectExecutionPlanner {
    * projection drops: a record attribute ({@code @rid}), a record-level function ({@code out()}), a field read only inside
    * a method or index argument ({@code a[b]}) or a {@code CASE}. Any other operand reads the projected row, and every
    * field it is seen to read is brought into the projection the way a bare field is; when the row is projected from a
-   * record (no aggregation), the projection also carries that record under {@link UnwindStep#RECORD_ALIAS}, and the
+   * record (no split aggregation), the projection also carries that record under {@link UnwindStep#RECORD_ALIAS}, and the
    * UNWIND evaluates the operand on the row laid over it, so a name the row lacks is read off the record (issue #11563).
+   * In a GROUP BY without an aggregate the record is one of the group, the one its other values are taken from.
    */
   private static void addUnwindProjections(final QueryPlanningInfo info, final CommandContext context) {
     if (info.unwind == null || info.unwind.getItems() == null || info.unwind.getItems().isEmpty()
@@ -1580,7 +1613,7 @@ public class SelectExecutionPlanner {
     final List<ProjectionItem> earlyOperandProjections = new ArrayList<>();
     final List<String> unwindAliases = new ArrayList<>();
 
-    // an aggregated row is not a record, so no operand can be evaluated against the record there
+    // the row a split aggregation answers is not a record, so no operand can be evaluated against the record there
     final Set<String> lateNames = info.preAggregateProjection == null ? namesReadOnlyAfterProjection(info, true) : null;
     boolean[] overRecord = null;
 
@@ -1659,7 +1692,7 @@ public class SelectExecutionPlanner {
       info.projectionAfterUnwind.setItems(new ArrayList<>());
       boolean keepsAll = false;
       for (final ProjectionItem item : info.projection.getItems()) {
-        final ProjectionItem after = projectionFromAlias(new Identifier(item.getProjectionAliasAsString()));
+        final ProjectionItem after = readBackColumn(item, info);
         // an excluded column stays excluded, rather than coming back as a null column
         after.exclude = item.exclude;
         keepsAll |= item.isAll();
@@ -1682,6 +1715,11 @@ public class SelectExecutionPlanner {
         if (info.preAggregateProjection != null) {
           info.preAggregateProjection.getItems().add(item);
           info.aggregateProjection.getItems().add(projectionFromAlias(item.getAlias()));
+          info.projection.getItems().add(projectionFromAlias(item.getAlias()));
+        } else if (info.groupBy != null && info.aggregateProjection != null) {
+          // the unsplit GROUP BY: its aggregated row holds only the keys, so the aggregation takes what the UNWIND reads from a record
+          // of the group, as it does with an aggregate in the projection, or the UNWIND would read null (#15992)
+          info.aggregateProjection.getItems().add(item);
           info.projection.getItems().add(projectionFromAlias(item.getAlias()));
         } else {
           info.projection.getItems().add(item);

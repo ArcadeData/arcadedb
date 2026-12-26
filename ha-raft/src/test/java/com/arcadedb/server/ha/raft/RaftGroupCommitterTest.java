@@ -51,8 +51,10 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -511,6 +513,30 @@ class RaftGroupCommitterTest {
         .isInstanceOf(ReplicationDispatchedTimeoutException.class)
         .hasMessageContaining("re-sent after an attempt that may have reached a log")
         .hasMessageContaining("outcome unknown");
+  }
+
+  /** The encoded entry can be tens of megabytes: it has to reach the Raft client as the instance the encoder built. */
+  @Test
+  void theEntryReachesTheRaftClientWithoutACopy() {
+    final RaftClientReply reply = mock(RaftClientReply.class);
+    when(reply.isSuccess()).thenReturn(true);
+    when(reply.getLogIndex()).thenReturn(7L);
+    final List<Message> sent = new CopyOnWriteArrayList<>();
+    final RaftClient client = mock(RaftClient.class, RETURNS_DEEP_STUBS);
+    when(client.async().send(any(Message.class))).thenAnswer(invocation -> {
+      sent.add(invocation.getArgument(0));
+      return CompletableFuture.completedFuture(reply);
+    });
+
+    final ByteString entry = RaftLogEntryCodec.encodeTxEntry("db", new byte[] { 1, 2, 3 }, Map.of(1, 1));
+    final RaftGroupCommitter committer = new RaftGroupCommitter(client, Quorum.MAJORITY, 2_000);
+    try {
+      assertThat(committer.submitAndWait(entry)).isEqualTo(7L);
+    } finally {
+      committer.stop();
+    }
+    assertThat(sent).hasSize(1);
+    assertThat(sent.getFirst().getContent()).isSameAs(entry);
   }
 
   private static StateMachineException sizeRefusal() {

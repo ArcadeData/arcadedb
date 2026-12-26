@@ -56,6 +56,15 @@ public interface SecurityManager {
   default void checkBucketDetach(final DatabaseInternal database, final String bucketName, final String typeName) {
   }
 
+  /**
+   * The user {@code name} as {@code database} sees it, with the permissions it has now, or {@code null} when there is no such user.
+   * The name is the one {@link SecurityDatabaseUser#getName()} answers. The refreshes of the materialized views and of the continuous
+   * aggregates need it: an implementation that binds users to the threads of a database has to provide it.
+   */
+  default SecurityDatabaseUser getDatabaseUser(final DatabaseInternal database, final String name) {
+    throw new UnsupportedOperationException(getClass().getName() + " does not look up the users of a database by name");
+  }
+
   default Set<String> getUsers() {
     throw new UnsupportedOperationException("User management requires server mode");
   }

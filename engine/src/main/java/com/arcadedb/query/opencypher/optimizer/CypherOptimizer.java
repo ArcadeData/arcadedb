@@ -90,6 +90,7 @@ import com.arcadedb.query.opencypher.executor.operators.GAVVarLengthExpand;
 import com.arcadedb.query.opencypher.executor.operators.VarLengthExpand;
 import com.arcadedb.query.opencypher.executor.steps.MatchEdgeByTypeScanStep;
 import com.arcadedb.query.opencypher.parser.FunctionValidator;
+import com.arcadedb.query.opencypher.executor.operators.ValueHashJoin;
 import com.arcadedb.query.opencypher.optimizer.plan.AnchorSelection;
 import com.arcadedb.query.opencypher.optimizer.plan.LogicalNode;
 import com.arcadedb.query.opencypher.optimizer.plan.LogicalPlan;
@@ -248,7 +249,7 @@ public class CypherOptimizer {
   public static CypherOptimizer forSegment(final DatabaseInternal database, final CypherStatement statement,
       final MatchSegment segment, final Map<String, Object> parameters, final boolean readsViews) {
     final List<MatchClause> matches = statement.getMatchClauses();
-    final boolean whole = segment.firstClause() == 0 && matches != null && segment.matches().size() == matches.size();
+    final boolean whole = !segment.readsInputRows() && matches != null && segment.matches().size() == matches.size();
     return new CypherOptimizer(database, statement, parameters, whole ? null : segment, readsViews);
   }
 
@@ -265,7 +266,21 @@ public class CypherOptimizer {
       plan.setEstimatedForItsUser(statisticsProvider.isEstimatedForItsUser());
     if (plan != null && !statement.isReadOnly())
       readRangesFirstWhereWritten(plan.getRootOperator(), CypherEagernessAnalyzer.ofPropertyWrites(statement.getClausesInOrder()));
+    if (plan != null && segment != null && segment.seeded())
+      keepJoinTables(plan.getRootOperator());
     return plan;
+  }
+
+  /** The plan of a subquery body runs again for every row of the enclosing statement: its hash joins keep their tables (#15593). */
+  private static void keepJoinTables(final PhysicalOperator operator) {
+    if (operator == null)
+      return;
+    if (operator instanceof ValueHashJoin join)
+      join.setKeepTable(true);
+    else if (operator instanceof CartesianProduct product)
+      product.setKeepRight(true);
+    for (final PhysicalOperator input : operator.getInputs())
+      keepJoinTables(input);
   }
 
   /**
@@ -322,8 +337,8 @@ public class CypherOptimizer {
     final List<String> typeNames = extractTypeNames(logicalPlan);
     statisticsProvider.collectStatistics(typeNames);
 
-    // A segment after another clause starts from the rows of that clause, which bind a node of every part of its pattern
-    if (segment != null && segment.firstClause() > 0)
+    // A segment after another clause starts from the rows of that clause, and the first one of a subquery body from its seed row
+    if (segment != null && segment.readsInputRows())
       return planFromInputRows(logicalPlan);
 
     // Handle independent node-only patterns whether they are written as separate MATCH clauses or
@@ -505,6 +520,7 @@ public class CypherOptimizer {
       throw new IllegalStateException("No node of the input rows in the pattern of the segment at clause " + segment.firstClause());
 
     final TargetLabels[] labels = new TargetLabels[inputNodes.size()];
+    final boolean atMostOneSeed = segment.seeded() && inputHoldsAtMostOneRow(statement, segment.firstClause());
     long estimatedRows = 1;
     for (int i = 0; i < labels.length; i++) {
       final LogicalNode node = logicalPlan.getNodes().get(inputNodes.get(i));
@@ -512,7 +528,9 @@ public class CypherOptimizer {
       // The input is costed as the nodes of the labels it is checked for, at most: no clause before has an estimate to hand on
       final long nodes = node.getLabels().isEmpty() ? statisticsProvider.getReadableVertexCardinality() :
           statisticsProvider.getMatchingVertexCardinality(node.getLabels(), true);
-      estimatedRows = Math.max(estimatedRows, nodes);
+      // The seed row of a subquery body is one, as the joins onto it are told (#15593)
+      if (!atMostOneSeed)
+        estimatedRows = Math.max(estimatedRows, nodes);
     }
     final InputRows input = new InputRows(segment.firstClause(), inputNodes.toArray(new String[0]), labels, estimatedRows);
     final String first = inputNodes.getFirst();
@@ -700,6 +718,7 @@ public class CypherOptimizer {
 
     final DisconnectedPatternJoinPlanner joinPlanner = new DisconnectedPatternJoinPlanner(database, logicalPlan, statisticsProvider,
         buffersMayReloadRecords());
+    joinPlanner.setSubqueryBody(segment.seeded());
     for (final PatternPart part : freeParts) {
       final List<DisconnectedPatternJoinPlanner.Unit> candidates = new ArrayList<>(part.nodes().size());
       for (final String node : nodesToStartFrom(logicalPlan, part))
@@ -842,7 +861,7 @@ public class CypherOptimizer {
   /**
    * Whether a LIMIT after the segment can stop the reading of its rows, and so of the rows of the clauses before it: a LIMIT with no
    * clause in between that reads every row before it hands one on (an aggregation, an ORDER BY). A DISTINCT hands on each new row
-   * as it meets it, so it does not stop the cut.
+   * as it meets it, so it does not stop the cut. The statement a subquery body belongs to may stop reading it at any row (#15593).
    */
   private boolean rowsAfterTheSegmentCanBeCutShort() {
     final List<ClauseEntry> clauses = statement.getClausesInOrder();
@@ -858,7 +877,7 @@ public class CypherOptimizer {
     final ReturnClause returnClause = statement.getReturnClause();
     if (returnClause != null && returnClause.hasAggregations() || statement.getOrderByClause() != null)
       return false;
-    return statement.getLimit() != null;
+    return segment.seeded() || statement.getLimit() != null;
   }
 
   /**
@@ -2192,8 +2211,9 @@ public class CypherOptimizer {
         relationship.getVariable(), targetVariable, relationship.getPathVariable());
     final VarLengthExpand.TraversalSpec traversal = new VarLengthExpand.TraversalSpec(relationship.getPattern(),
         direction, reverseResultPath, relationship.getPathMode());
-    // The hop's ends as written, whichever of them the plan starts from: the rule is the same in both directions
-    final boolean distinctEndpoints = segment == null && VariableLengthDistinctEndpoints.applies(statement, null, relationship.getPattern(),
+    // The hop's ends as written, whichever of them the plan starts from: the rule is the same in both directions. It holds for a
+    // statement that is one MATCH and its RETURN, which the body of a subquery may be too: its row binds the ends or nothing (#15593)
+    final boolean distinctEndpoints = (segment == null || segment.seeded()) && VariableLengthDistinctEndpoints.applies(statement, null, relationship.getPattern(),
         relationship.getSourceVariable(), relationship.getTargetVariable(), relationship.getPathVariable());
 
     // A reachability search the view can answer alone walks its adjacency instead of the edge lists (issue #10548)

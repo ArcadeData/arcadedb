@@ -679,6 +679,7 @@ public class ArcadeDBServer {
 
     // Discover plugins from lib/plugins directory
     pluginManager.discoverPlugins();
+    notifyAlreadyRegistered();
 
     LogManager.instance().log(this, Level.INFO, "Starting ArcadeDB Server in %s mode with plugins %s ...",
         configuration.getValueAsString(GlobalConfiguration.SERVER_MODE),
@@ -1938,6 +1939,7 @@ public class ArcadeDBServer {
       serverDatabase = new ServerDatabase(this, embeddedDatabase);
 
       // FORCE LOADING INTO THE SERVER
+      notifyOpening(databaseName, embeddedDatabase);
       databases.put(databaseName, serverDatabase);
       closedByCommand.remove(databaseName);
     }
@@ -2347,6 +2349,7 @@ public class ArcadeDBServer {
       serverDatabase = new ServerDatabase(this, wrapForHA(database));
       if (restoringDatabaseNames.contains(databaseName))
         refuseWritesWhileRestoring(serverDatabase);
+      notifyOpening(databaseName, database);
       databases.put(databaseName, serverDatabase);
       closedByCommand.remove(databaseName);
     }
@@ -2487,6 +2490,35 @@ public class ArcadeDBServer {
 
     if (removed != null)
       notifyUnregistered(databaseName);
+  }
+
+  /**
+   * Hands every discovered plugin, configured yet or not, a database that is about to enter the registry (issue #12592): nobody can
+   * reach it through this server before the plugins return. Runs under {@link #databasesLock}.
+   */
+  private void notifyOpening(final String databaseName, final DatabaseInternal database) {
+    if (pluginManager == null)
+      return;
+
+    for (final ServerPlugin plugin : pluginManager.getPlugins())
+      try {
+        plugin.onDatabaseOpening(database);
+      } catch (final Exception e) {
+        LogManager.instance().log(this, Level.SEVERE, "Error on notifying plugin '%s' that database '%s' is opening", e, plugin.getName(),
+            databaseName);
+      }
+  }
+
+  /**
+   * {@link #notifyOpening} for the databases an embedder registered or created before the start of the server, when no plugin was
+   * discovered yet. No listener is up at this point, so no request can have reached them.
+   */
+  private void notifyAlreadyRegistered() {
+    synchronized (databasesLock) {
+      for (final Map.Entry<String, ServerDatabase> entry : databases.entrySet())
+        if (entry.getValue().isOpen())
+          notifyOpening(entry.getKey(), entry.getValue().getWrappedDatabaseInstance());
+    }
   }
 
   /**
@@ -2995,6 +3027,7 @@ public class ArcadeDBServer {
         if (restoringDatabaseNames.contains(databaseName))
           refuseWritesWhileRestoring(db);
 
+        notifyOpening(databaseName, embDatabase);
         databases.put(databaseName, db);
         closedByCommand.remove(databaseName);
         loaded = true;

@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.executor.steps.MatchNodeStep;
+import com.arcadedb.query.opencypher.planner.SubqueryBodyPlanner;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 
@@ -48,7 +49,15 @@ public final class SubqueryPlans {
   private       long                                          chainsBuilt;
   private       long                                          chainsReused;
 
-  private SubqueryPlans() {
+  private final SubqueryBodyPlanner bodyPlanner;
+
+  private SubqueryPlans(final SubqueryBodyPlanner bodyPlanner) {
+    this.bodyPlanner = bodyPlanner;
+  }
+
+  /** Who plans the MATCH clauses of the bodies (#15593). */
+  SubqueryBodyPlanner getBodyPlanner() {
+    return bodyPlanner;
   }
 
   /**
@@ -73,12 +82,13 @@ public final class SubqueryPlans {
    * An enclosing context that carries the read-only flag of a Cypher plan but no plans belongs to a statement that can
    * write, and passes that on to everything nested in it.
    */
-  static void install(final BasicCommandContext context, final CommandContext outerContext, final CypherStatement statement) {
+  static void install(final BasicCommandContext context, final CommandContext outerContext, final CypherStatement statement,
+      final SubqueryBodyPlanner bodyPlanner) {
     if (!statement.isReadOnly())
       return;
 
     if (outerContext == null) {
-      context.setVariable(CONTEXT_KEY, new SubqueryPlans());
+      context.setVariable(CONTEXT_KEY, new SubqueryPlans(bodyPlanner));
       return;
     }
 
@@ -86,7 +96,7 @@ public final class SubqueryPlans {
     if (outer instanceof SubqueryPlans)
       context.setVariable(CONTEXT_KEY, outer);
     else if (outerContext.getVariable(MatchNodeStep.READ_ONLY_STATEMENT_KEY) == null)
-      context.setVariable(CONTEXT_KEY, new SubqueryPlans());
+      context.setVariable(CONTEXT_KEY, new SubqueryPlans(bodyPlanner));
   }
 
   /** The plan of {@code body} built earlier in this statement execution, or null. */
