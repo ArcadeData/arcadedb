@@ -404,6 +404,26 @@ a.nav-link.active.show {
   color: var(--color-on-brand) !important;
 }
 
+.editor-append-btn {
+  width: 34px;
+  height: 34px;
+  margin-left: 4px;
+  border-radius: 50%;
+  font-size: 0.85rem;
+  color: var(--color-brand);
+  border: 1px solid var(--color-brand);
+}
+
+.editor-append-btn:hover:not(:disabled) {
+  color: var(--color-brand);
+  background-color: var(--color-brand-light);
+}
+
+.editor-append-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
 .CodeMirror {
   color: var(--text-primary);
   font-size: 1rem;

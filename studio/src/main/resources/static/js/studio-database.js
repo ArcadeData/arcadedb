@@ -3220,7 +3220,7 @@ function browseType(typeName) {
     $("#resultJson").val(JSON.stringify(data, null, 2));
 
     if (globalCy != null && globalResultset != null && data.result.vertices.length > 0) {
-      appendToGraph(data.result);
+      reportAppendResult(appendToGraph(data.result));
       $("#result-num").html(globalResultset.vertices.length + " vertices, " + globalTotalEdges + " edges");
     } else {
       globalResultset = data.result;
@@ -3234,6 +3234,72 @@ function browseType(typeName) {
     $("#executeSpinner").hide();
     globalNotifyError(jqXHR.responseText);
   });
+}
+
+/**
+ * The "Add to graph" button: runs the editor query (the selection, or the whole editor, as Run does) and merges its
+ * graph result into the graph on the canvas instead of replacing it. It never replaces: when the graph cannot take the
+ * result (no graph, another database, a language that does not return a graph, a failed or empty query) the graph is
+ * left exactly as it was and the user is told why.
+ */
+function appendQueryToGraph() {
+  const database = getCurrentDatabase();
+  const language = $("#inputLanguage").val();
+
+  const blocked = graphAppendBlockedReason(database, language, $("#tabs-command .active").attr("id"));
+  if (blocked != null) {
+    globalNotify("Add to graph", blocked, "info");
+    return;
+  }
+
+  let command = editor.getSelection();
+  if (command == null || command.length <= 4) command = editor.getValue();
+  if (command == null || command.trim() === "") {
+    globalNotify("Add to graph", "The query is empty.", "info");
+    return;
+  }
+
+  const graph = globalCy;
+
+  globalGraphAppendBusy = true;
+  updateGraphAppendButton();
+  $("#executeSpinner").show();
+
+  const beginTime = new Date();
+
+  jQuery
+    .ajax({
+      type: "POST",
+      url: "api/v1/command/" + encodeDatabaseName(database),
+      data: JSON.stringify({ language: language, command: command, limit: parseInt($("#inputLimit").val()), serializer: "studio" }),
+      beforeSend: function (xhr) {
+        xhr.setRequestHeader("Authorization", globalCredentials);
+      },
+    })
+    .done(function (data) {
+      // The graph on the canvas, or the database, changed while the query ran: the result belongs to another graph
+      if (globalCy !== graph || getCurrentDatabase() !== database || globalGraphDatabase !== database) {
+        globalNotify("Add to graph", "The graph or the database changed while the query ran, so its result was not added.", "warning");
+        return;
+      }
+
+      const summary = appendToGraph(data.result);
+      if (summary == null) globalNotify("Add to graph", "The server returned no result to add, the graph is unchanged.", "info");
+      reportAppendResult(summary);
+      if (summary != null && summary.outcome !== "noGraphElements") {
+        $("#result-elapsed").html(new Date() - beginTime);
+        $("#result-num").html(globalResultset.vertices.length + " vertices, " + globalTotalEdges + " edges");
+      }
+      $("#inputGraphSearch").val("");
+    })
+    .fail(function (jqXHR) {
+      globalNotifyError(jqXHR.responseText);
+    })
+    .always(function () {
+      globalGraphAppendBusy = false;
+      $("#executeSpinner").hide();
+      updateGraphAppendButton();
+    });
 }
 
 // Quick-action helpers for the type and view detail panes. The SQL is built here, where quoteSqlName() applies, instead of
@@ -3253,6 +3319,7 @@ function countRecords(typeName) {
 
 function executeCommand(language, query) {
   globalResultset = null;
+  updateGraphAppendButton();
 
   if (language != null) setEditorLanguage(language);
   else language = $("#inputLanguage").val();
