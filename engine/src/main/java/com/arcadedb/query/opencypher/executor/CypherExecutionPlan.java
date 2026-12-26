@@ -233,6 +233,20 @@ public class CypherExecutionPlan {
     return this;
   }
 
+  /** False when the steps of this plan, and of the plans nested in it, take no node from a Graph Analytical View (issue #15997). */
+  private boolean viewNodes = true;
+
+  /**
+   * Says, before this plan is run, whether its steps may take nodes from a Graph Analytical View: not in a branch of a UNION next to
+   * one that writes, see {@link UnionStatement#anotherBranchWrites} (issue #15997).
+   *
+   * @return this plan
+   */
+  public CypherExecutionPlan withViewNodes(final boolean viewNodes) {
+    this.viewNodes = viewNodes;
+    return this;
+  }
+
   /**
    * The step chain the last seeded run of this body built, kept to run the next outer row of the same statement execution on
    * (issue #12136). Set only under {@link SubqueryPlans}, so only for a statement that cannot write, and only for a chain
@@ -778,11 +792,13 @@ public class CypherExecutionPlan {
   /**
    * Makes a nested plan read the graph views through the pins of the statement it is part of, and a top-level plan open that
    * statement's scope (issue #10415): every operator of the statement, the nested plans' included, then reads one snapshot of
-   * each view however many times it is rebuilt meanwhile.
+   * each view however many times it is rebuilt meanwhile. A plan that takes no node from a view narrows the scope for itself and
+   * the plans nested in it (issue #15997).
    */
-  private static void inheritGraphViewPins(final BasicCommandContext context, final CommandContext outerContext) {
-    final GraphViewPins pins = outerContext != null ? outerContext.getGraphViewPins() : null;
-    context.setGraphViewPins(pins != null ? pins : new GraphViewPins());
+  private void inheritGraphViewPins(final BasicCommandContext context, final CommandContext outerContext) {
+    final GraphViewPins outerPins = outerContext != null ? outerContext.getGraphViewPins() : null;
+    final GraphViewPins pins = outerPins != null ? outerPins : new GraphViewPins();
+    context.setGraphViewPins(viewNodes ? pins : pins.withholdingNodes());
   }
 
   /** Whether the plan holds the optimizer's plans of runs of MATCH clauses, which steps of the chain run (#15769). */
@@ -860,7 +876,8 @@ public class CypherExecutionPlan {
         final List<CypherExecutionPlan> plans = new ArrayList<>(branches.size());
         for (int i = 0; i < branches.size(); i++) {
           final CypherExecutionPlan branchPlan = new CypherExecutionPlan(database, branches.get(i), parameters, configuration, null,
-              expressionEvaluator).withSeedGlobalToBody(seedGlobalToBody);
+              expressionEvaluator).withSeedGlobalToBody(seedGlobalToBody)
+              .withViewNodes(viewNodes && !unionStmt.anotherBranchWrites(branches.get(i)));
           CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.SEEDED_UNION_BRANCH, branches.get(i));
           branchPlan.setEnclosingSelection(branchEnclosingSelections != null ? branchEnclosingSelections[i] : enclosingSelection);
           plans.add(branchPlan);
@@ -1531,6 +1548,7 @@ public class CypherExecutionPlan {
     context.setDatabase(database);
     context.setInputParameters(parameters);
     setupFunctionResolver(context);
+    inheritGraphViewPins(context, null);
     return canUseOptimizedPhysicalPlan() ? stepBuilder.buildExecutionStepsWithOptimizer(context) : stepBuilder.buildExecutionSteps(context);
   }
 

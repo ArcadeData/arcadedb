@@ -71,6 +71,19 @@ public class UnionStatement implements CypherStatement {
   }
 
   /**
+   * Whether a branch other than {@code branch} writes (issue #15961). The branches run one after the other, and the rows of an
+   * earlier one are read after a later one has written: their nodes must hold what the branch read, and not look their records up
+   * then. Where the branches are planned before the first one runs, a later one must not be planned over what an earlier one is
+   * about to change either.
+   */
+  public boolean anotherBranchWrites(final CypherStatement branch) {
+    for (final CypherStatement other : queries)
+      if (other != branch && !other.isReadOnly()) // NOPMD: by identity, the same text may be written twice
+        return true;
+    return false;
+  }
+
+  /**
    * Returns the UNION ALL flags.
    * unionAllFlags[i] is true if the union between queries[i] and queries[i+1] is UNION ALL.
    */
