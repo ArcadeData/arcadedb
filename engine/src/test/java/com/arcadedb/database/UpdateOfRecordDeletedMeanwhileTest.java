@@ -116,8 +116,9 @@ class UpdateOfRecordDeletedMeanwhileTest extends TestHelper {
         database.lookupByRID(rids[0], true).asVertex().newEdge("e", database.lookupByRID(rids[1], true).asVertex(), "name", "new");
     }, false, 1)).isInstanceOf(ConcurrentModificationException.class);
     database.transaction(() -> {
-      assertThat(database.countType("v", false)).isEqualTo(2);
-      assertThat(database.countType("e", false)).isZero();
+      // read, not counted: countType() answers from a cached counter
+      assertThat(database.iterateType("v", false)).toIterable().hasSize(2);
+      assertThat(database.iterateType("e", false)).toIterable().isEmpty();
       assertThat(database.lookupByRID(rids[0], true).asVertex().countEdges(Vertex.DIRECTION.OUT, "e")).isZero();
     });
   }

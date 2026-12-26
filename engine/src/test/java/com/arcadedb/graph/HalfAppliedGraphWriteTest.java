@@ -21,7 +21,10 @@ package com.arcadedb.graph;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.StatementSavepoint;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.event.AfterRecordCreateListener;
+import com.arcadedb.event.AfterRecordDeleteListener;
 import com.arcadedb.event.BeforeRecordCreateListener;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordVetoedException;
@@ -35,6 +38,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -141,6 +145,109 @@ class HalfAppliedGraphWriteTest extends TestHelper {
       database.getEvents().unregisterListener(refusing);
     }
     counts(3, 1);
+  }
+
+  /** The vertex is deleted by then, although the delete did not return. */
+  @Test
+  void aListenerFailsAfterTheVertexToMoveWasDeleted() {
+    final AfterRecordDeleteListener failing = record -> {
+      if (record instanceof Vertex)
+        throw new IllegalStateException("no deletes");
+    };
+    database.getEvents().registerListener(failing);
+    try {
+      database.begin();
+      assertThatThrownBy(() -> vertex(b).moveToType("Other")).isInstanceOf(IllegalStateException.class);
+      commitIsRefused();
+    } finally {
+      database.getEvents().unregisterListener(failing);
+    }
+    counts(3, 1);
+  }
+
+  /** The entry of the first vertex is written by then. */
+  @SuppressWarnings("deprecation")
+  @ParameterizedTest
+  @ValueSource(strings = { "newEdge", "newLightEdge", "newEdges" })
+  void aListenerFailsAfterTheFirstEntryOfALightweightEdge(final String call) {
+    final GraphEngine.EdgeWriteListener failing = new GraphEngine.EdgeWriteListener() {
+      @Override
+      public void onLightEdgeCreated(final Edge edge) {
+        throw new IllegalStateException("no light edges");
+      }
+
+      @Override
+      public void onEdgesWrittenInBulk(final Set<String> edgeTypeNames) {
+        // not called by these
+      }
+    };
+    final GraphEngine engine = ((DatabaseInternal) database).getGraphEngine();
+    engine.registerEdgeWriteListener(failing);
+    try {
+      database.begin();
+      assertThatThrownBy(() -> {
+        switch (call) {
+        case "newEdge" -> vertex(a).newEdge("Light", vertex(b));
+        case "newLightEdge" -> vertex(a).newLightEdge("Light", vertex(b));
+        default -> engine.newEdges((VertexInternal) vertex(a),
+            List.of(new GraphEngine.CreateEdgeOperation("Light", vertex(b), new Object[0])), true);
+        }
+      }).isInstanceOf(IllegalStateException.class);
+      commitIsRefused();
+    } finally {
+      engine.unregisterEdgeWriteListener(failing);
+    }
+    counts(3, 1);
+  }
+
+  /** A function a statement calls can handle the failure and commit before the statement ends. */
+  @Test
+  void theCommitInsideTheRunningStatementIsRefused() {
+    database.begin();
+    final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
+    final StatementSavepoint statement = tx.beginStatement();
+    assertThatThrownBy(() -> newEdges(5, 99)).isInstanceOf(ValidationException.class);
+    assertThatThrownBy(() -> tx.commit1stPhase(true)).isInstanceOf(TransactionException.class)
+        .hasMessageContaining("after a part of it was written");
+    // the statement can still be taken back, and the transaction goes on
+    assertThat(tx.rollbackStatement(statement)).isTrue();
+    tx.endStatement(statement);
+    vertex(a).newEdge("E", vertex(b), "n", 2);
+    database.commit();
+    counts(3, 2);
+  }
+
+  /** Without a transaction of the caller, the call is one transaction: the record of the edge was committed on its own. */
+  @SuppressWarnings("deprecation")
+  @ParameterizedTest
+  @ValueSource(strings = { "newEdge", "newEdge light", "newLightEdge", "newEdges" })
+  void aCallThatStartsItsOwnTransaction(final String call) {
+    delete(c);
+    database.setAutoTransaction(true);
+    try {
+      assertThatThrownBy(() -> newEdgeWithoutTransaction(call, c)).isInstanceOf(RuntimeException.class);
+      assertThat(database.isTransactionActive()).isFalse();
+      counts(2, 0);
+      newEdgeWithoutTransaction(call, b);
+      assertThat(database.isTransactionActive()).isFalse();
+    } finally {
+      database.setAutoTransaction(false);
+    }
+    database.transaction(() -> {
+      assertThat(vertex(a).countEdges(Vertex.DIRECTION.OUT)).isEqualTo(1);
+      assertThat(vertex(b).countEdges(Vertex.DIRECTION.IN)).isEqualTo(1);
+    });
+  }
+
+  @SuppressWarnings("deprecation")
+  private void newEdgeWithoutTransaction(final String call, final RID to) {
+    switch (call) {
+    case "newEdge" -> vertex(a).newEdge("E", to);
+    case "newEdge light" -> vertex(a).newEdge("Light", to);
+    case "newLightEdge" -> vertex(a).newLightEdge("Light", to);
+    default -> ((DatabaseInternal) database).getGraphEngine()
+        .newEdges((VertexInternal) vertex(a), List.of(new GraphEngine.CreateEdgeOperation("E", to, new Object[0])), true);
+    }
   }
 
   /** What failed before its first write, or took it back itself, leaves the transaction as it was. */

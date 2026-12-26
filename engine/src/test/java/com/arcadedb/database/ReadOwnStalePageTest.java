@@ -63,11 +63,12 @@ class ReadOwnStalePageTest extends TestHelper {
     database.begin();
     database.command("sql", "INSERT INTO D SET id = 1, f = 0");
     commitFromAnotherThread("sql", "INSERT INTO D SET id = 100, f = 0");
-    final long updated = countOf(database.command("sql", "UPDATE D SET f = 1 WHERE id = 100"));
-    final Throwable failure = commitOrFailure();
+    final long[] updated = new long[1];
+    final Throwable failure = failureOfStatementOrCommit(
+        () -> updated[0] = countOf(database.command("sql", "UPDATE D SET f = 1 WHERE id = 100")));
 
     if (failure == null)
-      assertThat(updated).as("an UPDATE that matched no row must not commit when the row was committed before it ran")
+      assertThat(updated[0]).as("an UPDATE that matched no row must not commit when the row was committed before it ran")
           .isEqualTo(1L);
     else
       assertThat(failure).isInstanceOf(ConcurrentModificationException.class);
@@ -115,8 +116,8 @@ class ReadOwnStalePageTest extends TestHelper {
     database.begin();
     database.command("opencypher", "CREATE (:D {id: 1, f: 0})");
     commitFromAnotherThread("opencypher", "CREATE (:D {id: 100, f: 0})");
-    database.command("opencypher", "MERGE (n:D {id: 100}) ON CREATE SET n.f = 2 ON MATCH SET n.f = 1 RETURN n.f").close();
-    final Throwable failure = commitOrFailure();
+    final Throwable failure = failureOfStatementOrCommit(() ->
+        database.command("opencypher", "MERGE (n:D {id: 100}) ON CREATE SET n.f = 2 ON MATCH SET n.f = 1 RETURN n.f").close());
 
     if (failure != null)
       assertThat(failure).isInstanceOf(ConcurrentModificationException.class);
@@ -220,11 +221,12 @@ class ReadOwnStalePageTest extends TestHelper {
     database.begin();
     database.command("sql", "INSERT INTO D SET id = 1, f = 0").close();
     commitFromAnotherThread("sql", "INSERT INTO D SET id = 100, f = 0");
-    final long updated = countOf(database.command("sql", "UPDATE D SET f = 1 WHERE id = 100"));
-    final Throwable failure = commitOrFailure();
+    final long[] updated = new long[1];
+    final Throwable failure = failureOfStatementOrCommit(
+        () -> updated[0] = countOf(database.command("sql", "UPDATE D SET f = 1 WHERE id = 100")));
 
     if (failure == null)
-      assertThat(updated).as("an UPDATE whose scan missed a committed row must not commit").isEqualTo(1L);
+      assertThat(updated[0]).as("an UPDATE whose scan missed a committed row must not commit").isEqualTo(1L);
     else
       assertThat(failure).isInstanceOf(ConcurrentModificationException.class);
     assertThat(valuesOf("SELECT f FROM D WHERE id = 100")).containsExactly(failure == null ? 1 : 0);
@@ -1176,6 +1178,20 @@ class ReadOwnStalePageTest extends TestHelper {
     thread.start();
     thread.join();
     assertThat(error.get()).isNull();
+  }
+
+  /**
+   * The conflict of a statement that writes a row committed on a page the transaction already held (#12644, #16033) comes from the
+   * statement, and of any other from the commit: both are the same retryable refusal.
+   */
+  private Throwable failureOfStatementOrCommit(final Runnable statement) {
+    try {
+      statement.run();
+    } catch (final ConcurrentModificationException e) {
+      database.rollback();
+      return e;
+    }
+    return commitOrFailure();
   }
 
   private Throwable commitOrFailure() {

@@ -2539,11 +2539,14 @@ public class TransactionContext implements Transaction {
   /**
    * {@link #checkRecordIsStillTheOneRead} for an update that waits for the commit. A record that is gone from the page is refused here
    * and not at the commit: a record this transaction inserts can take its slot in between, and the commit would write the update of the
-   * deleted record over it.
+   * deleted record over it. So is one a concurrent commit created on a page this transaction already held (#12644): its copy of the page
+   * has no slot to write it through, and the slot is free for an insert as soon as another commit deletes the record.
    */
   private static void checkQueuedUpdate(final LocalBucket bucket, final RID rid, final BasePage recordPage, final Record record) {
     if (recordPage != null && !bucket.holdsRecordAt(rid, recordPage))
-      throw new ConcurrentModificationException("Record " + rid + " updated in transaction was deleted by a concurrent transaction");
+      throw new ConcurrentModificationException("Record " + rid + " updated in transaction was " + (bucket.isRecordHiddenByOwnPageImage(rid) ?
+          "created by a concurrent transaction after this one took its page" :
+          "deleted by a concurrent transaction") + ". Please retry the operation");
     checkRecordIsStillTheOneRead(bucket, rid, recordPage, record);
   }
 
@@ -5284,6 +5287,12 @@ public class TransactionContext implements Transaction {
     if (rollbackOnlyReason != null)
       throw new TransactionException("Transaction cannot be committed: " + rollbackOnlyReason
           + ". Roll it back and retry");
+
+    // #16036: a commit asked for from inside a statement (a function, a script) that holds the half of an operation that failed.
+    // endStatement() would refuse it only once it is published. Not marked rollback-only: the statement can still be taken back
+    if (statement != null && statement.getNestedFailure() != null)
+      throw new TransactionException("Transaction cannot be committed: an operation of the running statement failed after a part of it "
+          + "was written (" + statement.getNestedFailure().getClass().getSimpleName() + "). Roll it back and retry");
 
     // Issue #9680: a statement terminated on request does not publish what it wrote, even when it reached its commit
     // without passing a check on the way. Same placement as the refusal above and for the same reason: the status has

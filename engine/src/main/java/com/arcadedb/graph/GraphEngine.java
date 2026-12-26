@@ -78,6 +78,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.function.LongConsumer;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 
 /**
@@ -314,6 +315,9 @@ public class GraphEngine {
 
   private ImmutableLightEdge newLightEdge(final VertexInternal fromVertex, final String edgeTypeName, final Identifiable toVertex,
                                           final boolean wireIncoming) {
+    if (startsOwnTransaction())
+      return inOwnTransaction(() -> newLightEdge(fromVertex, edgeTypeName, toVertex, wireIncoming));
+
     if (toVertex == null)
       throw new IllegalArgumentException("Destination vertex is null");
 
@@ -503,6 +507,11 @@ public class GraphEngine {
   private MutableEdge createEdge(final VertexInternal fromVertex, String edgeTypeName, final Identifiable toVertex,
                                  final boolean wireIncoming, final Consumer<MutableEdge> initializer,
                                  final Object... edgeProperties) {
+    if (startsOwnTransaction()) {
+      final String typeName = edgeTypeName;
+      return inOwnTransaction(() -> createEdge(fromVertex, typeName, toVertex, wireIncoming, initializer, edgeProperties));
+    }
+
     if (toVertex == null)
       throw new IllegalArgumentException("Destination vertex is null");
 
@@ -594,6 +603,34 @@ public class GraphEngine {
     return edge;
   }
 
+  /** Whether a write is asked with no transaction running, on a database that opens one by itself (auto-transaction). */
+  private boolean startsOwnTransaction() {
+    return database.isAutoTransaction() && !database.isTransactionActive();
+  }
+
+  /**
+   * Runs an operation of several writes in one transaction of its own. Left to each write, the implicit transaction committed the record
+   * of an edge before the lists of its vertices were written, so a failure there had nothing to take back (issue #16036).
+   */
+  private <T> T inOwnTransaction(final Supplier<T> operation) {
+    final DatabaseInternal db = database.getWrappedDatabaseInstance();
+    db.begin();
+    try {
+      final T result = operation.get();
+      db.commit();
+      return result;
+    } catch (final RuntimeException | Error e) {
+      if (db.isTransactionActive())
+        db.rollback();
+      throw e;
+    }
+  }
+
+  private static boolean isDeletedInTransaction(final DatabaseInternal database, final RID rid) {
+    final TransactionContext tx = database.getTransactionIfExists();
+    return tx != null && rid != null && tx.isDeletedInTransaction(rid);
+  }
+
   /** {@link TransactionContext#failedHalfway} of the transaction that runs, if one does. */
   private static void failedHalfway(final DatabaseInternal database, final String operation, final Throwable cause) {
     final TransactionContext tx = database.getTransactionIfExists();
@@ -683,9 +720,15 @@ public class GraphEngine {
     // EVERY LIGHTWEIGHT EDGE IS CREATED THROUGH HERE (Java API, SQL, Cypher, async): A REGULAR ONE WAS ALREADY REPORTED
     // BY ITS RECORD'S save(). A LISTENER THAT THROWS FAILS THE CREATION, AS A RECORD LISTENER DOES: THE APPEND ABOVE IS
     // IN THE SAME TRANSACTION, SO ITS ROLLBACK TAKES THE EDGE BACK OUT
+    // (a caller that handles the failure cannot commit the entry, issue #16036)
     if (edge instanceof LightEdge)
-      for (final EdgeWriteListener listener : edgeWriteListeners)
-        listener.onLightEdgeCreated(edge);
+      try {
+        for (final EdgeWriteListener listener : edgeWriteListeners)
+          listener.onLightEdgeCreated(edge);
+      } catch (final RuntimeException | Error e) {
+        failedHalfway(database, "creating an edge of type '" + edge.getTypeName() + "'", e);
+        throw e;
+      }
   }
 
   /**
@@ -709,6 +752,11 @@ public class GraphEngine {
 
     if (connections == null || connections.isEmpty())
       return Collections.emptyList();
+
+    if (startsOwnTransaction()) {
+      final VertexInternal source = sourceVertex;
+      return inOwnTransaction(() -> newEdges(source, connections, bidirectional));
+    }
 
     final RID sourceVertexRID = sourceVertex.getIdentity();
     checkEndpointsNotDeletedInTransaction(database, sourceVertexRID, null);
@@ -4161,8 +4209,9 @@ public class GraphEngine {
   @SuppressWarnings("deprecation")
   private RID moveTo(final Vertex vertex, final MutableVertex replacement, final String typeName, final String bucketName) {
     final Database db = vertex.getDatabase();
-    boolean moveTx = !db.isTransactionActive();
-    boolean deleted = false;
+    final boolean moveTx = !db.isTransactionActive();
+    // A vertex this transaction deleted before cannot be moved, and that refusal writes nothing
+    final boolean deletedBefore = !moveTx && isDeletedInTransaction((DatabaseInternal) db, vertex.getIdentity());
     try {
       if (moveTx)
         db.begin();
@@ -4199,7 +4248,6 @@ public class GraphEngine {
       // (ISSUE #14975): A REFUSED DELETE WOULD OTHERWISE LEAVE THE ORIGINAL BESIDE ITS COPY, A REFUSED CREATE WOULD LOSE THE VERTEX
       if (!((DatabaseInternal) db).deleteRecordReportingVeto(vertex))
         throw RecordVetoedException.ofDelete(oldIdentity);
-      deleted = true;
 
       if (!newVertex.saveReportingVeto(bucketName))
         throw RecordVetoedException.ofCreate(typeName);
@@ -4246,7 +4294,8 @@ public class GraphEngine {
     } catch (final RuntimeException | Error ex) {
       if (moveTx)
         db.rollback();
-      else if (deleted)
+      else if (!deletedBefore && isDeletedInTransaction((DatabaseInternal) db, vertex.getIdentity()))
+        // Asked to the transaction and not noted after the delete returned: an after-delete listener that throws fails it once it is applied
         failedHalfway((DatabaseInternal) db, "moving a vertex to type '" + typeName + "'", ex);
 
       throw ex;
