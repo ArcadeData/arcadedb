@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher.executor;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.Identifiable;
@@ -750,6 +751,10 @@ public final class LabelReplacements {
       // A pointer a bulk load stored for a unidirectional type is migrated with the edges below, which answer for it
       if (anyUnidirectional && isUnidirectional(database, edge))
         continue;
+      if (RID.linkOf(edge.getIdentity().getBucketId()) != 0)
+        // The edge is stored in the linked database and has to be created again there (issue #15819): refused before anything is written
+        throw new UnsupportedOperationException("The label of " + originalRid + " cannot be changed: its edge " + edge.getIdentity()
+            + " is stored in a linked database. Delete the edge, change the label and create the edge again");
       readListedEdge(database, edge, originalRid, Vertex.DIRECTION.IN);
       if (originalRid.equals(edge.getOut()))
         continue;
@@ -939,7 +944,7 @@ public final class LabelReplacements {
   }
 
   private static boolean isUnidirectional(final Database database, final Edge edge) {
-    return database.getSchema().getTypeByBucketId(edge.getIdentity().getBucketId()) instanceof EdgeType type
+    return DatabaseLinks.typeOf(database, edge.getIdentity()) instanceof EdgeType type
         && !type.isBidirectional();
   }
 

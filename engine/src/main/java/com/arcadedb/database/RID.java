@@ -44,6 +44,47 @@ public class RID implements Identifiable, Comparable<Object>, Serializable {
   private static final int MAX_BUCKET_DIGITS   = 9;
   private static final int MAX_POSITION_DIGITS = 18;
 
+  /**
+   * A bucket id of another database carries the number of the database link in its high bits, so a local RID (link 0) keeps the value
+   * it always had. File ids of the target database must fit the low {@value #LINK_SHIFT} bits.
+   */
+  public static final int LINK_SHIFT      = 23;
+  public static final int MAX_LINK        = 255;
+  public static final int MAX_LINK_BUCKET = (1 << LINK_SHIFT) - 1;
+
+  /** Number of the database link of a bucket id, 0 for a local one (and for the negative ids of null and virtual RIDs). */
+  public static int linkOf(final int bucketId) {
+    return bucketId > MAX_LINK_BUCKET ? bucketId >>> LINK_SHIFT : 0;
+  }
+
+  public static int localBucketOf(final int bucketId) {
+    return bucketId > MAX_LINK_BUCKET ? bucketId & MAX_LINK_BUCKET : bucketId;
+  }
+
+  /** Takes longs, so a number that comes from a text is refused when it does not fit instead of being cut. */
+  public static int linkedBucketId(final long link, final long bucketId) {
+    if (link < 0 || link > MAX_LINK)
+      throw new IllegalArgumentException("Database link " + link + " is out of range (0-" + MAX_LINK + ")");
+    if (link > 0 && (bucketId < 0 || bucketId > MAX_LINK_BUCKET) || bucketId > Integer.MAX_VALUE)
+      throw new IllegalArgumentException("Bucket " + bucketId + " cannot be addressed through a database link");
+    return (int) link << LINK_SHIFT | (int) bucketId;
+  }
+
+  /**
+   * The number a compressed RID writes for its bucket. A local bucket id is written as it is. A linked one, whose high bits would cost
+   * 4-5 bytes, is written as the small negative {@code -((bucket << 8 | link) + 1)}: 2-3 bytes, and never -1, the null RID.
+   */
+  public static long toStoredBucketId(final int bucketId) {
+    return bucketId <= MAX_LINK_BUCKET ? bucketId : -(((long) (bucketId & MAX_LINK_BUCKET) << 8 | bucketId >>> LINK_SHIFT) + 1);
+  }
+
+  public static int fromStoredBucketId(final long stored) {
+    if (stored >= -1)
+      return (int) stored;
+    final long value = -stored - 1;
+    return (int) ((value & MAX_LINK) << LINK_SHIFT | value >>> 8);
+  }
+
   public RID(final int bucketId, final long offset) {
     this.bucketId = bucketId;
     this.offset = offset;
@@ -67,13 +108,27 @@ public class RID implements Identifiable, Comparable<Object>, Serializable {
       throw new IllegalArgumentException("The RID '" + value + "' is not valid");
 
     final String stripped = value.substring(1);
-    final List<String> parts = CodeUtils.split(stripped, ':', 2);
+    final List<String> parts = CodeUtils.split(stripped, ':', 3);
+    if (parts.size() == 3) {
+      this.bucketId = parseLinkedBucketId(value, parts);
+      this.offset = Long.parseLong(parts.get(2));
+      return;
+    }
     // A TEXT WITH NO SEPARATOR OR WITH NOTHING AFTER IT ("#", "#1", "#1:") IS REFUSED AS THE MALFORMED RID IT IS. IT USED TO ESCAPE AS THE
     // LIST'S OWN NoSuchElementException OR IndexOutOfBoundsException, WHICH NO CALLER READS AS A BAD ARGUMENT (ISSUE #14048)
     if (parts.size() != 2)
       throw new IllegalArgumentException("The RID '" + value + "' is not valid");
     this.bucketId = Integer.parseInt(parts.getFirst());
     this.offset = Long.parseLong(parts.get(1));
+  }
+
+  /** Numbers out of range are a NumberFormatException, as the ones of the two-part form are: the callers read it as "no such record". */
+  private static int parseLinkedBucketId(final String value, final List<String> parts) {
+    final int link = Integer.parseInt(parts.getFirst());
+    final int bucket = Integer.parseInt(parts.get(1));
+    if (link < 0 || link > MAX_LINK || link > 0 && (bucket < 0 || bucket > MAX_LINK_BUCKET))
+      throw new NumberFormatException("The RID '" + value + "' is out of range");
+    return linkedBucketId(link, bucket);
   }
 
   /**
@@ -122,8 +177,13 @@ public class RID implements Identifiable, Comparable<Object>, Serializable {
       if (colon > 1 && colon <= 1 + MAX_BUCKET_DIGITS && plainDigits(valueAsString, 1, colon) >= 0
           && plainDigits(valueAsString, colon + 1, valueAsString.length()) >= 0)
         return true;
-      final List<String> parts = CodeUtils.split(valueAsString.substring(1), ':', 3);
-      return parts.size() == 2 && NumberUtils.isIntegerNumber(parts.getFirst()) && NumberUtils.isIntegerNumber(parts.get(1));
+      final List<String> parts = CodeUtils.split(valueAsString.substring(1), ':', 4);
+      if (parts.size() < 2 || parts.size() > 3)
+        return false;
+      for (int i = 0; i < parts.size(); i++)
+        if (parts.size() == 3 && parts.get(i).isEmpty() || !NumberUtils.isIntegerNumber(parts.get(i)))
+          return false;
+      return true;
     }
     return false;
   }
@@ -140,7 +200,12 @@ public class RID implements Identifiable, Comparable<Object>, Serializable {
   public String toString() {
     final StringBuilder buffer = new StringBuilder(12);
     buffer.append('#');
-    buffer.append(bucketId);
+    final int link = linkOf(bucketId);
+    if (link > 0) {
+      buffer.append(link);
+      buffer.append(':');
+    }
+    buffer.append(localBucketOf(bucketId));
     buffer.append(':');
     buffer.append(offset);
     return buffer.toString();

@@ -1902,10 +1902,16 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
       if (colonIdx < 0)
         throw new IllegalArgumentException("Malformed RID '" + ref + "' at line " + lineNumber);
       try {
+        if (ref.indexOf(':', colonIdx + 1) > 0) {
+          // A VERTEX OF A LINKED DATABASE: #link:bucket:position (#15819). THE RID ITSELF IGNORES WHAT FOLLOWS A THIRD NUMBER
+          if (!RID.is(ref))
+            throw new IllegalArgumentException("Malformed RID '" + ref + "'");
+          return new RID(ref);
+        }
         final int bucketId = Integer.parseInt(ref.substring(1, colonIdx));
         final long position = Long.parseLong(ref.substring(colonIdx + 1));
         return new RID(bucketId, position);
-      } catch (final NumberFormatException e) {
+      } catch (final IllegalArgumentException e) {
         // Surface the handler's clear "Malformed RID" message instead of the raw JDK
         // "For input string: ..." NumberFormatException text (issue #5036 review).
         throw new IllegalArgumentException("Malformed RID '" + ref + "' at line " + lineNumber, e);

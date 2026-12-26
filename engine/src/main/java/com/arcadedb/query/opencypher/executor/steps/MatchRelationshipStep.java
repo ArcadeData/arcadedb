@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.executor.steps;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
@@ -194,6 +195,8 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
     if (!pattern.hasTypes())
       return true; // No type filter means all edges match
     final var schema = context.getDatabase().getSchema();
+    if (DatabaseLinks.hasLinks(schema))
+      return true; // The type may be one of a linked database
     for (final String type : pattern.getTypes())
       if (schema.existsType(type))
         return true;
@@ -622,7 +625,10 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
               // Check if there's an existing path from a previous hop to extend
               final Object existingPath = lastResult.getProperty(pathVariable);
               final TraversalPath path;
-              if (existingPath instanceof TraversalPath)
+              if (existingPath instanceof TraversalPath && reversePathOrder)
+                // A chain walked back to front: this hop goes in front of what the later ones of the pattern built (issue #15819)
+                path = new TraversalPath(new TraversalPath(new TraversalPath(patternLeftEnd), edge, patternRightEnd), (TraversalPath) existingPath);
+              else if (existingPath instanceof TraversalPath)
                 // Extend existing path (multi-hop pattern)
                 path = new TraversalPath((TraversalPath) existingPath, edge, patternRightEnd);
               else {

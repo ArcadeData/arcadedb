@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.ast;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
@@ -26,6 +27,7 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.IncomingEdgeLookup;
+import com.arcadedb.graph.LinkedVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.opencypher.InlineProperties;
@@ -386,7 +388,7 @@ public class PatternPredicateExpression implements BooleanExpression {
       return vertex.isConnectedTo(other, direction);
     final Schema schema = vertex.getDatabase().getSchema();
     for (final String type : relationshipTypes)
-      if (schema.existsType(type) && vertex.isConnectedTo(other, direction, type))
+      if ((vertex instanceof LinkedVertex || schema.existsType(type)) && vertex.isConnectedTo(other, direction, type))
         return true;
     return false;
   }
@@ -754,7 +756,7 @@ public class PatternPredicateExpression implements BooleanExpression {
           edge.getIn();
       // A light edge has no record to read
       if (edge.getIdentity().getPosition() >= 0 && (namesNoLabel(first)
-          || Labels.matches(schema.getTypeByBucketId(far.getBucketId()), first.getLabels(), first.isLabelDisjunction())))
+          || Labels.matches(DatabaseLinks.typeOf(database, far), first.getLabels(), first.isLabelDisjunction())))
         database.checkPermissionsOnFile(edge.getIdentity().getBucketId(), SecurityDatabaseUser.ACCESS.READ_RECORD);
     }
   }

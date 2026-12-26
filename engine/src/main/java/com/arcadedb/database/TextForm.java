@@ -119,7 +119,7 @@ record TextForm(String characters, Pattern shape, List<Object> samples) {
       List.of(new CypherDuration(0, 0, 0, 0), new CypherDuration(14, 10, 3_725, 500_000_000),
           new CypherDuration(-14, -10, -3_725, 0), new CypherDuration(0, 0, -1, 500_000_000)));
   // a LINK is matched as the RID of the record it points to (issue #9992), a temporary one negative: #12:0, #-1:-1
-  private static final TextForm RID_FORM         = new TextForm(DIGITS + "#:-", "#-?[0-9]+:-?[0-9]+",
+  private static final TextForm RID_FORM         = new TextForm(DIGITS + "#:-", "#([0-9]+:)?-?[0-9]+:-?[0-9]+",
       List.of(new RID(12, 0), new RID(-1, -1), new RID(Integer.MAX_VALUE, Long.MAX_VALUE)));
 
   private TextForm(final String characters, final String shape, final List<Object> samples) {

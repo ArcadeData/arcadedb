@@ -19,6 +19,8 @@
 package com.arcadedb.graph;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
+import com.arcadedb.database.RID;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.LocalEdgeType;
 
@@ -49,6 +51,24 @@ public final class EdgeBucketMask {
   // THE BUCKET LIST OF A TYPE THIS MASK WAS BUILT FROM, SEE ofBucketList(): null FOR A MASK BUILT FROM IDS
   private final List<?>   source;
 
+  // #15819: SET FOR A DATABASE WITH LINKS. null TYPES ACCEPT ANY EDGE
+  private final    DatabaseInternal linkedFrom;
+  private final    String[]         linkedTypes;
+  private final    boolean          any;
+  private volatile long             lastLinked;
+
+  /** The mask {@code local}, null when no type of the database matches, that accepts the edges of the linked databases too. */
+  private EdgeBucketMask(final DatabaseInternal database, final String[] edgeTypes, final EdgeBucketMask local) {
+    this.linkedFrom = database;
+    this.any = edgeTypes == null || edgeTypes.length == 0;
+    this.linkedTypes = any ? null : edgeTypes;
+    this.firstBucketId = any ? 0 : local != null ? local.firstBucketId : 0;
+    this.lastBucketId = any ? RID.MAX_LINK_BUCKET : local != null ? local.lastBucketId : -1;
+    this.dense = local != null ? local.dense : null;
+    this.sorted = local != null ? local.sorted : null;
+    this.source = null;
+  }
+
   private EdgeBucketMask(final int firstBucketId, final int lastBucketId, final boolean[] dense, final int[] sorted,
       final List<?> source) {
     this.firstBucketId = firstBucketId;
@@ -56,6 +76,9 @@ public final class EdgeBucketMask {
     this.dense = dense;
     this.sorted = sorted;
     this.source = source;
+    this.linkedFrom = null;
+    this.linkedTypes = null;
+    this.any = false;
   }
 
   /**
@@ -63,6 +86,13 @@ public final class EdgeBucketMask {
    * type are skipped. Returns {@code null} when nothing is left to match.
    */
   public static EdgeBucketMask of(final DatabaseInternal database, final String[] edgeTypes) {
+    if (DatabaseLinks.hasLinks(database))
+      // #15819: THE LIST CAN HOLD EDGES OF A LINKED DATABASE, IN BUCKETS THE SCHEMA DOES NOT KNOW
+      return new EdgeBucketMask(database, edgeTypes, edgeTypes == null || edgeTypes.length == 0 ? null : ofLocal(database, edgeTypes));
+    return ofLocal(database, edgeTypes);
+  }
+
+  private static EdgeBucketMask ofLocal(final DatabaseInternal database, final String[] edgeTypes) {
     if (edgeTypes.length == 1) {
       // ONE TYPE, THE COMMON CASE: THE MASK THE TYPE KEEPS, SO A HOP BUILDS NOTHING (#11007)
       final EdgeType type = edgeTypeOf(database, edgeTypes[0]);
@@ -145,10 +175,23 @@ public final class EdgeBucketMask {
    */
   public boolean matches(final long bucketId) {
     if (bucketId < firstBucketId || bucketId > lastBucketId)
-      return false;
+      // A LINKED BUCKET IS STORED AS A NUMBER BELOW -1, AND SOME WALKS HAVE CONVERTED IT ALREADY
+      return linkedFrom != null && (bucketId < -1 || bucketId > RID.MAX_LINK_BUCKET) && matchesLinked(RID.fromStoredBucketId(bucketId));
+    if (any)
+      return true;
     if (dense != null)
       return dense[(int) (bucketId - firstBucketId)];
     return Arrays.binarySearch(sorted, (int) bucketId) >= 0;
+  }
+
+  private boolean matchesLinked(final int bucketId) {
+    // THE ENTRIES OF A LIST ARE MOSTLY OF ONE BUCKET: THE LAST ANSWER IS KEPT, IN ONE FIELD AS THE MASK CAN BE SHARED BY THREADS
+    final long last = lastLinked;
+    if (last >>> 1 == bucketId)
+      return (last & 1) == 1;
+    final boolean matches = DatabaseLinks.matchesLinkedEdge(linkedFrom, bucketId, linkedTypes);
+    lastLinked = (long) bucketId << 1 | (matches ? 1 : 0);
+    return matches;
   }
 
   /** True for the one-array-read shape, false for the binary-searched one. */

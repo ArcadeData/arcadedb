@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.optimizer;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.Vertex;
@@ -26,6 +27,7 @@ import com.arcadedb.index.RangeIndex;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.LinkedPatterns;
 import com.arcadedb.query.opencypher.TargetLabels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.BooleanWrapperExpression;
@@ -700,7 +702,7 @@ public class CypherOptimizer {
         buffersMayReloadRecords());
     for (final PatternPart part : freeParts) {
       final List<DisconnectedPatternJoinPlanner.Unit> candidates = new ArrayList<>(part.nodes().size());
-      for (final String node : part.nodes())
+      for (final String node : nodesToStartFrom(logicalPlan, part))
         candidates.add(nodeUnit(logicalPlan.getPatternNode(node), logicalPlan));
       final DisconnectedPatternJoinPlanner.EntryJoin entry = joinPlanner.joinEntry(
           new DisconnectedPatternJoinPlanner.Unit(root, new LinkedHashSet<>(bound), null, anchor, null), candidates, pending);
@@ -1689,19 +1691,33 @@ public class CypherOptimizer {
     if (!hasUnidirectionalEdge(relationships))
       return anchor;
 
-    if (anchorReachesAllNodes(anchor.getVariable(), relationships, componentVariables))
+    final Set<String> elsewhere = nodesOfLinkedDatabases(logicalPlan, relationships, componentVariables);
+    if (!elsewhere.contains(anchor.getVariable()) && anchorReachesAllNodes(anchor.getVariable(), relationships, componentVariables))
       return anchor;
 
     AnchorSelection best = null;
     double lowestCost = Double.MAX_VALUE;
     for (final String variable : componentVariables) {
       final LogicalNode node = logicalPlan.getPatternNode(variable);
-      if (node == null || !anchorReachesAllNodes(variable, relationships, componentVariables))
+      if (node == null || elsewhere.contains(variable) || !anchorReachesAllNodes(variable, relationships, componentVariables))
         continue;
       final AnchorSelection candidate = anchorSelector.evaluateNodeDirect(node, logicalPlan);
       if (node.getLabels().isEmpty() && !AnchorSelector.isBoundedByAnIndex(candidate)
           && (AnchorSelector.isBoundedByAnIndex(anchor) || !mayWalkAUnidirectionalEdge(relationships)))
         continue;
+      if (candidate.getEstimatedCost() < lowestCost) {
+        lowestCost = candidate.getEstimatedCost();
+        best = candidate;
+      }
+    }
+    if (best != null || !elsewhere.contains(anchor.getVariable()))
+      return best != null ? best : anchor;
+    // NO NODE IS KNOWN TO REACH THE OTHERS, BUT THIS ONE HAS NO VERTEX HERE
+    for (final String variable : componentVariables) {
+      final LogicalNode node = logicalPlan.getPatternNode(variable);
+      if (node == null || elsewhere.contains(variable))
+        continue;
+      final AnchorSelection candidate = anchorSelector.evaluateNodeDirect(node, logicalPlan);
       if (candidate.getEstimatedCost() < lowestCost) {
         lowestCost = candidate.getEstimatedCost();
         best = candidate;
@@ -1715,6 +1731,9 @@ public class CypherOptimizer {
    */
   private boolean hasUnidirectionalEdge(final List<LogicalRelationship> relationships) {
     final var schema = database.getSchema();
+    if (DatabaseLinks.hasLinks(schema))
+      // A hop can end in a linked database, which holds no trace of it, and go on there over a type this schema does not have
+      return true;
     for (final LogicalRelationship rel : relationships) {
       // An untyped hop may select a unidirectional edge, so reverse traversal cannot be proven safe.
       if (rel.getTypes().isEmpty())
@@ -1745,6 +1764,48 @@ public class CypherOptimizer {
   }
 
   /**
+   * The nodes a pattern over a database with links (issue #15819) cannot start from, because their vertices are in a linked database: a scan
+   * of this one would answer nothing (see {@link LinkedPatterns}). Empty when that leaves no node to start from.
+   */
+  private Set<String> nodesOfLinkedDatabases(final LogicalPlan logicalPlan, final List<LogicalRelationship> relationships,
+      final Set<String> componentVariables) {
+    if (!DatabaseLinks.hasLinks(database.getSchema()))
+      return Set.of();
+    final Set<String> result = new HashSet<>();
+    for (final LogicalRelationship rel : relationships) {
+      final List<String> source = labelsOf(logicalPlan, rel.getSourceVariable());
+      final List<String> target = labelsOf(logicalPlan, rel.getTargetVariable());
+      if (LinkedPatterns.isElsewhere(database.getSchema(), source, rel.getTypes(), rel.getDirection(), target))
+        result.add(rel.getSourceVariable());
+      if (LinkedPatterns.isElsewhere(database.getSchema(), target, rel.getTypes(), rel.getDirection().reverse(), source))
+        result.add(rel.getTargetVariable());
+    }
+    for (final WhereClause where : logicalPlan.getWhereFilters())
+      result.removeIf(variable -> LinkedPatterns.isPinnedById(where.getConditionExpression(), variable));
+    return result.containsAll(componentVariables) ? Set.of() : result;
+  }
+
+  /**
+   * The nodes a part of the pattern can be entered by: all of them, but in a database with links (issue #15819) the ones that have vertices
+   * here and, among these, the ones that reach the others.
+   */
+  private List<String> nodesToStartFrom(final LogicalPlan logicalPlan, final PatternPart part) {
+    if (part.nodes().size() == 1 || !DatabaseLinks.hasLinks(database.getSchema()))
+      return part.nodes();
+    final Set<String> variables = new LinkedHashSet<>(part.nodes());
+    final List<String> here = new ArrayList<>(part.nodes());
+    here.removeAll(nodesOfLinkedDatabases(logicalPlan, part.relationships(), variables));
+    final List<String> reaching = new ArrayList<>(here);
+    reaching.removeIf(node -> !anchorReachesAllNodes(node, part.relationships(), variables));
+    return reaching.isEmpty() ? here : reaching;
+  }
+
+  private static List<String> labelsOf(final LogicalPlan logicalPlan, final String variable) {
+    final LogicalNode node = logicalPlan.getPatternNode(variable);
+    return node == null ? List.of() : node.getLabels();
+  }
+
+  /**
    * Breadth-first reachability from {@code anchorVar} over the pattern graph, honoring edge
    * direction for unidirectional edges (source→target only) and allowing both directions for
    * bidirectional ones. Returns true when every pattern node is reachable.
@@ -1752,6 +1813,7 @@ public class CypherOptimizer {
   private boolean anchorReachesAllNodes(final String anchorVar,
       final List<LogicalRelationship> relationships, final Set<String> componentVariables) {
     final var schema = database.getSchema();
+    final boolean linked = DatabaseLinks.hasLinks(schema);
     final Set<String> visited = new HashSet<>();
     final ArrayDeque<String> queue = new ArrayDeque<>();
     visited.add(anchorVar);
@@ -1765,7 +1827,7 @@ public class CypherOptimizer {
         final Direction direction = rel.getDirection();
 
         // Without a declared type, the matched edge set may include a unidirectional type.
-        boolean bidirectional = !rel.getTypes().isEmpty();
+        boolean bidirectional = !rel.getTypes().isEmpty() && !linked || LinkedPatterns.areStoredElsewhere(schema, rel.getTypes());
         for (final String edgeTypeName : rel.getTypes())
           if (schema.getTypeOrNull(edgeTypeName) instanceof EdgeType et && !et.isBidirectional()) {
             bidirectional = false;

@@ -1150,6 +1150,8 @@ public class RemoteHttpComponent extends RWLockContext {
     final HttpRequest.Builder builder = HttpRequest.newBuilder()
         .uri(URI.create(url))
         .header("charset", "utf-8")
+        // This client reads the RIDs of linked databases (issue #15819): without the header the server refuses to send them
+        .header("X-ArcadeDB-Linked-RIDs", "true")
         .header("Authorization", authHeader);
     if (withRequestTimeout)
       builder.timeout(Duration.ofMillis(timeout));

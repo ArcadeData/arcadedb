@@ -18,6 +18,7 @@
  */
 package com.arcadedb.security;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.utility.ExcludeFromJacocoGeneratedReport;
 
 /**
@@ -107,6 +108,16 @@ public interface SecurityDatabaseUser {
    * Defaults to {@code null}, nothing to remember an answer by: the caller asks again each time.
    */
   default Object getAccessState() {
+    return null;
+  }
+
+  /**
+   * The same principal as a user of another database, holding the grants it has there. Asked when a database link is followed
+   * (issue #15819).
+   * <p>
+   * Defaults to {@code null}: a principal that cannot be mapped, or has no access to that database, is refused.
+   */
+  default SecurityDatabaseUser onDatabase(Database database) {
     return null;
   }
 

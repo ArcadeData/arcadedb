@@ -20,6 +20,8 @@ package com.arcadedb.graph;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
@@ -102,6 +104,9 @@ public final class GhostEdgeReporter {
     // A lightweight edge has no record, and its RID has a negative position: there is nothing to be gone, so the entry is live
     if (edgeRid == null || edgeRid.getPosition() < 0)
       return true;
+    if (RID.linkOf(edgeRid.getBucketId()) != 0)
+      // THE EDGE IS STORED IN A LINKED DATABASE (ISSUE #15819)
+      return DatabaseLinks.existsEdge((DatabaseInternal) database, edgeRid);
     final Bucket bucket = database.getSchema().getBucketByIdIfExists(edgeRid.getBucketId());
     if (bucket == null)
       return false;

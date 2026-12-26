@@ -22,10 +22,12 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.DeferredExistenceChecks;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.ImmutableDocument;
+import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
@@ -34,11 +36,11 @@ import com.arcadedb.database.RecordEventsRegistry;
 import com.arcadedb.database.RecordInternal;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.bucketselectionstrategy.PartitionedBucketSelectionStrategy;
-import com.arcadedb.exception.BrokenChunkChainException;
-import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.MutablePage;
+import com.arcadedb.exception.BrokenChunkChainException;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.NeedRetryException;
@@ -231,7 +233,8 @@ public class GraphEngine {
     if (type instanceof EdgeType edgeType && !edgeType.isBidirectional()) {
       final TransactionContext tx = database.getTransactionIfExists();
       // THE TARGET HOLDS NO TRACE OF THE EDGE, SO THE COMMIT HAS TO CHECK IT STILL EXISTS (ISSUE #8986)
-      if (tx != null)
+      // A TARGET IN A LINKED DATABASE IS NOT CHECKED AT COMMIT: THE TWO DATABASES SHARE NO TRANSACTION (#15819)
+      if (tx != null && RID.linkOf(target.getBucketId()) == 0)
         tx.addUnidirectionalEdgeTarget(target);
       // ONLY WHILE A QUERY OF THE TRANSACTION HOLDS A SCAN: A BULK LOAD THAT NEVER READS THE INCOMING SIDE KEEPS NOTHING
       final UnidirectionalEdgeChanges changes = tx != null ? tx.getUnidirectionalEdgeChangesIfAny() : null;
@@ -331,6 +334,8 @@ public class GraphEngine {
     checkCreateGrant(database, edgeType);
     if (!edgeType.isBidirectional())
       checkUnidirectionalDestinationExists(database.getTransactionIfExists(), toVertex.getIdentity());
+    else if (RID.linkOf(toVertex.getIdentity().getBucketId()) > 0)
+      throw lightweightIntoLinkedDatabase(toVertex.getIdentity());
 
     checkLightEdgeUniqueness(fromVertex, edgeType, toVertex.getIdentity());
 
@@ -473,6 +478,12 @@ public class GraphEngine {
   private void checkUnidirectionalDestinationExists(final TransactionContext tx, final RID toVertexRID) {
     if (toVertexRID == null)
       throw new IllegalArgumentException("Target vertex is not persistent. Call save() on vertex first");
+    if (RID.linkOf(toVertexRID.getBucketId()) > 0) {
+      // #15819: THROWS WHEN THE RECORD DOES NOT EXIST IN THE LINKED DATABASE
+      if (!(database.lookupByRID(toVertexRID, true) instanceof Vertex))
+        throw new IllegalArgumentException("Record " + toVertexRID + " is not a vertex");
+      return;
+    }
     // A destination this transaction deleted was refused before this, by checkEndpointsNotDeletedInTransaction: a cached copy is a
     // live record
     if (tx != null && tx.getRecordFromCache(toVertexRID) != null)
@@ -530,6 +541,8 @@ public class GraphEngine {
     checkCreateGrant(database, type);
     if (!type.isBidirectional())
       checkUnidirectionalDestinationExists(database.getTransactionIfExists(), toVertex.getIdentity());
+    else
+      checkLinkedDestination(type, toVertex.getIdentity());
 
     if (type.isLightweight()) {
       // The storage shape is a property of the type, not of the call: on a LIGHTWEIGHT type every edge is stored
@@ -606,6 +619,12 @@ public class GraphEngine {
     }
     if (!(record instanceof Vertex vertex))
       throw new IllegalArgumentException("Cannot create an edge whose " + side + " is " + named + ": it is not a vertex");
+    if (direction == Vertex.DIRECTION.IN && vertex instanceof LinkedVertex) {
+      // #15819: AN EDGE CAN END IN A LINKED DATABASE, ON THE SAME TERMS AS WITH A TO THAT NAMES ITS VERTEX
+      if (edge.getType() instanceof EdgeType type && type.isBidirectional())
+        checkLinkedDestination(type, named);
+      return vertex;
+    }
     return getMostUpdatedVertex(asVertexInternal(vertex));
   }
 
@@ -702,6 +721,8 @@ public class GraphEngine {
       checkDestinationNotDeletedInTransaction(tx, destinationRID);
       if (!edgeType.isBidirectional())
         checkUnidirectionalDestinationExists(tx, destinationRID);
+      else
+        checkLinkedDestination(edgeType, destinationRID);
       edgeTypes[i] = edgeType;
     }
 
@@ -790,6 +811,14 @@ public class GraphEngine {
   }
 
   public void connectIncomingEdge(final Identifiable toVertex, final RID fromVertexRID, final RID edgeRID) {
+    if (RID.linkOf(toVertex.getIdentity().getBucketId()) > 0) {
+      // #15819: WRITTEN IN THE LINKED DATABASE BY THE COMMIT
+      if (edgeRID.getPosition() < 0)
+        throw lightweightIntoLinkedDatabase(toVertex.getIdentity());
+      LinkedCommit.edgeCreated(database, edgeRID, toVertex.getIdentity(), fromVertexRID);
+      return;
+    }
+
     // No eager modify() - see connectOutgoingEdge. On a super-node target the eager MutableVertex would
     // serialise every concurrent append on the target vertex file's commit lock, which measured as THE
     // bottleneck (all writers queueing one replication round each) regardless of the edge-list layout.
@@ -797,6 +826,28 @@ public class GraphEngine {
     // ONLY THE RID REACHES HERE: A LIGHTWEIGHT EDGE HAS NO RECORD, SO ITS RID CARRIES A NEGATIVE POSITION (see disconnectEndpoint)
     if (edgeRID.getPosition() < 0)
       lightEdgeEntryAppended(toVertex.getIdentity(), Vertex.DIRECTION.IN, edgeRID.getBucketId(), fromVertexRID);
+  }
+
+  /** Takes the entry of {@code edgeRID}, an edge of a linked database, out of the incoming list of {@code vertex} (issue #15819). */
+  public void disconnectIncomingEdge(final Vertex vertex, final RID edgeRID) {
+    final EdgeLinkedList list = getEdgeHeadChunkForWrite(getMostUpdatedVertex(asVertexInternal(vertex)), Vertex.DIRECTION.IN);
+    if (list != null)
+      list.removeEdgeRID(edgeRID);
+  }
+
+  static UnsupportedOperationException lightweightIntoLinkedDatabase(final RID destination) {
+    return new UnsupportedOperationException("An edge of a LIGHTWEIGHT type cannot end in " + destination
+        + ", a vertex of a linked database, unless the type is UNIDIRECTIONAL");
+  }
+
+  /** Refuses, before anything is stored, an edge whose destination is in a linked database that cannot hold its other end (issue #15819). */
+  private void checkLinkedDestination(final EdgeType type, final RID destination) {
+    if (destination == null || RID.linkOf(destination.getBucketId()) == 0)
+      return;
+    if (type.isLightweight())
+      throw lightweightIntoLinkedDatabase(destination);
+    LinkedCommit.checkDestination(database, destination);
+    checkUnidirectionalDestinationExists(null, destination);
   }
 
   /**
@@ -826,6 +877,8 @@ public class GraphEngine {
    */
   private static VertexInternal asVertexInternal(final Identifiable identifiable) {
     final Vertex vertex = identifiable.asVertex();
+    if (vertex instanceof LinkedVertex)
+      throw DatabaseLinks.readOnly("Writing the edges of", vertex.getIdentity());
     return vertex instanceof VertexInternal vertexInternal ? vertexInternal : (VertexInternal) vertex.getRecord();
   }
 
@@ -1501,7 +1554,7 @@ public class GraphEngine {
     // THE HEADS ARE READ FROM THE TRANSACTION'S INSTANCE: A HANDLE TAKEN BEFORE AN APPEND WOULD HIDE THE NEWEST EDGES
     final VertexInternal source = getMostUpdatedVertex(vertex);
     final EdgeBucketMask mask;
-    if (edgeTypes != null && edgeTypes.length > 0) {
+    if (edgeTypes != null && edgeTypes.length > 0 || DatabaseLinks.canHideEdges(database)) {
       mask = EdgeBucketMask.of(database, edgeTypes);
       if (mask == null)
         return 0L;
@@ -1637,6 +1690,13 @@ public class GraphEngine {
         // trigger that took it out first, through this transaction. Counting it then over-counts by one, which can only
         // hide a stale view (the delete lost, as before #10302), never invent a conflict
         lightEdgeEntriesRemoved(skipEndpoint, direction, edge, 1);
+      return;
+    }
+
+    if (direction == Vertex.DIRECTION.IN && !lightweight && edge.getIn() != null && RID.linkOf(edge.getIn().getBucketId()) > 0
+        && edge.getType() instanceof EdgeType type && type.isBidirectional()) {
+      // #15819: THE LIST IS IN THE LINKED DATABASE, THE COMMIT WRITES IT
+      LinkedCommit.edgeDeleted(database, edge.getIdentity(), edge.getIn());
       return;
     }
 
@@ -1992,6 +2052,9 @@ public class GraphEngine {
       // the case that raises nothing at all: a handle already MATERIALISED earlier in this transaction answers its
       // head pointer from the buffer it holds, without going back to the bucket, so a delete committed since would
       // have this method hand back a vertex that is gone and the caller write chunks of a dead list.
+      if (RID.linkOf(endpointRID.getBucketId()) > 0)
+        // A VERTEX OF A LINKED DATABASE (ISSUE #15819), OF AN EDGE STORED ON THIS SIDE ONLY: disconnectEndpoint ANSWERED THE OTHERS
+        return null;
       if (!edge.getDatabase().existsRecord(endpointRID))
         return null;
       final Vertex endpoint = direction == Vertex.DIRECTION.OUT ? edge.getOutVertex() : edge.getInVertex();
@@ -2919,6 +2982,11 @@ public class GraphEngine {
    * @throws RecordVetoedException when a before-delete listener refused the delete of the edge
    */
   private boolean deleteEdgeOfDeletedVertex(final Edge edge, final VertexInternal vertex, final boolean force) {
+    if (RID.linkOf(edge.getIdentity().getBucketId()) > 0) {
+      // #15819: THE EDGE IS STORED IN A LINKED DATABASE, THE COMMIT DELETES IT THERE
+      LinkedCommit.destinationDeleted(database, edge.getIdentity(), vertex.getIdentity());
+      return true;
+    }
     try {
       if (!((DatabaseInternal) edge.getDatabase()).deleteEdgeSkippingEndpoint(edge, vertex.getIdentity(), null))
         throw RecordVetoedException.ofDeleteVertexEdge(vertex.getIdentity(), edge.getIdentity());
@@ -4139,8 +4207,13 @@ public class GraphEngine {
       for (Edge edge : vertex.getEdges(Vertex.DIRECTION.OUT))
         outEdges.add(edge.asEdge(true));
       final List<Edge> inEdges = new ArrayList<>();
-      for (Edge edge : vertex.getEdges(Vertex.DIRECTION.IN))
+      for (Edge edge : vertex.getEdges(Vertex.DIRECTION.IN)) {
+        if (RID.linkOf(edge.getIdentity().getBucketId()) > 0)
+          // #15819: IT WOULD HAVE TO BE CREATED AGAIN THERE, FROM ITS SOURCE
+          throw new UnsupportedOperationException(
+              "Cannot move vertex " + oldIdentity + ": the edge " + edge.getIdentity() + ", stored in a linked database, ends in it");
         inEdges.add(edge.asEdge(true));
+      }
       // THE EDGES OF A UNIDIRECTIONAL TYPE THAT END IN THE VERTEX ARE NOT IN ITS IN LIST, AND DELETING THE VERTEX DELETES THEM
       // (ISSUE #8676): RECREATED TOWARDS THE NEW RECORD LIKE THE OTHERS. A SELF-LOOP IS IN outEdges ALREADY.
       for (final Edge edge : IncomingEdgeLookup.getIncomingUnidirectionalEdges((DatabaseInternal) db, oldIdentity))

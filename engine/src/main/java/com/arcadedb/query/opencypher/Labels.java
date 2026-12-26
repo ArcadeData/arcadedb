@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.async.AsyncQuiesce;
@@ -537,7 +538,7 @@ public final class Labels {
    * rejects everything (issue #6338).
    */
   public static boolean canMatchInSchema(final Schema schema, final List<String> labels, final boolean disjunction) {
-    if (labels == null || labels.isEmpty())
+    if (labels == null || labels.isEmpty() || DatabaseLinks.hasLinks(schema))
       return true;
     if (disjunction) {
       for (int i = 0; i < labels.size(); i++)

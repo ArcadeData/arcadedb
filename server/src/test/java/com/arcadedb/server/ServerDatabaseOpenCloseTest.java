@@ -22,6 +22,9 @@ import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.exception.DatabaseIsReopeningException;
 import com.arcadedb.exception.DatabaseNotAvailableException;
@@ -405,6 +408,29 @@ class ServerDatabaseOpenCloseTest {
 
       // Under the cap again: nothing more to close
       assertThat(closer.check()).isZero();
+    }
+
+    /** A query that follows a link does not open the database it leads to (issue #15819). */
+    /** A fenced database cannot tell whether it has links: it stays open, and does not end the check for the others. */
+    @Test
+    void aFencedDatabaseDoesNotEndTheCheck() throws Exception {
+      final Database fenced = getServerDatabase(0, getDatabaseName());
+      ((LocalDatabase) ((DatabaseInternal) fenced).getEmbedded()).fenceForRecovery("test");
+      assertThat(DatabaseLinks.isLinked(((DatabaseInternal) fenced).getEmbedded())).isTrue();
+      idleTimeout(1);
+      assertThat(closeIdle()).as("the check went through, and the fenced database is open").isZero();
+    }
+
+    @Test
+    void linkedDatabasesStayOpen() throws Exception {
+      final ArcadeDBServer server = getServer(0);
+      server.createDatabase(SECOND, ComponentFile.MODE.READ_WRITE);
+      command("CREATE DATABASE LINK TO " + SECOND);
+      idleTimeout(1);
+
+      assertThat(closeIdle()).isZero();
+      assertThat(server.existsDatabase(getDatabaseName())).as("has a link").isTrue();
+      assertThat(server.existsDatabase(SECOND)).as("is linked").isTrue();
     }
 
     @Test

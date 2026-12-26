@@ -18,6 +18,11 @@
  */
 package com.arcadedb.query.opencypher.ast;
 
+import com.arcadedb.query.opencypher.DeferredPatternChecks;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.query.opencypher.executor.PatternGraph;
+import com.arcadedb.query.opencypher.LinkedPatterns;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
@@ -46,6 +51,7 @@ import com.arcadedb.query.sql.executor.WorkGuard;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Expression representing a pattern comprehension.
@@ -68,9 +74,23 @@ public class PatternComprehensionExpression implements Expression {
   // The index seek of an uncorrelated start whose property the predicates pin to values of the outer row, null when nothing
   // pins one (issue #13622)
   private final PatternStartSeek startSeek;
+  // Whether the pattern is the written one read from its last node, so a path or a list of relationships is handed back the other way round
+  private final boolean backwards;
+  // The inline checks of the written pattern that cannot be made while it is walked back, null when there are none
+  private final BooleanExpression deferredChecks;
+  // The same comprehension from the last node, for a pattern that starts in a linked database (issue #15819). Built the first time
+  private volatile PatternComprehensionExpression fromLastNode;
 
   public PatternComprehensionExpression(final String pathVariable, final PathPattern pathPattern,
       final Expression whereExpression, final Expression mapExpression, final String text) {
+    this(pathVariable, pathPattern, whereExpression, mapExpression, text, false, null);
+  }
+
+  private PatternComprehensionExpression(final String pathVariable, final PathPattern pathPattern,
+      final Expression whereExpression, final Expression mapExpression, final String text, final boolean backwards,
+      final BooleanExpression deferredChecks) {
+    this.deferredChecks = deferredChecks;
+    this.backwards = backwards;
     this.pathVariable = pathVariable;
     this.pathPattern = pathPattern;
     this.whereExpression = whereExpression;
@@ -126,6 +146,18 @@ public class PatternComprehensionExpression implements Expression {
 
   @Override
   public Object evaluate(final Result result, final CommandContext context) {
+    if (!backwards && startsInLinkedDatabase(result, context)) {
+      if (fromLastNode == null) {
+        // The checks that read a variable the walk back binds later wait for the whole pattern. When one cannot, the written walk stays
+        final AtomicInteger names = new AtomicInteger();
+        final DeferredPatternChecks checks = DeferredPatternChecks.of(pathPattern, () -> "  dfr" + names.getAndIncrement());
+        fromLastNode = checks == null ? this : new PatternComprehensionExpression(pathVariable, PatternGraph.reversed(checks.pattern()),
+            whereExpression, mapExpression, text, true, checks.predicate());
+      }
+      if (fromLastNode != this)
+        return fromLastNode.evaluate(result, context);
+    }
+
     // AN EXPRESSION'S LIST IS ITS VALUE: THE BYTES ARE HELD WHILE IT IS BUILT AND GIVEN BACK WHEN IT IS RETURNED, AS
     // OperationHeapLimit.materializeForExpression() DOES FOR A SUBQUERY
     final OperationHeapLimit limit = OperationHeapLimit.of(context, "pattern comprehension");
@@ -146,6 +178,31 @@ public class PatternComprehensionExpression implements Expression {
   }
 
   /**
+   * Whether the pattern has to be read from its last node (issue #15819): the first one is not bound, and is in a linked database or, when the
+   * last one is bound to a vertex, can be.
+   */
+  private boolean startsInLinkedDatabase(final Result result, final CommandContext context) {
+    final Schema schema = context.getDatabase().getSchema();
+    if (!DatabaseLinks.hasLinks(schema) || resolveVertex(pathPattern.getFirstNode(), result) != null
+        || isBoundToNonNode(pathPattern.getFirstNode(), result))
+      return false;
+    for (final RelationshipPattern relationship : pathPattern.getRelationships())
+      if (relationship instanceof QuantifiedPathPattern
+          || relationship.isVariableLength() && GraphTraverser.isBoundRelationshipList(result, relationship.getVariable()))
+        return false;
+    return resolveVertex(pathPattern.getLastNode(), result) != null || LinkedPatterns.startsElsewhere(schema, pathPattern);
+  }
+
+  private TraversalPath inWrittenOrder(final TraversalPath path) {
+    return backwards && path != null ? path.reversed() : path;
+  }
+
+  private List<?> inWrittenOrder(final List<?> relationships) {
+    // null when the relationship has no variable to bind the list to
+    return backwards && relationships != null ? new ArrayList<>(relationships).reversed() : relationships;
+  }
+
+  /**
    * Recursively traverse pattern hops, collecting results at each complete match.
    *
    * @param knownStartVertex the vertex that starts this hop when it is already known (the end
@@ -160,6 +217,8 @@ public class PatternComprehensionExpression implements Expression {
       final List<Object> pathElements, final EdgeIdentityMultiset usedEdges, final Vertex knownStartVertex) {
     if (hopIndex >= pathPattern.getRelationshipCount()) {
       // All hops matched - apply WHERE filter and map expression
+      if (deferredChecks != null && !deferredChecks.evaluate(currentResult, context))
+        return;
       if (whereExpression != null) {
         final Object filterValue = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(whereExpression, currentResult, context);
         if (!Boolean.TRUE.equals(BooleanCoercionExpression.toPredicate(filterValue)))
@@ -168,7 +227,7 @@ public class PatternComprehensionExpression implements Expression {
       // Bind path variable if present (e.g., [p = (n)-->() | p]), over the row rather than on a copy of it (issue #12723)
       final Result evalResult = pathVariable != null && !pathVariable.isEmpty() ?
           // a TraversalPath, the value every other pattern binds, so the path functions read it (issue #9913)
-          new VariableOverlayResult(currentResult, pathVariable).bind(TraversalPath.ofWalk(pathElements)) :
+          new VariableOverlayResult(currentResult, pathVariable).bind(inWrittenOrder(TraversalPath.ofWalk(pathElements))) :
           currentResult;
       resultList.add(OpenCypherQueryEngine.getExpressionEvaluator().evaluate(mapExpression, evalResult, context));
       return;
@@ -400,7 +459,7 @@ public class PatternComprehensionExpression implements Expression {
         if (matchesEndPattern(nextVertex, endNodePattern, baseResult, currentResult, nodeWhereEvalRow, relPattern,
             relationships, context)) {
           final Result hopResult = buildHopResult(currentResult, endNodePattern, nextVertex, relPattern,
-              relationships);
+              inWrittenOrder(relationships));
           traversePattern(baseResult, context, hopIndex + 1, hopResult, resultList, pathElements, usedEdges, nextVertex);
         }
       }

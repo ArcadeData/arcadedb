@@ -103,6 +103,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
   // The marks of the append-only structures, taken when the statement begins
   private long    completedRecordWrites;
   private int     newRecordsMark;
+  private int     linkedChangesMark;
   private int     reservationMark;
   private int     callbackMark;
   private long    mergedEdgeMark;
@@ -163,6 +164,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
 
     completedRecordWrites = tx.getCompletedRecordWrites();
     newRecordsMark = tx.getNewRecordsCount();
+    linkedChangesMark = tx.getLinkedChangesCount();
     reservationMark = tx.getInsertReservationCount();
     callbackMark = tx.getAfterCommitCallbackCount();
     mergedEdgeMark = tx.getMergedEdgeMark();
@@ -189,7 +191,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     return size > 0 || logCount > 0 || !pendingRecords.isEmpty() || !obtained.isEmpty()
         || tx.getIndexChanges().getStatementJournalSize(indexJournalMark) > 0 || tx.getUnidirectionalScanEpoch() != scanEpoch
         || tx.getScannedBucketsCount() != scannedBucketsCount || tx.getAfterCommitCallbackCount() != callbackMark
-        || tx.getMergedEdgeMark() != mergedEdgeMark
+        || tx.getMergedEdgeMark() != mergedEdgeMark || tx.getLinkedChangesCount() != linkedChangesMark
         || isQueuedRecordNotKept();
   }
 
@@ -601,6 +603,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
       tx.restoreUnidirectionalTargets(unidirectional);
 
     tx.restoreAppendOnlyState(newRecordsMark, reservationMark, callbackMark, completedRecordWrites, unidirectionalSequence);
+    tx.truncateLinkedChanges(linkedChangesMark);
     tx.restoreMergedEdges(mergedEdgeMark);
     tx.restoreUnidirectionalScan(scanEpoch, scannedBuckets);
     // handed to the transaction: the next statement takes its own copy

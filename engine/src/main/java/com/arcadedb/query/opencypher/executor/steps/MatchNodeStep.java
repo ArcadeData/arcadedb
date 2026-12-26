@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.executor.steps;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -793,7 +794,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
         while (next == null && position < rids.size()) {
           guard.check();
           final RID rid = rids.get(position++);
-          final DocumentType type = context.getDatabase().getSchema().getTypeByBucketId(rid.getBucketId());
+          final DocumentType type = DatabaseLinks.typeOf(context.getDatabase(), rid);
           if (!(type instanceof VertexType) || !Labels.matches(type, labels, pattern.isLabelDisjunction()))
             continue;
           try {

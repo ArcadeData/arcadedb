@@ -22,6 +22,7 @@ import com.arcadedb.Constants;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.engine.timeseries.AggregationMetrics;
@@ -138,6 +139,10 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
 
       for (final DocumentType type : database.getSchema().getTypes()) {
         final String typeName = type.getName();
+
+        // What the engine owes to the linked databases: the import has no link, and no user may write it (issue #15819)
+        if (LinkedCommit.PENDING_TYPE.equals(typeName))
+          continue;
 
         if (type instanceof LocalVertexType)
           allVertexTypes.add(typeName);
@@ -259,9 +264,14 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
    * a vertex the walk of the vertices did not write was created after that walk: it is left out and counted in
    * {@link ExporterContext#skippedEdges}, and the file stays a file the importer can load. The same goes for an edge
    * {@code includeRecords} names without one of its vertices (issue #15117). Always true when no walk of the vertices recorded
-   * them ({@link #exportedVertices}).
+   * them ({@link #exportedVertices}), but for an edge into a linked database, which never is in the file (issue #15819).
    */
   private boolean hasBothVertices(final Edge edge) {
+    if (RID.linkOf(edge.getOut().getBucketId()) != 0 || RID.linkOf(edge.getIn().getBucketId()) != 0) {
+      context.linkedEdges.incrementAndGet();
+      return false;
+    }
+
     if (exportedVertices == null)
       return true;
 
@@ -539,10 +549,15 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
 
   /**
    * The schema as the database holds it, without what is internal to it: the definitions of the indexes one of its truncates owes
-   * (issue #14339), which the database the export is imported into does not owe.
+   * (issue #14339), which the database the export is imported into does not owe, and the type of the notes of the commits over linked
+   * databases (issue #15819).
    */
   static JSONObject exportedSchema(final LocalSchema schema) {
     final JSONObject json = schema.toJSON();
+    final JSONObject types = json.getJSONObject("types");
+    if (types.remove(LinkedCommit.PENDING_TYPE) != null)
+      for (final String name : types.keySet())
+        withoutPendingType(types.getJSONObject(name));
     final JSONObject extensions = json.getJSONObject("extensions", null);
     if (extensions != null) {
       extensions.remove(LocalSchema.PENDING_INDEX_REBUILD);
@@ -550,5 +565,24 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
         json.remove("extensions");
     }
     return json;
+  }
+
+  /** The importer refuses a type whose parent, or a property whose {@code of} type, it does not find. */
+  private static void withoutPendingType(final JSONObject type) {
+    final JSONObject properties = type.getJSONObject("properties", null);
+    if (properties != null)
+      for (final String name : properties.keySet()) {
+        final JSONObject property = properties.getJSONObject(name);
+        if (LinkedCommit.PENDING_TYPE.equals(property.getString("of", null)))
+          property.remove("of");
+      }
+    final JSONArray parents = type.getJSONArray("parents", null);
+    if (parents == null)
+      return;
+    final JSONArray kept = new JSONArray();
+    for (int i = 0; i < parents.length(); i++)
+      if (!LinkedCommit.PENDING_TYPE.equals(parents.getString(i)))
+        kept.put(parents.getString(i));
+    type.put("parents", kept);
   }
 }

@@ -24,6 +24,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.exception.LinkedRecordsNotSupportedException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -50,6 +51,7 @@ import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.serializer.json.NonFiniteNumbers;
+import com.arcadedb.server.UndeclaredLinkedRIDs;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.RequestRefusedBeforeExecutionException;
 import io.undertow.server.HttpServerExchange;
@@ -240,7 +242,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
    * facets with a member JSON does not round-trip (final review C-I8; a STATS sum and average have entries of their own).
    */
   static JSONObject facetsJson(final Database database, final FacetResults facets, final boolean includeTypeHints) {
-    return JsonSerializer.createJsonSerializer().setIncludeTypeHints(includeTypeHints).serializeFacets(database, facets);
+    return JsonSerializer.createJsonSerializer().setIncludeTypeHints(includeTypeHints).serializeFacets(database, UndeclaredLinkedRIDs.checked(facets));
   }
 
   /**
@@ -432,7 +434,10 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       final ResponseHeap rowHeap = new ResponseHeap("streamed row");
       try {
         while (qResult != null && qResult.hasNext()) {
-          final JSONObject row = serializerImpl.serializeResult(database, qResult.next(), rowHeap.encodingBudget(database));
+          final JSONObject row = serializerImpl.serializeResult(database, UndeclaredLinkedRIDs.checked(qResult.next()),
+              rowHeap.encodingBudget(database));
+          if (refusesLinkedRIDs(database, row))
+            throw LinkedRecordsNotSupportedException.undeclared(LINKED_RIDS_HEADER);
           stream.writeRecord(row);
           rowHeap.close();
           ++returned;
@@ -461,6 +466,8 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       try {
         final FacetResults facets = qResult != null ? qResult.getFacets() : null;
         facetsJson = facets != null ? facetsJson(database, facets, includeTypeHints) : null;
+        if (facetsJson != null && refusesLinkedRIDs(database, facetsJson))
+          throw LinkedRecordsNotSupportedException.undeclared(LINKED_RIDS_HEADER);
       } catch (final RuntimeException e) {
         return streamFailed(exchange, database, stream, e, returned);
       }
@@ -546,7 +553,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       final ExpansionWalk walk = new ExpansionWalk(heap);
 
       while (qResult.hasNext()) {
-        final Result row = qResult.next();
+        final Result row = UndeclaredLinkedRIDs.checked(qResult.next());
         walk.nextRow();
 
         if (row.isVertex()) {
@@ -592,7 +599,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       final ExpansionWalk walk = new ExpansionWalk(heap);
 
       while (qResult.hasNext()) {
-        final Result row = qResult.next();
+        final Result row = UndeclaredLinkedRIDs.checked(qResult.next());
         walk.nextRow();
 
         try {
@@ -704,7 +711,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
     final JSONArray result = new JSONArray();
     final JsonEncodingBudget budget = heap.encodingBudget(database);
     while (qResult.hasNext()) {
-      final Result r = qResult.next();
+      final Result r = UndeclaredLinkedRIDs.checked(qResult.next());
       result.put(serializerImpl.serializeResult(database, r, budget));
       if (limit > 0 && result.length() >= limit)
         break;

@@ -24,6 +24,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.event.AfterRecordCreateListener;
@@ -35,6 +36,7 @@ import com.arcadedb.event.BeforeRecordDeleteListener;
 import com.arcadedb.event.BeforeRecordReadListener;
 import com.arcadedb.event.BeforeRecordUpdateListener;
 import com.arcadedb.schema.Trigger;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 /**
  * Adapter that bridges Trigger instances to the event listener system.
@@ -66,12 +68,41 @@ public class TriggerListenerAdapter implements
     }
   }
 
+  private boolean execute(final Record record, final Record oldRecord) {
+    return execute(record, oldRecord, null);
+  }
+
+  /**
+   * Runs the body, as the user of the thread. The writes of a commit over linked databases are made with no user bound (issue #15819): the
+   * body runs with the rights of the one who commits all the same, or not at all when it is not known who that was.
+   */
+  private boolean execute(final Record record, final Record oldRecord, final RID beforeRead) {
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+    final LinkedCommit.TriggerUser user = context != null ? context.getTriggerUser() : null;
+    if (user == null)
+      return executeBody(record, oldRecord, beforeRead);
+    if (!user.known())
+      return true;
+    final SecurityDatabaseUser previous = context.getCurrentUser();
+    if (previous == null)
+      context.setCurrentUser(user.user());
+    try {
+      return executeBody(record, oldRecord, beforeRead);
+    } finally {
+      context.setCurrentUser(previous);
+    }
+  }
+
+  private boolean executeBody(final Record record, final Record oldRecord, final RID beforeRead) {
+    return beforeRead != null ? executor.executeBeforeRead(database, beforeRead) : executor.execute(database, record, oldRecord);
+  }
+
   @Override
   public boolean onBeforeCreate(final Record record) {
     if (trigger.getTiming() == Trigger.TriggerTiming.BEFORE &&
         trigger.getEvent() == Trigger.TriggerEvent.CREATE &&
         matchesType(record)) {
-      return executor.execute(database, record, null);
+      return execute(record, null);
     }
     return true;
   }
@@ -99,7 +130,7 @@ public class TriggerListenerAdapter implements
   public boolean onBeforeRead(final RID rid) {
     if (trigger.getTiming() == Trigger.TriggerTiming.BEFORE &&
         trigger.getEvent() == Trigger.TriggerEvent.READ) {
-      return executor.executeBeforeRead(database, rid);
+      return execute(null, null, rid);
     }
     return true;
   }
@@ -110,7 +141,7 @@ public class TriggerListenerAdapter implements
         trigger.getEvent() == Trigger.TriggerEvent.UPDATE &&
         matchesType(record)) {
       // Nothing is written yet: the record still holds the content it was read as
-      return executor.execute(database, record, contentBeforeUpdateOf(record, false));
+      return execute(record, contentBeforeUpdateOf(record, false));
     }
     return true;
   }
@@ -120,7 +151,7 @@ public class TriggerListenerAdapter implements
     if (trigger.getTiming() == Trigger.TriggerTiming.BEFORE &&
         trigger.getEvent() == Trigger.TriggerEvent.DELETE &&
         matchesType(record)) {
-      return executor.execute(database, record, null);
+      return execute(record, null);
     }
     return true;
   }
@@ -130,7 +161,7 @@ public class TriggerListenerAdapter implements
     if (trigger.getTiming() == Trigger.TriggerTiming.AFTER &&
         trigger.getEvent() == Trigger.TriggerEvent.CREATE &&
         matchesType(record)) {
-      executor.execute(database, record, null);
+      execute(record, null);
     }
   }
 
@@ -139,7 +170,7 @@ public class TriggerListenerAdapter implements
     if (trigger.getTiming() == Trigger.TriggerTiming.AFTER &&
         trigger.getEvent() == Trigger.TriggerEvent.READ &&
         matchesType(record)) {
-      executor.execute(database, record, null);
+      execute(record, null);
     }
     return record;
   }
@@ -149,7 +180,7 @@ public class TriggerListenerAdapter implements
     if (trigger.getTiming() == Trigger.TriggerTiming.AFTER &&
         trigger.getEvent() == Trigger.TriggerEvent.UPDATE &&
         matchesType(record)) {
-      executor.execute(database, record, contentBeforeUpdateOf(record, true));
+      execute(record, contentBeforeUpdateOf(record, true));
     }
   }
 
@@ -158,7 +189,7 @@ public class TriggerListenerAdapter implements
     if (trigger.getTiming() == Trigger.TriggerTiming.AFTER &&
         trigger.getEvent() == Trigger.TriggerEvent.DELETE &&
         matchesType(record)) {
-      executor.execute(database, record, null);
+      execute(record, null);
     }
   }
 

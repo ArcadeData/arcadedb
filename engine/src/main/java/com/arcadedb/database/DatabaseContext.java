@@ -480,6 +480,8 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
     private      Binary                   temporaryBuffer2;
     private      int                      maxNested                = 3;
     private      SecurityDatabaseUser     currentUser              = null;
+    /** Whose triggers the writes of {@link LinkedCommit}, made with no user bound, fire: null when it is not writing. */
+    private      LinkedCommit.TriggerUser triggerUser              = null;
     // The stateful client session bound to this thread context (GQL SESSION statements).
     // Set by the protocol owner (HTTP/Bolt) alongside the transaction; null in plain embedded use.
     private      QuerySession             querySession = null;
@@ -596,6 +598,15 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
 
     public void setCurrentUser(final SecurityDatabaseUser currentUser) {
       this.currentUser = currentUser;
+    }
+
+    /** See {@link #triggerUser}. */
+    public LinkedCommit.TriggerUser getTriggerUser() {
+      return triggerUser;
+    }
+
+    void setTriggerUser(final LinkedCommit.TriggerUser triggerUser) {
+      this.triggerUser = triggerUser;
     }
 
     public QuerySession getQuerySession() {

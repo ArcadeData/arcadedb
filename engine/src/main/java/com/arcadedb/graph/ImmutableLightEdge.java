@@ -43,9 +43,14 @@ public class ImmutableLightEdge extends ImmutableDocument implements LightEdge {
    */
   public ImmutableLightEdge(final Database graph, final DocumentType type, final int edgeTypeBucketId, final RID out,
                             final RID in) {
-    super(graph, type, new LightEdgeRID(graph, edgeTypeBucketId, out, in), null);
-    this.out = out;
-    this.in = in;
+    this(graph, type, new LightEdgeRID(graph, edgeTypeBucketId, out, in));
+  }
+
+  /** Builds the edge {@code identity} names, for a subclass that has its own kind of identity. */
+  protected ImmutableLightEdge(final Database graph, final DocumentType type, final LightEdgeRID identity) {
+    super(graph, type, identity, null);
+    this.out = identity.getOutRID();
+    this.in = identity.getInRID();
   }
 
   /**

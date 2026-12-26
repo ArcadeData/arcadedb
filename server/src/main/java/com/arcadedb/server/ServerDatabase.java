@@ -25,6 +25,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DocumentCallback;
 import com.arcadedb.database.DocumentIndexer;
 import com.arcadedb.database.EmbeddedModifier;
+import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.MutableEmbeddedDocument;
@@ -220,6 +221,16 @@ public class ServerDatabase implements DatabaseInternal {
   @Override
   public GraphBatch.Builder batch() {
     return current().batch();
+  }
+
+  @Override
+  public LinkedCommit.Replication getLinkedCommitReplication() {
+    return current().getLinkedCommitReplication();
+  }
+
+  @Override
+  public void checkDatabaseLinksCanBeCreated() {
+    current().checkDatabaseLinksCanBeCreated();
   }
 
   @Override

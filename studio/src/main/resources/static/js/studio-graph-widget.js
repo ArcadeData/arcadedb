@@ -595,14 +595,14 @@ function removeGraphElement(ele) {
 }
 
 /**
- * A RID as it can be embedded in a SQL statement, or null when it is not one.
+ * A RID as it can be embedded in a SQL statement, or null when it is not one. The one of a linked database has a third number (#15819).
  *
  * Every RID these builders receive comes from a Cytoscape node this Studio rendered from a server answer, so it
  * is already well formed - the check is here because the alternative to validating is concatenating whatever
  * reached the node data into a command, and a validated shape costs nothing on a path that runs once per click.
  */
 function sqlRid(rid) {
-  return typeof rid === "string" && /^#\d+:\d+$/.test(rid) ? rid : null;
+  return typeof rid === "string" && /^#\d+:\d+(:\d+)?$/.test(rid) ? rid : null;
 }
 
 /**

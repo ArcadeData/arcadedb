@@ -99,6 +99,7 @@ statement
     | CREATE TIMESERIES TYPE createTimeSeriesTypeBody       # createTimeSeriesTypeStmt
     | CREATE CONTINUOUS AGGREGATE createContinuousAggregateBody  # createContinuousAggregateStmt
     | CREATE GRAPH ANALYTICAL VIEW createGraphAnalyticalViewBody  # createGraphAnalyticalViewStmt
+    | CREATE DATABASE LINK createDatabaseLinkBody    # createDatabaseLinkStmt
 
     // DDL Statements - ALTER variants
     | ALTER TYPE alterTypeBody                       # alterTypeStmt
@@ -119,6 +120,7 @@ statement
     | DROP MATERIALIZED VIEW dropMaterializedViewBody       # dropMaterializedViewStmt
     | DROP CONTINUOUS AGGREGATE dropContinuousAggregateBody # dropContinuousAggregateStmt
     | DROP GRAPH ANALYTICAL VIEW dropGraphAnalyticalViewBody   # dropGraphAnalyticalViewStmt
+    | DROP DATABASE LINK dropDatabaseLinkBody        # dropDatabaseLinkStmt
 
     // DDL Statements - TRUNCATE variants
     | TRUNCATE TYPE truncateTypeBody                 # truncateTypeStmt
@@ -823,6 +825,22 @@ triggerAction
  */
 dropTriggerBody
     : (IF EXISTS)? identifier
+    ;
+
+/**
+ * CREATE DATABASE LINK statement
+ * Syntax: CREATE DATABASE LINK [IF NOT EXISTS] TO database [UNIDIRECTIONAL]
+ */
+createDatabaseLinkBody
+    : (IF NOT EXISTS)? TO identifier UNIDIRECTIONAL?
+    ;
+
+/**
+ * DROP DATABASE LINK statement
+ * Syntax: DROP DATABASE LINK [IF EXISTS] TO database
+ */
+dropDatabaseLinkBody
+    : (IF EXISTS)? TO identifier
     ;
 
 // ============================================================================
@@ -1731,7 +1749,7 @@ json
 // ============================================================================
 
 /**
- * Record ID: #bucket:position or {rid: expression}
+ * Record ID: #bucket:position, #link:bucket:position for a record of a linked database, or {rid: expression}
  * Supports negative cluster IDs: #-1:-1
  * <p>
  * The two numbers of a RID are tokens of the rule itself, not a rule each: a list of thousands of RIDs is the FROM target of a
@@ -1740,6 +1758,7 @@ json
 rid
     : LBRACE (RID_ATTR | RID_STRING) COLON expression RBRACE
     | HASH? bucketSign=MINUS? bucket=INTEGER_LITERAL COLON positionSign=MINUS? position=INTEGER_LITERAL
+    | HASH link=INTEGER_LITERAL COLON bucket=INTEGER_LITERAL COLON positionSign=MINUS? position=INTEGER_LITERAL
     ;
 
 /**

@@ -2276,19 +2276,21 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     // the cheap tests first: the schema answers a miss with a reload from the server, so it is asked only for a map shaped like a
     // record, and once per response for a type it does not have
     final Object rid = map.get(Property.RID_PROPERTY);
-    if (!isRid(rid) || !(map.get(Property.TYPE_PROPERTY) instanceof String typeName) || absentTypes.contains(typeName))
+    if (!isRid(rid) || !(map.get(Property.TYPE_PROPERTY) instanceof String typeName) || (absentTypes.contains(typeName) && !RemoteImmutableDocument.isLinked(rid)))
       return null;
 
     final Object propertyTypes = map.get(Property.PROPERTY_TYPES_PROPERTY);
     if (propertyTypes != null && !(propertyTypes instanceof String))
       return null;
 
-    if (!getSchema().existsType(typeName)) {
+    // Not asked for a record of a linked database (issue #15819): its type is not in the schema of this one, and @cat tells what it is
+    final boolean linked = RemoteImmutableDocument.isLinked(rid);
+    if (!linked && !getSchema().existsType(typeName)) {
       absentTypes.add(typeName);
       return null;
     }
 
-    final String cat = map.get(Property.CAT_PROPERTY) instanceof String c ? c : mapRecordType(typeName);
+    final String cat = map.get(Property.CAT_PROPERTY) instanceof String c ? c : linked ? null : mapRecordType(typeName);
     if (cat == null)
       return null;
 
@@ -2321,12 +2323,10 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     if (!(value instanceof String text) || !RID.is(text))
       return false;
 
-    final int colon = text.indexOf(':');
     try {
-      Integer.parseInt(text, 1, colon, 10);
-      Long.parseLong(text, colon + 1, text.length(), 10);
+      new RID(text);
       return true;
-    } catch (final NumberFormatException e) {
+    } catch (final IllegalArgumentException e) {
       return false;
     }
   }
@@ -2354,7 +2354,8 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     // trusting the wire for the category must not remove that safety net. Checked once, up front, so the
     // @cat-absent fallback below can reuse the confirmed type instead of resolving it a second time.
     final String typeName = grpcRecord.getType();
-    if (typeName.isEmpty() || !getSchema().existsType(typeName))
+    // Not asked for a record of a linked database (issue #15819): its type is not in the schema of this one
+    if (typeName.isEmpty() || (!RemoteImmutableDocument.isLinked(grpcRecord.getRid()) && !getSchema().existsType(typeName)))
       return null;
 
     final GrpcValue catFromGrpcRecord = grpcRecord.getPropertiesMap().get("@cat");

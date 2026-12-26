@@ -333,7 +333,7 @@ public class LightEdgeRID extends DatabaseRID {
     }
   }
 
-  private void resolve() {
+  void resolve() {
     if (originSegment == null) {
       numbered(0, 0);
       return;

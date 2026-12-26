@@ -77,6 +77,29 @@ class IdFunctionEncodingTest {
     assertThat(IdFunction.decodeLongToRidString(encoded)).isEqualTo(rid.toString());
   }
 
+  // Issue #15819: the record of a linked database takes a negative id, so the ids of the local ones do not change
+  @Test
+  void linkedRidRoundTripsAsANegativeNumber() {
+    for (final int bits : new int[] { 1, 16, 23, 31 }) {
+      GlobalConfiguration.OPENCYPHER_ID_BUCKET_BITS.setValue(bits);
+      final int maxBucket = (int) Math.min((1L << bits) - 1, RID.MAX_LINK_BUCKET);
+      for (final int link : new int[] { 1, 2, 127, 128, 255 })
+        for (final int bucket : new int[] { 0, 1, maxBucket })
+          for (final long position : new long[] { 0, 1, (1L << (55 - bits)) - 1 }) {
+            final RID rid = new RID(RID.linkedBucketId(link, bucket), position);
+            final long encoded = IdFunction.encodeRidAsLong(rid);
+            assertThat(encoded).isNegative();
+            assertThat(IdFunction.decodeLongToRidString(encoded)).isEqualTo(rid.toString());
+          }
+    }
+  }
+
+  @Test
+  void linkedRidThatDoesNotFitIsRefused() {
+    assertThatThrownBy(() -> IdFunction.encodeRidAsLong(new RID(RID.linkedBucketId(1, 65536), 0))).hasMessageContaining("bucketId");
+    assertThatThrownBy(() -> IdFunction.encodeRidAsLong(new RID(RID.linkedBucketId(1, 1), 1L << 39))).hasMessageContaining("position");
+  }
+
   @Test
   void throwsWhenBucketExceedsReservedBits() {
     // default 16 bits -> max bucket 65535
@@ -102,13 +125,13 @@ class IdFunctionEncodingTest {
       GlobalConfiguration.OPENCYPHER_ID_BUCKET_BITS.setValue(bits);
       final long maxPosition = (1L << 63 - bits) - 1;
       for (final String text : new String[] { "#0:0", "#0:1", "#1:7", "#+1:+7", "#-0:-0", "#01:0000000000000000000000007",
-          "#" + ((1L << bits) - 1) + ":" + maxPosition })
+          "#" + Math.min((1L << bits) - 1, RID.MAX_LINK_BUCKET) + ":" + maxPosition, "#1:1:3", "#255:0:0" })
         assertThat(IdFunction.encodeRidTextAsLong(text)).as("%s in %d bits", text, bits)
             .isEqualTo(IdFunction.encodeRidAsLong(new RID(text)));
 
       for (final String text : new String[] { "#" + (1L << bits) + ":0", "#0:" + (maxPosition + 1), "#2147483648:0",
           "#99999999999999999999:0", "#0:99999999999999999999", "#0:9223372036854775807",
-          "#0:9223372036854775808", "#-1:-1", "#-1:0", "#0:-1" })
+          "#0:9223372036854775808", "#-1:-1", "#-1:0", "#0:-1", "#256:0:0", "#0:0:1", "#-1:0:1", "#1:-1:0", "#1:0:-1", "#1:" + (1L << bits) + ":0", "#1:0:" + (1L << 55 - bits) })
         assertThat(IdFunction.encodeRidTextAsLong(text)).as("%s in %d bits", text, bits).isNull();
     }
   }
@@ -116,7 +139,7 @@ class IdFunctionEncodingTest {
   // Regression: #15795
   @Test
   void aTextThatIsNoRidEncodesToNothing() {
-    for (final String text : new String[] { "", "#", ":", "#:", "#1", "#1:", "#:1", "0:1", "#1:2:3", "#-:1", "#1:+", "#1-:2", "#a:1", "#1:b",
+    for (final String text : new String[] { "", "#", ":", "#:", "#1", "#1:", "#:1", "0:1", "#1:2:3:4", "#1:2:", "#1::3", "#-:1", "#1:+", "#1-:2", "#a:1", "#1:b",
         "# 1:2", "#1:2 ", "#0:1.0", "abc" })
       assertThat(IdFunction.encodeRidTextAsLong(text)).as("'%s'", text).isNull();
   }

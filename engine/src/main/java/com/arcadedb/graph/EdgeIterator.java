@@ -39,6 +39,8 @@ public class EdgeIterator extends ResettableIteratorBase<Edge> {
   private final boolean          endpointsFromList;
   // See skipDeletedSelfLoops()
   private       DeletedSelfLoops deletedSelfLoops;
+  // See forRemoval()
+  private       boolean          forRemoval;
 
   public EdgeIterator(final EdgeSegment current, final RID vertex, final Vertex.DIRECTION direction) {
     this(current, vertex, direction, false);
@@ -101,6 +103,11 @@ public class EdgeIterator extends ResettableIteratorBase<Edge> {
             nextVertexRID = null;
             continue;
           }
+          if (forRemoval && RID.linkOf(nextEdgeRID.getBucketId()) != 0) {
+            nextEdgeRecord = new ImmutableEdge(currentContainer.getDatabase(), null, nextEdgeRID, nextVertexRID, vertex);
+            pending = true;
+            return true;
+          }
           try {
             nextEdgeRecord = ((DatabaseInternal) currentContainer.getDatabase()).lookupThroughGraph(nextEdgeRID, walkMark);
           } catch (final RecordNotFoundException e) {
@@ -122,6 +129,14 @@ public class EdgeIterator extends ResettableIteratorBase<Edge> {
     }
 
     return false;
+  }
+
+  /**
+   * The walk of a vertex being deleted: an edge a linked database stores (issue #15819) is given with its identity only. The delete asks that
+   * database for nothing else, and the link, or the edge, can be gone.
+   */
+  final void forRemoval() {
+    this.forRemoval = true;
   }
 
   /**

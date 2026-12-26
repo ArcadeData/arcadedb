@@ -34,7 +34,10 @@ public class RidSetIterator implements Iterator<RID> {
   final CommandContext context;
   private final RidSet set;
 
-  // The word whose unconsumed bits are in remainingWord: content[currentBucket][currentPage][currentWord]
+  // The word whose unconsumed bits are in remainingWord: content[currentBucket][currentPage][currentWord], where content is the one
+  // of the set itself (link 0) or of the set of the currentLink linked database
+  private long[][][] content;
+  private int  currentLink   = 0;
   private int  currentBucket = 0;
   private int  currentPage   = 0;
   // -1 before the first word of a page is read
@@ -45,6 +48,7 @@ public class RidSetIterator implements Iterator<RID> {
   RidSetIterator(final CommandContext context, final RidSet set) {
     this.context = context;
     this.set = set;
+    this.content = set.content;
     advance();
   }
 
@@ -58,7 +62,8 @@ public class RidSetIterator implements Iterator<RID> {
     if (nextBit < 0)
       throw new NoSuchElementException();
     final long position = ((long) currentPage * RidSet.PAGE_WORDS + currentWord) * Long.SIZE + nextBit;
-    final RID result = RID.create(context != null ? context.getDatabase() : null, currentBucket, position);
+    final int bucket = currentLink == 0 ? currentBucket : RID.linkedBucketId(currentLink, currentBucket);
+    final RID result = RID.create(context != null ? context.getDatabase() : null, bucket, position);
     // Clear the bit we just returned, then advance to the next set bit.
     remainingWord &= remainingWord - 1;
     advance();
@@ -72,31 +77,48 @@ public class RidSetIterator implements Iterator<RID> {
       return;
     }
 
-    // Otherwise walk forward through words / pages / buckets until we find a non-zero word.
-    while (currentBucket < set.content.length) {
-      final long[][] pages = set.content[currentBucket];
-      if (pages != null) {
-        while (currentPage < pages.length) {
-          final long[] words = pages[currentPage];
-          if (words != null) {
-            while (++currentWord < words.length) {
-              final long w = words[currentWord];
-              if (w != 0L) {
-                remainingWord = w;
-                nextBit = Long.numberOfTrailingZeros(w);
-                return;
+    // Otherwise walk forward through words / pages / buckets / linked databases until we find a non-zero word.
+    do {
+      while (currentBucket < content.length) {
+        final long[][] pages = content[currentBucket];
+        if (pages != null) {
+          while (currentPage < pages.length) {
+            final long[] words = pages[currentPage];
+            if (words != null) {
+              while (++currentWord < words.length) {
+                final long w = words[currentWord];
+                if (w != 0L) {
+                  remainingWord = w;
+                  nextBit = Long.numberOfTrailingZeros(w);
+                  return;
+                }
               }
             }
+            currentPage++;
+            currentWord = -1;
           }
-          currentPage++;
-          currentWord = -1;
         }
+        currentBucket++;
+        currentPage = 0;
+        currentWord = -1;
       }
-      currentBucket++;
-      currentPage = 0;
-      currentWord = -1;
-    }
+    } while (nextLinkedSet());
 
     nextBit = -1;
+  }
+
+  private boolean nextLinkedSet() {
+    final RidSet[] linked = set.linked;
+    while (linked != null && currentLink + 1 < linked.length) {
+      final RidSet next = linked[++currentLink];
+      if (next != null) {
+        content = next.content;
+        currentBucket = 0;
+        currentPage = 0;
+        currentWord = -1;
+        return true;
+      }
+    }
+    return false;
   }
 }

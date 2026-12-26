@@ -70,10 +70,11 @@ class RIDParseTest {
   }
 
   @Test
-  void extraPartsAreRefusedByIsButTheConstructorReadsTheFirstTwo() {
-    assertIsRefusedButParsed("#1:2:3", 1, 2);
-    assertIsRefusedButParsed("#1:2::", 1, 2);
-    assertIsRefusedButParsed("#1:2:x", 1, 2);
+  void threePartsAreARidOfALinkedDatabaseAndFurtherPartsAreRefusedByIs() {
+    assertParsed("#1:2:3", RID.linkedBucketId(1, 2), 3);
+    assertIsRefusedButParsed("#1:2:3:4", RID.linkedBucketId(1, 2), 3);
+    assertNotParsed("#1:2::", NumberFormatException.class);
+    assertNotParsed("#1:2:x", NumberFormatException.class);
   }
 
   @Test
@@ -126,7 +127,7 @@ class RIDParseTest {
   void isOnAnObjectAnswersForRidsAndStringsOnly() {
     assertThat(RID.is((Object) new RID(1, 2))).isTrue();
     assertThat(RID.is((Object) "#1:2")).isTrue();
-    assertThat(RID.is((Object) "#1:2:3")).isFalse();
+    assertThat(RID.is((Object) "#1:2:3:4")).isFalse();
     assertThat(RID.is((Object) 12)).isFalse();
     assertThat(RID.is((Object) null)).isFalse();
   }
@@ -208,8 +209,9 @@ class RIDParseTest {
 
   private static boolean modelIs(final String valueAsString) {
     if (valueAsString.length() > 3 && valueAsString.charAt(0) == '#') {
-      final List<String> parts = CodeUtils.split(valueAsString.substring(1), ':', 3);
-      return parts.size() == 2 && NumberUtils.isIntegerNumber(parts.getFirst()) && NumberUtils.isIntegerNumber(parts.get(1));
+      final List<String> parts = CodeUtils.split(valueAsString.substring(1), ':', 4);
+      return (parts.size() == 2 || parts.size() == 3) && parts.stream()
+          .allMatch(p -> (parts.size() == 2 || !p.isEmpty()) && NumberUtils.isIntegerNumber(p));
     }
     return false;
   }
@@ -217,7 +219,9 @@ class RIDParseTest {
   private static long[] modelParse(final String value) {
     if (!value.startsWith("#"))
       throw new IllegalArgumentException("The RID '" + value + "' is not valid");
-    final List<String> parts = CodeUtils.split(value.substring(1), ':', 2);
+    final List<String> parts = CodeUtils.split(value.substring(1), ':', 3);
+    if (parts.size() == 3)
+      return new long[] { RID.linkedBucketId(Integer.parseInt(parts.getFirst()), Integer.parseInt(parts.get(1))), Long.parseLong(parts.get(2)) };
     if (parts.size() != 2)
       throw new IllegalArgumentException("The RID '" + value + "' is not valid");
     return new long[] { Integer.parseInt(parts.getFirst()), Long.parseLong(parts.get(1)) };
