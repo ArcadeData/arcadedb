@@ -265,9 +265,8 @@ class RaftStorageTest {
    * cached are one fewer than the configured count.
    * <p>
    * These tests write a real segmented Raft log, reopen it the way a restarted server does, and count the closed segments
-   * that came back already decoded in the heap: reading the first entry of each, newest first, a cached segment answers
-   * from the cache and an uncached one is a cache miss. Reading newest first keeps the eviction thread out of the count,
-   * since only a miss wakes it and every cached segment has been read before the first miss.
+   * that came back already decoded in the heap: reading the first entry of each, a cached segment answers from the cache and
+   * an uncached one is a cache miss. The eviction thread is stopped before the first read, so it cannot change the count.
    * <p>
    * Written against Apache Ratis 3.3.1: the cache-miss metric, the {@code log_<start>-<end>} file name of a closed segment
    * and the load-time caching rule are Ratis internals. If an upgrade turns the control case red, re-check
@@ -333,6 +332,7 @@ class RaftStorageTest {
       try (final RaftStorageImpl storage = newStorage(RaftStorage.StartupOption.FORMAT);
           final SegmentedRaftLog log = newLog(storage, props)) {
         log.open(RaftLog.INVALID_LOG_INDEX, null);
+        stopCacheEviction(log);
         final byte[] payload = new byte[ENTRY_BYTES];
         long index = 0;
         while (closedSegments(storage).size() < SEGMENTS) {
@@ -341,7 +341,6 @@ class RaftStorageTest {
               .build();
           log.appendEntry(entry).get(30, TimeUnit.SECONDS);
         }
-        awaitCacheEvictionIdle(log.getName()); // every segment roll wakes it too
       }
     }
 
@@ -349,6 +348,7 @@ class RaftStorageTest {
       try (final RaftStorageImpl storage = newStorage(RaftStorage.StartupOption.RECOVER);
           final SegmentedRaftLog log = newLog(storage, props)) {
         log.open(RaftLog.INVALID_LOG_INDEX, null);
+        stopCacheEviction(log);
         final List<long[]> closed = closedSegments(storage);
         assertThat(closed).hasSizeGreaterThanOrEqualTo(SEGMENTS);
 
@@ -356,39 +356,17 @@ class RaftStorageTest {
         final long missesBefore = misses.getCount();
         for (int i = closed.size() - 1; i >= 0; i--)
           assertThat(log.get(closed.get(i)[0])).isNotNull();
-        final int cached = (int) (closed.size() - (misses.getCount() - missesBefore));
-        awaitCacheEvictionIdle(log.getName());
-        return cached;
+        return (int) (closed.size() - (misses.getCount() - missesBefore));
       }
     }
 
     /**
      * Every cache miss and every segment roll wakes the log's cache-eviction thread, and Ratis 3.3.1 {@code SegmentedRaftLog.close()} holds the
      * log's write lock while it joins that thread, which may itself be waiting for the write lock to evict: closing with
-     * an eviction in flight hangs forever. Wait until the thread is back to waiting for a signal, and stays there.
+     * an eviction in flight hangs forever. These tests need no eviction, so the thread is stopped as soon as the log is open.
      */
-    private static void awaitCacheEvictionIdle(final String logName) throws InterruptedException {
-      final String prefix = logName.substring(0, logName.lastIndexOf('-')) + "-cacheEviction";
-      int idleObservations = 0;
-      for (int attempt = 0; attempt < 600 && idleObservations < 5; attempt++) {
-        boolean idle = true;
-        for (final var thread : Thread.getAllStackTraces().entrySet())
-          if (thread.getKey().getName().startsWith(prefix) && !waitsForSignal(thread.getValue()))
-            idle = false;
-        idleObservations = idle ? idleObservations + 1 : 0;
-        Thread.sleep(50);
-      }
-      assertThat(idleObservations).as("cache eviction thread of %s never went idle", logName).isEqualTo(5);
-    }
-
-    private static boolean waitsForSignal(final StackTraceElement[] stack) {
-      for (final StackTraceElement frame : stack) {
-        if (frame.getMethodName().equals("checkAndEvictCache"))
-          return false;
-        if (frame.getClassName().endsWith("AwaitForSignal"))
-          return true;
-      }
-      return false;
+    private static void stopCacheEviction(final SegmentedRaftLog log) {
+      assertThat(RaftLogCacheEviction.stop(log, TimeUnit.SECONDS.toMillis(30))).as("cache eviction thread stopped").isTrue();
     }
 
     private RaftStorageImpl newStorage(final RaftStorage.StartupOption option) throws Exception {
@@ -722,9 +700,11 @@ class RaftStorageTest {
    * 1GB node ran out of memory on ten 64MB segments.
    * <p>
    * These tests reopen a real segmented log the way a restart does, read every closed segment oldest first the way the
-   * replay does, and count the closed segments left decoded once the eviction thread is idle. The log is opened without a
-   * server, so the eviction policy sees nothing applied and drops one segment per pass: each read waits for the eviction
-   * that its cache miss woke before the next one.
+   * replay does, and count the closed segments left decoded. The log is opened without a server, so the eviction policy sees
+   * nothing applied and drops one segment per pass: the count is bounded only if every read is followed by a pass. The
+   * eviction thread cannot give that guarantee (issue #15975): Ratis drops a signal sent while a pass is running, and a
+   * thread that was signalled but not scheduled yet looks idle. So the thread is stopped and the test runs its pass itself,
+   * once after each read.
    * <p>
    * The control case proves the leak on the Ratis build in use. When an upgrade turns it red, delete
    * {@link RaftLogReplayCacheRelease} and the control.
@@ -776,9 +756,7 @@ class RaftStorageTest {
           assertThat(RaftLogReplayCacheRelease.releaseClosedSegments(log, storage)).isEqualTo(closed.getLast()[1]);
           assertThat(RaftLogReplayCacheRelease.safeCacheEvictIndexOf(log).get()).isEqualTo(closed.getLast()[1]);
 
-          // Ratis wakes the eviction BEFORE it decodes the missed segment, so the last miss can leave one segment over the
-          // count until the next miss trims it: the bound, not the leak
-          assertThat(replayAndCountCachedSegments(log, storage)).isLessThanOrEqualTo(CACHED_MAX + 1);
+          assertThat(replayAndCountCachedSegments(log, storage)).isLessThanOrEqualTo(CACHED_MAX);
         } finally {
           RaftLogCacheEviction.stop(log, TimeUnit.SECONDS.toMillis(30));
           log.close();
@@ -915,15 +893,18 @@ class RaftStorageTest {
     }
 
     /**
-     * Reads the first entry of every closed segment, oldest first: a miss decodes the whole segment and wakes the eviction
-     * thread, which is let finish before the next read.
+     * Reads the first entry of every closed segment, oldest first: a miss decodes the whole segment. Each read is followed
+     * by one pass of the eviction, run on this thread instead of the Ratis eviction thread.
      *
      * @return the closed segments still decoded at the end
      */
     private long replayAndCountCachedSegments(final SegmentedRaftLog log, final RaftStorage storage) throws Exception {
+      assertThat(RaftLogCacheEviction.stop(log, TimeUnit.SECONDS.toMillis(30))).as("cache eviction thread stopped").isTrue();
+      final Method evictionPass = SegmentedRaftLog.class.getDeclaredMethod("checkAndEvictCache");
+      evictionPass.setAccessible(true);
       for (final long[] segment : closedSegments(storage)) {
         assertThat(log.get(segment[0])).isNotNull();
-        awaitCacheEvictionIdle(log.getName());
+        evictionPass.invoke(log);
       }
       return cachedClosedSegments(log);
     }
@@ -935,31 +916,6 @@ class RaftStorageTest {
       final Method count = cache.getClass().getDeclaredMethod("getCachedSegmentNum");
       count.setAccessible(true);
       return (long) count.invoke(cache);
-    }
-
-    private static void awaitCacheEvictionIdle(final String logName) throws InterruptedException {
-      final String prefix = logName.substring(0, logName.lastIndexOf('-')) + "-cacheEviction";
-      int idleObservations = 0;
-      for (int attempt = 0; attempt < 600 && idleObservations < 3; attempt++) {
-        boolean idle = true;
-        for (final var thread : Thread.getAllStackTraces().entrySet())
-          if (thread.getKey().getName().startsWith(prefix) && !thread.getKey().getName().endsWith("-stop")
-              && !waitsForSignal(thread.getValue()))
-            idle = false;
-        idleObservations = idle ? idleObservations + 1 : 0;
-        Thread.sleep(20);
-      }
-      assertThat(idleObservations).as("cache eviction thread of %s never went idle", logName).isEqualTo(3);
-    }
-
-    private static boolean waitsForSignal(final StackTraceElement[] stack) {
-      for (final StackTraceElement frame : stack) {
-        if (frame.getMethodName().equals("checkAndEvictCache"))
-          return false;
-        if (frame.getClassName().endsWith("AwaitForSignal"))
-          return true;
-      }
-      return false;
     }
 
     private static RaftProperties smallSegmentProperties() {
