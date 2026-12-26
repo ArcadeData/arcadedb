@@ -63,7 +63,12 @@ function appearanceOf(style) {
     [
       "function saveGraphTypeStyles() {}",
       extractFn(utilsSrc, "escapeHtml"),
+      extractFn(utilsSrc, "ownProperty"),
       extractFn(widgetSrc, "getOrCreateStyleTypeAttrib"),
+      extractFn(widgetSrc, "graphDefaultLabelPosition"),
+      extractFn(widgetSrc, "graphLabelSetting"),
+      extractFn(widgetSrc, "graphDefaultLabelSetting"),
+      'var GRAPH_LABEL_AUTO = "@auto"; var GRAPH_LABEL_NONE = "@none"; var GRAPH_LABEL_AUTO_PROPERTIES = ["name", "title", "label"];',
       extractFn(editorSrc, "renderGraphAppearanceSection"),
       extractFn(editorSrc, "renderColorSelect"),
       extractFn(editorSrc, "renderPositionSelect"),

@@ -275,6 +275,25 @@ a:visited {
   background-color: var(--bg-hover-alt) !important;
 }
 
+/* Bootstrap turns the label of an active/hovered/focused .btn white while the !important background above stays pale */
+#graphFilterBtn:hover,
+#graphFilterBtn:focus,
+#graphFilterBtn:focus-visible,
+#graphFilterBtn:active,
+#graphFilterBtn.active {
+  color: var(--text-primary);
+}
+
+#graphFilterBtn.active {
+  background-color: var(--bg-hover-alt) !important;
+  box-shadow: inset 0 0 0 1px var(--text-muted);
+}
+
+#graphFilterBadge {
+  background-color: var(--text-primary) !important;
+  color: var(--btn-secondary-bg) !important;
+}
+
 .btn-outline-primary {
   padding: 0rem 0.3rem;
 }
@@ -287,6 +306,44 @@ a:visited {
 }
 .nav-link:hover {
   background-color: var(--bg-hover-alt) !important;
+}
+
+/* Graph toolbar: spaced, evenly sized buttons in three groups (view | selection | import/export) */
+#tab-graph .navbar-nav {
+  gap: 6px;
+}
+#tab-graph .navbar-nav > .nav-item {
+  margin: 0;
+}
+/* Below lg the navbar collapses and Bootstrap stacks the menu in a column: leave that alone. */
+@media (min-width: 992px) {
+  #tab-graph .navbar-nav {
+    flex-direction: row;
+    align-items: center;
+  }
+  #tab-graph .navbar-nav > .nav-item.toolbar-group-start {
+    margin-left: 10px;
+  }
+}
+#tab-graph .navbar-nav .nav-item > .btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.35rem 0.75rem;
+  line-height: 1.25;
+  white-space: nowrap;
+  border: 1px solid var(--border-main);
+  border-radius: 6px;
+}
+#tab-graph .navbar-nav .nav-item > .btn-secondary:hover {
+  border-color: var(--color-brand-border);
+}
+#tab-graph .navbar-nav .nav-item > .btn-secondary.active {
+  color: var(--color-brand);
+  border-color: var(--color-brand-border);
+}
+#tab-graph .navbar-nav .nav-item > .btn-secondary.dropdown-toggle::after {
+  margin-left: 0.15rem;
 }
 
 a.vertical-tab.nav-link.active.show {
@@ -404,6 +461,26 @@ a.nav-link.active.show {
   color: var(--color-on-brand) !important;
 }
 
+.editor-append-btn {
+  width: 34px;
+  height: 34px;
+  margin-left: 4px;
+  border-radius: 50%;
+  font-size: 0.85rem;
+  color: var(--color-brand);
+  border: 1px solid var(--color-brand);
+}
+
+.editor-append-btn:hover:not(:disabled) {
+  color: var(--color-brand);
+  background-color: var(--color-brand-light);
+}
+
+.editor-append-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
 .CodeMirror {
   color: var(--text-primary);
   font-size: 1rem;
@@ -514,6 +591,83 @@ div.dt-search {
 
 #graphMainPanel {
   transition: width 0.3s ease;
+}
+
+/* Graph Filters panel: floats over the top-left corner of the canvas, under the record editor overlay */
+.graph-filter-panel {
+  position: absolute;
+  top: 8px;
+  left: 20px;
+  z-index: 10;
+  width: 340px;
+  max-width: calc(100% - 40px);
+  max-height: calc(100% - 16px);
+  overflow-y: auto;
+  padding: 10px 12px;
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-main);
+  border-radius: 6px;
+  box-shadow: 0 4px 12px var(--shadow-dropdown);
+}
+
+.graph-filter-title {
+  margin: 8px 0 2px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.graph-filter-row,
+.graph-filter-condition {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 1px 0;
+  font-size: 0.85rem;
+}
+
+.graph-filter-row {
+  cursor: pointer;
+}
+
+.graph-filter-swatch {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1px solid var(--border-main);
+}
+
+.graph-filter-swatch-edge {
+  border-radius: 2px;
+}
+
+.graph-filter-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.graph-filter-count {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.graph-filter-form {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.graph-filter-form input,
+.graph-filter-form button {
+  grid-column: auto;
 }
 
 .collapsed {
@@ -5112,6 +5266,79 @@ body.col-resizing * {
   cursor: pointer;
 }
 
+/* ===== Split view: the result Table and Graph side by side, linked through the record id ===== */
+#queryResultPanes.split-view-on {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+/* Equal bases, so the two panes share the width 50/50 whatever their content; below twice the minimum they stack */
+#queryResultPanes.split-view-on > #tab-table,
+#queryResultPanes.split-view-on > #tab-graph {
+  display: block;
+  opacity: 1;
+  flex: 1 1 360px;
+  min-width: 360px;
+  max-width: 100%;
+}
+
+/* The graph toolbar was laid out for the full width (it expands at the viewport width, not at the width of its pane):
+   in half of it the buttons wrap onto single lines instead of squeezing into tall icon-over-label boxes */
+#queryResultPanes.split-view-on #tab-graph .navbar {
+  padding: 0 0 6px 0;
+}
+
+#queryResultPanes.split-view-on #tab-graph .navbar-collapse {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+#queryResultPanes.split-view-on #tab-graph .navbar-collapse > .d-flex {
+  margin: 0 !important;
+  flex: 1 1 160px;
+}
+
+#queryResultPanes.split-view-on #tab-graph .navbar-nav.me-auto {
+  display: none;
+}
+
+#queryResultPanes.split-view-on #tab-graph .navbar-nav {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+#queryResultPanes.split-view-on #tab-graph .navbar .nav-link.btn,
+#queryResultPanes.split-view-on #tab-graph .navbar .btn {
+  white-space: nowrap;
+  padding: 0.25rem 0.5rem;
+}
+
+#split-view-toggle.split-on {
+  color: var(--color-brand-border);
+  border-bottom: 2px solid var(--color-brand);
+}
+
+.split-view-status {
+  font-size: 0.82rem;
+  color: var(--text-muted);
+  padding: 4px 2px;
+}
+
+#queryResultPanes.split-view-on #result tbody tr {
+  cursor: pointer;
+}
+
+/* The rows that match the selected graph element(s), or the row that was clicked */
+#result tbody tr.split-view-row {
+  --bs-table-bg-state: var(--table-hover);
+  outline: 2px solid var(--color-brand);
+  outline-offset: -2px;
+}
+
 /* ===== Keyboard focus ring (issue #15381, WCAG 2.4.7 "Focus Visible") =====
    Kept last so it wins over the earlier rules of equal specificity that drop the outline. A Bootstrap .btn draws its
    focus ring from --bs-btn-focus-shadow-rgb, which only the variant classes (.btn-primary, ...) define, so a bare .btn
@@ -5136,4 +5363,314 @@ body.col-resizing * {
 .CodeMirror.CodeMirror-focused {
   outline: 2px solid var(--color-brand-border);
   outline-offset: -2px;
+}
+
+/* Vertex finder: the list under the Graph search box */
+#inputGraphSearch {
+  width: 9rem;
+}
+
+/* The graph canvas fills what is left of the window below the editor, never less than a usable height */
+#graph {
+  width: 100%;
+  height: max(480px, calc(100vh - 380px));
+}
+
+/* The graph toolbar wraps onto a second line instead of widening the work area past the window */
+#navbarSupportedContent .navbar-nav {
+  flex-wrap: wrap;
+}
+
+.graph-finder-panel {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  width: 440px;
+  max-width: 90vw;
+  margin-top: 4px;
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-main);
+  border-radius: 6px;
+  box-shadow: 0 4px 14px var(--shadow-dropdown);
+  z-index: 1040;
+}
+
+.graph-finder-panel[hidden] {
+  display: none;
+}
+
+.graph-finder-rows {
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.graph-finder-heading {
+  padding: 6px 12px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-muted);
+  background-color: var(--bg-reference);
+}
+
+.graph-finder-empty {
+  padding: 8px 12px;
+  font-size: 0.85rem;
+}
+
+.graph-finder-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+  background-color: var(--bg-card);
+  color: var(--text-primary);
+}
+
+.graph-finder-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.graph-finder-label {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.graph-finder-rid {
+  margin-left: auto;
+  font-family: monospace;
+  font-size: 0.8rem;
+}
+
+.graph-finder-snippet {
+  font-size: 0.8rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.graph-finder-reason {
+  font-size: 0.8rem;
+}
+
+.graph-finder-footer {
+  padding: 8px 12px;
+  border-top: 1px solid var(--border-main);
+}
+
+.graph-finder-controls {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.graph-finder-controls[hidden] {
+  display: none;
+}
+
+.graph-finder-notice:not(:empty) {
+  margin-top: 6px;
+}
+
+/* Shortest path dialog */
+
+.graph-path-endpoints {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border-main);
+  border-radius: 6px;
+  background-color: var(--bg-reference);
+}
+
+.graph-path-end-label {
+  margin-right: 6px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.graph-path-section {
+  padding-top: 8px;
+  margin-top: 8px;
+  border-top: 1px solid var(--border-main);
+}
+
+.graph-path-steps {
+  list-style: none;
+  margin: 8px 0 4px;
+  padding: 0;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.graph-path-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border-light);
+}
+
+.graph-path-edge {
+  padding-left: 28px;
+  color: var(--text-muted);
+}
+
+.graph-path-label {
+  font-weight: 600;
+}
+
+.graph-path-rid {
+  font-family: monospace;
+  font-size: 0.8rem;
+}
+
+/* Query tabs: a strip above the editor */
+
+.query-tab-bar {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  margin: 8px 0 8px;
+  border-bottom: 1px solid var(--border-main);
+}
+
+.query-tab-list {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  gap: 2px;
+}
+
+.query-tab {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  max-width: 260px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 6px 6px 0 0;
+  background-color: var(--bg-reference);
+}
+
+.query-tab.active {
+  border-color: var(--border-main);
+  background-color: var(--bg-card);
+  box-shadow: inset 0 2px 0 #00aeee;
+}
+
+.query-tab-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 6px 4px 6px 12px;
+  border: none;
+  background: none;
+  color: var(--text-primary);
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.query-tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.query-tab-dirty {
+  color: var(--text-warning);
+  font-size: 0.6rem;
+}
+
+.query-tab-running {
+  color: #00aeee;
+  font-size: 0.75rem;
+}
+
+.query-tab-action {
+  padding: 4px 5px;
+  border: none;
+  background: none;
+  color: var(--text-faint);
+  font-size: 0.7rem;
+  opacity: 0.45;
+  cursor: pointer;
+}
+
+.query-tab:hover .query-tab-action,
+.query-tab.active .query-tab-action,
+.query-tab:focus-within .query-tab-action {
+  opacity: 1;
+}
+
+.query-tab-action:hover {
+  color: var(--text-primary);
+  opacity: 1;
+}
+
+.query-tab-rename-input {
+  width: 150px;
+  padding: 0 4px;
+  font-size: 0.85rem;
+}
+
+.query-tab-new {
+  flex: 0 0 auto;
+  margin-bottom: 2px;
+  padding: 4px 10px;
+  border: 1px solid var(--border-main);
+  border-radius: 6px;
+  background-color: var(--bg-card);
+  color: var(--text-primary);
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.query-tab-new:hover {
+  background-color: var(--bg-reference);
+}
+
+/* Each query tab keeps its own graph canvas inside #graph; the others stay hidden */
+
+.query-graph-canvas {
+  width: 100%;
+  height: 100%;
+}
+
+.query-graph-canvas[hidden] {
+  display: none;
+}
+
+/* Shortest path: choosing an endpoint by name */
+
+.graph-path-endpoint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.graph-path-find {
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border-main);
+  border-radius: 6px;
+}
+
+.graph-path-find-rows {
+  max-height: 220px;
+  overflow-y: auto;
 }

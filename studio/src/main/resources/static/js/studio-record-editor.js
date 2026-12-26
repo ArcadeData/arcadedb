@@ -128,7 +128,7 @@ function hideSelectedGraphElements() {
 function renderGraphAppearanceSection(type, rid) {
   var element = getOrCreateStyleTypeAttrib(type, "element");
   var isVertex = (element === "v");
-  var properties = globalGraphPropertiesPerType[type] || {};
+  var properties = ownProperty(globalGraphPropertiesPerType, type) || {};
   var html = "";
 
   // --- Graph Actions ---
@@ -159,12 +159,12 @@ function renderGraphAppearanceSection(type, rid) {
   html += "<div id='geAppearanceBody'" + (appearanceCollapsed ? " style='display:none'" : "") + "><div style='margin-top:10px'></div>";
 
   // Label
-  var labelText = getOrCreateStyleTypeAttrib(type, "labelText");
-  if (labelText == null) labelText = globalGraphSettings.defaultLabel != null ? globalGraphSettings.defaultLabel : "";
+  var labelText = graphLabelSetting(getOrCreateStyleTypeAttrib(type, "labelText"), globalGraphSettings.defaultLabel, getOrCreateStyleTypeAttrib(type, "element"));
   html += "<div class='record-editor-appearance-row'>";
   html += "<label class='form-label'>Label</label>";
   html += "<select id='geLabel' class='form-select form-select-sm'>";
-  html += "<option value=''" + (labelText === "" ? " selected" : "") + ">(none)</option>";
+  html += "<option value='" + GRAPH_LABEL_NONE + "'" + (labelText === GRAPH_LABEL_NONE ? " selected" : "") + ">(none)</option>";
+  html += "<option value='" + GRAPH_LABEL_AUTO + "'" + (labelText === GRAPH_LABEL_AUTO ? " selected" : "") + ">Automatic (name, title or label)</option>";
   html += "<option value='@type'" + (labelText === "@type" ? " selected" : "") + ">@type</option>";
   for (var p in properties) {
     if (p.charAt(0) === '@') continue;
@@ -189,7 +189,7 @@ function renderGraphAppearanceSection(type, rid) {
   html += "</div>";
 
   // Label position
-  var labelPosition = getOrCreateStyleTypeAttrib(type, "labelPosition") || "center center";
+  var labelPosition = getOrCreateStyleTypeAttrib(type, "labelPosition") || graphDefaultLabelPosition(isVertex ? "v" : "e");
   html += "<div class='record-editor-appearance-row'>";
   html += "<label class='form-label'>Label Position</label>";
   html += renderPositionSelect("geLabelPosition", labelPosition);

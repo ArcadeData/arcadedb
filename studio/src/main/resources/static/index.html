@@ -95,7 +95,9 @@
     <script src="js/studio-graph.js"></script>
     <script src="js/studio-graph-widget.js"></script>
     <script src="js/studio-graph-physics.js"></script>
+    <script src="js/studio-graph-filter.js"></script>
     <script src="js/studio-graph-functions.js"></script>
+    <script src="js/studio-split-view.js"></script>
     <script src="js/studio-record-editor.js"></script>
     <script src="js/studio-timeseries.js"></script>
     <script src="js/studio-vector.js"></script>
@@ -276,6 +278,92 @@
           </div>
           <div class="modal-body" id="globalModalBody"></div>
           <div class="modal-footer" id="globalModalFooter"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Shortest path between two selected vertices of the graph -->
+    <div class="modal fade" id="graphPathModal" tabindex="-1" aria-labelledby="graphPathLabel" aria-hidden="true" style="z-index: 10100">
+      <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+          <div class="modal-header">
+            <h5 class="modal-title" id="graphPathLabel"><i class="fa fa-route"></i> Shortest path</h5>
+            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+          </div>
+          <div class="modal-body">
+            <div class="graph-path-endpoints">
+              <div class="graph-path-endpoint">
+                <span class="graph-path-end-label">From</span> <strong id="graphPathFrom"></strong>
+                <button type="button" class="btn btn-sm btn-link" data-on-click="graphPathFindFrom" aria-label="Find the From vertex by name"><i class="fa fa-search"></i> Find</button>
+              </div>
+              <button type="button" class="btn btn-sm btn-outline-secondary" data-on-click="graphPathSwap" title="Swap From and To"><i class="fa fa-exchange-alt"></i> Swap</button>
+              <div class="graph-path-endpoint">
+                <span class="graph-path-end-label">To</span> <strong id="graphPathTo"></strong>
+                <button type="button" class="btn btn-sm btn-link" data-on-click="graphPathFindTo" aria-label="Find the To vertex by name"><i class="fa fa-search"></i> Find</button>
+              </div>
+            </div>
+
+            <section id="graphPathFind" class="graph-path-find" aria-labelledby="graphPathFindTitle" hidden>
+              <div class="d-flex justify-content-between align-items-center">
+                <h6 id="graphPathFindTitle" class="mb-1">Find the <span id="graphPathFindWhich"></span> vertex</h6>
+                <button type="button" class="btn-close" data-on-click="graphPathFindClose" aria-label="Close the finder"></button>
+              </div>
+              <div class="row g-2 align-items-end">
+                <div class="col-sm-5">
+                  <label class="form-label small mb-1" for="graphPathFindText">Name, property value, type or record id</label>
+                  <input id="graphPathFindText" type="search" class="form-control form-control-sm" autocomplete="off" data-enter-click="graphPathFindRun" />
+                </div>
+                <div class="col-sm-4">
+                  <label class="form-label small mb-1" for="graphPathFindSource">Search the database with</label>
+                  <select id="graphPathFindSource" class="form-select form-select-sm"></select>
+                </div>
+                <div class="col-sm-3 d-grid">
+                  <button type="button" id="graphPathFindRun" class="btn btn-sm btn-secondary" data-on-click="graphPathFindSearch"><i class="fa fa-database"></i> Search database</button>
+                </div>
+              </div>
+              <div id="graphPathFindStatus" class="small text-muted mt-1" role="status"></div>
+              <div id="graphPathFindRows" class="graph-path-find-rows list-group list-group-flush"></div>
+            </section>
+
+            <section class="graph-path-section" aria-labelledby="graphPathCanvasTitle">
+              <h6 id="graphPathCanvasTitle">On canvas</h6>
+              <p class="text-muted small mb-2">Select the shortest path among the vertices and edges that are already loaded.</p>
+              <button type="button" class="btn btn-sm btn-secondary" data-on-click="graphPathOnCanvas"><i class="fa fa-hand-pointer"></i> Select path on canvas</button>
+            </section>
+
+            <section class="graph-path-section" aria-labelledby="graphPathDatabaseTitle">
+              <h6 id="graphPathDatabaseTitle">Search database</h6>
+              <p class="text-muted small mb-2">Look for one shortest route beyond the loaded graph, then preview it before anything is added.</p>
+              <div class="row g-2 align-items-end">
+                <div class="col-sm-3">
+                  <label class="form-label small mb-1" for="graphPathDirection">Direction</label>
+                  <select id="graphPathDirection" class="form-select form-select-sm">
+                    <option value="BOTH" selected>Either direction</option>
+                    <option value="OUT">From to To only</option>
+                    <option value="IN">To to From only</option>
+                  </select>
+                </div>
+                <div class="col-sm-5">
+                  <label class="form-label small mb-1" for="graphPathTypes">Relationship types</label>
+                  <input id="graphPathTypes" type="text" class="form-control form-control-sm" placeholder="All types, or e.g. MENTIONS, OF_RECORD" autocomplete="off" />
+                </div>
+                <div class="col-sm-2">
+                  <label class="form-label small mb-1" for="graphPathHops">Max hops</label>
+                  <input id="graphPathHops" type="number" min="1" max="10" step="1" value="3" class="form-control form-control-sm" />
+                </div>
+                <div class="col-sm-2 d-grid">
+                  <button type="button" id="graphPathSearch" class="btn btn-sm btn-primary" data-on-click="graphPathSearch"><i class="fa fa-database"></i> Search</button>
+                </div>
+              </div>
+              <div id="graphPathStatus" class="graph-path-status small mt-2" role="status"></div>
+              <ol id="graphPathSteps" class="graph-path-steps" aria-label="The route, in order"></ol>
+              <div id="graphPathLegend" class="text-muted small" hidden>An up arrow marks an edge that points against the direction of the route.</div>
+            </section>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+            <button type="button" id="graphPathAdd" class="btn btn-primary" data-on-click="graphPathAdd" disabled>Add path</button>
+          </div>
         </div>
       </div>
     </div>

@@ -220,6 +220,7 @@ function handleSessionExpired() {
   clearSession();
   globalCredentials = null;
   globalUsername = null;
+  resetQueryTabs();
 
   $("#studioPanel").hide();
   $("#welcomePanel").hide();
@@ -364,6 +365,8 @@ function logout() {
           clearSession();
           globalCredentials = null;
           globalUsername = null;
+          // Nothing of this user's results stays for the next login
+          resetQueryTabs();
 
           // Show login page and hide studio panel
           $("#studioPanel").hide();
@@ -1133,6 +1136,45 @@ function refreshSchemaAndShowType(typeName) {
   });
 }
 
+/**
+ * Assembles the CREATE PROPERTY statement of the "Add Property" dialog. Pure function: it takes the already collected
+ * dialog values so the emitted SQL can be unit tested without a browser.
+ *
+ * The regular expression is a SQL string literal, so it goes through quoteSqlString(): a backslash (`\d+`, `\.`) is the
+ * escape character of a SQL literal and a quote is escaped with a backslash, not doubled; written raw, `\d+` is refused
+ * as a syntax error and `a''b` is read as two literals. "Of Type" is a type name (a user type can hold a space or a dot),
+ * so it is quoted like every other name. The two fields exist in the dialog only for some property types and are read
+ * only for those: a value typed before the type was switched away is not part of the declaration.
+ *
+ * @param opts {object} typeName, name, type (BOOLEAN, STRING, LIST, ...), ofType, defaultVal, regexp, min, max (the SQL
+ *   text of each, as typed), mandatory, notNull, hidden, readOnly, external, ifNotExists (booleans), compression
+ *   ("none", "auto", "fast" or "max")
+ * @return {string} the SQL command
+ */
+function buildCreatePropertyCommand(opts) {
+  let command = "CREATE PROPERTY " + quoteSqlName(opts.typeName) + "." + quoteSqlName(opts.name);
+  if (opts.ifNotExists) command += " IF NOT EXISTS";
+  command += " " + opts.type;
+
+  let hasOfType = opts.type == "LIST" || opts.type == "MAP" || opts.type == "LINK" || opts.type == "EMBEDDED";
+  if (hasOfType && opts.ofType != "") command += " OF " + quoteSqlName(opts.ofType);
+
+  let constraints = [];
+  if (opts.mandatory) constraints.push("MANDATORY true");
+  if (opts.notNull) constraints.push("NOTNULL true");
+  if (opts.hidden) constraints.push("HIDDEN true");
+  if (opts.readOnly) constraints.push("READONLY true");
+  if (opts.external) constraints.push("EXTERNAL true");
+  if (opts.external && opts.compression && opts.compression !== "none") constraints.push("COMPRESSION " + quoteSqlString(opts.compression));
+  if (opts.defaultVal != "") constraints.push("DEFAULT " + opts.defaultVal);
+  if (opts.min != "") constraints.push("MIN " + opts.min);
+  if (opts.max != "") constraints.push("MAX " + opts.max);
+  if (opts.type == "STRING" && opts.regexp != "") constraints.push("REGEXP " + quoteSqlString(opts.regexp));
+  if (constraints.length > 0) command += " (" + constraints.join(", ") + ")";
+
+  return command;
+}
+
 function createProperty(typeName) {
   let database = getCurrentDatabase();
   if (database == "") {
@@ -1248,23 +1290,23 @@ function createProperty(typeName) {
     let compression = $("#inputCreatePropCompression").val();
     let ifNotExists = $("#inputCreatePropIfNotExists").prop("checked");
 
-    let command = "CREATE PROPERTY " + quoteSqlName(typeName) + "." + quoteSqlName(name);
-    if (ifNotExists) command += " IF NOT EXISTS";
-    command += " " + type;
-    if (ofType != "") command += " OF " + ofType;
-
-    let constraints = [];
-    if (mandatory) constraints.push("MANDATORY true");
-    if (notNull) constraints.push("NOTNULL true");
-    if (hidden) constraints.push("HIDDEN true");
-    if (readOnly) constraints.push("READONLY true");
-    if (external) constraints.push("EXTERNAL true");
-    if (external && compression && compression !== "none") constraints.push("COMPRESSION '" + compression + "'");
-    if (defaultVal != "") constraints.push("DEFAULT " + defaultVal);
-    if (min != "") constraints.push("MIN " + min);
-    if (max != "") constraints.push("MAX " + max);
-    if (regexp != "") constraints.push("REGEXP '" + regexp.replace(/'/g, "''") + "'");
-    if (constraints.length > 0) command += " (" + constraints.join(", ") + ")";
+    let command = buildCreatePropertyCommand({
+      typeName: typeName,
+      name: name,
+      type: type,
+      ofType: ofType,
+      defaultVal: defaultVal,
+      regexp: regexp,
+      min: min,
+      max: max,
+      mandatory: mandatory,
+      notNull: notNull,
+      hidden: hidden,
+      readOnly: readOnly,
+      external: external,
+      compression: compression,
+      ifNotExists: ifNotExists,
+    });
 
     jQuery.ajax({
       type: "POST",
@@ -2267,6 +2309,7 @@ function saveCurrentQuery() {
     queries.unshift({ name: name.trim(), l: language, c: command, d: database });
     storeSavedQueries(queries);
     populateSavedQueriesPanel();
+    queryTabMarkClean();
     globalNotify("Saved", "Query saved as '" + name.trim() + "'", "success");
   });
 }
@@ -2277,6 +2320,7 @@ function loadSavedQuery(index) {
   if (!q) return;
   if (q.l) setEditorLanguage(q.l);
   editor.setValue(q.c || "");
+  queryTabMarkClean();
   globalActivateTab("tab-query");
   editor.focus();
 }
@@ -2417,6 +2461,7 @@ function loadHistoryEntry(index) {
   if (!q) return;
   if (q.l) setEditorLanguage(q.l);
   editor.setValue(q.c || "");
+  queryTabMarkClean();
   globalActivateTab("tab-query");
   editor.focus();
 }
@@ -3056,7 +3101,7 @@ function populateSettingsPanel() {
   let spacingVal = globalGraphSettings ? (globalGraphSettings.graphSpacing || 20) : 20;
   let cumulativeChecked = (globalGraphSettings && globalGraphSettings.cumulativeSelection) ? "checked" : "";
   let nodeSizeVal = globalGraphSettings ? (globalGraphSettings.nodeSize || 25) : 25;
-  let defaultLabelVal = globalGraphSettings ? (globalGraphSettings.defaultLabel != null ? globalGraphSettings.defaultLabel : "") : "";
+  let defaultLabelVal = graphDefaultLabelSetting(globalGraphSettings ? globalGraphSettings.defaultLabel : null);
   let maxLabelVal = globalGraphSettings ? (globalGraphSettings.maxLabelLength || 45) : 45;
   let physicsChecked = physicsEnabled() ? "checked" : "";
   let physicsRepulsionVal = physicsRepulsionSetting();
@@ -3070,7 +3115,8 @@ function populateSettingsPanel() {
   html += "<input type='range' class='form-range' id='settingNodeSize' min='15' max='80' step='5' value='" + nodeSizeVal + "'" + studioAction("applyNodeSize", [STUDIO_ARG_VALUE], "change") + "></div>";
   html += "<div class='settings-row'><label>Default Label</label>";
   html += "<select class='form-select form-select-sm' id='settingDefaultLabel'" + studioAction("applyDefaultLabel", [STUDIO_ARG_VALUE], "change") + ">";
-  html += "<option value=''" + (defaultLabelVal == "" ? " selected" : "") + ">(none)</option>";
+  html += "<option value='" + GRAPH_LABEL_AUTO + "'" + (defaultLabelVal == GRAPH_LABEL_AUTO ? " selected" : "") + ">Automatic (name, title or label)</option>";
+  html += "<option value='" + GRAPH_LABEL_NONE + "'" + (defaultLabelVal == GRAPH_LABEL_NONE ? " selected" : "") + ">(none)</option>";
   html += "<option value='name'" + (defaultLabelVal == "name" ? " selected" : "") + ">name</option>";
   html += "<option value='@type'" + (defaultLabelVal == "@type" ? " selected" : "") + ">@type</option>";
   html += "</select></div>";
@@ -3181,10 +3227,14 @@ function applyDefaultLabel(value) {
  * Renders the number of returned rows, flagging a response the server cut short at its row limit so a partial
  * result cannot be read as a complete one (issue #5711).
  */
-function renderResultCount(data, count) {
+function resultCountHtml(data, count) {
   if (data.truncated === true)
-    $("#result-num").html(count + ' <span class="text-warning" title="More rows matched: raise the limit to see them.">(truncated)</span>');
-  else $("#result-num").html(count);
+    return count + ' <span class="text-warning" title="More rows matched: raise the limit to see them.">(truncated)</span>';
+  return String(count);
+}
+
+function renderResultCount(data, count) {
+  $("#result-num").html(resultCountHtml(data, count));
 }
 
 function browseType(typeName) {
@@ -3208,7 +3258,9 @@ function browseType(typeName) {
     return;
   }
 
-  $("#executeSpinner").show();
+  const run = queryRunStart();
+  // The canvas this browse was asked from: the answer is added to that canvas or to none
+  const canvas = globalCy;
 
   jQuery.ajax({
     type: "POST",
@@ -3216,24 +3268,108 @@ function browseType(typeName) {
     data: JSON.stringify({ language: "sql", command: query, limit: limit, serializer: "studio" }),
     beforeSend: function(xhr) { xhr.setRequestHeader("Authorization", globalCredentials); }
   }).done(function(data) {
-    $("#executeSpinner").hide();
+    const tab = queryRunOwner(queryTabs, run);
+    if (tab == null) return;
+
+    if (tab.id !== queryTabs.activeId) {
+      // The tab is not showing, so there is no canvas to append to: say so instead of replacing what it kept
+      queryTabNotify(tab, "Browse", "The result of " + query + " arrived after you left this tab and was not added to its graph. Run it again here.", "warning");
+      return;
+    }
+
     $("#resultJson").val(JSON.stringify(data, null, 2));
 
-    if (globalCy != null && globalResultset != null && data.result.vertices.length > 0) {
-      appendToGraph(data.result);
+    if (canvas != null && globalCy === canvas && globalResultset != null && data.result.vertices.length > 0) {
+      reportAppendResult(appendToGraph(data.result));
       $("#result-num").html(globalResultset.vertices.length + " vertices, " + globalTotalEdges + " edges");
     } else {
-      globalResultset = data.result;
-      globalCy = null;
-      renderResultCount(data, data.result.records.length);
+      queryResultStore(tab, {
+        result: data.result,
+        countHtml: resultCountHtml(data, data.result.records.length),
+        elapsed: $("#result-elapsed").html(),
+        json: JSON.stringify(data, null, 2),
+        explainText: $("#resultExplain").val(),
+        explainPlan: globalExplainPlan,
+        profileData: tab.profileData,
+      });
       renderGraph();
     }
 
     $("#inputGraphSearch").val("");
+    graphFinderReset();
   }).fail(function(jqXHR) {
-    $("#executeSpinner").hide();
-    globalNotifyError(jqXHR.responseText);
+    const tab = queryRunOwner(queryTabs, run);
+    if (tab == null) return;
+    queryTabNotifyError(tab, jqXHR.responseText);
+  }).always(function() {
+    queryRunFinish(run);
   });
+}
+
+/**
+ * The "Add to graph" button: runs the editor query (the selection, or the whole editor, as Run does) and merges its
+ * graph result into the graph on the canvas instead of replacing it. It never replaces: when the graph cannot take the
+ * result (no graph, another database, a language that does not return a graph, a failed or empty query) the graph is
+ * left exactly as it was and the user is told why.
+ */
+function appendQueryToGraph() {
+  const database = getCurrentDatabase();
+  const language = $("#inputLanguage").val();
+
+  const blocked = graphAppendBlockedReason(database, language, $("#tabs-command .active").attr("id"));
+  if (blocked != null) {
+    globalNotify("Add to graph", blocked, "info");
+    return;
+  }
+
+  let command = editor.getSelection();
+  if (command == null || command.length <= 4) command = editor.getValue();
+  if (command == null || command.trim() === "") {
+    globalNotify("Add to graph", "The query is empty.", "info");
+    return;
+  }
+
+  const graph = globalCy;
+
+  globalGraphAppendBusy = true;
+  updateGraphAppendButton();
+  $("#executeSpinner").show();
+
+  const beginTime = new Date();
+
+  jQuery
+    .ajax({
+      type: "POST",
+      url: "api/v1/command/" + encodeDatabaseName(database),
+      data: JSON.stringify({ language: language, command: command, limit: parseInt($("#inputLimit").val()), serializer: "studio" }),
+      beforeSend: function (xhr) {
+        xhr.setRequestHeader("Authorization", globalCredentials);
+      },
+    })
+    .done(function (data) {
+      // The graph on the canvas, or the database, changed while the query ran: the result belongs to another graph
+      if (globalCy !== graph || getCurrentDatabase() !== database || globalGraphDatabase !== database) {
+        globalNotify("Add to graph", "The graph or the database changed while the query ran, so its result was not added.", "warning");
+        return;
+      }
+
+      const summary = appendToGraph(data.result);
+      if (summary == null) globalNotify("Add to graph", "The server returned no result to add, the graph is unchanged.", "info");
+      reportAppendResult(summary);
+      if (summary != null && summary.outcome !== "noGraphElements") {
+        $("#result-elapsed").html(new Date() - beginTime);
+        $("#result-num").html(globalResultset.vertices.length + " vertices, " + globalTotalEdges + " edges");
+      }
+      $("#inputGraphSearch").val("");
+    })
+    .fail(function (jqXHR) {
+      globalNotifyError(jqXHR.responseText);
+    })
+    .always(function () {
+      globalGraphAppendBusy = false;
+      $("#executeSpinner").hide();
+      updateGraphAppendButton();
+    });
 }
 
 // Quick-action helpers for the type and view detail panes. The SQL is built here, where quoteSqlName() applies, instead of
@@ -3253,6 +3389,7 @@ function countRecords(typeName) {
 
 function executeCommand(language, query) {
   globalResultset = null;
+  updateGraphAppendButton();
 
   if (language != null) setEditorLanguage(language);
   else language = $("#inputLanguage").val();
@@ -3270,6 +3407,8 @@ function executeCommand(language, query) {
   if (escapeHtml(query) == "") return;
 
   globalActivateTab("tab-query");
+  // Run, so in the history: the text is not an unrun draft any more
+  queryTabMarkClean();
 
   let activeTab = $("#tabs-command .active").attr("id");
   if (vecModeForLanguage(language) != null) executeSearchCommand();
@@ -3301,17 +3440,26 @@ function executeCommand(language, query) {
 // poll the server's progress endpoint and render a small progress bar below the editor toolbar.
 // #commandProgress is a static placeholder in query.html, kept outside the circular run button so its
 // label/bar never overflow into it (it previously overlapped the button, see issue report).
-let globalCommandProgressTimer = null;
-
-function startCommandProgressMonitor(database, command) {
+// The timer and the progress belong to the run's tab: another tab showing never sees them, and a closed tab or a
+// newer run of the same tab stops them.
+function startCommandProgressMonitor(database, command, run) {
   // The maintenance commands that publish live progress in the operation registry (issues #5372, #5376).
   if (!/^\s*(check\s+database|rebuild\s+index|compact\s+index|backup\s+database|import\s+database)/i.test(command)) return;
 
-  stopCommandProgressMonitor();
+  const tab = queryRunOwner(queryTabs, run);
+  if (tab == null) return;
 
-  $("#commandProgress").show();
+  stopCommandProgressMonitor(tab);
 
-  globalCommandProgressTimer = setInterval(function () {
+  tab.progress = { label: "", width: "0%" };
+  if (tab.id === queryTabs.activeId) queryRunPaint(tab);
+
+  tab.progressTimer = setInterval(function () {
+    if (queryRunOwner(queryTabs, run) == null) {
+      stopCommandProgressMonitor(tab);
+      return;
+    }
+
     jQuery
       .ajax({
         type: "GET",
@@ -3321,6 +3469,7 @@ function startCommandProgressMonitor(database, command) {
         },
       })
       .done(function (data) {
+        if (queryRunOwner(queryTabs, run) == null) return;
         if (data.result == null || data.result.length == 0) return;
 
         // Deliberate limitation: only the oldest running operation is rendered (the endpoint returns all).
@@ -3328,25 +3477,25 @@ function startCommandProgressMonitor(database, command) {
         let pct = op.percentage >= 0 ? op.percentage : null;
         let label = escapeHtml(op.operation) + " [step " + op.stepIndex + "/" + op.totalSteps + "] " + escapeHtml(op.stepName) + (pct != null ? " - " + pct + "%" : "");
 
-        $("#commandProgressLabel").html(label);
-        $("#commandProgressBar").css("width", (pct != null ? pct : 100) + "%");
+        tab.progress = { label: label, width: (pct != null ? pct : 100) + "%" };
+        if (tab.id === queryTabs.activeId) queryRunPaint(tab);
       })
       .fail(function () {
         // The endpoint is unavailable (older server, auth change, network): stop polling instead of firing
         // a failing request every second until the command completes.
-        stopCommandProgressMonitor();
+        stopCommandProgressMonitor(tab);
       });
   }, 1000);
 }
 
-function stopCommandProgressMonitor() {
-  if (globalCommandProgressTimer != null) {
-    clearInterval(globalCommandProgressTimer);
-    globalCommandProgressTimer = null;
+function stopCommandProgressMonitor(tab) {
+  if (tab == null) return;
+  if (tab.progressTimer != null) {
+    clearInterval(tab.progressTimer);
+    tab.progressTimer = null;
   }
-  $("#commandProgress").hide();
-  $("#commandProgressLabel").html("");
-  $("#commandProgressBar").css("width", "0%");
+  tab.progress = null;
+  if (tab.id === queryTabs.activeId) queryRunPaint(tab);
 }
 
 function executeCommandTable() {
@@ -3361,8 +3510,8 @@ function executeCommandTable() {
 
   let origin = queryErrorOrigin(command);
   queryErrorClear();
-  $("#executeSpinner").show();
-  startCommandProgressMonitor(database, command);
+  const run = queryRunStart();
+  startCommandProgressMonitor(database, command, run);
 
   let beginTime = new Date();
 
@@ -3382,28 +3531,47 @@ function executeCommandTable() {
       },
     })
     .done(function (data) {
-      let elapsed = new Date() - beginTime;
-      $("#result-elapsed").html(elapsed);
+      // The answer belongs to the tab that asked, which may have been closed, run again or left since
+      const tab = queryRunOwner(queryTabs, run);
+      if (tab == null) return;
 
-      renderResultCount(data, data.result.records.length);
-      $("#resultJson").val(JSON.stringify(data, null, 2));
-      $("#resultExplain").val(data.explain != null ? data.explain : "No profiler data found");
+      queryResultStore(tab, queryCommandResultParts(data, new Date() - beginTime));
 
-      globalExplainPlan = data.explainPlan || null;
-      renderFlameGraph(globalExplainPlan, data.profile || null);
-
-      globalResultset = data.result;
-      globalCy = null;
-      renderTable();
-      queryChartResultChanged();
+      if (tab.id === queryTabs.activeId) {
+        renderTable();
+        queryChartResultChanged();
+        splitViewResultChanged();
+      }
     })
     .fail(function (jqXHR, textStatus, errorThrown) {
-      queryErrorShow(jqXHR.responseText, command, origin);
+      const tab = queryRunOwner(queryTabs, run);
+      if (tab == null) return;
+      if (tab.id === queryTabs.activeId) queryErrorShow(jqXHR.responseText, command, origin);
+      else queryTabNotifyError(tab, jqXHR.responseText);
     })
     .always(function (data) {
-      $("#executeSpinner").hide();
-      stopCommandProgressMonitor();
+      queryRunFinish(run);
     });
+}
+
+/** What a command's response leaves in its tab: the result and the texts of the Json and Explain views. */
+function queryCommandResultParts(data, elapsed) {
+  return {
+    result: data.result,
+    countHtml: resultCountHtml(data, data.result.records.length),
+    elapsed: String(elapsed),
+    json: JSON.stringify(data, null, 2),
+    explainText: data.explain != null ? data.explain : "No profiler data found",
+    explainPlan: data.explainPlan || null,
+    profileData: data.profile || null,
+  };
+}
+
+/** The result view a graph command's answer lands on: the chart stays, rows with no vertices go to the table, the rest to the graph. */
+function queryGraphAnswerView(currentView, result) {
+  if (currentView == "tab-chart-sel") return currentView;
+  if (result.vertices.length == 0 && result.records.length > 0) return "tab-table-sel";
+  return "tab-graph-sel";
 }
 
 function executeCommandGraph() {
@@ -3419,8 +3587,8 @@ function executeCommandGraph() {
 
   let origin = queryErrorOrigin(command);
   queryErrorClear();
-  $("#executeSpinner").show();
-  startCommandProgressMonitor(database, command);
+  const run = queryRunStart();
+  startCommandProgressMonitor(database, command, run);
 
   let beginTime = new Date();
 
@@ -3440,20 +3608,18 @@ function executeCommandGraph() {
       },
     })
     .done(function (data) {
-      let elapsed = new Date() - beginTime;
-      $("#result-elapsed").html(elapsed);
+      const tab = queryRunOwner(queryTabs, run);
+      if (tab == null) return;
 
-      renderResultCount(data, data.result.records.length);
-      $("#resultJson").val(JSON.stringify(data, null, 2));
-      $("#resultExplain").val(data.explain != null ? data.explain : "No profiler data found");
+      queryResultStore(tab, queryCommandResultParts(data, new Date() - beginTime));
 
-      globalExplainPlan = data.explainPlan || null;
-      renderFlameGraph(globalExplainPlan, data.profile || null);
+      if (tab.id !== queryTabs.activeId) {
+        // Not showing: the tab will show it on the view the answer belongs to, built when it is activated
+        tab.view = queryGraphAnswerView(tab.view, data.result);
+        return;
+      }
 
-      globalResultset = data.result;
-      globalCy = null;
-
-      let activeTab = $("#tabs-command .active").attr("id");
+      let activeTab = queryCurrentView();
 
       if (activeTab == "tab-chart-sel") queryChartResultChanged();
       else if (data.result.vertices.length == 0 && data.result.records.length > 0) {
@@ -3464,15 +3630,20 @@ function executeCommandGraph() {
         else globalActivateTab("tab-graph");
       }
 
+      splitViewResultChanged();
+
       // FORCE RESET OF THE SEARCH FIELD
       $("#inputGraphSearch").val("");
+      graphFinderReset();
     })
     .fail(function (jqXHR, textStatus, errorThrown) {
-      queryErrorShow(jqXHR.responseText, command, origin);
+      const tab = queryRunOwner(queryTabs, run);
+      if (tab == null) return;
+      if (tab.id === queryTabs.activeId) queryErrorShow(jqXHR.responseText, command, origin);
+      else queryTabNotifyError(tab, jqXHR.responseText);
     })
     .always(function (data) {
-      $("#executeSpinner").hide();
-      stopCommandProgressMonitor();
+      queryRunFinish(run);
     });
 }
 

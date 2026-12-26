@@ -121,17 +121,23 @@ function globalPrompt(title, bodyHtml, confirmText, callback) {
     setTimeout(function() { firstInput.focus(); }, 200);
 }
 
-function globalNotifyError(response) {
+/** The title and the message a failed command's response shows: [title, message]. */
+function globalErrorNotification(response) {
   try {
     let json = JSON.parse(response);
 
     let title = json.error ? json.error : "Error";
     let message = json.detail ? json.detail : "Error on execution of the command";
 
-    globalNotify(title, message, "danger");
+    return [title, message];
   } catch (e) {
-    globalNotify("Error", response, "danger");
+    return ["Error", response];
   }
+}
+
+function globalNotifyError(response) {
+  let notification = globalErrorNotification(response);
+  globalNotify(notification[0], notification[1], "danger");
 }
 
 
@@ -212,6 +218,23 @@ function filterByAttribute(elements, attribute, value) {
  */
 function hasOptionWithValue(select, value) {
   return filterByAttribute(select.find("option"), "value", value).length > 0;
+}
+
+/**
+ * Wraps a value in single quotes so it can be embedded in a SQL command as a string literal. A backslash is the escape
+ * character inside the literal, so both the backslash and the quote are escaped with one (`\d+` becomes `'\\d+'`, `it's`
+ * becomes `'it\'s'`); a quote doubled the way ANSI SQL does it is not read as an escaped quote by this parser.
+ */
+function quoteSqlString(value) {
+  return "'" + String(value).replace(/[\\']/g, "\\$&") + "'";
+}
+
+/**
+ * The value `object` holds under `key` as an own property, or undefined. Used for maps keyed by a type or property name, which is
+ * free-form: on a plain object `map["constructor"]` or `map["toString"]` answers a function that is not an entry.
+ */
+function ownProperty(object, key) {
+  return Object.prototype.hasOwnProperty.call(object, key) ? object[key] : undefined;
 }
 
 function arrayRemove(array, predicate) {

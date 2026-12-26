@@ -26,6 +26,7 @@ function applyTheme(pref) {
 
   document.documentElement.setAttribute('data-theme', resolved);
   updateThemeButtons(pref);
+  if (typeof graphRefreshTheme === 'function') graphRefreshTheme(); // a graph on screen repaints its labels for the new theme
 }
 
 function updateThemeButtons(pref) {

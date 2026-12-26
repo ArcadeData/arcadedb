@@ -78,6 +78,12 @@ function getEditorMode() {
 // THE INDEX SEARCH FORM (studio-vector.js) IS NOT UNDER TEST HERE: ONLY ORDINARY QUERY LANGUAGES ARE LOADED
 function vecLanguageChanged() {}
 
+// THE QUERY TABS (studio-query.js) ARE COVERED BY query-tabs.test.js: HERE THEY ONLY HEAR THAT THE TEXT WAS LOADED
+let markedClean = 0;
+function queryTabMarkClean() {
+  markedClean++;
+}
+
 function vecModeForLanguage() {
   return null;
 }
@@ -91,6 +97,9 @@ function chartIsPromQL() {
 function globalActivateTab(tab) {
   activatedTab = tab;
 }
+
+// executeCommand clears the result and refreshes the state of the "Add to graph" button, which a stub has nothing to say about
+function updateGraphAppendButton() {}
 
 // THE REAL executeCommand IS EVALUATED BELOW. IT READS THE DATABASE RIGHT AFTER LOADING THE LANGUAGE AND THE QUERY, AND
 // RETURNS WHEN THERE IS NONE: RECORDING WHAT IS LOADED AT THAT POINT CAPTURES "IT WAS ASKED TO RUN THIS" WITHOUT STUBBING
