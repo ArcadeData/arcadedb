@@ -19,8 +19,8 @@
 package com.arcadedb.server;
 
 import com.arcadedb.ContextConfiguration;
-import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.PluginRoutes;
 

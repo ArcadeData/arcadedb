@@ -2216,7 +2216,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
         if (record instanceof MutableDocument document && !isEdgeListHeadOnlyWrite(record))
           ((LocalDocumentType) document.getType()).applyDerivedProperties(document);
-      }
+      } else if (record instanceof MutableDocument document && document.isAssignedAfterSave()
+          && getTransactionIfExists() instanceof TransactionContext tx && tx.getWrittenRecord(record.getIdentity()) == record)
+        // An edge written on a vertex of this transaction takes along what was assigned to it after its save, and leaves nothing of it
+        // to the commit (#12592). A record the transaction had not written is the engine's own, stored as it is given
+        ((LocalDocumentType) document.getType()).applyDerivedProperties(document);
     } catch (final RuntimeException | Error e) {
       // Whatever refused the update, a validation, a listener, even an Error: the values are on the queued instance, and over-refusing
       // the commit is the safe side of not knowing why it failed. Counting changes nothing for an exception that is rethrown as is

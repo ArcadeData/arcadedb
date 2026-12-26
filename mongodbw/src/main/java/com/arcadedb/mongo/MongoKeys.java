@@ -120,6 +120,11 @@ final class MongoKeys {
       }
     }
 
+    @Override
+    public boolean derives(final String property) {
+      return isKeyProperty(property);
+    }
+
     /** Sets the keys the content of the record gives, and tells whether one was not the key it had. */
     boolean update(final MutableDocument record) {
       boolean changed = false;
@@ -363,6 +368,14 @@ final class MongoKeys {
       return new UniqueKey(property, pathsOf(property), true);
     }
     return new UniqueKey(indexed, pathsOf(indexed), false);
+  }
+
+  /** Whether the {@code _id} of the records of a type is unique by an index on its key, its own or one it inherits. */
+  static boolean isIdKeyIndexed(final DocumentType type) {
+    for (final TypeIndex index : type.getAllIndexes(true))
+      if (isIdKeyIndex(index))
+        return true;
+    return false;
   }
 
   static boolean hasIdKeyIndex(final DocumentType type) {

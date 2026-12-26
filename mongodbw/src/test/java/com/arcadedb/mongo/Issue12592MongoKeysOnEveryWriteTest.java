@@ -423,6 +423,38 @@ class Issue12592MongoKeysOnEveryWriteTest {
     assertThatThrownBy(() -> insert("Stopped", new Document("_id", 4).append("a", 2))).isInstanceOf(DuplicatedKeyException.class);
   }
 
+  /** A subtype has the _id index it inherits: its inserts neither build one nor read the records again. */
+  @Test
+  void theInsertsOfASubtypeDoNotScanItEveryTime() {
+    insert("Super", new Document("_id", 1));
+    database.command("sql", "CREATE DOCUMENT TYPE Sub EXTENDS Super");
+    insert("Sub", new Document("_id", 2));
+    final Object scans = ((DatabaseInternal) database).getStats().get("iterateType");
+
+    insert("Sub", new Document("_id", 3));
+
+    assertThat(((DatabaseInternal) database).getStats().get("iterateType")).isEqualTo(scans);
+    assertThatThrownBy(() -> insert("Sub", new Document("_id", 1))).isInstanceOf(DuplicatedKeyException.class);
+    assertThatThrownBy(() -> insert("Super", new Document("_id", 3))).isInstanceOf(DuplicatedKeyException.class);
+  }
+
+  /** The index of a type is on the records of its subtypes too, which are collections of their own with a mark of their own. */
+  @Test
+  void aNewUniqueIndexOfTheParentIsNotTakenForCorrectedOnTheSubtype() {
+    insert("Base", new Document("_id", 1).append("a", 1));
+    database.command("sql", "CREATE DOCUMENT TYPE Derived EXTENDS Base");
+    insert("Derived", new Document("_id", 2).append("a", 2));
+    final DocumentType derived = database.getSchema().getType("Derived");
+    assertThat(derived.getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+
+    sql("INSERT INTO Derived SET _id = 3, a = 3");
+    MongoDBCollectionWrapper.createKeyIndex(database, "Base", MongoKeys.multikeyIndexPropertyOf(new String[] { "a" }));
+
+    insert("Derived", new Document("_id", 4).append("a", 4));
+    assertThat(derived.getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+    assertThatThrownBy(() -> insert("Derived", new Document("_id", 5).append("a", 3))).isInstanceOf(DuplicatedKeyException.class);
+  }
+
   /** The index that could not be built leaves the collection as corrected as it was. */
   @Test
   void aUniqueIndexThatFailsKeepsTheMark() {

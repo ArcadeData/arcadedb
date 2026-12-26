@@ -578,6 +578,16 @@ public class LocalDocumentType implements DocumentType {
     return getDerivedProperties() != null;
   }
 
+  /** Whether one of {@code properties} is derived in the records of this type, see {@link DerivedProperties#derives}. */
+  boolean derivesAnyOf(final List<String> properties) {
+    final DerivedProperties derived = getDerivedProperties();
+    if (derived != null)
+      for (int i = 0; i < properties.size(); i++)
+        if (derived.derives(properties.get(i)))
+          return true;
+    return false;
+  }
+
   private DerivedProperties getDerivedProperties() {
     final DerivedProperties.Provider provider = schema != null ? schema.getDerivedPropertiesProvider() : null;
     if (provider == null)

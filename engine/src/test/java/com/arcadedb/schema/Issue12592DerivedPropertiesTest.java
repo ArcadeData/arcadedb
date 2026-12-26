@@ -26,9 +26,13 @@ import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.event.BeforeRecordCreateListener;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.graph.GraphBatch;
+import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.index.TypeIndex;
 import org.junit.jupiter.api.Test;
 
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -124,6 +128,57 @@ class Issue12592DerivedPropertiesTest extends TestHelper {
       record.set("name", "four").save();
       record.set("name", "taken");
     })).isInstanceOf(DuplicatedKeyException.class);
+  }
+
+  /** The edge writes the vertex without its events: what was assigned to it before counts all the same. */
+  @Test
+  void whatIsAssignedToAVertexBeforeItsFirstEdgeCountsToo() {
+    installProvider();
+    database.getSchema().createVertexType("Doc").createProperty("upper", Type.STRING);
+    database.getSchema().createEdgeType("Linked");
+    database.command("sql", "CREATE INDEX ON Doc (upper) UNIQUE");
+    final RID[] rids = new RID[2];
+    for (int i = 0; i < rids.length; i++) {
+      final int item = i;
+      database.transaction(() -> {
+        final MutableVertex target = database.newVertex("Doc").set("name", "target" + item).save();
+        final MutableVertex vertex = database.newVertex("Doc").set("name", "first" + item).save();
+        rids[item] = vertex.getIdentity();
+        if (item == 1)
+          // updated in the transaction too, not only created
+          vertex.set("name", "second" + item).save();
+        vertex.set("name", "last" + item);
+        vertex.newEdge("Linked", target);
+      });
+      assertThat(read(rids[i]).getString("upper")).isEqualTo("LAST" + i);
+      assertThat(database.query("sql", "SELECT FROM Doc WHERE upper = 'LAST" + i + "'").stream()).hasSize(1);
+    }
+    assertThat(database.query("sql", "SELECT FROM Doc WHERE upper LIKE 'FIRST%' OR upper LIKE 'SECOND%'").stream()).isEmpty();
+  }
+
+  /** The records a transaction saved before the index existed have not the properties: it is refused, and the retry writes them. */
+  @Test
+  void aTransactionOpenWhileTheIndexIsBuiltIsRetried() {
+    installProvider();
+    database.getSchema().createDocumentType("Doc").createProperty("upper", Type.STRING);
+    final AtomicInteger attempts = new AtomicInteger();
+    final RID[] rid = new RID[1];
+
+    final ExecutorService other = Executors.newSingleThreadExecutor();
+    try {
+      database.transaction(() -> {
+        rid[0] = database.newDocument("Doc").set("name", "open").save().getIdentity();
+        if (attempts.getAndIncrement() == 0)
+          CompletableFuture.runAsync(() -> database.command("sql", "CREATE INDEX ON Doc (upper) UNIQUE"), other).join();
+      });
+    } finally {
+      other.shutdown();
+    }
+
+    assertThat(attempts.get()).isEqualTo(2);
+    assertThat(read(rid[0]).getString("upper")).isEqualTo("OPEN");
+    assertThat(database.countType("Doc", false)).isEqualTo(1L);
+    assertThatThrownBy(() -> create("open")).isInstanceOf(DuplicatedKeyException.class);
   }
 
   @Test

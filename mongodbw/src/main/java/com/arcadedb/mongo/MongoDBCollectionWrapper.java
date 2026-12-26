@@ -329,7 +329,7 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
   private int insertInTransaction(final List<Document> list) {
     final DocumentType type = database.getSchema().getType(collectionName);
     // a type whose unique index could not be built (it already holds duplicates) is checked by hand
-    final boolean checkByHand = !MongoKeys.hasIdKeyIndex(type);
+    final boolean checkByHand = !MongoKeys.isIdKeyIndexed(type);
     if (checkByHand && ID_INDEX_SLOW_PATH_LOGGED.add(idIndexKey(database, collectionName)))
       LogManager.instance().log(this, Level.WARNING,
           "Collection '%s' has no unique index on _id: every insert checks the _id with a query, which is slow on a big collection", null,
@@ -460,9 +460,10 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
    */
   static boolean idIndexReady(final Database database, final String collectionName) {
     // asked on every insert: one pass over the indexes, no field list decoded
+    final DocumentType type = database.getSchema().getType(collectionName);
     boolean idKeyIndex = false;
     boolean singleTextKeyIndex = false;
-    for (final TypeIndex index : database.getSchema().getType(collectionName).getAllIndexes(false)) {
+    for (final TypeIndex index : type.getAllIndexes(false)) {
       if (!index.isUnique() || index.getPropertyNames().size() != 1)
         continue;
       final String indexed = index.getPropertyNames().getFirst();
@@ -472,11 +473,11 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
         singleTextKeyIndex = true;
     }
     final String key = idIndexKey(database, collectionName);
-    return (idKeyIndex || ID_INDEX_GAVE_UP.contains(key)) && (!singleTextKeyIndex || MULTIKEY_UPGRADE_GAVE_UP.contains(key));
+    return (idKeyIndex || ID_INDEX_GAVE_UP.contains(key) || MongoKeys.isIdKeyIndexed(type)) && (!singleTextKeyIndex || MULTIKEY_UPGRADE_GAVE_UP.contains(key));
   }
 
   private static boolean idKeyIndexReady(final Database database, final String collectionName) {
-    return ID_INDEX_GAVE_UP.contains(idIndexKey(database, collectionName)) || MongoKeys.hasIdKeyIndex(
+    return ID_INDEX_GAVE_UP.contains(idIndexKey(database, collectionName)) || MongoKeys.isIdKeyIndexed(
         database.getSchema().getType(collectionName));
   }
 
@@ -658,15 +659,18 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
    * Builds the unique index on a derived key property; a failed build (a duplicate) leaves no partial index behind. Only an index
    * this call created is dropped on failure: one that already existed on the property is left as it was.
    * <p>
-   * The mark of {@link #reconcileKeys} is about the indexes there were: it goes before the index is built, and the caller corrects the
-   * keys after. A server that stops in between corrects them on the next write. An index that fails leaves the mark as it was.
+   * The mark of {@link #reconcileKeys} is about the indexes there were: it goes before the index is built, from the subtypes too since
+   * the index is on their records, and the caller corrects the keys after. A server that stops in between corrects them on the next
+   * write. An index that fails leaves the marks as they were.
    */
   static void createKeyIndex(final Database database, final String collectionName, final String property) {
     final List<String> before = keyIndexNames(database, collectionName, property);
-    final DocumentType type = database.getSchema().getType(collectionName);
-    final Object reconciled = type.getCustomValue(KEYS_RECONCILED);
-    if (reconciled != null)
-      type.setCustomValue(KEYS_RECONCILED, null);
+    final List<DocumentType> marked = new ArrayList<>();
+    for (final DocumentType type : withSubTypes(database.getSchema().getType(collectionName)))
+      if (type.getCustomValue(KEYS_RECONCILED) != null) {
+        marked.add(type);
+        type.setCustomValue(KEYS_RECONCILED, null);
+      }
     try {
       final TypeIndexBuilder builder = database.getSchema().buildTypeIndex(collectionName, new String[] { property });
       builder.withType(Schema.INDEX_TYPE.LSM_TREE);
@@ -678,8 +682,8 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
       for (final String name : keyIndexNames(database, collectionName, property))
         if (!before.contains(name))
           database.getSchema().dropIndex(name);
-      if (reconciled != null)
-        type.setCustomValue(KEYS_RECONCILED, reconciled);
+      for (final DocumentType type : marked)
+        type.setCustomValue(KEYS_RECONCILED, true);
       throw e;
     }
   }
@@ -805,6 +809,8 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
     final DocumentType type = database.getSchema().getTypeOrNull(collectionName);
     if (type == null)
       return;
+    // their records are read too
+    final Set<DocumentType> types = withSubTypes(type);
     try {
       List<RID> refused = new ArrayList<>();
       final List<RID> batch = new ArrayList<>(BACKFILL_BATCH);
@@ -837,8 +843,9 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
       if (!refused.isEmpty())
         reconcileKeyByKey(database, collectionName, refused);
 
-      if (isCurrentType(database, type) && type.getCustomValue(KEYS_RECONCILED) == null)
-        type.setCustomValue(KEYS_RECONCILED, true);
+      for (final DocumentType read : types)
+        if (isCurrentType(database, read) && read.getCustomValue(KEYS_RECONCILED) == null)
+          read.setCustomValue(KEYS_RECONCILED, true);
       KEYS_RECONCILE_FAILED.remove(idIndexKey(database, collectionName));
     } catch (final RuntimeException e) {
       // what this user may not do another one may, and a type replaced meanwhile says nothing of the one that has its name now
@@ -849,6 +856,19 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
           "Cannot check the keys of the unique indexes of collection '%s': a record written through another protocol before this release may not be found by its _id until a later write tries again (%s)",
           null, collectionName, e.getMessage());
     }
+  }
+
+  /** {@code type} and every type under it, each once. */
+  private static Set<DocumentType> withSubTypes(final DocumentType type) {
+    final Set<DocumentType> types = new LinkedHashSet<>();
+    addWithSubTypes(type, types);
+    return types;
+  }
+
+  private static void addWithSubTypes(final DocumentType type, final Set<DocumentType> types) {
+    if (types.add(type))
+      for (final DocumentType subType : type.getSubTypes())
+        addWithSubTypes(subType, types);
   }
 
   /** Whether {@code type} is still in the schema, rather than dropped, or replaced by another type of the same name. */

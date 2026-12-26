@@ -34,6 +34,14 @@ public interface DerivedProperties {
   void apply(MutableDocument record);
 
   /**
+   * Whether an index on {@code property} is on a derived one, which the records saved before the index was there do not hold: a
+   * transaction that saved some and commits after the index is built is refused, to be retried.
+   */
+  default boolean derives(final String property) {
+    return true;
+  }
+
+  /**
    * Tells which types have derived properties. Set once on a schema ({@link LocalSchema#setDerivedPropertiesProvider}), it is asked
    * again for a type only after the types or the indexes of the schema change, however they changed: a DDL of this node, a schema an
    * HA leader replicated, a reload.
