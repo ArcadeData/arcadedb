@@ -466,6 +466,34 @@ class CypherMatchInSubqueryBodyTest extends TestHelper {
     assertThat(readRecords() - before).isLessThan(150_000);
   }
 
+  /** A MATCH of a body that reads nothing of the outer row is read by its first runs only, as on the steps, which keep the scan. */
+  @Test
+  void aMatchThatReadsNothingOfTheOuterRowIsNotReadAgainForEachOne() {
+    database.command("sql", "CREATE VERTEX TYPE Outer1");
+    database.command("sql", "CREATE VERTEX TYPE Item");
+    database.transaction(() -> {
+      for (int i = 0; i < 300; i++) {
+        database.newVertex("Item").set("id", i).set("g", i % 10).save();
+        if (i < 100)
+          database.newVertex("Outer1").set("id", i).set("g", i % 10).save();
+      }
+    });
+    for (final String body : new String[] { "MATCH (n:Item {g: 7}) RETURN n.id AS x", "MATCH (n:Item) RETURN n.g AS x, count(*) AS c",
+        "MATCH (n:Item) WHERE n.g > o.g RETURN count(n) AS x", "MATCH (n:Item {g: 70}) RETURN n.id AS x",
+        "MATCH (n:Item {g: 7}), (m:Item {g: 8}) RETURN n.id + m.id AS x", "MATCH (n:Item {g: 7}) RETURN n.id AS x ORDER BY x LIMIT 2",
+        "MATCH (n:Item) WHERE n.id = o.id OR n.id = o.id + 1 RETURN n.id AS x" }) {
+      final String query = "MATCH (o:Outer1) CALL (o) { " + body + " } RETURN o.id, x";
+      final long before = readRecords();
+      rows(query);
+      assertThat(readRecords() - before).as(query).isLessThan(5_000);
+      BothPaths.assertBothPathsAgree(database, query, Map.of());
+    }
+    // a run that stops before the end keeps nothing, and the next one that does not gets every row
+    final String stops = "MATCH (o:Outer1) CALL (o) { MATCH (n:Item) WHERE n.id >= 0 RETURN n.id AS x LIMIT 3 } RETURN o.id, count(x) AS c";
+    assertThat(rows(stops)).hasSize(100);
+    BothPaths.assertBothPathsAgree(database, "MATCH (o:Outer1) WHERE EXISTS { MATCH (n:Item) WHERE n.g > o.g } RETURN o.id", Map.of());
+  }
+
   /** A body that returns only the distinct ends of a walk of any length visits each node once, and not once per path between the two. */
   @Test
   void theDistinctEndsOfAWalkAreFoundWithoutListingItsPaths() {

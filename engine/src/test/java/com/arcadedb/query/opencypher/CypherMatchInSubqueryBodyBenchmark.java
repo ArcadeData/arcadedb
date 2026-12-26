@@ -76,6 +76,9 @@ class CypherMatchInSubqueryBodyBenchmark extends TestHelper {
     shape("CALL two hops", "CALL (a) { MATCH (a)-[:R]->(b)-[:R]->(c) WHERE c.v = 7 RETURN c.id AS x } RETURN x");
     shape("CALL indexed lookup", "CALL (a) { MATCH (t:T {id: a.id}) RETURN t.v AS x } RETURN x");
     shape("CALL unindexed lookup", "CALL (a) { MATCH (t:T {code: a.code}) RETURN t.v AS x } RETURN x");
+    shape("CALL constant key", "CALL (a) { MATCH (t:T {v: 7}) RETURN max(t.id + a.id) AS x } RETURN x");
+    shape("CALL distinct walk", "CALL (a) { MATCH (a)-[:R*1..2]->(b) RETURN DISTINCT b } RETURN count(b) AS x");
+    shape("CALL list of keys", "CALL (a) { MATCH (t:T) WHERE t.id IN [a.id, a.id + 1] RETURN t.v AS x } RETURN x");
     shape("EXISTS expand", "WHERE EXISTS { MATCH (a)-[:R]->(b) WHERE b.v = 7 } RETURN a.id AS x");
     shape("EXISTS indexed lookup", "WHERE EXISTS { MATCH (t:T {id: a.id}) WHERE t.v < 50 } RETURN a.id AS x");
     shape("EXISTS unindexed lookup", "WHERE EXISTS { MATCH (t:T {code: a.code}) WHERE t.v < 50 } RETURN a.id AS x");
@@ -87,7 +90,7 @@ class CypherMatchInSubqueryBodyBenchmark extends TestHelper {
 
   private void shape(final String name, final String tail) {
     // A lookup with no index reads the whole label: a tenth of the executions tells as much
-    measure(name + ", 1 row", "MATCH (a:A {id: $id}) " + tail, name.contains("unindexed") ? ONE_ROW_EXECUTIONS / 10 : ONE_ROW_EXECUTIONS);
+    measure(name + ", 1 row", "MATCH (a:A {id: $id}) " + tail, name.contains("unindexed") || name.contains("constant") ? ONE_ROW_EXECUTIONS / 10 : ONE_ROW_EXECUTIONS);
     measure(name + ", many rows", "MATCH (a:A) " + tail, 1);
   }
 

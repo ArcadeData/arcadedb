@@ -275,6 +275,8 @@ public class CypherOptimizer {
       return;
     if (operator instanceof ValueHashJoin join)
       join.setKeepTable(true);
+    else if (operator instanceof CartesianProduct product)
+      product.setKeepRight(true);
     for (final PhysicalOperator input : operator.getInputs())
       keepJoinTables(input);
   }
