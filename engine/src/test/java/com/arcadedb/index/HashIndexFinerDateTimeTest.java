@@ -53,11 +53,11 @@ class HashIndexFinerDateTimeTest extends TestHelper {
       else
         database.transaction(() -> insert(1, stored));
       for (final String name : TYPES) {
-        for (final Object same : new Object[] { stored, stored.toInstant(ZoneOffset.UTC), inNewYork(stored) }) {
+        for (final Object same : new Object[] { stored, stored.toInstant(ZoneOffset.UTC), inNewYork(stored), atOffset(stored) }) {
           assertThat(count(name, "v = ?", same)).as("%s = %s", name, same).isEqualTo(1);
           assertThat(count(name, "v IN [?, ?]", same, finer)).as("%s IN %s", name, same).isEqualTo(1);
         }
-        for (final Object other : new Object[] { finer, finer.toInstant(ZoneOffset.UTC), inNewYork(finer) }) {
+        for (final Object other : new Object[] { finer, finer.toInstant(ZoneOffset.UTC), inNewYork(finer), atOffset(finer) }) {
           assertThat(count(name, "v = ?", other)).as("%s = %s", name, other).isZero();
           assertThat(count(name, "v IN [?]", other)).as("%s IN %s", name, other).isZero();
           assertThat(count(name, "id = 1 AND v = ?", other)).as("%s AND %s", name, other).isZero();
@@ -113,6 +113,10 @@ class HashIndexFinerDateTimeTest extends TestHelper {
 
   private static Object inNewYork(final LocalDateTime time) {
     return time.atZone(ZoneOffset.UTC).withZoneSameInstant(ZoneId.of("America/New_York"));
+  }
+
+  private static Object atOffset(final LocalDateTime time) {
+    return time.atOffset(ZoneOffset.UTC).withOffsetSameInstant(ZoneOffset.ofHoursMinutes(5, 30));
   }
 
   private void create(final String type, final String unique) {
