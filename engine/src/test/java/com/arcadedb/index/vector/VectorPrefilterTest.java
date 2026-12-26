@@ -43,6 +43,7 @@ import org.junit.jupiter.api.Test;
 import java.lang.reflect.Field;
 import java.util.AbstractSet;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
@@ -494,7 +495,7 @@ class VectorPrefilterTest {
    * the two plans must agree exactly on both ranking and score for any candidate they can both reach.
    * <ul>
    *   <li>{@link #aNarrowAllowListTakesThePreFilterPlanAndMatchesTheGraphAnswer} - the plan switches on below the
-   *       threshold and answers exactly what the graph walk (forced by disabling the plan) answers.</li>
+   *       threshold and scores each row exactly as the graph walk (forced by disabling the plan) does.</li>
    *   <li>{@link #aWideAllowListStaysOnTheGraphWalk} - above the threshold the graph walk is still used.</li>
    *   <li>{@link #disablingThePlanViaZeroSelectivityAlwaysUsesTheGraphWalk} - the escape hatch still works.</li>
    *   <li>{@link #thePreFilterPlanSeesVectorsStillInTheDeltaBuffer} - a delta-buffered allowed vector is merged in.</li>
@@ -532,17 +533,29 @@ class VectorPrefilterTest {
       assertThat(index.getStats().get("preFilterSearches")).as("the narrow allow-list must take the pre-filter plan")
           .isEqualTo(preFilterBefore + 1);
       assertThat(preFiltered).hasSize(K);
+      final List<Pair<RID, Float>> everyAllowedRow = index.findNeighborsFromVectorApproximate(query, allowed.size(), allowed);
+      assertThat(everyAllowedRow).hasSize(allowed.size());
+      assertThat(distancesIn(preFiltered)).isEqualTo(distancesIn(everyAllowedRow).subList(0, K));
 
       GlobalConfiguration.VECTOR_INDEX_PREFILTER_APPROXIMATE_MAX_SELECTIVITY.setValue(0f);
       try {
-        // The pre-filter plan scores every allowed vector; a filtered walk with a beam of K can step past one of only six
-        // allowed nodes and answer the next one instead. A beam as wide as the graph makes the walk reach all six, so the
-        // comparison is between the two plans' scoring, not the walk's recall. The scores are the same PQ function either way.
+        // The pre-filter plan scores every allowed vector, a walk only those it reaches, and the parallel build can leave a node
+        // that not even a beam as wide as the graph reaches (issue #15909). So the walk is held to the scoring, not to its
+        // recall: a row it answers has the score the pre-filter plan gives it, and it is never nearer, rank by rank.
         final List<Pair<RID, Float>> graphWalked = index.findNeighborsFromVectorApproximate(query, K, VERTICES, 0, allowed,
             WorkGuard.forCommandDeadline(null));
-        assertThat(ridsIn(preFiltered)).as("the pre-filter plan must answer exactly what the graph walk answers")
-            .isEqualTo(ridsIn(graphWalked));
-        assertThat(distancesIn(preFiltered)).isEqualTo(distancesIn(graphWalked));
+        assertThat(ridsIn(graphWalked)).hasSize(K).doesNotHaveDuplicates();
+
+        final Map<RID, Float> scoredByThePlan = new HashMap<>();
+        for (final Pair<RID, Float> row : everyAllowedRow)
+          scoredByThePlan.put(row.getFirst(), row.getSecond());
+        for (int i = 0; i < K; i++) {
+          final Pair<RID, Float> walked = graphWalked.get(i);
+          assertThat(walked.getSecond()).as("both plans must give row %s the same score", walked.getFirst())
+              .isEqualTo(scoredByThePlan.get(walked.getFirst()));
+          assertThat(preFiltered.get(i).getSecond()).as("the pre-filter plan must not miss a row nearer than its rank %d", i)
+              .isLessThanOrEqualTo(walked.getSecond());
+        }
       } finally {
         GlobalConfiguration.VECTOR_INDEX_PREFILTER_APPROXIMATE_MAX_SELECTIVITY.reset();
       }

@@ -5134,7 +5134,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * <p>
    * <b>A short answer is not always that case</b> (issue #6559). Coming back with fewer than {@code limit} groups
    * also happens when the walk simply ran out of graph to visit: the corpus holds fewer than {@code limit} distinct
-   * group keys, the allow-list cannot reach that many, or the graph is degraded. No beam width conjures a group that
+   * group keys, or the allow-list cannot reach that many. No beam width conjures a group that
    * is not there, so those queries increment {@code groupedSearchesGroupsUnavailable} instead - which keeps
    * {@code groupedSearchesShortOfLimit} a counter an operator can act on, rather than one pinned high on every
    * query forever by ordinary low-cardinality {@code groupBy} data.
@@ -5155,11 +5155,10 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * near as it. A row offered by both sides - a vector left unreachable by a rebuild is re-queued into
    * the buffer while its graph node survives - is admitted once.
    * <p>
-   * <b>The issue #3722 brute-force fallback is still skipped.</b> That one walks every vector in the
-   * index whenever the graph search came up short, which for a grouped search is not evidence of a
-   * degraded graph at all - it is the ordinary outcome of a cap that stops admitting. Callers that
-   * want it should use {@link #findNeighborsFromVector} and apply the group admission post-filter at
-   * the SQL layer.
+   * <b>A short answer alone does not start a scan.</b> For a grouped search it is the ordinary outcome of a cap that stops
+   * admitting, so the issue #3722 fallback of {@link #findNeighborsFromVector} is not taken on the row count. What is completed is
+   * a walk that ran dry with the caps still open and rows of the graph it never returned (issue #15910): only those rows are
+   * scored, and all of them are offered to the cap again, nearest first. A walk that met every row pays no scoring.
    *
    * @param queryVector      query embedding
    * @param limit            max number of distinct groups to return; must be {@code > 0}

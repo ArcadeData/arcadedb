@@ -645,6 +645,21 @@ public class DocumentIndexer {
   }
 
   /**
+   * The state of {@code record} its index entries were written from, when it is not the one the record answers: the last state the
+   * transaction indexed for a record it updated, the stored image for one modified and not saved yet or one an after-read listener
+   * rewrote (#12579). Null when the record answers what the indexes hold, or when nothing tells.
+   */
+  public Document getIndexedStateIfDifferent(final Document record) {
+    final TransactionContext tx = database.getTransactionIfExists();
+    final Document snapshot = tx != null && record.getIdentity() != null ? tx.getLastIndexedSnapshot(record.getIdentity()) : null;
+    if (snapshot != null)
+      return snapshot;
+    if (!(record instanceof final BaseRecord base) || base.getStoredBuffer() == null)
+      return null;
+    return record instanceof MutableDocument || base.isContentRewrittenByListener() ? database.getOriginalDocument(record) : null;
+  }
+
+  /**
    * Records, as the state a later update of the record inside this transaction diffs against, what the indexes hold for
    * {@code pending} once {@code built} has been built over its pending state (issue #10490).
    * <p>

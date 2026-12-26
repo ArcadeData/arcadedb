@@ -3148,8 +3148,11 @@ public enum GlobalConfiguration {
       (issue #9763) and is refused by the same interlock, but this setting does NOT switch that refusal off \
       (issue #11195): it can wait for the peer. \
       \
-      A group or API-token document that grants the 'backupDatabase' permission is refused the same way while a peer \
-      has not proved it knows that permission (issue #11334), and this setting switches that refusal off too. \
+      A group or API-token change that adds a grant of the 'backupDatabase' permission is refused the same way while \
+      a peer has not proved it knows that permission (issue #11334), and this setting switches that refusal off too. \
+      A change that adds no such grant is not refused for the grants the document already holds (issue #15977), so a \
+      token can be revoked and access removed from a group; the seed of a joining peer is refused while the documents \
+      grant the permission at all. \
       \
       The peer is asked over POST /api/v1/cluster/capabilities, the #7219 handshake. Every unknown counts as a \
       no: a peer that is unreachable, whose address identifies no single node, or that runs a build without that \
