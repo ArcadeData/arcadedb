@@ -41,6 +41,8 @@ import java.util.logging.Level;
  * {@code GraphSearcher.initializeInternal} clears every scratch structure at the start of each search, so a
  * recycled instance starts from exactly the state a fresh one would.
  * <p>
+ * What is handed out is a {@link TieKeepingGraphSearcher}: a plain {@code GraphSearcher} loses nodes on score ties (issue #15909).
+ * <p>
  * Correctness is protected by an epoch: a searcher holds a {@code View} that may carry snapshot state (JVector's
  * {@code ConcurrentGraphIndexView} pins a completion timestamp), so it may only be recycled while both the graph
  * instance and the index's mutation counter are unchanged. Any insert, delete or graph rebuild moves the epoch and
@@ -92,7 +94,7 @@ public class GraphSearcherPool {
    */
   public GraphSearcher borrow(final ImmutableGraphIndex graph, final long epoch) {
     if (maxIdle < 1)
-      return new GraphSearcher(graph);
+      return new TieKeepingGraphSearcher(graph);
 
     final Identity current = pooled;
     if (current == null || current.graph != graph || current.epoch != epoch) {
@@ -100,7 +102,7 @@ public class GraphSearcherPool {
       // so a release still running under the outgoing identity rejects its searcher instead of re-pooling it.
       pooled = new Identity(graph, epoch);
       drain();
-      return new GraphSearcher(graph);
+      return new TieKeepingGraphSearcher(graph);
     }
 
     for (Pooled entry; (entry = poll()) != null; ) {
@@ -117,7 +119,7 @@ public class GraphSearcherPool {
       // buy nothing but pooling efficiency.
       close(entry.searcher);
     }
-    return new GraphSearcher(graph);
+    return new TieKeepingGraphSearcher(graph);
   }
 
   /**
