@@ -31,6 +31,7 @@ import com.arcadedb.database.async.DatabaseAsyncExecutor;
 import com.arcadedb.engine.Dictionary;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.WALFile;
+import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -42,6 +43,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
@@ -212,6 +214,9 @@ public class GraphBatch implements AutoCloseable {
 
   /** {@link #declaredPropertyFlags}: the edge type declares an EXTERNAL property, own or inherited (issue #9814). */
   private static final int TYPE_DECLARES_EXTERNAL = 2;
+
+  /** {@link #declaredPropertyFlags}: the records of the edge type hold properties a module computes (issue #12592). */
+  private static final int TYPE_DERIVES_PROPERTIES = 4;
 
   /**
    * Test-only fault-injection hook. Invoked just before each {@link #createVertices} commit with
@@ -1618,7 +1623,8 @@ public class GraphBatch implements AutoCloseable {
     // place that honors Property.isExternal(): an EXTERNAL value written that way is stored INLINE and the paired bucket stays
     // empty, silently breaking the contract of small primary records (issue #9814). Such a type takes the ordinary save() path,
     // the one a multi-type flush already takes.
-    if (singleBucket && (bucketTypeFlags.get(firstBucket) & TYPE_DECLARES_EXTERNAL) == 0) {
+    // So does a type whose records hold properties a module computes: only a save sets them (issue #12592).
+    if (singleBucket && (bucketTypeFlags.get(firstBucket) & (TYPE_DECLARES_EXTERNAL | TYPE_DERIVES_PROPERTIES)) == 0) {
       // Asked again before the buffer is serialized: the user bound to the thread when the edges were buffered is not
       // necessarily the one flushing them
       database.checkPermissionsOnFile(firstBucket, SecurityDatabaseUser.ACCESS.CREATE_RECORD);
@@ -1668,7 +1674,7 @@ public class GraphBatch implements AutoCloseable {
               edgeProperties[i]);
       }
     } else {
-      // Multiple buckets, or a type with EXTERNAL properties: fall back to per-edge standard creation
+      // Multiple buckets, or a type with EXTERNAL or derived properties: fall back to per-edge standard creation
       for (int k = 0; k < nonLightCount; k++) {
         final int i = nonLightIndices[k];
         final EdgeType edgeType = (EdgeType) database.getSchema().getTypeByBucketId(edgeTypeBucketIds[i]);
@@ -1678,7 +1684,10 @@ public class GraphBatch implements AutoCloseable {
         final MutableEdge edge = new MutableEdge(database, edgeType, srcRID, dstRID);
         if (edgeHasProperties[i])
           GraphEngine.setProperties(edge, edgeProperties[i]);
-        edge.save();
+        // an edge a listener refused has no identity to connect the vertices to
+        if (!edge.saveReportingVeto())
+          throw new DatabaseOperationException(
+              "The creation of an edge of type '" + edgeType.getName() + "' was refused by a before-create listener");
         edgeRIDs[i] = edge.getIdentity();
       }
     }
@@ -1686,11 +1695,12 @@ public class GraphBatch implements AutoCloseable {
 
   /**
    * What the type owning {@code bucketId} declares, as {@code TYPE_DECLARES_*} flags: any property at all (polymorphically,
-   * so inherited ones count) and, among them, an EXTERNAL one (issue #9814). Evaluated once per bucket per flush.
+   * so inherited ones count) and, among them, an EXTERNAL one (issue #9814); and whether its records hold derived properties. Evaluated once per bucket per flush.
    */
   private int declaredPropertyFlags(final int bucketId) {
-    int flags = 0;
-    for (final Property property : database.getSchema().getTypeByBucketId(bucketId).getPolymorphicProperties()) {
+    final DocumentType type = database.getSchema().getTypeByBucketId(bucketId);
+    int flags = ((LocalDocumentType) type).hasDerivedProperties() ? TYPE_DERIVES_PROPERTIES : 0;
+    for (final Property property : type.getPolymorphicProperties()) {
       flags |= TYPE_DECLARES_PROPERTIES;
       if (property.isExternal())
         return flags | TYPE_DECLARES_EXTERNAL;

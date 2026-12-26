@@ -280,20 +280,6 @@ class Issue12073MongoTypedKeysTest {
   }
 
   @Test
-  void aRecordWrittenThroughSqlHasNoKeySoAnIdFilterDoesNotSeeIt() {
-    // the documented gap of MongoKeys: only the plugin writes the derived keys, and an _id filter selects through the key index
-    insert("Mixed", new Document("_id", 1).append("k", "mongo"));
-    database.transaction(() -> database.newDocument("Mixed").set("_id", 2).set("k", "sql").save());
-
-    assertThat(ks("Mixed", new Document())).containsExactlyInAnyOrder("mongo", "sql");
-    assertThat(ks("Mixed", new Document("_id", 1))).containsExactly("mongo");
-    assertThat(ks("Mixed", new Document("_id", 2))).isEmpty();
-    // nor is it checked for uniqueness
-    insert("Mixed", new Document("_id", 2).append("k", "mongo2"));
-    assertThat(ks("Mixed", new Document("_id", 2))).containsExactly("mongo2");
-  }
-
-  @Test
   void anArrayIsOneKeyPerElement() {
     // mongod's unique index is multikey: each element of an array is a key of its own, and one document may repeat one
     command("createIndexes", "Arr", new Document("indexes", List.of(new Document("key", new Document("a", 1)).append("name", "a_1")
@@ -665,7 +651,7 @@ class Issue12073MongoTypedKeysTest {
   }
 
   @Test
-  void anUpdateOfOtherFieldsLeavesTheKeysAsTheyAreAndOneOfTheirFieldsRewritesThem() {
+  void anUpdateKeepsTheKeysAtWhatTheFieldsGive() {
     createUniqueIndex("Skip", new Document("a", 1).append("b.c", 1));
     insert("Skip", new Document("_id", 1).append("a", 1).append("b", new Document("c", 2)).append("k", 0));
     final String[] paths = { "a", "b.c" };
@@ -673,33 +659,15 @@ class Issue12073MongoTypedKeysTest {
     final Object key = storedValue("Skip", 1, property);
     assertThat(key).isEqualTo(MongoKeys.keys(new Document("a", 1).append("b", new Document("c", 2)), paths));
 
-    // a key this test put there is a key the update did not compute
-    setSentinel("Skip", property);
+    // an update of another field, and one of a field next to the one of the key, leave the key it has
     command("update", "Skip", new Document("updates", List.of(new Document("q", new Document("_id", 1)).append("u", new Document("$set", new Document("k", 1))))));
-    assertThat(storedValue("Skip", 1, property)).isEqualTo(List.of("sentinel"));
-    // a field of the key, whether it is the first segment of a dotted one or not
+    assertThat(storedValue("Skip", 1, property)).isEqualTo(key);
     command("update", "Skip", new Document("updates", List.of(new Document("q", new Document("_id", 1)).append("u", new Document("$set", new Document("b.d", 1))))));
     assertThat(storedValue("Skip", 1, property)).isEqualTo(key);
 
-    setSentinel("Skip", property);
     command("update", "Skip", new Document("updates", List.of(new Document("q", new Document("_id", 1)).append("u", new Document("$inc", new Document("a", 1))))));
     assertThat(storedValue("Skip", 1, property)).isEqualTo(
         MongoKeys.keys(new Document("a", 2).append("b", new Document("c", 2).append("d", 1)), paths));
-
-    final List<MongoKeys.UniqueKey> unique = List.of(new MongoKeys.UniqueKey("p", new String[] { "a" }, true),
-        new MongoKeys.UniqueKey("q", new String[] { "x.y", "z" }, true));
-    assertThat(MongoKeys.affects(unique, new String[] { "k" })).isFalse();
-    assertThat(MongoKeys.affects(unique, new String[] {})).isFalse();
-    assertThat(MongoKeys.affects(unique, new String[] { "ab" })).as("a name that starts like a field is not the field").isFalse();
-    assertThat(MongoKeys.affects(unique, new String[] { "k", "a" })).isTrue();
-    assertThat(MongoKeys.affects(unique, new String[] { "x" })).as("the head of x.y").isTrue();
-    assertThat(MongoKeys.affects(unique, new String[] { "z" })).isTrue();
-  }
-
-  /** Writes a key on every record of a collection that no write of the plugin computes. */
-  private void setSentinel(final String collection, final String property) {
-    database.transaction(() -> database.iterateType(collection, true)
-        .forEachRemaining(record -> record.asDocument().modify().set(property, List.of("sentinel")).save()));
   }
 
   @Test

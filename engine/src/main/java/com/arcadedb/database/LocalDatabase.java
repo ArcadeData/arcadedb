@@ -1808,6 +1808,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (beforeListened && record instanceof MutableDocument doc)
       doc.validate();
 
+    if (record instanceof MutableDocument doc)
+      ((LocalDocumentType) doc.getType()).applyDerivedProperties(doc);
+
     boolean success = false;
     final boolean implicitTransaction = checkTransactionIsActive(autoTransaction);
     try {
@@ -2050,6 +2053,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
             || ((LocalDocumentType) doc.getType()).hasBeforeCreateListeners()))
           doc.validate();
 
+        if (record instanceof MutableDocument doc)
+          ((LocalDocumentType) doc.getType()).applyDerivedProperties(doc);
+
         final RID restoredRid = restoreRecordInTransaction(record, bucket, position);
         success = true;
         countCreatedRecord(record);
@@ -2214,6 +2220,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
             && (events.hasRecordWritingBeforeUpdateListeners()
             || ((LocalDocumentType) document.getType()).hasRecordWritingBeforeUpdateListeners()))
           document.validate();
+
+        if (record instanceof MutableDocument document && !isEdgeListHeadOnlyWrite(record))
+          ((LocalDocumentType) document.getType()).applyDerivedProperties(document);
       }
     } catch (final RuntimeException | Error e) {
       // Whatever refused the update, a validation, a listener, even an Error: the values are on the queued instance, and over-refusing
@@ -2906,7 +2915,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (readSlot) {
       final Binary current;
       try {
-        current = bucket.getRecordForDeleteCleanup(rid);
+        current = bucket.getRecordWithoutEvents(rid);
       } catch (final RecordNotFoundException e) {
         // THE DELETE ITSELF REPORTS IT, AS THE CONCURRENT DELETE IT IS WHEN THE RECORD WAS READ IN THIS TRANSACTION
         return document;

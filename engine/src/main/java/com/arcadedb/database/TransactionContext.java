@@ -7780,6 +7780,8 @@ public class TransactionContext implements Transaction {
             // validate() loads the properties of a record whose content is not decoded yet, which tells whether it is complete
             document.validate();
             document.checkContentIsComplete();
+            // computed from the values the save found, they are the ones of what the commit writes from here on (issue #12592)
+            ((LocalDocumentType) document.getType()).applyDerivedProperties(document);
           }
 
           if (indexer == null) {
