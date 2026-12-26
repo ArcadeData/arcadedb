@@ -62,6 +62,59 @@ public final class MicrometerQueryTracer implements QueryTracer {
   }
 
   /**
+   * The observation open on the calling thread (the one of the HTTP request that submits an asynchronous command), reopened as the
+   * current one on the thread that runs the work. The span of that work then has it as its parent, in the request's trace, and is
+   * sampled as the request was. The observation may have been stopped by then - the request answered 202 and returned - which a
+   * scope can still be opened on: the span it carries is an ended span the child only needs for its ids.
+   */
+  @Override
+  public Handoff capture() {
+    if (observationRegistry.isNoop())
+      return null;
+
+    final Observation current = observationRegistry.getCurrentObservation();
+    if (current == null || current.isNoop())
+      return null;
+
+    return () -> {
+      // A scope becomes the current one of its thread BEFORE the handlers are told it opened, and stops being it only AFTER they are
+      // told it closed. A handler that throws at either end therefore leaves the request's observation current on a worker that
+      // runs the commands of every request next, each of which would become a child of this one: what the thread had is put back
+      // by hand in both cases.
+      final Observation.Scope previous = observationRegistry.getCurrentObservationScope();
+      final Observation.Scope scope;
+      try {
+        scope = current.openScope();
+      } catch (final Throwable t) {
+        LogManager.instance().log(MicrometerQueryTracer.class, Level.WARNING, "Error opening the query tracing handoff scope", t);
+        detach(observationRegistry.getCurrentObservationScope(), previous);
+        return Scope.NO_OP;
+      }
+      return () -> detach(scope, previous);
+    };
+  }
+
+  /**
+   * Closes the scope of a handoff and makes {@code previous} the current scope of the thread again, whatever the close did. Never
+   * throws: as for the span below, a failure detaching the optional context must not disturb the thread that ran the command.
+   */
+  private void detach(final Observation.Scope scope, final Observation.Scope previous) {
+    try {
+      if (scope != null && scope != previous)
+        scope.close();
+    } catch (final Throwable t) {
+      LogManager.instance().log(MicrometerQueryTracer.class, Level.WARNING, "Error closing the query tracing handoff scope", t);
+    } finally {
+      try {
+        if (observationRegistry.getCurrentObservationScope() != previous)
+          observationRegistry.setCurrentObservationScope(previous);
+      } catch (final Throwable t) {
+        LogManager.instance().log(MicrometerQueryTracer.class, Level.WARNING, "Error restoring the query tracing scope", t);
+      }
+    }
+  }
+
+  /**
    * The span of one execution. A failure is recorded on the observation before it stops (issue #11638): the tracing handler turns
    * it into the ERROR status and the exception event of the exported span, which a span stopped with no error never carries.
    */

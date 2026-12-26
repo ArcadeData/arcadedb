@@ -2621,6 +2621,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   public DatabaseAsyncExecutor async() {
     // A client handing work to the async executor (POST /api/v1/command with awaitResponse=false): the work runs on
     // the executor's own threads, which read as the engine, so this is the last point it can be refused (#8363).
+    // A command or a query is the exception since #15079: it carries the protocol of its submitter onto the thread that
+    // runs it, so it is gated again there, as the client's request it is.
     refuseClientWhileDirectoryIsReplaced();
     return proxied.async();
   }
