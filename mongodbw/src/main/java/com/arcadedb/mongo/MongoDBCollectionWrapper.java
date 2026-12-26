@@ -668,16 +668,15 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
    * <p>
    * The mark of {@link #reconcileKeys} is about the indexes there were: it goes before the index is built, from the subtypes too since
    * the index is on their records, and the caller corrects the keys after. A server that stops in between corrects them on the next
-   * write. An index that fails leaves the marks as they were.
+   * write. An index that fails gives the type its mark back, and not the subtypes: their own indexes are under other locks.
    */
   static void createKeyIndex(final Database database, final String collectionName, final String property) {
     final List<String> before = keyIndexNames(database, collectionName, property);
-    final List<DocumentType> marked = new ArrayList<>();
-    for (final DocumentType type : withSubTypes(database.getSchema().getType(collectionName)))
-      if (type.getCustomValue(KEYS_RECONCILED) != null) {
-        marked.add(type);
-        type.setCustomValue(KEYS_RECONCILED, null);
-      }
+    final DocumentType type = database.getSchema().getType(collectionName);
+    final boolean marked = type.getCustomValue(KEYS_RECONCILED) != null;
+    for (final DocumentType covered : withSubTypes(type))
+      if (covered.getCustomValue(KEYS_RECONCILED) != null)
+        covered.setCustomValue(KEYS_RECONCILED, null);
     try {
       final TypeIndexBuilder builder = database.getSchema().buildTypeIndex(collectionName, new String[] { property });
       builder.withType(Schema.INDEX_TYPE.LSM_TREE);
@@ -689,7 +688,7 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
       for (final String name : keyIndexNames(database, collectionName, property))
         if (!before.contains(name))
           database.getSchema().dropIndex(name);
-      for (final DocumentType type : marked)
+      if (marked)
         type.setCustomValue(KEYS_RECONCILED, true);
       throw e;
     }
@@ -817,8 +816,6 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
     final DocumentType type = database.getSchema().getTypeOrNull(collectionName);
     if (type == null)
       return;
-    // their records are read too
-    final Set<DocumentType> types = withSubTypes(type);
     try {
       List<RID> refused = new ArrayList<>();
       final List<RID> batch = new ArrayList<>(BACKFILL_BATCH);
@@ -851,9 +848,9 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
       if (!refused.isEmpty())
         reconcileKeyByKey(database, collectionName, refused);
 
-      for (final DocumentType read : types)
-        if (isCurrentType(database, read) && read.getCustomValue(KEYS_RECONCILED) == null)
-          read.setCustomValue(KEYS_RECONCILED, true);
+      // not the subtypes, whose records were read too: an index of theirs built meanwhile, under their own lock, is not in the scan
+      if (isCurrentType(database, type) && type.getCustomValue(KEYS_RECONCILED) == null)
+        type.setCustomValue(KEYS_RECONCILED, true);
       KEYS_RECONCILE_FAILED.remove(idIndexKey(database, collectionName));
     } catch (final RuntimeException e) {
       // what this user may not do another one may, and a type replaced meanwhile says nothing of the one that has its name now

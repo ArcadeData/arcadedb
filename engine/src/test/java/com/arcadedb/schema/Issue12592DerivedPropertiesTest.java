@@ -28,15 +28,16 @@ import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.graph.GraphBatch;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.utility.RWLockContext;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -161,6 +162,7 @@ class Issue12592DerivedPropertiesTest extends TestHelper {
 
   /** The properties are computed with the indexes the write then feeds: no index can be registered in between. */
   @Test
+  @Timeout(60)
   void anIndexIsNotRegisteredWhileARecordIsUpdated() {
     final DocumentType type = database.getSchema().createDocumentType("Doc");
     final RID rid = create("one");
@@ -171,16 +173,16 @@ class Issue12592DerivedPropertiesTest extends TestHelper {
       database.getSchema().getEmbedded().setDerivedPropertiesProvider(of -> of != type ? null : record -> {
         if (applied.getAndIncrement() > 0)
           return;
-        final Future<?> change = other.submit(() -> type.createProperty("added", Type.STRING));
-        try {
-          // it waits for the update to end: the wait times out, or the change came through
-          change.get(500, TimeUnit.MILLISECONDS);
+        final AtomicReference<Thread> changing = new AtomicReference<>();
+        final Future<?> change = other.submit(() -> {
+          changing.set(Thread.currentThread());
+          type.createProperty("added", Type.STRING);
+        });
+        // the change ends, or waits for the update to
+        while (!change.isDone() && !isWaitingForTheDatabase(changing.get()))
+          Thread.onSpinWait();
+        if (change.isDone())
           changedMeanwhile.incrementAndGet();
-        } catch (final TimeoutException e) {
-          // expected
-        } catch (final Exception e) {
-          throw new IllegalStateException(e);
-        }
       });
       database.transaction(() -> rid.asDocument().modify().set("name", "two").save());
     } finally {
@@ -233,6 +235,16 @@ class Issue12592DerivedPropertiesTest extends TestHelper {
         batch.newEdge(nodes[0], "Link", nodes[1], "name", "a");
       }
     }).hasStackTraceContaining("refused by a before-create listener");
+  }
+
+  /** Parked on the lock of the database: a thread that only waits for a moment inside the change is not. */
+  private static boolean isWaitingForTheDatabase(final Thread thread) {
+    if (thread == null || thread.getState() != Thread.State.WAITING && thread.getState() != Thread.State.TIMED_WAITING)
+      return false;
+    for (final StackTraceElement frame : thread.getStackTrace())
+      if (frame.getClassName().equals(RWLockContext.class.getName()) && "writeLock".equals(frame.getMethodName()))
+        return true;
+    return false;
   }
 
   private RID create(final String name) {

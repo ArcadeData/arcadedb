@@ -441,6 +441,22 @@ class Issue12592MongoKeysOnEveryWriteTest {
     assertThatThrownBy(() -> insert("Super", new Document("_id", 3))).isInstanceOf(DuplicatedKeyException.class);
   }
 
+  /** Only the lock of a collection says that its indexes have not changed since the scan: the one of the parent marks no subtype. */
+  @Test
+  void theCorrectionOfTheParentDoesNotMarkTheSubtype() {
+    insert("Upper", new Document("_id", 1));
+    database.command("sql", "CREATE DOCUMENT TYPE Lower EXTENDS Upper");
+    asAnEarlierRelease("Upper", () -> database.newDocument("Lower").set("_id", 2).save());
+
+    insert("Upper", new Document("_id", 3));
+
+    assertThat(database.getSchema().getType("Upper").getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+    assertThat(database.getSchema().getType("Lower").getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isNull();
+    assertThatThrownBy(() -> insert("Upper", new Document("_id", 2))).isInstanceOf(DuplicatedKeyException.class);
+    insert("Lower", new Document("_id", 4));
+    assertThat(database.getSchema().getType("Lower").getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+  }
+
   /** The unique index on the plain _id of a subtype, built before #12073, goes also when the subtype inherits the one on the key. */
   @Test
   void aSubtypeThatInheritsTheIndexLosesTheOneOfThePlainId() {
