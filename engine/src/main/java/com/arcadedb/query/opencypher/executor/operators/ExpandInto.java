@@ -29,6 +29,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.executor.SelfLoops;
+import com.arcadedb.query.opencypher.executor.SubqueryPlans;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -109,7 +110,8 @@ public class ExpandInto extends AbstractPhysicalOperator {
    * Makes the hop load each relationship it binds to a name, as {@link ExpandAll} and the steps do by reaching its other end. The walk
    * of a bound pair hands the relationship over unread, and a DELETE of an earlier row may have removed its record by the time a
    * later clause asks for its ends: {@code UNWIND [1, 1] AS k MATCH (n {id: k})-[r]->(n) DETACH DELETE endNode(r)} (issue #15960).
-   * A statement that only reads loads a relationship where it is read.
+   * A statement that only reads loads a relationship where it is read. The body of a subquery that only reads may be one of a statement
+   * that writes, which the hop asks its context (#15593).
    */
   public void setStatementWrites(final boolean statementWrites) {
     this.statementWrites = statementWrites;
@@ -133,6 +135,7 @@ public class ExpandInto extends AbstractPhysicalOperator {
     // (issue #8625)
     final boolean fromEachSource = IncomingEdgeLookup.isIncomingSideMissing(context.getDatabase().getSchema(),
         direction.toArcadeDirection(), edgeTypes);
+    final boolean loadsRelationships = edgeVariable != null && (statementWrites || SubqueryPlans.inAStatementThatWrites(context));
 
     return new ResultSet() {
       private       Result         currentInputResult       = null;
@@ -210,7 +213,7 @@ public class ExpandInto extends AbstractPhysicalOperator {
           if (currentInputUsedEdgeRids != null && currentInputUsedEdgeRids.contains(edge.getIdentity()))
             continue;
 
-          if (statementWrites && edgeVariable != null)
+          if (loadsRelationships)
             try {
               edge.getOut();
             } catch (final RecordNotFoundException e) {

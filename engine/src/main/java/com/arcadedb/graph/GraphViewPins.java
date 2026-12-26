@@ -64,6 +64,14 @@ public final class GraphViewPins {
   }
 
   /**
+   * A scope with no view pinned yet, for a part of this statement that starts after an earlier part committed, a batch of
+   * {@code CALL { } IN TRANSACTIONS}: it reads the views as they are after that commit (issue #15593).
+   */
+  public GraphViewPins renewed() {
+    return new GraphViewPins(new ConcurrentHashMap<>(4), nodesWithheld);
+  }
+
+  /**
    * Whether a step run on {@code context} must take the nodes it answers from the records and not from a view, see
    * {@link #withholdingNodes()}. A read that answers no node, such as a count, needs not ask.
    */

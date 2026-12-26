@@ -36,6 +36,7 @@ import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.InternalVariables;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
@@ -55,6 +56,7 @@ import com.arcadedb.query.opencypher.executor.WrittenCopy;
 import com.arcadedb.query.opencypher.parser.ReturnScope;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.QueryStatistics;
@@ -630,6 +632,10 @@ public class SubqueryStep extends AbstractExecutionStep {
         final boolean outermostBatch = context.getCachedValue(INSIDE_BATCH_KEY) == null;
         if (outermostBatch)
           context.setCachedValue(INSIDE_BATCH_KEY, Boolean.TRUE);
+        // The bodies of this batch read the graph views as the batches before left them, and the outer rows go on with their own pins
+        final GraphViewPins outerPins = context.getGraphViewPins();
+        if (outerPins != null && context instanceof BasicCommandContext basicContext)
+          basicContext.setGraphViewPins(outerPins.renewed());
         try {
           for (final Result outerRow : batch) {
             final long begin = context.isProfiling() ? System.nanoTime() : 0;
@@ -701,6 +707,8 @@ public class SubqueryStep extends AbstractExecutionStep {
         } finally {
           if (outermostBatch)
             context.setCachedValue(INSIDE_BATCH_KEY, null);
+          if (outerPins != null && context instanceof BasicCommandContext basicContext)
+            basicContext.setGraphViewPins(outerPins);
           // The batch either committed or was taken back: its notes can no longer be restored
           if (labelReplacements != null)
             LabelReplacements.of(context).release(labelReplacements);
@@ -1052,7 +1060,7 @@ public class SubqueryStep extends AbstractExecutionStep {
       // The variables a scope clause imports are global to the body: a WITH of it that does not list them leaves them readable (issue #14315)
       innerPlan = new CypherExecutionPlan(database, subqueryClause.getInnerStatement(), parameters, context.getConfiguration(),
           null, expressionEvaluator).withSeedGlobalToBody(subqueryClause.getScopeVariables() != null);
-      if (innerMayWrite || SubqueryPlans.of(context) == null)
+      if (SubqueryPlans.of(context) == null)
         CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.CALL_SUBQUERY_BODY, subqueryClause.getInnerStatement());
       // A write of the body is checked against the outer predicates the body can see: those reading the variables it imports.
       // A UNION branch sees only its own imports, so it is checked only against the predicates on those (issue #14991)

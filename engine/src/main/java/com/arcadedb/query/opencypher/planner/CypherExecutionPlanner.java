@@ -168,8 +168,10 @@ public class CypherExecutionPlanner {
    * statement, what the optimizer throws is the answer to the statement.
    *
    * @param seedsGlobal see {@link MatchSegment#ofBody}
+   * @param readsViews  whether a hop of it may be planned over a Graph Analytical View
    */
-  PhysicalPlan planAsBody(final Set<String> seedNames, final boolean seedsGlobal) {
+  PhysicalPlan planAsBody(final Set<String> seedNames, final boolean seedsGlobal, final boolean readsViews) {
+    this.readsViews = readsViews;
     final PhysicalPlan plan = optimizeSegments(MatchSegment.ofBody(statement, seedNames, seedsGlobal),
         CypherPlanningObserver.installed());
     return plan != null ? plan : PhysicalPlan.ofSegments(Map.of());

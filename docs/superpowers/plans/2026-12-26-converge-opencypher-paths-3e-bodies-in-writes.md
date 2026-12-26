@@ -17,8 +17,8 @@
 
 ## Design
 1. **The plan is kept, the chain is not.** The physical plan of a body holds no rows, so it is planned once and kept in the plan cache. The step chain and its context stay new for every outer row, as today, so nothing read for one row reaches the next.
-2. **The body knows that its statement writes.** A flag goes from the enclosing statement through `SubqueryBodyPlanner` to `CypherOptimizer`, and into the cache key of the plan. With it set, no table or rows are kept, and each `isReadOnly()` check of the optimizer is decided one by one: does it ask about the body, or about the whole statement?
-3. **Views.** A body may run after a write of the same statement, and a view would not show that write. The body reads no view once the transaction holds changes. Whether it may read one before that is settled by a test, against what the steps do.
+2. **The body knows that its statement writes, when it runs.** Kept tables and rows live in the context of the body, which is new for every outer row here, so nothing outlives a row and the plan is the same as in a statement that only reads: no flag in the planner or in the cache key. Within one run of a body that only reads nothing writes, so the `isReadOnly()` checks of the optimizer may ask about the body. The one exception is a hop between two bound nodes, which must load the relationship it hands out: it asks its context.
+3. **Views.** A body may run after a write of the same statement, and a view would not show that write. The body reads no view once the transaction holds changes. It may read one before that. Each batch of `IN TRANSACTIONS` reads the views as the batches before left them, and a kept plan is made again when the schema changed, or a view it reads can no longer be used.
 4. **Part B uses the segment rules of step 3c** (`segmentRoute`, `readRangesFirstWhereWritten`), with the seed row as input. The eager barriers come from the clauses, so they do not change.
 
 ## Main risks
@@ -31,10 +31,8 @@
 ## Commits, one PR
 1. This plan, in `docs/superpowers/plans/`.
 2. Tests on today's code: the both-paths harness forces each path inside a body of a writing statement and compares the graph too; a pin test per risk above; benchmark shapes for A and B with 1 and 10,000 outer rows.
-3. The flag and the cache key, with the route still closed.
-4. Part A opens.
-5. Part B opens.
-6. Design doc: "Done in step 3e", with what stays. `GatelessPlan` keeps only what still has no gate.
+3. Parts A and B: with no flag needed, one change opens both.
+4. Design doc: "Done in step 3e", with what stays. `GatelessPlan` keeps only what still has no gate.
 
 ## Checks
 - **Suites:** engine unit tests (openCypher, graph views, SQL, TCK), `census`, `integration` and Gremlin, run again on the final commit. Server modules one fork at a time, or left to CI.

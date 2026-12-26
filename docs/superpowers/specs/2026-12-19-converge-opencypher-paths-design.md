@@ -149,9 +149,19 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
    - a run that streams tests the key on the scanned node before it makes a row of it, and a `WHERE` on a node with a label that only the hash join relates to the row is evaluated after the key, as the steps do;
    - the statement may stop reading a body at any row, so its hops over a view are fused only when the body itself reads every row (an aggregation, an `ORDER BY`).
 
-   Still on the steps: every body in a statement that writes (an `EXISTS`, `COUNT` or `COLLECT` body is planned again for each outer row there), a body a parallel worker evaluates, and in a body what steps 3a and 3b leave there: `OPTIONAL MATCH`, a segment after a `CALL`, `RELATIONSHIP_BOUND_BEFORE` and `RANGE_FROM_THE_INPUT_ROW`. `GatelessPlan` counts the bodies planned without the gate. The parts of a count over disconnected patterns, which run with a seed row too, keep the steps.
+   Still on the steps: every body in a statement that writes (until step 3e), a body a parallel worker evaluates, and in a body what steps 3a and 3b leave there: `OPTIONAL MATCH`, a segment after a `CALL`, `RELATIONSHIP_BOUND_BEFORE` and `RANGE_FROM_THE_INPUT_ROW`. `GatelessPlan` counts the bodies planned without the gate. The parts of a count over disconnected patterns, which run with a seed row too, keep the steps.
 
    Not changed: the step chain of a body that reads a scalar of the outer row, not a node (`UNWIND $rows AS x CALL (x) { MATCH (n:N {code: x}) ... }`), is built again for each row, so a lookup with no index reads its label for each row, as before.
+
+   **Done in step 3e:** those bodies run on the optimizer in a statement that writes too, whether the body only reads (`MATCH (a:A) WHERE EXISTS { MATCH (a)-[:R]->(b) } SET a.x = 1`) or writes itself (`UNWIND $rows AS r CALL (r) { MATCH (n:T {id: r.id}) SET n.x = r.x }`), also in `CALL { } IN TRANSACTIONS`. The physical plan of a body holds no rows, so it is kept for the statement and in the plan cache, and is the same plan as in a statement that only reads. The step chain and its context are new for every outer row, so a run reads what the runs before it wrote, and no join table or scanned rows are kept from one run to the next. An `EXISTS`, `COUNT` or `COLLECT` body is no longer planned for every outer row. What it needed:
+   - what the statement writes can end a kept plan. It is made again when the schema changed, when the transaction came to hold changes (no view shows them), or when a view it reads can no longer be used;
+   - the batches of `IN TRANSACTIONS` commit, but the whole statement read each view as it was at its first read. Each batch now reads the views as the batches before left them. That was wrong on the steps as well, for a `COLLECT` nested in a batch;
+   - a body in a branch of a `UNION` next to one that writes is planned with no view (#15961);
+   - a hop between two bound nodes in a body that only reads loads the relationship it hands out, as the statement around it may delete one of its nodes on an earlier row.
+
+   Still on the steps: a body a parallel worker evaluates, a `MATCH` after a write in the same body (`MATCH_AFTER_WRITE`), the `MATCH` of the outer statement whose rows reach a body that writes (`WRITES_IN_A_BODY`), and in a body what steps 3a to 3d leave there.
+
+   Not changed: a node a `CALL` body returned is a copy, so a property a later run of the body writes on it may read as it was before (`null` where the statement leaves 1), unless the node came from a view, which looks its record up when it is asked.
 
    They all need one capability: the optimizer plans a `MATCH` whose variables can be bound by rows from outside, not only the first `MATCH` of a statement. This item is expected to split into several PRs, one per kind of input.
 3. Properties and `WHERE` on a fixed-length relationship (line 307). `VarLengthExpand` already handles them, so the fixed-length expand gets the same filter.
