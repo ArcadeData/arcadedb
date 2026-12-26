@@ -43,6 +43,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -144,6 +145,39 @@ class GraphAnalyticalViewReadGrantTest {
 
     // the cached plans still answer the unrestricted user
     assertThat(outcomes()).isEqualTo(unrestricted);
+  }
+
+  /** The runs of MATCH clauses of a statement that writes read a view under the same rule (#15961). */
+  @Test
+  void restrictedUserGetsNoViewInAStatementThatWrites() {
+    final String statement = "MATCH (a:Person) WITH a MATCH (a)-[:Knows]->(b:Person) WITH a, count(b) AS c SET a.c = c RETURN a.name AS a, c ORDER BY a";
+    createViewOverEveryType();
+    // planned and cached for a user that may read everything, with the view in the plan
+    assertThat(explain(statement)).contains("GAVExpandAll");
+    final String unrestricted = written(statement);
+    assertThat(unrestricted).contains("a=p0;c=1;");
+
+    bindUser(refusedFiles);
+    assertThat(explain(statement)).doesNotContain("GAVExpandAll");
+    assertThat(written(statement)).isEqualTo(unrestricted);
+    assertThat(written("MATCH (a:Person) WITH a MATCH (a)<-[:Owns]-(s:Secret) WITH a, count(s) AS c SET a.c = c RETURN c")).isEqualTo(
+        "refused");
+  }
+
+  private String explain(final String statement) {
+    try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + statement)) {
+      return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+    }
+  }
+
+  /** The rows of a statement that writes, or its refusal, in a transaction that is taken back. */
+  private String written(final String statement) {
+    database.begin();
+    try {
+      return outcome(() -> database.command("opencypher", statement));
+    } finally {
+      database.rollback();
+    }
   }
 
   @Test
@@ -330,7 +364,11 @@ class GraphAnalyticalViewReadGrantTest {
   }
 
   private String outcome(final String language, final String query) {
-    try (final ResultSet rs = database.query(language, query)) {
+    return outcome(() -> database.query(language, query));
+  }
+
+  private static String outcome(final Supplier<ResultSet> run) {
+    try (final ResultSet rs = run.get()) {
       final List<String> rows = new ArrayList<>();
       while (rs.hasNext()) {
         final Result row = rs.next();

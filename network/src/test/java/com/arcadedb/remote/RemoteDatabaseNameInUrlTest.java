@@ -45,8 +45,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <p>
  * These tests look at the client only: what it writes on the wire, read back as the raw (still encoded) path a stub server received.
  * That the server then resolves the encoded name to the right database is {@code Issue15135RemoteDatabaseNameIT} in the server module,
- * for every name but the one with a '?': the client encodes it as the others ({@code %3F}), and the server's route matching still
- * cuts the decoded path at it, which is the server's to fix (issue #15562).
+ * for every name but the one with a '?', which the server no longer gives to a new database (issue #14612): the client encodes it
+ * as the others ({@code %3F}), and that the server reads it back as part of the name is {@code Issue15562EncodedQuestionMarkInPathTest}
+ * (issue #15562).
  */
 // A hang detector, not a latency bound: every request here is answered at once by a stub on the loopback interface
 @Timeout(value = 2, unit = TimeUnit.MINUTES)

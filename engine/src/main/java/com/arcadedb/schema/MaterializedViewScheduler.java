@@ -162,6 +162,46 @@ public class MaterializedViewScheduler {
     }
   }
 
+  /**
+   * Runs {@code work}, what a transaction owes whichever way it ends (the refresh of the continuous aggregates over a TIMESERIES
+   * type it wrote to, issue #10687), on the scheduler thread, for a transaction rolled back by a thread that must not run it itself
+   * (issue #13430): the timer that expires protocol sessions, the thread of another request, the thread applying a user change.
+   * Returns {@code false} when the scheduler is shut down, so the caller knows the work will not run.
+   * <p>
+   * Not leader-only, unlike {@link #handOff(Database, MaterializedViewImpl, Runnable)}: the work is the very callback the thread
+   * that carried the transaction would have run at its rollback, on whichever node the transaction was, and it runs here the same
+   * way. Accepted work a shutdown drops is not run: the database is closing, and the callback refreshes nothing on a closed one.
+   * {@code done} runs once the work has, whatever its outcome, and not for work the shutdown dropped.
+   * <p>
+   * The work begins a transaction of its own, so the {@link DatabaseContext} it installs on this thread is taken down again, as for
+   * a refresh (see {@link #runOneRefresh}).
+   */
+  boolean handOff(final Database database, final Runnable work, final Runnable done) {
+    try {
+      executor.execute(() -> {
+        final String databasePath = database.getDatabasePath();
+        final boolean contextInstalledHere = DatabaseContext.INSTANCE.getContextIfExists(databasePath) == null;
+        try {
+          work.run();
+        } catch (final Throwable e) {
+          LogManager.instance().log(this, Level.WARNING, "Error running the work a rolled back transaction of database '%s' owed: %s",
+              e, database.getName(), e.getMessage());
+        } finally {
+          try {
+            if (contextInstalledHere)
+              DatabaseContext.INSTANCE.removeContext(databasePath);
+          } finally {
+            if (done != null)
+              done.run();
+          }
+        }
+      });
+      return true;
+    } catch (final RejectedExecutionException e) {
+      return false;
+    }
+  }
+
   public void cancel(final String viewName) {
     final RefreshTask task = tasks.remove(viewName);
     if (task != null)

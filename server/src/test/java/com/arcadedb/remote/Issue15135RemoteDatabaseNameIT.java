@@ -42,8 +42,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * @author lvca (l.garulli@arcadedata.com)
  */
 class Issue15135RemoteDatabaseNameIT extends BaseGraphServerTest {
-  // No '?' here: the client encodes it (%3F) like the others, but the server's route matching cuts the DECODED path at a '?', so
-  // no HTTP client can name such a database. That is a defect of the server, not of this client (issue #15562).
+  // No '?' here: the commands that create a database refuse one in its name (issue #14612). The client encodes it (%3F) like the
+  // others, and the server reads it back as part of the name (issue #15562, Issue15562EncodedQuestionMarkInPathTest).
   private static final String[] NAMES  = { "a b", "q\"q", "a#b", "a;b", "x%20y", "a+b", "ünï" };
   // What the unencoded URL named instead: the path cut at '#' or ';', and "x%20y" decoded
   private static final String[] DECOYS = { "a", "x y" };

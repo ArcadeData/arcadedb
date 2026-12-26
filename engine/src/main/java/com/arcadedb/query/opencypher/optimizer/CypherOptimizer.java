@@ -188,7 +188,7 @@ public class CypherOptimizer {
    * not applied: another clause reads the rows of the segment.
    */
   private final MatchSegment segment;
-  /** Whether a hop may be served by a Graph Analytical View: not in a segment of a statement that writes, see {@link #forSegment}. */
+  /** Whether a hop may be served by a Graph Analytical View: not in a branch of a UNION another branch of which writes (#15961). */
   private final boolean      readsViews;
   /** The conjuncts of the WHERE of the segment its input rows are filtered with before the walk, null when there is none. */
   private       Set<BooleanExpression> decidedOnInput;
@@ -196,7 +196,13 @@ public class CypherOptimizer {
   public CypherOptimizer(final DatabaseInternal database,
       final CypherStatement statement,
       final Map<String, Object> parameters) {
-    this(database, statement, parameters, null, true);
+    this(database, statement, parameters, true);
+  }
+
+  /** @param readsViews whether a hop may be served by a Graph Analytical View, see {@link #forSegment} */
+  public CypherOptimizer(final DatabaseInternal database, final CypherStatement statement, final Map<String, Object> parameters,
+      final boolean readsViews) {
+    this(database, statement, parameters, null, readsViews);
   }
 
   private CypherOptimizer(final DatabaseInternal database, final CypherStatement statement, final Map<String, Object> parameters,
@@ -220,19 +226,30 @@ public class CypherOptimizer {
     this.rules.add(new JoinOrderRule(statisticsProvider, costModel));
   }
 
+  /** {@link #forSegment(DatabaseInternal, CypherStatement, MatchSegment, Map, boolean)} for a statement that is not a branch of a UNION. */
+  public static CypherOptimizer forSegment(final DatabaseInternal database, final CypherStatement statement,
+      final MatchSegment segment, final Map<String, Object> parameters) {
+    return forSegment(database, statement, segment, parameters, true);
+  }
+
   /**
    * The optimizer of one run of consecutive MATCH clauses of {@code statement} (#15769). A segment that is the whole statement
    * (the statement's every MATCH clause, from its first clause) is planned exactly as {@link #CypherOptimizer(DatabaseInternal,
    * CypherStatement, Map)} plans the statement.
    * <p>
-   * In a statement that writes (#15799) every hop of the segment walks the edge records. An analytical view holds the values from before
-   * the statement, and a node bound through one reads what the statement wrote since #15816 only: kept out of caution.
+   * In a statement that writes too (#15799) a hop of the segment may be served by an analytical view (#15961). The view holds the graph
+   * from before the statement, which is the graph the segment reads: no write comes before it, a write after it whose changes it could
+   * meet waits for its rows, and a node bound through a view reads what the statement wrote (#15816). The view is looked up when the
+   * plan is made, so the caller says when the plan runs where the records already differ.
+   *
+   * @param readsViews false for a branch of a UNION another branch of which writes: a branch before it has written by the time it runs,
+   *                   and one after it may delete a node its rows hold
    */
   public static CypherOptimizer forSegment(final DatabaseInternal database, final CypherStatement statement,
-      final MatchSegment segment, final Map<String, Object> parameters) {
+      final MatchSegment segment, final Map<String, Object> parameters, final boolean readsViews) {
     final List<MatchClause> matches = statement.getMatchClauses();
     final boolean whole = segment.firstClause() == 0 && matches != null && segment.matches().size() == matches.size();
-    return new CypherOptimizer(database, statement, parameters, whole ? null : segment, statement.isReadOnly());
+    return new CypherOptimizer(database, statement, parameters, whole ? null : segment, readsViews);
   }
 
   /**

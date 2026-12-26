@@ -296,7 +296,7 @@ class VectorPrefilterTest {
     }
 
     /**
-     * Direct coverage of {@link LSMVectorIndex#shortfallIsAllowListDriven}, the predicate that decides whether the
+     * Direct coverage of {@link VectorSearch#shortfallIsAllowListDriven}, the predicate that decides whether the
      * issue #3722 shortfall log line comes out at FINE (the allow-list itself made the shortfall unavoidable) or
      * WARNING (the graph may genuinely need attention). Exercised without a real degraded-graph fixture: JVector's
      * graph builder is not guaranteed to produce the same structure run to run, so pinning a specific log level on a
@@ -310,16 +310,16 @@ class VectorPrefilterTest {
       final RID b = new RID(1, 1);
       final RID c = new RID(1, 2);
 
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(Set.of(a, b), 5))
+      assertThat(VectorSearch.shortfallIsAllowListDriven(Set.of(a, b), 5))
           .as("an allow-list narrower than expectedResults is what the pre-filter plan could not fully answer")
           .isTrue();
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(null, 5))
+      assertThat(VectorSearch.shortfallIsAllowListDriven(null, 5))
           .as("no allow-list at all is the original issue #3722 degraded-graph case").isFalse();
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(Set.of(), 5))
+      assertThat(VectorSearch.shortfallIsAllowListDriven(Set.of(), 5))
           .as("an empty allow-list means \"no filter\", not \"filter to nothing\"").isFalse();
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(Set.of(a, b, c), 3))
+      assertThat(VectorSearch.shortfallIsAllowListDriven(Set.of(a, b, c), 3))
           .as("an allow-list at least as wide as expectedResults did not force the shortfall by itself").isFalse();
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(Set.of(a, b, c), 2))
+      assertThat(VectorSearch.shortfallIsAllowListDriven(Set.of(a, b, c), 2))
           .as("wider than expectedResults is the same case, comfortably so").isFalse();
     }
 
@@ -1013,7 +1013,7 @@ class VectorPrefilterTest {
 
       assertThat(predicate).isInstanceOf(PredicateRidSet.class);
       assertThat(predicate.size()).as("the reason size cannot decide it").isEqualTo(Integer.MAX_VALUE);
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(predicate, 5)).isTrue();
+      assertThat(VectorSearch.shortfallIsAllowListDriven(predicate, 5)).isTrue();
     }
   }
 
