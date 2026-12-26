@@ -23,10 +23,15 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.server.FakeArcadeDBServer;
 import com.arcadedb.server.ServerDatabase;
 import com.arcadedb.server.monitor.DroppedDatabaseMetrics;
+import com.arcadedb.server.monitor.MicrometerQueryMetricsRecorder;
+import io.micrometer.core.instrument.Meter;
+import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.Timer;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.undertow.server.HttpServerExchange;
 import io.undertow.util.PathTemplateMatch;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -36,6 +41,7 @@ import java.util.Collection;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -45,6 +51,12 @@ import static org.assertj.core.api.Assertions.assertThat;
  * keyed by the tag tuple so the request hot path allocates no new {@code Meter.Id}/builder for a seen tuple.
  */
 class AbstractServerHttpHandlerMetricsTest {
+
+  /** The budget is JVM-wide: another test of the fork that filled it would put every name under "other". */
+  @BeforeEach
+  void forgetTheNamesOfOtherTests() {
+    AbstractServerHttpHandler.resetDatabaseBudget();
+  }
 
   @Test
   void pathTemplateCollapsesUnmatchedUriToBoundedConstant() {
@@ -180,6 +192,87 @@ class AbstractServerHttpHandlerMetricsTest {
 
   private static Collection<Timer> httpTimersOf(final String database) {
     return Metrics.globalRegistry.find("arcadedb.http.requests").tag("path", "/drop15083/{database}").tag("db", database).timers();
+  }
+
+  /**
+   * The registry filter DENIES a meter whose db would be one name too many, and a denied meter records nothing: the handler has to
+   * collapse the names past the budget onto "other" before it gets there, or every request on the 1,002nd database and on every one
+   * after it is left out of the series, the "other" one included (issue #15077).
+   * <p>
+   * The series the handler chose are replayed on a registry of this test's own carrying the same filter the server installs, rather
+   * than read back from {@code Metrics.globalRegistry}, which carries the filter only once a server has started in this fork: what
+   * it denies would depend on the test order. All the names but the last ones are admitted without asking the handler for their
+   * timer, which spares the global registry a thousand histograms.
+   */
+  @Test
+  void requestsOnDatabasesPastTheBudgetAreRecordedOnTheOverflowSeriesNotDropped() {
+    final String path = "/db-budget-test/{database}";
+    final MeterRegistry registry = new SimpleMeterRegistry();
+    registry.config().meterFilter(AbstractServerHttpHandler.databaseTagFilter());
+    AbstractServerHttpHandler.resetDatabaseBudget();
+    AbstractServerHttpHandler.invalidateTimerCache();
+    try {
+      final int extra = 50;
+      final int databases = AbstractServerHttpHandler.MAX_DB_TAG_VALUES + extra;
+      for (int i = 0; i < databases; i++) {
+        final String name = "db" + i;
+        final String tag;
+        if (i > 0 && i < AbstractServerHttpHandler.MAX_DB_TAG_VALUES - 1) {
+          assertThat(AbstractServerHttpHandler.DATABASE_BUDGET.admit(name)).isTrue();
+          tag = name;
+        } else {
+          tag = AbstractServerHttpHandler.httpRequestTimer("GET", path, "200", name).getId().getTag("db");
+          assertThat(tag).isEqualTo(i < AbstractServerHttpHandler.MAX_DB_TAG_VALUES ? name : "other");
+        }
+        Timer.builder("arcadedb.http.requests").tag("path", path).tag("db", tag).register(registry).record(1_000L, TimeUnit.NANOSECONDS);
+      }
+
+      long recorded = 0;
+      for (final Timer timer : registry.find("arcadedb.http.requests").tag("path", path).timers())
+        recorded += timer.count();
+      assertThat(recorded).as("every request is counted on some series").isEqualTo(databases);
+
+      final Timer overflow = registry.find("arcadedb.http.requests").tag("path", path).tag("db", "other").timer();
+      assertThat(overflow).as("the names past the budget share the overflow series").isNotNull();
+      assertThat(overflow.count()).isEqualTo(extra);
+      assertThat(registry.find("arcadedb.http.requests").tag("path", path).tag("db", "db0").timer()).isNotNull();
+
+      // The constants for a route with no database cost no budget: they are still tagged as they are once the budget is full
+      assertThat(AbstractServerHttpHandler.httpRequestTimer("GET", path, "200", "none").getId().getTag("db")).isEqualTo("none");
+      assertThat(AbstractServerHttpHandler.httpRequestTimer("GET", path, "200", "unknown").getId().getTag("db")).isEqualTo("unknown");
+    } finally {
+      AbstractServerHttpHandler.invalidateTimerCache();
+      AbstractServerHttpHandler.resetDatabaseBudget();
+      for (final Meter meter : new ArrayList<>(Metrics.globalRegistry.find("arcadedb.http.requests").tag("path", path).meters()))
+        Metrics.globalRegistry.remove(meter);
+    }
+  }
+
+  /**
+   * The budget bounds the databases that have series, not the ones the server ever had: after a thousand create/drop cycles every
+   * new database was tagged "other" until the JVM restarted, with a handful of databases left (issue #15077).
+   */
+  @Test
+  void aDroppedDatabaseGivesItsPlaceInTheBudgetToTheNextOne() {
+    final String path = "/db-budget-release-test/{database}";
+    AbstractServerHttpHandler.invalidateTimerCache();
+    try {
+      for (int i = 0; i < AbstractServerHttpHandler.MAX_DB_TAG_VALUES; i++)
+        assertThat(AbstractServerHttpHandler.DATABASE_BUDGET.admit("db" + i)).isTrue();
+      assertThat(AbstractServerHttpHandler.httpRequestTimer("GET", path, "200", "created-later").getId().getTag("db")).isEqualTo("other");
+
+      DroppedDatabaseMetrics.remove("db5");
+
+      assertThat(AbstractServerHttpHandler.httpRequestTimer("GET", path, "200", "created-later").getId().getTag("db"))
+          .isEqualTo("created-later");
+      // One slot was freed, not the whole budget
+      assertThat(AbstractServerHttpHandler.httpRequestTimer("GET", path, "200", "one-too-many").getId().getTag("db")).isEqualTo("other");
+    } finally {
+      AbstractServerHttpHandler.invalidateTimerCache();
+      MicrometerQueryMetricsRecorder.invalidateTimerCache();
+      for (final Meter meter : new ArrayList<>(Metrics.globalRegistry.find("arcadedb.http.requests").tag("path", path).meters()))
+        Metrics.globalRegistry.remove(meter);
+    }
   }
 
   @Test
