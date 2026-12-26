@@ -487,8 +487,9 @@ final class VectorGroupedSearch {
             index.metrics().incrementBruteForceScans();
             if (candidates != null)
               candidates.restart();
-            return offerScored("completed walk", everyRow, scorer, limit, groupSize, onlyGroups, maxDistance, maxRows, allowedRIDs,
-                groupKeyResolver, deltaSnapshot, candidates, guard);
+            final GroupedSearchState completed = new GroupedSearchState(limit, groupSize, onlyGroups, maxDistance, maxRows,
+                allowedRIDs, groupKeyResolver, scorer, deltaSnapshot, candidates, guard);
+            return offerScored("completed walk", everyRow, completed, limit, groupSize, guard);
           }
         }
 
@@ -670,9 +671,10 @@ final class VectorGroupedSearch {
    * {@link GroupedSearchState#admit} bookkeeping {@link #admitGroupedCandidates} applies to graph-walk output - the
    * two plans can therefore never disagree about which candidates the group cap keeps.
    * <p>
-   * Like the graph-walk path it merges the delta buffer into the same rank-ordered stream (issue #6501). Merging matters more here, not less: an allow-list is usually a set of records the caller
-   * just wrote, so "narrow enough to reach this plan" and "still in the delta buffer" are the same query, and this
-   * plan used to answer it empty.
+   * Like the graph-walk path it merges the delta buffer into the same rank-ordered stream (issue #6501).
+   * Merging matters more here, not less: an allow-list is usually a set of records the caller just wrote, so "narrow
+   * enough to reach this plan" and "still in the delta buffer" are the same query, and this plan used to answer it
+   * empty.
    * <p>
    * The candidates an index listed for a predicate it does not answer whole are scored without a test, and admitted as
    * members only: {@link GroupedSearchState#admit} tests each in rank order, so a record is loaded only for a candidate the
@@ -707,25 +709,22 @@ final class VectorGroupedSearch {
       exactScan.scoreOrdinal(candidates[i], scorer, scoredRIDs, scored, ordinalMap, seenRIDs, overlay);
     }
     scored.sort(Comparator.comparing(Pair::getSecond));
-    return offerScored(plan, scored, scorer, limit, groupSize, onlyGroups, maxDistance, maxRows, members, groupKeyResolver,
-        deltaSnapshot, rerankCandidates, guard);
+    final GroupedSearchState state = new GroupedSearchState(limit, groupSize, onlyGroups, maxDistance, maxRows, members,
+        groupKeyResolver, scorer, deltaSnapshot, rerankCandidates, guard);
+    return offerScored(plan, scored, state, limit, groupSize, guard);
   }
 
   /**
-   * Offers {@code scored}, every row of the graph a plan can answer with sorted nearest first, to the group cap, with the delta
-   * buffer merged into the same stream.
+   * Offers {@code scored}, every row of the graph a plan can answer with sorted nearest first, to the group cap of
+   * {@code state}, which no row was offered to yet, with the delta buffer merged into the same stream.
    */
-  private List<Pair<RID, Float>> offerScored(final String plan, final List<Pair<RID, Float>> scored, final CandidateScorer scorer,
-      final int limit, final int groupSize, final Set<Object> onlyGroups, final float maxDistance, final int maxRows,
-      final Set<RID> members, final Function<RID, Object> groupKeyResolver, final List<DeltaVectorEntry> deltaSnapshot,
-      final GroupedCandidates rerankCandidates, final WorkGuard guard) {
-    final GroupedSearchState state = new GroupedSearchState(limit, groupSize, onlyGroups, maxDistance, maxRows, members,
-        groupKeyResolver, scorer, deltaSnapshot, rerankCandidates, guard);
+  private List<Pair<RID, Float>> offerScored(final String plan, final List<Pair<RID, Float>> scored, final GroupedSearchState state,
+      final int limit, final int groupSize, final WorkGuard guard) {
     int offered = 0;
     for (final Pair<RID, Float> candidate : scored) {
       // The group key of each candidate costs a record read
       guard.checkPeriodically(++offered);
-      if (state.isFull() || candidate.getSecond() >= maxDistance)
+      if (state.isFull() || candidate.getSecond() >= state.maxDistance)
         break;
       state.drainDeltaUpTo(candidate.getSecond());
       if (state.isFull())
@@ -738,8 +737,8 @@ final class VectorGroupedSearch {
     if (state.mergedFromDelta() > 0)
       index.metrics().incrementGroupedSearchesMergingDelta();
 
-    final int requestedGroups = rerankCandidates == null ? limit : rerankCandidates.requestedGroups;
-    if (onlyGroups == null && state.distinctGroups() < requestedGroups) {
+    final int requestedGroups = state.rerankCandidates == null ? limit : state.rerankCandidates.requestedGroups;
+    if (state.onlyGroups == null && state.distinctGroups() < requestedGroups) {
       // Issue #6559 item 1: this plan has no efSearch/candidate-budget concept at all - every allow-listed candidate
       // is scored up front - so a shortfall here is never the "raise efSearch" case groupedSearchesShortOfLimit
       // means on the graph-walk plan. It counts under groupedSearchesGroupsUnavailable instead, alongside that
