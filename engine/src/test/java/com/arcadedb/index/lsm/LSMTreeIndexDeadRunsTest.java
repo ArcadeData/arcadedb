@@ -1,0 +1,330 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.index.lsm;
+
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
+import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Schema;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Random;
+import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** The first row of a table that works as a queue is not found behind the deleted keys of all rows before it. */
+class LSMTreeIndexDeadRunsTest extends TestHelper {
+  private static final int FEW = 2 * LSMTreeIndexDeadRuns.MIN_DEAD_KEYS;
+
+  @BeforeEach
+  @Override
+  public void beforeTest() {
+    // no compaction but those a test asks for
+    database.getConfiguration().setValue(GlobalConfiguration.INDEX_COMPACTION_MIN_PAGES_SCHEDULE, 0);
+  }
+
+  private void createQueue(final boolean unique, final int pageSize) {
+    database.command("sql", "CREATE DOCUMENT TYPE Queue BUCKETS 1");
+    database.command("sql", "CREATE PROPERTY Queue.lane INTEGER");
+    database.command("sql", "CREATE PROPERTY Queue.id INTEGER");
+    database.getSchema().buildTypeIndex("Queue", new String[] { "lane", "id" }).withType(Schema.INDEX_TYPE.LSM_TREE)
+        .withUnique(unique).withPageSize(pageSize).create();
+  }
+
+  private LSMTreeIndex index() {
+    return (LSMTreeIndex) ((TypeIndex) database.getSchema().getIndexByName("Queue[lane,id]")).getIndexesOnBuckets()[0];
+  }
+
+  private void add(final int lane, final int from, final int to) {
+    for (int id = from; id < to; id++)
+      database.newDocument("Queue").set("lane", lane).set("id", id).save();
+  }
+
+  /** The first id of the lane, -1 for none. */
+  private int first(final int lane, final boolean ascending) {
+    final IndexCursor cursor = index().range(ascending, new Object[] { lane }, true, new Object[] { lane }, true);
+    return cursor.hasNext() ? cursor.next().asDocument().getInteger("id") : -1;
+  }
+
+  /** How many deleted keys the scans of the action passed. */
+  private long passed(final Runnable action) {
+    final LSMTreeIndexDeadRuns runs = index().getMutableIndex().getDeadRuns();
+    final long before = runs.getKeysPassedForTesting();
+    action.run();
+    return runs.getKeysPassedForTesting() - before;
+  }
+
+  private void take(final int lane, final boolean ascending, final int expected) {
+    database.transaction(() -> {
+      assertThat(first(lane, ascending)).isEqualTo(expected);
+      database.command("sql", "DELETE FROM Queue WHERE lane = ? AND id = ?", lane, expected);
+    });
+  }
+
+  private static void inAnotherThread(final Runnable action) {
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Thread thread = new Thread(action);
+    thread.setUncaughtExceptionHandler((t, e) -> failure.set(e));
+    thread.start();
+    try {
+      thread.join();
+    } catch (final InterruptedException e) {
+      throw new IllegalStateException(e);
+    }
+    assertThat(failure.get()).isNull();
+  }
+
+  @Tag("slow")
+  @ParameterizedTest
+  @CsvSource({ "true,true", "true,false", "false,true", "false,false" })
+  void theFirstRowCostsTheSameAfterTenDeletesAndAfterTenThousand(final boolean unique, final boolean ascending) {
+    createQueue(unique, 64 * 1024);
+    database.transaction(() -> {
+      add(1, 0, 10_100);
+      add(2, 0, 10_100);
+    });
+    final long[] most = new long[1];
+    for (int i = 0; i < 10_000; i++) {
+      final int id = ascending ? i : 10_099 - i;
+      most[0] = Math.max(most[0], passed(() -> take(1, ascending, id)));
+      if (i == 10)
+        assertThat(most[0]).isLessThanOrEqualTo(FEW);
+    }
+    assertThat(index().getMutableIndex().getTotalPages()).isGreaterThan(3);
+    assertThat(most[0]).isLessThanOrEqualTo(FEW);
+    // the lane beside it, and the other end of this one
+    assertThat(first(2, ascending)).isEqualTo(ascending ? 0 : 10_099);
+    assertThat(first(1, !ascending)).isEqualTo(ascending ? 10_099 : 0);
+  }
+
+  @Test
+  void aQueryTakesTheFirstRowWithoutPassingTheDeletedOnes() {
+    createQueue(true, 64 * 1024);
+    database.transaction(() -> add(1, 0, 1_100));
+    long last = 0;
+    for (int i = 0; i < 1_000; i++) {
+      final int id = i;
+      last = passed(() -> database.transaction(() -> {
+        try (final ResultSet row = database.query("sql", "SELECT id FROM Queue WHERE lane = 1 ORDER BY id ASC LIMIT 1")) {
+          assertThat(row.next().<Integer>getProperty("id")).isEqualTo(id);
+        }
+        database.command("sql", "DELETE FROM Queue WHERE lane = 1 AND id = " + id);
+      }));
+    }
+    assertThat(last).isLessThanOrEqualTo(FEW);
+  }
+
+  @Test
+  void aSmallerKeyThatCameSinceIsFound() {
+    createQueue(true, 4 * 1024);
+    database.transaction(() -> add(1, 0, 2_000));
+    database.transaction(() -> database.command("sql", "DELETE FROM Queue WHERE id < 1000"));
+    assertThat(passed(() -> assertThat(first(1, true)).isEqualTo(1_000))).isEqualTo(1_000);
+    assertThat(passed(() -> assertThat(first(1, true)).isEqualTo(1_000))).isZero();
+
+    // of another transaction
+    inAnotherThread(() -> database.transaction(() -> add(1, 500, 501)));
+    assertThat(first(1, true)).isEqualTo(500);
+    database.transaction(() -> database.command("sql", "DELETE FROM Queue WHERE id = 500"));
+    assertThat(first(1, true)).isEqualTo(1_000);
+    assertThat(passed(() -> assertThat(first(1, true)).isEqualTo(1_000))).isZero();
+
+    // of this one, which is then rolled back
+    database.begin();
+    add(1, 7, 8);
+    assertThat(first(1, true)).isEqualTo(7);
+    database.rollback();
+    assertThat(passed(() -> assertThat(first(1, true)).isEqualTo(1_000))).isZero();
+
+    // a page that was not there when the run was found
+    final int pages = index().getMutableIndex().getTotalPages();
+    database.transaction(() -> add(1, 2_000, 3_000));
+    assertThat(index().getMutableIndex().getTotalPages()).isGreaterThan(pages);
+    assertThat(passed(() -> assertThat(first(1, true)).isEqualTo(1_000))).isZero();
+    database.transaction(() -> add(1, 3, 4));
+    assertThat(first(1, true)).isEqualTo(3);
+  }
+
+  @Test
+  void whatATransactionDeletedIsNotTakenForDeletedByTheOthers() {
+    createQueue(true, 64 * 1024);
+    database.transaction(() -> add(1, 0, 200));
+    database.begin();
+    database.command("sql", "DELETE FROM Queue WHERE id < 100");
+    assertThat(first(1, true)).isEqualTo(100);
+    inAnotherThread(() -> assertThat(first(1, true)).isZero());
+    database.rollback();
+    assertThat(first(1, true)).isZero();
+  }
+
+  @Test
+  void aChangeOfThePagesThatIsRolledBackLeavesNoRunBehind() {
+    createQueue(false, 64 * 1024);
+    database.transaction(() -> add(1, 0, 200));
+    database.begin();
+    // on the pages, as a commit writes them, and not among the changes that wait for it
+    for (int id = 0; id < 100; id++)
+      index().getMutableIndex().remove(new Object[] { 1, id });
+    assertThat(first(1, true)).isEqualTo(100);
+    database.rollback();
+    // as many entries as the ones that were taken back, and none of them deletes a key
+    database.transaction(() -> add(1, 0, 100));
+    assertThat(first(1, true)).isZero();
+  }
+
+  @Test
+  void aTransactionThatReadsAnOlderStateKeepsIt() {
+    createQueue(true, 64 * 1024);
+    database.transaction(() -> add(1, 0, 200));
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    assertThat(first(1, true)).isZero();
+    inAnotherThread(() -> {
+      database.transaction(() -> database.command("sql", "DELETE FROM Queue WHERE id < 100"));
+      assertThat(first(1, true)).isEqualTo(100);
+      assertThat(passed(() -> assertThat(first(1, true)).isEqualTo(100))).isZero();
+    });
+    final IndexCursor cursor = index().range(true, new Object[] { 1 }, true, new Object[] { 1 }, true);
+    assertThat(cursor.hasNext()).isTrue();
+    cursor.next();
+    assertThat(cursor.getKeys()).containsExactly(1, 0);
+    database.rollback();
+    assertThat(first(1, true)).isEqualTo(100);
+  }
+
+  @Test
+  void anEmptyQueueIsAskedAgainAndAgain() {
+    createQueue(true, 64 * 1024);
+    database.transaction(() -> add(1, 0, 1_000));
+    database.transaction(() -> database.command("sql", "DELETE FROM Queue"));
+    assertThat(passed(() -> assertThat(first(1, true)).isEqualTo(-1))).isEqualTo(1_000);
+    assertThat(passed(() -> assertThat(first(1, true)).isEqualTo(-1))).isLessThanOrEqualTo(FEW);
+    for (int id = 1_000; id < 1_100; id++) {
+      final int next = id;
+      database.transaction(() -> add(1, next, next + 1));
+      assertThat(passed(() -> take(1, true, next))).isLessThanOrEqualTo(FEW);
+      assertThat(passed(() -> assertThat(first(1, true)).isEqualTo(-1))).isLessThanOrEqualTo(FEW);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = { 1, 2, 3, 4, 5, 6 })
+  void theAnswersAreThoseOfASet(final long seed) throws Exception {
+    final Random random = new Random(seed);
+    createQueue(seed % 2 == 0, 4 * 1024);
+    final List<TreeSet<Integer>> lanes = List.of(new TreeSet<>(), new TreeSet<>(), new TreeSet<>());
+    for (int round = 0; round < 400; round++) {
+      final List<TreeSet<Integer>> changed = lanes.stream().map(TreeSet::new).toList();
+      database.begin();
+      for (int i = random.nextInt(40); i > 0; i--) {
+        final int lane = random.nextInt(3);
+        final TreeSet<Integer> ids = changed.get(lane);
+        final int id = switch (random.nextInt(6)) {
+          case 0 -> random.nextInt(2_000);
+          case 1 -> ids.isEmpty() ? 1_000 : ids.first() - 1;
+          default -> ids.isEmpty() ? 1_000 : ids.last() + 1;
+        };
+        if (ids.add(id))
+          add(lane, id, id + 1);
+      }
+      for (int i = random.nextInt(40); i > 0; i--) {
+        final int lane = random.nextInt(3);
+        final TreeSet<Integer> ids = changed.get(lane);
+        if (ids.isEmpty())
+          continue;
+        final int id = random.nextInt(4) == 0 ? ids.last() : ids.first();
+        ids.remove(id);
+        database.command("sql", "DELETE FROM Queue WHERE lane = ? AND id = ?", lane, id);
+        if (random.nextInt(4) == 0)
+          assertAnswers(changed, random);
+      }
+      assertAnswers(changed, random);
+      if (random.nextInt(4) == 0)
+        database.rollback();
+      else {
+        database.commit();
+        for (int lane = 0; lane < 3; lane++) {
+          lanes.get(lane).clear();
+          lanes.get(lane).addAll(changed.get(lane));
+        }
+      }
+      assertAnswers(lanes, random);
+      if (round % 60 == 59) {
+        index().scheduleCompaction();
+        index().compact();
+        assertAnswers(lanes, random);
+      }
+    }
+  }
+
+  private void assertAnswers(final List<TreeSet<Integer>> lanes, final Random random) {
+    for (int lane = 0; lane < 3; lane++) {
+      final TreeSet<Integer> ids = lanes.get(lane);
+      assertThat(first(lane, true)).isEqualTo(ids.isEmpty() ? -1 : ids.first());
+      assertThat(first(lane, false)).isEqualTo(ids.isEmpty() ? -1 : ids.last());
+      // from an exclusive bound, and to an end that lies before the first live key at times
+      final int from = 500 * random.nextInt(4);
+      final int to = from + 500 * random.nextInt(4);
+      final List<Integer> range = new ArrayList<>(ids.subSet(from, false, Math.max(from + 1, to), true));
+      assertThat(ids(true, new Object[] { lane, from }, new Object[] { lane, Math.max(from + 1, to) })).isEqualTo(range);
+      Collections.reverse(range);
+      if (!ids.contains(from) && !ids.contains(Math.max(from + 1, to)))
+        assertThat(ids(false, new Object[] { lane, Math.max(from + 1, to) }, new Object[] { lane, from })).isEqualTo(range);
+    }
+  }
+
+  private List<Integer> ids(final boolean ascending, final Object[] from, final Object[] to) {
+    final List<Integer> ids = new ArrayList<>();
+    for (final IndexCursor cursor = index().range(ascending, from, false, to, true); cursor.hasNext(); ) {
+      cursor.next();
+      ids.add((Integer) cursor.getKeys()[1]);
+    }
+    return ids;
+  }
+
+  @Test
+  void aCompactionStartsAnew() throws Exception {
+    createQueue(true, 4 * 1024);
+    database.transaction(() -> add(1, 0, 3_000));
+    database.transaction(() -> database.command("sql", "DELETE FROM Queue WHERE id < 1000"));
+    assertThat(first(1, true)).isEqualTo(1_000);
+    assertThat(index().scheduleCompaction()).isTrue();
+    assertThat(index().compact()).isTrue();
+    assertThat(first(1, true)).isEqualTo(1_000);
+    for (int id = 1_000; id < 1_200; id++) {
+      final int next = id;
+      assertThat(passed(() -> take(1, true, next))).isLessThanOrEqualTo(FEW);
+    }
+    database.transaction(() -> add(1, 10, 11));
+    assertThat(first(1, true)).isEqualTo(10);
+  }
+}

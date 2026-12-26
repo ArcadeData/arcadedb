@@ -85,6 +85,13 @@ public class LSMTreeIndexCursor implements IndexCursor {
   private       PendingIndexRemovals                   txRemovals;
   /** Dead (tombstone-resolved) keys skipped by this scan; flushed to the main index stats at scan end. */
   private       long                                   deadEntriesSkipped = 0;
+  /** The pages this scan reads, until it is known where its first live key is (see {@link LSMTreeIndexDeadRuns}). */
+  private       BasePage[]                             deadRunPages;
+  private final LSMTreeIndexDeadRuns                   deadRuns;
+  private final boolean                                beginKeysInclusive;
+  private       int                                    deadKeysPassed;
+  /** The furthest of the keys passed so far. */
+  private       Object[]                               lastDeadKeys;
   /** Prefetched entry (#5635): produced by {@link #fetchNext()}, drained by {@link #next()}. Never a tombstone. */
   private       RID                                    nextValue;
   private       Object[]                               nextValueKeys;
@@ -116,13 +123,9 @@ public class LSMTreeIndexCursor implements IndexCursor {
     index.checkForNulls(fromKeys);
     index.checkForNulls(toKeys);
 
-    // Disk-probe encoding (byte[]-for-String): needed ONLY to seed lookupInPage and the compacted series'
-    // equivalent below - both purely local to this constructor - never for a comparison against an
-    // already-deserialized key, which is what every typedFromKeys/typedToKeys comparison elsewhere is for.
-    // Narrowed ONCE and encoded from the result (#7840): building the two forms independently ran Type.convert() and
+    // Narrowed ONCE, and encoded below from the result (#7840): building the two forms independently ran Type.convert() and
     // the case-insensitive folding twice over every component of both bounds, on every seek.
     this.typedFromKeys = index.convertKeysToDeclaredTypes(fromKeys, binaryKeyTypes);
-    final Object[] serializedFromKeys = LSMTreeIndexAbstract.encodeKeysForPageProbe(this.typedFromKeys);
 
     final Object[] normalizedToKeys = toKeys != null && toKeys.length == 0 ? null : toKeys;
     this.typedToKeys = index.convertKeysToDeclaredTypes(normalizedToKeys, binaryKeyTypes);
@@ -133,17 +136,35 @@ public class LSMTreeIndexCursor implements IndexCursor {
     final BinarySerializer serializer = database.getSerializer();
     this.comparator = serializer.getComparator();
 
+    this.deadRuns = index.getDeadRuns();
+    final int totalPages = index.getTotalPages();
+    final BasePage[] pages = new BasePage[totalPages];
+    // NEWEST FIRST, SO A PAGE IS NEVER OLDER THAN THE ONE AFTER IT
+    for (int pageId = totalPages - 1; pageId > -1; --pageId)
+      pages[pageId] = database.getTransaction()
+          .getPageForAbsoluteReads(new PageId(database, index.getFileId(), pageId), index.getPageSize());
+
+    // BEHIND THE DELETED KEYS THAT AN EARLIER SCAN FROM THE SAME BOUND PASSED
+    this.beginKeysInclusive = beginKeysInclusive;
+    final Object[] reached = deadRuns.find(pages, ascendingOrder, typedFromKeys, beginKeysInclusive);
+    final Object[] startKeys = reached != null ? reached : typedFromKeys;
+    final boolean startInclusive = reached != null || beginKeysInclusive;
+    this.deadRunPages = pages;
+
+    // Disk-probe encoding (byte[]-for-String): needed ONLY to seed lookupInPage and the compacted series'
+    // equivalent below - both purely local to this constructor - never for a comparison against an
+    // already-deserialized key, which is what every typedFromKeys/typedToKeys comparison elsewhere is for.
+    final Object[] serializedStartKeys = LSMTreeIndexAbstract.encodeKeysForPageProbe(startKeys);
+
     final LSMTreeIndexCompacted compacted = index.getSubIndex();
 
     final List<LSMTreeIndexUnderlyingCompactedSeriesCursor> compactedSeriesIterators;
 
     if (compacted != null)
       // INCLUDE COMPACTED
-      compactedSeriesIterators = compacted.newIterators(ascendingOrder, serializedFromKeys, serializedToKeys);
+      compactedSeriesIterators = compacted.newIterators(ascendingOrder, serializedStartKeys, serializedToKeys);
     else
       compactedSeriesIterators = Collections.emptyList();
-
-    final int totalPages = index.getTotalPages();
 
     totalCursors = totalPages + compactedSeriesIterators.size();
 
@@ -177,17 +198,16 @@ public class LSMTreeIndexCursor implements IndexCursor {
     int pageCounter = 0;
     for (int pageId = totalPages - 1; pageId > -1; --pageId) {
       final int cursorIdx = pageCounter;
+      final BasePage currentPage = pages[pageId];
 
-      if (serializedFromKeys != null) {
+      if (serializedStartKeys != null) {
         // SEEK FOR THE FROM RANGE
-        final BasePage currentPage = database.getTransaction()
-            .getPageForAbsoluteReads(new PageId(database, index.getFileId(), pageId), index.getPageSize());
         final Binary currentPageBuffer = new Binary(currentPage.slice());
         final int count = index.getCount(currentPage);
 
         if (count > 0) {
           final LSMTreeIndexMutable.LookupResult lookupResult = index.lookupInPage(currentPage.getPageId().getPageNumber(), count,
-              currentPageBuffer, serializedFromKeys, ascendingOrder ? 2 : 3);
+              currentPageBuffer, serializedStartKeys, ascendingOrder ? 2 : 3);
 
           if (!lookupResult.outside) {
             final Runnable afterSeek = index.getAfterRangeSeekForTest();
@@ -200,16 +220,16 @@ public class LSMTreeIndexCursor implements IndexCursor {
 
             // #5932: cursorKeys[] comes from a full page-entry deserialization (PageIterator.getKeys()), so it is
             // already in the index's declared Java types (e.g. a plain String) - NOT the byte[]-for-String probe
-            // encoding serializedFromKeys carries for lookupInPage's own raw-bytes binary search above. Comparing
+            // encoding serializedStartKeys carries for lookupInPage's own raw-bytes binary search above. Comparing
             // it against that probe hits BinaryComparator's generic Object.toString() fallback for a byte[]
             // operand, comparing a garbage "[B@hash" string instead of the real bound and misjudging the range.
             if (ascendingOrder) {
-              if (LSMTreeIndexMutable.compareKeys(comparator, binaryKeyTypes, cursorKeys[cursorIdx], typedFromKeys) < 0) {
+              if (LSMTreeIndexMutable.compareKeys(comparator, binaryKeyTypes, cursorKeys[cursorIdx], startKeys) < 0) {
                 pageCursors[cursorIdx] = null;
                 cursorKeys[cursorIdx] = null;
               }
             } else {
-              if (LSMTreeIndexMutable.compareKeys(comparator, binaryKeyTypes, cursorKeys[cursorIdx], typedFromKeys) > 0) {
+              if (LSMTreeIndexMutable.compareKeys(comparator, binaryKeyTypes, cursorKeys[cursorIdx], startKeys) > 0) {
                 pageCursors[cursorIdx] = null;
                 cursorKeys[cursorIdx] = null;
               }
@@ -219,10 +239,8 @@ public class LSMTreeIndexCursor implements IndexCursor {
 
       } else {
         if (ascendingOrder) {
-          pageCursors[cursorIdx] = index.newPageIterator(pageId, -1, true);
+          pageCursors[cursorIdx] = index.newPageIterator(currentPage, -1, true);
         } else {
-          final BasePage currentPage = database.getTransaction()
-              .getPageForAbsoluteReads(new PageId(database, index.getFileId(), pageId), index.getPageSize());
           pageCursors[cursorIdx] = index.newPageIterator(currentPage, index.getCount(currentPage), false);
         }
 
@@ -249,6 +267,7 @@ public class LSMTreeIndexCursor implements IndexCursor {
       while (pageCursor != null) {
         final TransactionIndexContext.ComparableKey keys = new TransactionIndexContext.ComparableKey(pageCursor.getKeys());
         if (removedKeys.contains(keys)) {
+          passDeadKey(keys.values);
           if (pageCursor.hasNext()) {
             advanceCursor(i); // keeps the cursorKeys cache in sync with the advanced cursor
             continue;
@@ -258,8 +277,8 @@ public class LSMTreeIndexCursor implements IndexCursor {
           break;
         }
 
-        if (typedFromKeys != null && !beginKeysInclusive) {
-          if (LSMTreeIndexMutable.compareKeys(comparator, binaryKeyTypes, cursorKeys[i], typedFromKeys) == 0) {
+        if (startKeys != null && !startInclusive) {
+          if (LSMTreeIndexMutable.compareKeys(comparator, binaryKeyTypes, cursorKeys[i], startKeys) == 0) {
             // SKIP THIS
             if (pageCursor.hasNext()) {
               advanceCursor(i);
@@ -313,6 +332,7 @@ public class LSMTreeIndexCursor implements IndexCursor {
             // the same key always lives in an earlier-processed cursor, so this stays temporally
             // correct) until a countable key is found or the cursor is exhausted.
             removedKeys.add(keys);
+            passDeadKey(keys.values);
             if (pageCursor.hasNext()) {
               advanceCursor(i); // keeps the cursorKeys cache in sync with the advanced cursor
               continue;
@@ -328,6 +348,25 @@ public class LSMTreeIndexCursor implements IndexCursor {
     }
 
     getClosestEntryInTx(typedFromKeys, beginKeysInclusive);
+  }
+
+  /** The scan went past a key without a live value on the pages. Only counted until it gets to its first live key. */
+  private void passDeadKey(final Object[] keys) {
+    ++deadKeysPassed;
+    if (lastDeadKeys == null || (LSMTreeIndexMutable.compareKeys(comparator, binaryKeyTypes, keys, lastDeadKeys) > 0) == ascendingOrder)
+      lastDeadKeys = keys;
+  }
+
+  /** The search for the first live key is over: {@code keys} have a live value on the pages, or are the last dead ones of the range. */
+  private void endDeadRun(final Object[] keys) {
+    if (deadRunPages == null)
+      return;
+    if (deadKeysPassed > 0)
+      deadRuns.addKeysPassed(deadKeysPassed);
+    if (deadKeysPassed >= LSMTreeIndexDeadRuns.MIN_DEAD_KEYS)
+      deadRuns.remember(deadRunPages, ascendingOrder, typedFromKeys, beginKeysInclusive, keys);
+    deadRunPages = null;
+    lastDeadKeys = null;
   }
 
   /**
@@ -469,6 +508,7 @@ public class LSMTreeIndexCursor implements IndexCursor {
       }
 
       if (!hasMoreSources()) {
+        endDeadRun(lastDeadKeys);
         flushScanStats();
         return;
       }
@@ -534,6 +574,7 @@ public class LSMTreeIndexCursor implements IndexCursor {
       }
 
       if (minorKey == null) {
+        endDeadRun(lastDeadKeys);
         flushScanStats();
         return;
       }
@@ -598,6 +639,12 @@ public class LSMTreeIndexCursor implements IndexCursor {
           if (Boolean.FALSE.equals(entry.getValue()))
             mergedRIDs.add(entry.getKey());
         }
+
+        // what the pages say, before the changes of the transaction are looked at: a rollback would undo those
+        if (!mergedRIDs.isEmpty())
+          endDeadRun(currentKeys);
+        else if (deadRunPages != null)
+          passDeadKey(currentKeys);
 
         for (int i = 0; i < minorKeyIndexes.size(); ++i) {
           final int minorKeyIndex = minorKeyIndexes.get(i);
