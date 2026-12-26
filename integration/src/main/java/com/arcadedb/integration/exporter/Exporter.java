@@ -161,8 +161,10 @@ public class Exporter {
       // until the missing records are needed. Symmetric to the importer's default "abort" outcome on a bad row.
       if (skippedRecords > 0)
         throw new ExportException(
-            "Database export completed with %,d record(s) skipped because they could not be serialized: the exported file is incomplete"
-                .formatted(skippedRecords));
+            "Database export completed with %,d record(s) skipped because they could not be serialized: %s"
+                .formatted(skippedRecords, context.previousExportKept ?
+                    "the new export was not published and the previous export was kept" :
+                    "the exported file is incomplete"));
 
       return result;
 

@@ -1543,6 +1543,11 @@ public class SelectExecutionPlanner {
           info.preAggregateProjection.getItems().add(item);
           info.aggregateProjection.getItems().add(projectionFromAlias(item.getAlias()));
           info.projection.getItems().add(projectionFromAlias(item.getAlias()));
+        } else if (info.groupBy != null && info.aggregateProjection != null) {
+          // THE UNSPLIT GROUP BY: ITS AGGREGATED ROW HOLDS ONLY THE KEYS AND NO LET VARIABLE, SO THE SORT KEY IS COMPUTED ON THE RECORDS
+          // TOO, OR IT IS THE SAME (NULL, OR THE LAST RECORD'S LET VALUE) FOR EVERY GROUP AND THE ROWS ARE NOT SORTED
+          info.aggregateProjection.getItems().add(item);
+          info.projection.getItems().add(projectionFromAlias(item.getAlias()));
         } else {
           info.projection.getItems().add(item);
         }
@@ -1960,6 +1965,10 @@ public class SelectExecutionPlanner {
     if (expression == null || !expression.isBaseIdentifier())
       return false;
     final String name = expression.getDefaultAlias().getStringValue();
+    // A $ VARIABLE IS READ FROM THE CONTEXT BEFORE THE ROW: ON THE AGGREGATED ROW OF THE UNSPLIT PATH IT ANSWERS THE LAST RECORD'S VALUE
+    // FOR EVERY GROUP, SO IT HAS TO BE COMPUTED PER RECORD BY THE SPLIT, WHATEVER NAME IT IS PROJECTED UNDER
+    if (name.startsWith("$"))
+      return false;
     for (final Expression key : groupBy.getItems())
       if (name.equals(key.getDefaultAlias().getStringValue()))
         return true;
@@ -6290,12 +6299,15 @@ public class SelectExecutionPlanner {
     if (match == AMBIGUOUS_ITEM)
       return null;
     final String resolved = baseIdentifierName(match);
-    if (resolved == null || info.preAggregateProjection == null)
+    // What is computed on the records: the pre-aggregate projection, or the aggregation itself in a GROUP BY that is not split
+    final Projection onRecords = info.preAggregateProjection != null ? info.preAggregateProjection
+        : info.groupBy != null ? info.aggregateProjection : null;
+    if (resolved == null || onRecords == null)
       return resolved;
 
-    // A projection split for the aggregation (GROUP BY) holds the forwarded alias as a bare identifier: it names a column of the
-    // pre-aggregate projection, not a stored property, and only resolves to one through the item that computes it there
-    final ProjectionItem preMatch = uniqueItemByAlias(info.preAggregateProjection, resolved);
+    // The projection of an aggregated row (GROUP BY) holds the forwarded alias as a bare identifier: it names a column of that row,
+    // not a stored property, and only resolves to one through the item that computes it on the records
+    final ProjectionItem preMatch = uniqueItemByAlias(onRecords, resolved);
     return preMatch == null || preMatch == AMBIGUOUS_ITEM ? null : baseIdentifierName(preMatch);
   }
 
