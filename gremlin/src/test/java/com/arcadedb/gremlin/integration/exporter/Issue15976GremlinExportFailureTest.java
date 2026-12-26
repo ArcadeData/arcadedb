@@ -93,6 +93,9 @@ class Issue15976GremlinExportFailureTest {
     bindUserWithNoRights();
     assertThatThrownBy(() -> newExporter(format, exportFile).exportDatabase()).isInstanceOf(ExportException.class);
     unbindCurrentUser();
+    // The exporter walks the database through a shared graph and closes that graph: the closing must
+    // not close the caller's database with it.
+    assertThat(database.isOpen()).as("the caller's database after a failed %s export", format).isTrue();
 
     assertThat(Files.readAllBytes(exportFile.toPath())).as("the previous %s export after a failed overwrite", format)
         .isEqualTo(firstExport);
@@ -100,6 +103,7 @@ class Issue15976GremlinExportFailureTest {
 
     // AND A SUCCESSFUL OVERWRITE STILL REPLACES IT
     newExporter(format, exportFile).exportDatabase();
+    assertThat(database.isOpen()).as("the caller's database after a successful %s export", format).isTrue();
     assertThat(Files.readAllBytes(exportFile.toPath())).as("the %s export after a successful overwrite", format)
         .isNotEqualTo(firstExport);
   }

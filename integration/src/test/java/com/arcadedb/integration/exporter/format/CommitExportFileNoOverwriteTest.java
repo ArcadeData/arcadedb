@@ -37,8 +37,9 @@ import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.UserPrincipal;
-import java.util.List;
+import java.nio.file.attribute.UserPrincipalNotFoundException;
 import java.util.EnumSet;
+import java.util.List;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -248,8 +249,16 @@ class CommitExportFileNoOverwriteTest {
     // ON A MACHINE WHERE THE USER BELONGS TO A SECOND GROUP, THE STAGED TEMP MUST REALLY TAKE THAT GROUP
     final String otherGroup = otherGroupOfCurrentUser(targetAttrs.group().getName());
     if (otherGroup != null) {
-      final GroupPrincipal other = (GroupPrincipal) directory.getFileSystem().getUserPrincipalLookupService()
-          .lookupPrincipalByName(otherGroup);
+      final GroupPrincipal other;
+      try {
+        // lookupPrincipalByGroupName, not lookupPrincipalByName: the latter resolves a user, and a
+        // group name that is no user's name fails with UserPrincipalNotFoundException.
+        other = directory.getFileSystem().getUserPrincipalLookupService().lookupPrincipalByGroupName(otherGroup);
+      } catch (final UserPrincipalNotFoundException e) {
+        // The group is listed in /etc/group but cannot be resolved on this machine: the checks above
+        // already verified the preserve, so skip only this part instead of failing the test.
+        return;
+      }
       Files.getFileAttributeView(target.toPath(), PosixFileAttributeView.class).setGroup(other);
       final File regroupedTemp = exporter.createTempExportFile(target);
       try {
