@@ -21,11 +21,11 @@ package com.arcadedb.server.ha.raft;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.security.SecurityDatabaseUser.DATABASE_ACCESS;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ClusterCapabilityNotReadyException;
 import com.arcadedb.server.security.ServerSecurity;
-import com.arcadedb.serializer.json.JSONArray;
-import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -97,6 +97,9 @@ final class SecurityEntryCapabilityGate {
    * tokens {@link #capabilityFor} returns and {@link PeerCapabilities#SECURITY_BACKUP_PERMISSION}, which is a closed set.
    */
   private static final Map<String, Long> LAST_REFUSAL_LOG = new ConcurrentHashMap<>();
+
+  /** The key {@link #backupGrants} files a document under when it names the permission and cannot be parsed. */
+  private static final String UNREADABLE_DOCUMENT = "unreadable";
 
   private SecurityEntryCapabilityGate() {
     // utility class
@@ -246,9 +249,6 @@ final class SecurityEntryCapabilityGate {
     throw new ClusterCapabilityNotReadyException(message.toString(), capability, missing);
   }
 
-  /** The key {@link #backupGrants} files a document under when it names the permission and cannot be parsed. */
-  private static final String UNREADABLE_DOCUMENT = "unreadable";
-
   /**
    * Whether the document holds the permission name as a JSON string anywhere. Only the cheap way to tell that a document grants
    * nothing: a database, a group or a token can have this very name, so what it grants is read by {@link #backupGrants}.
@@ -287,20 +287,28 @@ final class SecurityEntryCapabilityGate {
     if (root.opt("databases") instanceof final JSONObject databases)
       for (final String database : databases.keySet())
         if (databases.opt(database) instanceof final JSONObject entry && entry.opt("groups") instanceof final JSONObject groups)
-          for (final String group : groups.keySet())
-            if (groups.opt(group) instanceof final JSONObject definition && grantsBackup(definition.opt("access")))
-              grants.put(grantKey("group", database, group), "group '" + group + "' of database '" + database + "'");
+          addGroupGrants(grants, database, groups);
 
     if (root.opt("tokens") instanceof final JSONArray tokens)
       for (int i = 0; i < tokens.length(); i++)
-        if (tokens.get(i) instanceof final JSONObject token && token.opt("permissions") instanceof final JSONObject permissions
-            && grantsBackup(permissions.opt("database"))) {
-          final Object database = token.opt("database");
-          grants.put(grantKey("token", database, token.opt("tokenHash")),
-              "API token '" + token.opt("name") + "' of database '" + database + "'");
-        }
+        if (tokens.get(i) instanceof final JSONObject token)
+          addTokenGrant(grants, token);
 
     return grants;
+  }
+
+  private static void addGroupGrants(final Map<String, String> grants, final String database, final JSONObject groups) {
+    for (final String group : groups.keySet())
+      if (groups.opt(group) instanceof final JSONObject definition && grantsBackup(definition.opt("access")))
+        grants.put(grantKey("group", database, group), "group '" + group + "' of database '" + database + "'");
+  }
+
+  private static void addTokenGrant(final Map<String, String> grants, final JSONObject token) {
+    if (token.opt("permissions") instanceof final JSONObject permissions && grantsBackup(permissions.opt("database"))) {
+      final Object database = token.opt("database");
+      grants.put(grantKey("token", database, token.opt("tokenHash")),
+          "API token '" + token.opt("name") + "' of database '" + database + "'");
+    }
   }
 
   /** One key per kind, database and name, written as JSON so that no name can be read as part of another. */
