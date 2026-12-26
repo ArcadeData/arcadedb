@@ -40,6 +40,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
@@ -128,6 +129,39 @@ public class VarLengthExpand extends AbstractPhysicalOperator implements Distinc
   @Override
   public String getSourceVariable() {
     return sourceVariable;
+  }
+
+  public String getRelationshipVariable() {
+    return relationshipVariable;
+  }
+
+  public String getPathVariable() {
+    return pathVariable;
+  }
+
+  public RelationshipPattern getRelationshipPattern() {
+    return pattern;
+  }
+
+  public Direction getTraversalDirection() {
+    return direction;
+  }
+
+  public PathMode getTraversalPathMode() {
+    return pathMode;
+  }
+
+  public TargetLabels getTargetLabels() {
+    return targetLabels;
+  }
+
+  /** The relationship variables bound before this pattern in its clause, read-only, or null when there are none. */
+  public Set<String> getSameClausePrecedingRelVars() {
+    return sameClausePrecedingRelVars == null ? null : Collections.unmodifiableSet(sameClausePrecedingRelVars);
+  }
+
+  public String getEdgeTrackingVar() {
+    return edgeTrackingVar;
   }
 
   @Override

@@ -174,6 +174,120 @@ class CypherDistinctEndsTest extends TestHelper {
     assertThat(single(query, Map.of())).isEqualTo(before);
   }
 
+  /** A fixed-length pattern is that many anonymous hops: -[*2]- is answered like --()-- (issue #15970). */
+  @Test
+  void aFixedLengthPatternIsAnsweredByDistinctEnds() {
+    assertThat(plan("MATCH (p:P)-[:K*2]-(x) WHERE p.id = 1 RETURN count(DISTINCT x) AS n")).contains("ExpandToDistinctEnds");
+    assertThat(plan("MATCH (p:P)-[:K*2..2]-(x:P) WHERE p.id = 1 RETURN DISTINCT x.team AS team")).contains(
+        "ExpandToDistinctEnds");
+    assertThat(plan("MATCH (p:P)-[:K*3]->(x) WHERE p.id = 1 RETURN count(DISTINCT x) AS n")).contains("ExpandToDistinctEnds");
+    assertThat(plan("MATCH (p:P)-[*2]-(x) WHERE p.id = 1 RETURN count(DISTINCT x) AS n")).contains("ExpandToDistinctEnds");
+
+    // A range, a single hop, a relationship list, a property map and a length past the cap keep the walk
+    for (final String pattern : List.of("(p:P)-[:K*1..3]-(x)", "(p:P)-[:K*1]-(x)", "(p:P)-[r:K*2]-(x)",
+        "(p:P)-[:K*2 {since: 2020}]-(x)", "(p:P)-[:K*17]-(x)"))
+      assertThat(plan("MATCH " + pattern + " WHERE p.id = 1 RETURN count(DISTINCT x) AS n")).as(pattern)
+          .doesNotContain("ExpandToDistinctEnds");
+    assertThat(plan("MATCH path = (p:P)-[:K*2]-(x) WHERE p.id = 1 RETURN count(DISTINCT x) AS n"))
+        .doesNotContain("ExpandToDistinctEnds");
+    assertThat(plan("MATCH (p:P)-[:K*2]-(x) WHERE p.id = 1 RETURN count(x) AS n")).doesNotContain("ExpandToDistinctEnds");
+  }
+
+  /** Every start, every fixed length: the distinct ends answer what the walk over the named hops answers. */
+  @Test
+  void theFixedLengthDistinctEndsAnswerWhatTheWalkAnswers() {
+    final String[][] shapes = {
+        // fixed-length (rewritten), named hops (walked)
+        { "(p:P)-[:K*2]-(x)", "(p:P)-[:K]-(a)-[:K]-(x)" },
+        { "(p:P)-[:K*3]-(x:P)", "(p:P)-[:K]-(a)-[:K]-(b)-[:K]-(x:P)" },
+        { "(p:P)-[:K*2]->(x)", "(p:P)-[:K]->(a)-[:K]->(x)" },
+        { "(p:P)<-[:K*2]-(x)", "(p:P)<-[:K]-(a)<-[:K]-(x)" },
+        { "(p:P)-[:K|W*2]-(x)", "(p:P)-[:K|W]-(a)-[:K|W]-(x)" },
+        { "(p:P)-[:L*2]-(x)", "(p:P)-[:L]-(a)-[:L]-(x)" },
+        { "(p:P)-[*2]-(x:Q)", "(p:P)--(a)--(x:Q)" } };
+
+    for (final String[] shape : shapes)
+      for (int start = 0; start < NODES; start++) {
+        final Map<String, Object> id = Map.of("id", start);
+        final String where = " WHERE p.id = $id ";
+        assertThat(single("MATCH " + shape[0] + where + "RETURN count(DISTINCT x) AS n", id)).as(shape[0] + " from " + start)
+            .isEqualTo(single("MATCH " + shape[1] + where + "RETURN count(DISTINCT x) AS n", id));
+        assertThat(single("MATCH " + shape[0] + where + "AND x.age > 35 RETURN count(DISTINCT x) AS n", id)).as(shape[0])
+            .isEqualTo(single("MATCH " + shape[1] + where + "AND x.age > 35 RETURN count(DISTINCT x) AS n", id));
+      }
+  }
+
+  /**
+   * A far end the input row already binds is the only end a path may reach, for the fixed-length pattern and for the
+   * chain alike: a closed pattern counts its start only when a walk of the length returns to it, and an end bound by an
+   * earlier pattern part filters the ends the same way. Both are checked against the named-intermediate walk.
+   */
+  @Test
+  void aBoundFarEndIsTheOnlyEndReached() {
+    for (int start = 0; start < NODES; start++) {
+      final Map<String, Object> id = Map.of("id", start);
+      assertThat(single("MATCH (p:P)-[:K*2]-(p) WHERE p.id = $id RETURN count(DISTINCT p) AS n", id)).as("closed *2 from " + start)
+          .isEqualTo(single("MATCH (p:P)-[:K]-(a)-[:K]-(p) WHERE p.id = $id RETURN count(DISTINCT p) AS n", id));
+      assertThat(single("MATCH (p:P)-[:K]-()-[:K]-(p) WHERE p.id = $id RETURN count(DISTINCT p) AS n", id))
+          .as("closed chain from " + start)
+          .isEqualTo(single("MATCH (p:P)-[:K]-(a)-[:K]-(p) WHERE p.id = $id RETURN count(DISTINCT p) AS n", id));
+      assertThat(single("MATCH (x:P), (p:P)-[:K*2]-(x) WHERE p.id = $id AND x.id = $id RETURN count(DISTINCT x) AS n", id))
+          .as("bound end from " + start)
+          .isEqualTo(single("MATCH (x:P), (p:P)-[:K]-(a)-[:K]-(x) WHERE p.id = $id AND x.id = $id RETURN count(DISTINCT x) AS n", id));
+      assertThat(single("MATCH (x:P), (p:P)-[:K*2]-(x) WHERE p.id = $id AND x.id = 999 RETURN count(DISTINCT x) AS n", id))
+          .as("unreachable bound end from " + start).isEqualTo(0);
+    }
+  }
+
+  /**
+   * Relationship uniqueness against a relationship bound before the pattern in the same clause: the fixed-length hops
+   * must not reuse it, exactly as the named hops do not.
+   */
+  @Test
+  void aPrecedingRelationshipIsNotReused() {
+    for (int start = 0; start < NODES; start++) {
+      final Map<String, Object> id = Map.of("id", start);
+      assertThat(single("MATCH (p:P)-[r:K]-(q), (q)-[:K*2]-(x) WHERE p.id = $id RETURN count(DISTINCT x) AS n", id))
+          .as("preceding r from " + start)
+          .isEqualTo(single("MATCH (p:P)-[r:K]-(q), (q)-[:K]-(a)-[:K]-(x) WHERE p.id = $id RETURN count(DISTINCT x) AS n", id));
+    }
+  }
+
+  /** RETURN DISTINCT rows, not only a distinct count: the set of ends itself is the walk's set. */
+  @Test
+  void distinctRowsAreTheWalksRows() {
+    for (int start = 0; start < NODES; start++) {
+      final String where = " WHERE p.id = " + start + " RETURN DISTINCT x.id AS id ORDER BY id";
+      assertThat(rows("MATCH (p:P)-[:K*2]-(x)" + where)).as("*2 rows from " + start)
+          .isEqualTo(rows("MATCH (p:P)-[:K]-(a)-[:K]-(x)" + where));
+      assertThat(rows("MATCH (p:P)-[:K*3]-(x)" + where)).as("*3 rows from " + start)
+          .isEqualTo(rows("MATCH (p:P)-[:K]-(a)-[:K]-(b)-[:K]-(x)" + where));
+    }
+  }
+
+  /**
+   * A vertex carrying many self-loops: an undirected hop reaches each loop from both adjacency lists, and the
+   * distinct-ends walk must still answer what the named walk answers (each loop once per hop), for the
+   * fixed-length pattern and for the anonymous chain alike.
+   */
+  @Test
+  void manySelfLoopsAnswerWhatTheWalkAnswers() {
+    database.transaction(() -> {
+      final MutableVertex looped = database.newVertex("P").set("id", 2_000).save();
+      final MutableVertex other = database.newVertex("P").set("id", 2_001).save();
+      for (int i = 0; i < 6; i++)
+        looped.newEdge("K", looped);
+      looped.newEdge("K", other);
+      other.newEdge("K", other);
+    });
+    final String where = " WHERE p.id = 2000 RETURN count(DISTINCT x) AS n";
+    assertThat(single("MATCH (p:P)-[:K*4]-(x)" + where, Map.of()))
+        .isEqualTo(single("MATCH (p:P)-[:K]-(a)-[:K]-(b)-[:K]-(c)-[:K]-(x)" + where, Map.of()));
+    assertThat(single("MATCH (p:P)-[:K]-()-[:K]-()-[:K]-()-[:K]-(x)" + where, Map.of()))
+        .isEqualTo(single("MATCH (p:P)-[:K]-(a)-[:K]-(b)-[:K]-(c)-[:K]-(x)" + where, Map.of()));
+    assertThat(single("MATCH (p:P)-[:K*4]-(x)" + where, Map.of())).isEqualTo(2);
+  }
+
   private String plan(final String query) {
     try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + query, Map.of("id", 0))) {
       return rs.getExecutionPlan().map(p -> p.prettyPrint(0, 2)).orElse("");
