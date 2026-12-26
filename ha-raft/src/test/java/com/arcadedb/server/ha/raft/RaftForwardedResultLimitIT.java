@@ -22,6 +22,7 @@ import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.server.ForwardedRequestIdContext;
 
 import org.junit.jupiter.api.Test;
 
@@ -74,6 +75,42 @@ class RaftForwardedResultLimitIT extends BaseRaftHATest {
     // counted by the engine, which no response limit reaches
     assertThat(getServerDatabase(leader, getDatabaseName()).query("sql", "SELECT count(*) AS c FROM Over WHERE n = 2000").next()
         .<Long>getProperty("c")).isEqualTo(CEILING + 1L);
+  }
+
+  @Test
+  void aForwardedWriteAnswersAllItsRowsWithTheCeilingDisabled() {
+    final int leader = findLeaderIndex();
+    final Database follower = createRows(leader, "Open", CEILING + 1);
+    final ContextConfiguration config = getServer(leader).getConfiguration();
+    config.setValue(GlobalConfiguration.SERVER_HTTP_QUERY_MAX_RESULT_ROWS, -1);
+    try {
+      assertThat(count(follower, "sql", "UPDATE Open SET n = n + 1 RETURN AFTER")).isEqualTo(CEILING + 1);
+    } finally {
+      config.setValue(GlobalConfiguration.SERVER_HTTP_QUERY_MAX_RESULT_ROWS, CEILING);
+    }
+  }
+
+  @Test
+  void aRetryThroughAFollowerWithAnotherCeilingDoesNotRunTheWriteAgain() {
+    final int leader = findLeaderIndex();
+    createRows(leader, "Once", 1);
+    final int first = leader == 0 ? 1 : 0;
+    final int second = 3 - leader - first;
+    final ContextConfiguration config = getServer(second).getConfiguration();
+    config.setValue(GlobalConfiguration.SERVER_HTTP_QUERY_MAX_RESULT_ROWS, CEILING / 2);
+    try {
+      for (final int node : new int[] { first, second }) {
+        // what the HTTP handler publishes for a request with an X-Request-Id
+        ForwardedRequestIdContext.set("retry-15996");
+        count(getServerDatabase(node, getDatabaseName()), "sql", "UPDATE Once SET n = n + 1 RETURN AFTER");
+      }
+    } finally {
+      ForwardedRequestIdContext.clear();
+      config.setValue(GlobalConfiguration.SERVER_HTTP_QUERY_MAX_RESULT_ROWS, CEILING);
+    }
+
+    assertThat(getServerDatabase(leader, getDatabaseName()).query("sql", "SELECT n FROM Once").next().<Integer>getProperty("n"))
+        .isEqualTo(1);
   }
 
   /** Creates a vertex type with {@code rows} records on the leader and returns the database of a follower. */

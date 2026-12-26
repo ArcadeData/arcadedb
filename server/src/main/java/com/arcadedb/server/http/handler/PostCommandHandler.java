@@ -289,7 +289,12 @@ public class PostCommandHandler extends AbstractQueryHandler {
     // and a command can legitimately carry HTML entities (e.g. &quot;, &amp;) inside its data. Decoding
     // them here corrupts the payload (e.g. breaks the embedded JSON of an INSERT ... CONTENT { ... }).
     String command = requireStringField(requestMap, "command");
-    final Integer requestLimit = optionalIntField(requestMap, "limit");
+    Integer statedLimit = optionalIntField(requestMap, "limit");
+    // A peer's forward for a caller that stated none: cut at the ceiling, never refused for it (issue #15996). A limit at the
+    // ceiling is not one the ceiling lowered, which is what makes a longer answer a 413 and rolls the write back
+    if (statedLimit == null && exchange.getAttachment(FORWARDED_NO_DEFAULT_LIMIT) != null)
+      statedLimit = getMaxResultRows() > 0 ? getMaxResultRows() : -1;
+    final Integer requestLimit = statedLimit;
     final String serializer = requireStringField(requestMap, "serializer", "record");
     final String profileExecution = requireStringField(requestMap, "profileExecution", null);
     // Issue #5812: off unless the caller explicitly asks for the @props type hint on non-element rows.

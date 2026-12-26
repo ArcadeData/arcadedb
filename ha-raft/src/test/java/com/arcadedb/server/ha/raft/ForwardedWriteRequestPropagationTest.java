@@ -516,8 +516,7 @@ class ForwardedWriteRequestPropagationTest {
     final JSONObject json = new JSONObject(body);
     assertThat(json.getString("command")).isEqualTo(COMMAND);
     assertThat(json.has("serializer")).as("a rebuilt body carries none of the client's rendering fields").isFalse();
-    assertThat(json.getInt("limit")).as("the ceiling: not the HTTP default, and not the client's (issue #15996)")
-        .isEqualTo((int) GlobalConfiguration.SERVER_HTTP_QUERY_MAX_RESULT_ROWS.getDefValue());
+    assertThat(json.has("limit")).as("no limit in the body, which is part of the leader's replay key (issue #15996)").isFalse();
   }
 
   // ---- #12889 ----
