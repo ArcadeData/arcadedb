@@ -36,7 +36,11 @@ import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.optimizer.RangePredicate;
+import com.arcadedb.query.opencypher.temporal.CypherDate;
+import com.arcadedb.query.opencypher.temporal.CypherDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
+import com.arcadedb.query.opencypher.temporal.CypherLocalDateTime;
+import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.IndexEntrySkip;
@@ -55,7 +59,11 @@ import com.arcadedb.schema.VertexType;
 import com.arcadedb.serializer.BinaryTypes;
 import com.arcadedb.utility.ScanPressureReporter;
 
+import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.time.temporal.TemporalAmount;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -80,6 +88,8 @@ import java.util.function.Consumer;
  * Cardinality: Estimated based on range selectivity (typically 10-30%)
  */
 public class NodeIndexRangeScan extends AbstractPhysicalOperator {
+  private static final BigDecimal GREATEST_DOUBLE = BigDecimal.valueOf(Double.MAX_VALUE);
+
   private final String variable;
   private final String label;
   private final String propertyName;
@@ -900,13 +910,39 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
     for (final RangePredicate predicate : predicates) {
       // Resolve the value (may be a parameter)
       Object value = predicate.getValue();
+      boolean inclusive = predicate.isInclusive();
       if (predicate.isParameter() && context.getInputParameters() != null) {
         // Resolve parameter at execution time
         final String paramName = (String) value;
         value = context.getInputParameters().get(paramName);
-      } else if (value instanceof Expression expression)
-        // A row-independent bound such as $d.from (issue #11480)
-        value = RowIndependentValues.resolve(expression, context);
+      } else if (value instanceof Expression expression) {
+        if (RowIndependentValues.isParameterDerived(expression))
+          // A row-independent bound such as $d.from (issue #11480)
+          value = RowIndependentValues.resolve(expression, context);
+        else {
+          // A function of one, datetime($from). What cannot be a bound of the keys is left to the comparison, which is evaluated on
+          // every node read: it raises the error of a value that cannot be computed, and only when there is a node to compare
+          final Object key;
+          try {
+            value = RowIndependentValues.resolve(expression, context);
+            if (value == null)
+              return null; // a comparison with null is true for no node
+            key = computedBound(typeIndex, value, predicate.isLowerBound());
+          } catch (final RuntimeException e) {
+            continue;
+          }
+          // The plan can be older than a function an application registered over a built-in one, which need not answer the same twice.
+          // Asked after the evaluation, which keeps the function it looked up for the comparison too
+          if (!RowIndependentValues.isRangeBound(expression))
+            continue;
+          // A bound the caller passed on the same side is kept: which of the two is tighter is not known here
+          if (key == null || (predicate.isLowerBound() ? lowerBound : upperBound) != null)
+            continue;
+          // A temporal bound was moved outwards to a whole millisecond, and the filter drops what it adds
+          inclusive |= TemporalUtil.isNativeTemporal(key);
+          value = key;
+        }
+      }
 
       if (predicate.isPrefixSuccessor()) {
         // STARTS WITH (issue #8666): the bound is the string after every one with the prefix. With none (an empty or
@@ -918,10 +954,10 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
 
       if (predicate.isLowerBound()) {
         lowerBound = value;
-        lowerInclusive = predicate.isInclusive();
+        lowerInclusive = inclusive;
       } else if (predicate.isUpperBound()) {
         upperBound = value;
-        upperInclusive = predicate.isInclusive();
+        upperInclusive = inclusive;
       }
     }
 
@@ -930,6 +966,46 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
       return null;
     return new Range(typeIndex, Labels.isInheritedIndex(typeIndex, label), bounds.lower(), bounds.lowerInclusive(),
         bounds.upper(), bounds.upperInclusive());
+  }
+
+  /**
+   * Whether a value the statement computes can bound the keys of a property of {@code keyType}. Not the keys of a ZONED_DATETIME, a
+   * time or a duration, whose order {@link #boundMatchesIndexKey} does not know, and not a property without a declared type.
+   */
+  public static boolean takesComputedBound(final Type keyType) {
+    return keyType != null && (categoryOf(keyType) != 0 || isDateTime(keyType));
+  }
+
+  private static boolean isDateTime(final Type type) {
+    return type == Type.DATETIME || type == Type.DATETIME_SECOND || type == Type.DATETIME_MICROS || type == Type.DATETIME_NANOS;
+  }
+
+  /**
+   * The key a computed value bounds the range with, or null when it is not of the kind of the keys. A Cypher temporal becomes the
+   * {@code java.time} value a parameter of the same type is. A day does not compare with a date-time, so neither bounds the other.
+   * <p>
+   * A date-time is moved outwards to a whole millisecond, down for a lower bound and up for an upper one: with
+   * {@code arcadedb.dateTimeImplementation} set to {@code java.util.Date} or {@code Calendar} a key holds no finer value, and a finer
+   * bound would be cut to a key that the comparison still accepts.
+   */
+  private static Object computedBound(final TypeIndex typeIndex, final Object value, final boolean lower) {
+    final Object temporal = TemporalUtil.fromCoreJavaType(value);
+    if (!(temporal instanceof CypherTemporalValue))
+      return isBoundOfKeyKind(typeIndex, value) ? value : null;
+    final Type keyType = keyTypeOf(typeIndex);
+    if (temporal instanceof CypherDate day)
+      return keyType == Type.DATE ? day.getValue() : null;
+    if (keyType == null || !isDateTime(keyType))
+      return null;
+    final LocalDateTime utc;
+    if (temporal instanceof CypherDateTime zoned)
+      utc = LocalDateTime.ofInstant(zoned.getValue().toInstant(), ZoneOffset.UTC);
+    else if (temporal instanceof CypherLocalDateTime local)
+      utc = local.getValue();
+    else
+      return null;
+    final LocalDateTime millis = utc.truncatedTo(ChronoUnit.MILLIS);
+    return lower || millis.equals(utc) ? millis : millis.plus(1, ChronoUnit.MILLIS);
   }
 
   /** The bounds a range of an index is read between, as its keys hold them; a null bound is an open side. */
@@ -964,18 +1040,18 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
     final Type[] keyTypes = typeIndex.getKeyTypes();
     // An infinite or NaN DOUBLE (FLOAT) bound has no DECIMAL key: the index would refuse to convert it and match nothing, where the
     // comparison of the query orders it against every decimal (issue #13368). Negative infinity below and positive infinity above
-    // hold for every decimal and bound nothing, the opposite ones and NaN hold for none. A dropped bound reads the null keys no more
-    // than an absent one does
+    // hold for every decimal and bound nothing, and NaN holds for none. The opposite infinities are equal to the decimals past the
+    // greatest double, which narrow to them. A dropped bound reads the null keys no more than an absent one does
     if (keyTypes != null && keyTypes.length > 0 && keyTypes[0] == Type.DECIMAL) {
       if (lowerBound instanceof Number lower && !Type.isFinite(lower)) {
-        if (lower.doubleValue() != Double.NEGATIVE_INFINITY)
+        if (Double.isNaN(lower.doubleValue()))
           return null;
-        lowerBound = null;
+        lowerBound = lower.doubleValue() > 0 ? GREATEST_DOUBLE : null;
       }
       if (upperBound instanceof Number upper && !Type.isFinite(upper)) {
-        if (upper.doubleValue() != Double.POSITIVE_INFINITY)
+        if (Double.isNaN(upper.doubleValue()))
           return null;
-        upperBound = null;
+        upperBound = upper.doubleValue() < 0 ? GREATEST_DOUBLE.negate() : null;
       }
     }
     final byte leadingKeyType = IntegralKeyBound.binaryTypeOf(keyTypes != null && keyTypes.length > 0 ? keyTypes[0] : null);
@@ -1017,6 +1093,18 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
       }
       if (upperBound instanceof Float upper && Float.isFinite(upper)) {
         upperBound = (double) Math.nextUp(upper);
+        upperInclusive = true;
+      }
+    }
+    // A finite bound past the greatest FLOAT rounds to an infinite key, which the comparison orders after the bound: n.f > 1e39 holds for
+    // an infinite n.f. Any other DOUBLE bound needs no such step, the comparison reads it as the float it rounds to as well (issue #8882)
+    if (keyTypes != null && keyTypes.length > 0 && keyTypes[0] == Type.FLOAT) {
+      if (lowerBound instanceof Number lower && Type.isFinite(lower) && lower.floatValue() == Float.POSITIVE_INFINITY) {
+        lowerBound = Float.MAX_VALUE;
+        lowerInclusive = true;
+      }
+      if (upperBound instanceof Number upper && Type.isFinite(upper) && upper.floatValue() == Float.NEGATIVE_INFINITY) {
+        upperBound = -Float.MAX_VALUE;
         upperInclusive = true;
       }
     }
