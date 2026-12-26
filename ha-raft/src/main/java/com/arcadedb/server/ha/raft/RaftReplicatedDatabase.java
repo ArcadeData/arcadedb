@@ -130,6 +130,7 @@ import com.arcadedb.server.PeerRequest;
 import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.server.http.IdempotencyCache;
 import com.arcadedb.server.http.RequestStillInFlightException;
+import com.arcadedb.server.http.ResultSetTooLargeException;
 import com.arcadedb.server.http.RetryLaterException;
 import com.arcadedb.server.http.handler.LeaderDial;
 import com.arcadedb.utility.CallableNoReturn;
@@ -6755,10 +6756,11 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     // the client's request asks for - its 'serializer', 'limit', 'typeHints', 'profileExecution' - both for a retry
     // the client sends straight to the leader and for this forward when a direct attempt settled the key first. The
     // answer comes back in that rendering and is handed to the handler as it is, below. Under the cluster token only,
-    // like the key.
-    final ForwardedRequestIdContext.WholeRequest wholeRequest = relaysRequestId && ordinalTrusted ?
-        ForwardedRequestIdContext.wholeRequestForward(forwardOrdinal, language, query) :
-        null;
+    // like the key. A request with no id posts its own body too, with no key to relay (issue #16079).
+    final ForwardedRequestIdContext.WholeRequest wholeRequest =
+        clientRequest && ordinalTrusted && (relaysRequestId || forwardOrdinal == 0) ?
+            ForwardedRequestIdContext.wholeRequestForward(forwardOrdinal, language, query) :
+            null;
 
     final String requestBody = wholeRequest != null ? wholeRequest.clientBody() : rebuildForwardBody(language, query, mapArgs,
         positionalArgs);
@@ -6879,9 +6881,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       }
     }
 
-    // The leader's default row limit is for HTTP clients, and this node's caller is none (one that is gets that limit here as
-    // well): said in a header, so the body, and with it the leader's replay key, does not depend on this node (issue #15996)
-    final boolean noDefaultLimit = wholeRequest == null && !"http".equals(ProtocolContext.get());
+    // A body rebuilt from the statement states no limit, and the leader's default one is not for it: a caller that is no HTTP
+    // client has none, and for one that is this node applies the limit, and must see the rows past it to report the cut (issue
+    // #16079). Said in a header, so the body, and with it the leader's replay key, does not depend on this node (issue #15996)
+    final boolean noDefaultLimit = wholeRequest == null;
     if (noDefaultLimit)
       builder.header(LeaderForwardContext.FORWARDED_NO_DEFAULT_LIMIT_HEADER, "true");
 
@@ -7312,6 +7315,15 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     // and answered it typed (issue #8355).
     if (RetryLaterException.class.getName().equals(exceptionClass))
       return new RetryLaterException(detail != null ? detail : message, parseRetryAfterSeconds(exceptionArgs));
+
+    // The answer the client asked for is over the leader's ceiling, and the leader rolled the command back: 413 with the ceiling
+    // here too, not a 500 (issue #16079)
+    if (ResultSetTooLargeException.class.getName().equals(exceptionClass))
+      try {
+        return new ResultSetTooLargeException(detail != null ? detail : message, Integer.parseInt(exceptionArgs));
+      } catch (final NumberFormatException ignored) {
+        // no ceiling to name: the generic fallback below
+      }
 
     // DuplicatedKeyException carries structured args (index name, keys, existing RID), so it is
     // reconstructed explicitly rather than from a plain message. The same parser the remote client uses, so a key value

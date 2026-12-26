@@ -1193,7 +1193,11 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
             clientKeyReservation = clientReservation;
           }
         }
-      }
+      } else if (commandForwardIsWholeRequest() && exchange.getRequestHeaders().getFirst(SESSION_ID_HEADER) == null
+          && !(supportsNdJsonEncoding() && isNdJsonRequested(exchange)))
+        // No id to relay, but a forward still posts the client's own body, so the leader applies its 'limit' and reports the cut
+        // (issue #16079). Not for a stream: the leader's answer is a buffered one, so this node renders the rows itself
+        ForwardedRequestIdContext.setWholeRequestWithoutId();
 
       final ExecutionResponse response;
       if (malformedPayload != null && refusesMalformedPayload())

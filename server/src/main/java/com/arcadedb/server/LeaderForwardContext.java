@@ -98,9 +98,9 @@ public final class LeaderForwardContext {
   public static final String FORWARDED_QUERY_HEADER = "X-ArcadeDB-Forwarded-Query";
 
   /**
-   * Request header of a forward whose body the forwarding node built itself, for a caller that is no HTTP client: the
-   * receiving node does not apply {@code arcadedb.server.httpQueryDefaultLimit}, which is meant for HTTP clients, and cuts the
-   * answer at its own {@code arcadedb.server.httpQueryMaxResultRows} instead (issue #15996). A LIMIT of the
+   * Request header of a forward whose body the forwarding node built itself: the receiving node does not apply
+   * {@code arcadedb.server.httpQueryDefaultLimit}, which is meant for HTTP clients and which the forwarding node applies to
+   * its own (issue #16079), and cuts the answer at its own {@code arcadedb.server.httpQueryMaxResultRows} instead (issue #15996). A LIMIT of the
    * command still counts. A header and not a body field, because the body is part of the replay key: a retry through another
    * node must compute the same one. An older node ignores it. Honoured under the same cluster-token gate as the headers above.
    */
