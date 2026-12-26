@@ -27,8 +27,10 @@ import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.WALFile;
+import com.arcadedb.event.BeforeRecordCreateListener;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.log.WarningCapture;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -42,6 +44,7 @@ import com.arcadedb.schema.VertexType;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Collection;
@@ -931,6 +934,57 @@ class GraphBatchEdgeTest {
       assertThat(blobOfFirstEdge(v[0], "E9814")).isEqualTo(BLOB);
     }
 
+    // #16041: the EXTERNAL property makes GraphBatch save each edge through the same listeners as Vertex.newEdge().
+    @ParameterizedTest
+    @CsvSource({ "false, @in", "false, @out", "true, @in", "true, @out" })
+    void beforeCreateCannotRedirectAnEdge(final boolean batch, final String endpoint) {
+      final EdgeType type = edgeTypeWithExternalBlob("E16041");
+      final RID[] v = vertices(3);
+      type.getEvents().registerListener((BeforeRecordCreateListener) record -> {
+        ((MutableEdge) record).set(endpoint, v[2]);
+        return true;
+      });
+
+      assertThatThrownBy(() -> {
+        if (batch) {
+          try (final GraphBatch writer = database.batch().build()) {
+            writer.newEdge(v[0], "E16041", v[1], "blob", BLOB);
+          }
+        } else
+          database.transaction(() -> v[0].asVertex().newEdge("E16041", v[1], "blob", BLOB));
+      }).isInstanceOf(ValidationException.class).hasMessageContaining("endpoint");
+
+      database.transaction(() -> {
+        assertThat(database.countType("E16041", true)).isZero();
+        for (final RID vertex : v)
+          assertThat(vertex.asVertex().countEdges(Vertex.DIRECTION.BOTH, "E16041")).isZero();
+      });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void beforeCreateCanChangeAnOrdinaryEdgeProperty(final boolean batch) {
+      final EdgeType type = edgeTypeWithExternalBlob("E16041");
+      final RID[] v = vertices(2);
+      type.getEvents().registerListener((BeforeRecordCreateListener) record -> {
+        ((MutableEdge) record).set("note", "from listener");
+        return true;
+      });
+
+      if (batch) {
+        try (final GraphBatch writer = database.batch().build()) {
+          writer.newEdge(v[0], "E16041", v[1], "blob", BLOB);
+        }
+      } else
+        database.transaction(() -> v[0].asVertex().newEdge("E16041", v[1], "blob", BLOB));
+
+      database.transaction(() -> {
+        final Edge edge = v[0].asVertex().getEdges(Vertex.DIRECTION.OUT, "E16041").iterator().next();
+        assertThat(edge.getString("note")).isEqualTo("from listener");
+        assertThat(edge.getIn()).isEqualTo(v[1]);
+        assertThat(v[1].asVertex().countEdges(Vertex.DIRECTION.IN, "E16041")).isEqualTo(1);
+      });
+    }
     @Test
     void theBatchStoresTheEdgeExactlyAsTheOrdinaryApiDoes() {
       edgeTypeWithExternalBlob("EBatch9814");
