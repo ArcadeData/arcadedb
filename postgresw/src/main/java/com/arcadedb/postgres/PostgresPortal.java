@@ -25,6 +25,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.parser.Statement;
 import com.arcadedb.schema.DocumentType;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -170,6 +171,8 @@ public class PostgresPortal {
    * columns are fixed before its first row is read is served from {@link #cursor} instead (issue #6659).
    */
   public List<Result>              fullResultSet;
+  /** True when {@link #fullResultSet} was read by this portal alone, so its rows can be let go one by one. */
+  boolean                          ownsRows;
   /**
    * The live result set an Execute pulls this portal's rows from, when its columns were fixed before its first row was
    * read (issue #6659): kept open across Execute calls, so each one pulls only the rows it asks for instead of the whole
@@ -197,6 +200,20 @@ public class PostgresPortal {
    * The protocol allows exactly one of the two (issue #6458).
    */
   public boolean                   suspended            = false;
+
+  /**
+   * True once the last row of {@link #fullResultSet} was sent and the rows were let go: the portal has nothing more to give, and
+   * {@link #resultCursor} still says how many it sent.
+   */
+  public boolean                   drained              = false;
+  /** The records a write with no RETURN changed, kept for its command tag once its rows were let go; -1 until it answered. */
+  public int                       affectedRecords      = -1;
+  /** What a prepared statement holds (its text, its parsed form, an answer fixed at Parse), shared by the portals bound from it. */
+  PostgresSessionHeap.Charge       statementCharge;
+  /** What this portal holds besides its rows: its bound values. */
+  PostgresSessionHeap.Charge       portalCharge;
+  /** What the rows this portal materialized itself hold, null for the ones its statement holds. */
+  PostgresSessionHeap.Charge       rowsCharge;
 
   public PostgresPortal(final String query, String language) {
     this.query = query;
@@ -259,6 +276,58 @@ public class PostgresPortal {
    */
   public boolean promisedNoData() {
     return !rowsDescribed && (describedNoData || statement != null && statement.describedNoData);
+  }
+
+  /**
+   * Holds {@code rows} as the answer of this portal, in place of the one it held.
+   *
+   * @param charge what the rows were charged, given back with them
+   */
+  void holdRows(final List<Result> rows, final PostgresSessionHeap.Charge charge) {
+    releaseRows();
+    fullResultSet = rows;
+    rowsCharge = charge;
+    drained = false;
+  }
+
+  /** The last row was sent: the rows go, and a further Execute answers none. */
+  void drain() {
+    releaseRows();
+    drained = true;
+  }
+
+  /** The rows from {@code start} to {@code end}, in a list of their own. The portal lets go of the ones it alone holds. */
+  List<Result> takeRows(final int start, final int end) {
+    if (start >= end)
+      return Collections.emptyList();
+    final List<Result> slice = fullResultSet.subList(start, end);
+    final List<Result> rows = new ArrayList<>(slice);
+    if (ownsRows)
+      Collections.fill(slice, null);
+    return rows;
+  }
+
+  private void releaseRows() {
+    cachedResultSet = null;
+    if (fullResultSet != null)
+      fullResultSet = Collections.emptyList();
+    if (rowsCharge != null) {
+      rowsCharge.release();
+      rowsCharge = null;
+    }
+  }
+
+  /** The portal or the prepared statement is gone: gives back everything it was charged. Idempotent. */
+  void releaseHeap() {
+    releaseRows();
+    if (portalCharge != null) {
+      portalCharge.release();
+      portalCharge = null;
+    }
+    if (statementCharge != null) {
+      statementCharge.release();
+      statementCharge = null;
+    }
   }
 
   /** A read-only view of a list portals share, without copying it (the JDK hands back a list that already is one as is). */

@@ -20,9 +20,14 @@ package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.security.SecurityDatabaseUser.DATABASE_ACCESS;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ClusterCapabilityNotReadyException;
+import com.arcadedb.server.security.ServerSecurity;
 
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -89,9 +94,12 @@ final class SecurityEntryCapabilityGate {
 
   /**
    * When each capability's refusal was last reported. Bounded by construction: the keys can only ever be the
-   * tokens {@link #capabilityFor} returns, which is a closed set.
+   * tokens {@link #capabilityFor} returns and {@link PeerCapabilities#SECURITY_BACKUP_PERMISSION}, which is a closed set.
    */
   private static final Map<String, Long> LAST_REFUSAL_LOG = new ConcurrentHashMap<>();
+
+  /** The key {@link #backupGrants} files a document under when it names the permission and cannot be parsed. */
+  private static final String UNREADABLE_DOCUMENT = "unreadable";
 
   private SecurityEntryCapabilityGate() {
     // utility class
@@ -182,6 +190,152 @@ final class SecurityEntryCapabilityGate {
   }
 
   /**
+   * Throws when {@code document}, a group or an API-token document, ADDS a grant of the {@code backupDatabase} permission and a
+   * peer of the current Raft configuration has not proved it knows that name (issue #11334). The same setting that overrides
+   * {@link #requireEveryPeerCanDecode} for these documents overrides this check.
+   * <p>
+   * Both documents are replicated whole, so a grant made while every node knew the permission travels with every later change.
+   * Refusing on its mere presence refused the changes that have nothing to do with it, a token revocation and the removal of
+   * access from a group included (issue #15977). What is refused is therefore a grant {@code document} holds and
+   * {@code current} does not, see {@link #backupGrants}: a new group or token that carries the permission, the permission added
+   * to one that exists, or one moved to another database.
+   * <p>
+   * <b>What a change that is let through costs.</b> It still ships the whole document, the existing grants with it. A peer
+   * that knows the permission's name loses nothing, and a 26.12.1 peer logs and ignores the name. A peer older than that
+   * (before issue #14077) installs the document and fails the requests of the users who hold the grant. Such a peer that did
+   * not hold the grant yet, a node that joined and whose seed was refused, receives it with the first change let through:
+   * that is the price of not making a revocation wait for it.
+   *
+   * @param current  the document in force on this node, the one {@code document} was derived from, or {@code null} when there
+   *                 is none to compare with: a seed, which submits the document in force as it is and so adds nothing by this
+   *                 measure while delivering every grant to the peer that joined, or a node whose security is not available.
+   *                 Every grant of {@code document} then counts as added
+   *
+   * @throws ClusterCapabilityNotReadyException when at least one peer has not advertised the capability
+   */
+  static void requireEveryPeerKnowsThePermissions(final ArcadeDBServer server, final RaftHAServer raft, final String current,
+      final String document, final String what) {
+    if (!namesBackupPermission(document) || !gateEnabled(server))
+      return;
+
+    final Map<String, String> added = backupGrants(document);
+    if (current != null)
+      for (final String held : backupGrants(current).keySet())
+        // An unreadable document in force holds no grant this check can vouch for, so it takes nothing out
+        if (!UNREADABLE_DOCUMENT.equals(held))
+          added.remove(held);
+    if (added.isEmpty())
+      return;
+
+    final String capability = PeerCapabilities.SECURITY_BACKUP_PERMISSION;
+    final List<String> missing = raft.peersMissingCapabilityNow(capability);
+    if (missing.isEmpty())
+      return;
+
+    final StringBuilder message = new StringBuilder(512);
+    message.append("Refusing to replicate the ").append(what).append(": it grants the '")
+        .append(DATABASE_ACCESS.BACKUP_DATABASE.name).append("' permission to ").append(added.values())
+        .append(current != null ? ", which the document in force does not, " : " ").append("and peer(s) ").append(missing)
+        .append(" have not advertised the '").append(capability)
+        .append("' capability, so they may not know that permission and could fail the requests of the users who hold it "
+            + "(issue #11334). Nothing was submitted, so nothing has changed anywhere in the cluster.");
+    appendUnknownReasons(message, missing, raft.getPeerCapabilityRegistry());
+    message.append(" Finish the rolling upgrade - or restore contact with those peers - and reissue this request. Set ")
+        .append(GlobalConfiguration.HA_SECURITY_ENTRY_CAPABILITY_GATE.getKey()).append("=false only to submit it anyway.");
+
+    if (shouldLogRefusal(capability, System.currentTimeMillis()))
+      LogManager.instance().log(SecurityEntryCapabilityGate.class, Level.WARNING, "%s", message);
+
+    throw new ClusterCapabilityNotReadyException(message.toString(), capability, missing);
+  }
+
+  /**
+   * Whether the document holds the permission name as a JSON string anywhere. Only the cheap way to tell that a document grants
+   * nothing: a database, a group or a token can have this very name, so what it grants is read by {@link #backupGrants}.
+   */
+  private static boolean namesBackupPermission(final String document) {
+    return document != null && document.contains('"' + DATABASE_ACCESS.BACKUP_DATABASE.name + '"');
+  }
+
+  /**
+   * The grants of the {@code backupDatabase} permission in a group or an API-token document, each under a key that names where
+   * it applies, with the words a refusal uses for it. Empty when the document grants none.
+   * <p>
+   * It reads the two places the evaluator reads, and only those: {@code databases.<database>.groups.<group>.access} of a
+   * group document ({@code ServerSecurityDatabaseUser.withDatabaseConfiguration}) and {@code tokens[].permissions.database} of
+   * a token document, which {@code ServerSecurity.authenticateByApiToken} turns into the {@code access} of the token's one
+   * group. A value of another shape there grants nothing to the evaluator either. The key carries the database beside the
+   * group name or the token hash, so a grant moved to another database, {@code *} included, is a new one.
+   * <p>
+   * A document that names the permission and cannot be parsed is filed under one key, which a document in force never takes
+   * out: a grant this walk missed would cost a peer that fails its users, a refusal costs a retry.
+   */
+  // @VisibleForTesting
+  static Map<String, String> backupGrants(final String document) {
+    final Map<String, String> grants = new LinkedHashMap<>();
+    if (!namesBackupPermission(document))
+      return grants;
+
+    final JSONObject root;
+    try {
+      root = new JSONObject(document);
+    } catch (final RuntimeException e) {
+      grants.put(UNREADABLE_DOCUMENT, "a document that cannot be read");
+      return grants;
+    }
+
+    if (root.opt("databases") instanceof final JSONObject databases)
+      for (final String database : databases.keySet())
+        if (databases.opt(database) instanceof final JSONObject entry && entry.opt("groups") instanceof final JSONObject groups)
+          addGroupGrants(grants, database, groups);
+
+    if (root.opt("tokens") instanceof final JSONArray tokens)
+      for (int i = 0; i < tokens.length(); i++)
+        if (tokens.get(i) instanceof final JSONObject token)
+          addTokenGrant(grants, token);
+
+    return grants;
+  }
+
+  private static void addGroupGrants(final Map<String, String> grants, final String database, final JSONObject groups) {
+    for (final String group : groups.keySet())
+      if (groups.opt(group) instanceof final JSONObject definition && grantsBackup(definition.opt("access")))
+        grants.put(grantKey("group", database, group), "group '" + group + "' of database '" + database + "'");
+  }
+
+  private static void addTokenGrant(final Map<String, String> grants, final JSONObject token) {
+    if (token.opt("permissions") instanceof final JSONObject permissions && grantsBackup(permissions.opt("database"))) {
+      final Object database = token.opt("database");
+      grants.put(grantKey("token", database, token.opt("tokenHash")),
+          "API token '" + token.opt("name") + "' of database '" + database + "'");
+    }
+  }
+
+  /** One key per kind, database and name, written as JSON so that no name can be read as part of another. */
+  private static String grantKey(final String kind, final Object database, final Object name) {
+    return new JSONArray().put(kind).put(String.valueOf(database)).put(String.valueOf(name)).toString();
+  }
+
+  /** Whether {@code access}, the value of an access list, is an array that holds the permission name as a string. */
+  private static boolean grantsBackup(final Object access) {
+    if (access instanceof final JSONArray names)
+      for (int i = 0; i < names.length(); i++)
+        if (DATABASE_ACCESS.BACKUP_DATABASE.name.equals(names.get(i)))
+          return true;
+    return false;
+  }
+
+  /**
+   * Whether a document this node would seed grants the permission {@link #requireEveryPeerKnowsThePermissions} asks about. A
+   * seed is refused for any grant, not for an added one, so this asks the same of the documents in force.
+   */
+  private static boolean seedNamesBackupPermission(final ArcadeDBServer server) {
+    final ServerSecurity security = server != null ? server.getSecurity() : null;
+    return security != null && (!backupGrants(security.getGroupsJsonPayload()).isEmpty()
+        || !backupGrants(security.getApiTokensJsonPayload()).isEmpty());
+  }
+
+  /**
    * The peers {@link #requireEveryPeerCanDecode} is refusing the group and the API-token entries for, empty when it
    * would let both through - including when {@code arcadedb.ha.securityEntryCapabilityGate} has switched it off.
    * <p>
@@ -195,12 +349,12 @@ final class SecurityEntryCapabilityGate {
       return List.of();
     final List<String> groups = raft.peersMissingCapability(capabilityFor(RaftLogEntryType.SECURITY_GROUPS_ENTRY));
     final List<String> tokens = raft.peersMissingCapability(capabilityFor(RaftLogEntryType.SECURITY_API_TOKENS_ENTRY));
-    if (tokens.isEmpty())
-      return groups;
-    if (groups.isEmpty())
-      return tokens;
+    final List<String> permission = seedNamesBackupPermission(server) ?
+        raft.peersMissingCapability(PeerCapabilities.SECURITY_BACKUP_PERMISSION) :
+        List.of();
     final Set<String> withholding = new LinkedHashSet<>(groups);
     withholding.addAll(tokens);
+    withholding.addAll(permission);
     return List.copyOf(withholding);
   }
 
@@ -222,11 +376,7 @@ final class SecurityEntryCapabilityGate {
         .append(" and would HALT on applying it rather than skip a committed entry (issue #7511). Nothing was "
             + "submitted, so nothing has changed anywhere in the cluster.");
 
-    for (final String peer : missingPeers) {
-      final String reason = registry != null ? registry.unknownReasonOf(peer) : null;
-      if (reason != null)
-        message.append(" Peer '").append(peer).append("': ").append(reason).append('.');
-    }
+    appendUnknownReasons(message, missingPeers, registry);
 
     message.append(" Finish the rolling upgrade - or restore contact with those peers - and reissue this request; "
         + "it succeeds unchanged once every node advertises the capability, with no sequencing by hand. ");
@@ -238,6 +388,15 @@ final class SecurityEntryCapabilityGate {
           + "for good, remove it from the Raft configuration first.");
 
     return message.toString();
+  }
+
+  private static void appendUnknownReasons(final StringBuilder message, final List<String> peers,
+      final PeerCapabilityRegistry registry) {
+    for (final String peer : peers) {
+      final String reason = registry != null ? registry.unknownReasonOf(peer) : null;
+      if (reason != null)
+        message.append(" Peer '").append(peer).append("': ").append(reason).append('.');
+    }
   }
 
   /**

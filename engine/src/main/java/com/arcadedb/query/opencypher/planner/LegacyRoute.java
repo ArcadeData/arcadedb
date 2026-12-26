@@ -1,0 +1,94 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.opencypher.planner;
+
+/**
+ * Why the optimizer gate ({@link CypherExecutionPlanner}) sends a statement's MATCH clauses to the legacy step path, one constant per
+ * branch of the gate (#15724). The PR that moves a shape to the optimizer deletes its constant together with its branch (#15593).
+ */
+public enum LegacyRoute {
+  /** The statement has no MATCH clause. */
+  NO_MATCH,
+  /** One of several MATCH clauses has no path pattern. */
+  MATCH_WITHOUT_PATTERN,
+  /** A pattern of several hops shares no variable with the rest of the statement. */
+  DISCONNECTED_MULTI_HOP,
+  /** The WHERE of a MATCH clause reads a name only a later MATCH clause binds (#14180). */
+  NAME_BOUND_BY_LATER_CLAUSE,
+  /** One clause names one relationship variable in two of its patterns, which cannot match (#13867). */
+  UNSATISFIABLE_REPEATED_RELATIONSHIP,
+  /** Two fixed-length hops name the same relationship variable (#14044). */
+  REPEATED_RELATIONSHIP_VARIABLE,
+  /** OPTIONAL MATCH. */
+  OPTIONAL_MATCH,
+  /** Disconnected patterns of one clause with an inline relationship predicate. */
+  DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE,
+  /** shortestPath or allShortestPaths. */
+  SHORTEST_PATH,
+  /** A path variable on anything but a single variable-length hop. */
+  PATH_VARIABLE,
+  /** A quantified path pattern (#4531). */
+  QUANTIFIED_PATH,
+  /** A relationship property map given as a whole parameter, -[r $props]->. */
+  RELATIONSHIP_PROPERTIES_PARAMETER,
+  /** Inline properties or WHERE on a fixed-length relationship (#5093). */
+  FIXED_LENGTH_RELATIONSHIP_FILTER,
+  /** An inline node WHERE or dynamic labels. */
+  NODE_WHERE_OR_DYNAMIC_LABELS,
+  /** A label conjunction, (n:A:B). */
+  LABEL_CONJUNCTION,
+  /** A node property map given as a whole parameter, (n $props). */
+  NODE_PROPERTIES_PARAMETER,
+  /** An inline property map on an anonymous node no relationship binds. */
+  ANONYMOUS_NODE_PROPERTIES,
+  /**
+   * A write after a clause that introduces or reshapes rows (WITH, UNWIND, LOAD CSV, ...). Planned by its runs of MATCH clauses, as
+   * {@link #MATCH_AFTER_NON_MATCH} is (#15799).
+   */
+  WRITE_AFTER_ROW_SOURCE,
+  /**
+   * A MATCH after any clause that is not a MATCH. The statement is planned by its runs of MATCH clauses instead (#15769, #15799), each
+   * run routed on its own: it keeps this route only when the optimizer plans none of them.
+   */
+  MATCH_AFTER_NON_MATCH,
+  /** A CALL or FOREACH clause. */
+  CALL_OR_FOREACH,
+  /** More than one MERGE, or a MERGE together with a DELETE. */
+  SEVERAL_MERGES_OR_MERGE_WITH_DELETE,
+  /**
+   * A run of MATCH clauses after a CREATE, MERGE, SET, REMOVE or DELETE (#15799): the steps read for each of its input rows what the
+   * write left for that row.
+   */
+  MATCH_AFTER_WRITE,
+  /**
+   * A run of MATCH clauses of a statement that writes in a body: a FOREACH or a CALL { } that writes after the run, or a function that
+   * may run a body of its own anywhere (#15799). No read/write barrier holds back every write of such a body, so the rows the steps
+   * read after it, a pull batch at a time, depend on what it wrote for the rows before.
+   */
+  WRITES_IN_A_BODY,
+  /** A run of MATCH clauses whose pattern names a relationship or a path an earlier clause bound (#15769). */
+  RELATIONSHIP_BOUND_BEFORE,
+  /**
+   * A run of MATCH clauses with a part of its pattern that holds no node of the input rows, bounded by a range or a
+   * {@code STARTS WITH} whose value the input row gives, on a property an ordered index covers:
+   * {@code UNWIND $rows AS lo MATCH (n:T) WHERE n.id > lo}. The steps read the range in the index for each input row (#15778). It
+   * is the only route of a part that holds no node of the input rows: every other such part is joined onto them by the optimizer.
+   */
+  RANGE_FROM_THE_INPUT_ROW
+}

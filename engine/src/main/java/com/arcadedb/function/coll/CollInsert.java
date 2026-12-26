@@ -21,6 +21,7 @@ package com.arcadedb.function.coll;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -61,12 +62,21 @@ public class CollInsert extends AbstractCollFunction {
       return null;
     // Issue #10850: a whole number or a type error - intValue() read 1.9 as 1 and 4294967297 as 1
     final long index = CypherFunctionHelper.requireWholeNumberArgument(args[1], getName(), "index");
-    if (index < 0)
-      throw new CommandSemanticException(getName() + "() does not support negative index: " + index);
-    if (index > list.size())
-      throw new CommandSemanticException(getName() + "() index " + index + " is out of range for list of size " + list.size());
+    if (index < 0 || index > list.size())
+      return indexOutOfRange(list, index);
+    ExpressionHeapLimit.checkElements(context, getName() + "()", list.size() + 1L);
     final List<Object> result = new ArrayList<>(list);
     result.add((int) index, args[2]);
     return result;
+  }
+
+  /**
+   * The answer for an index outside the list ({@code index < 0} or {@code index > size}): coll.insert refuses it (issue #6403),
+   * apoc.coll.insert answers the list unchanged ({@link ApocCollInsert}, issue #13795).
+   */
+  protected Object indexOutOfRange(final List<Object> list, final long index) {
+    if (index < 0)
+      throw new CommandSemanticException(getName() + "() does not support negative index: " + index);
+    throw new CommandSemanticException(getName() + "() index " + index + " is out of range for list of size " + list.size());
   }
 }

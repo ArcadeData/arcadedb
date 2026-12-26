@@ -22,6 +22,7 @@ import com.arcadedb.bolt.packstream.PackStreamWriter;
 import com.arcadedb.bolt.structure.BoltStructureMapper;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -31,6 +32,7 @@ import java.util.Map;
  */
 public class RunMessage extends BoltMessage {
   private final String              query;
+  private final String              statementType;
   private final Map<String, Object> extra;
   // Until the first getParameters() call of a parsed message these are the parameters as the request decoded them. A
   // message belongs to the connection thread that parsed it, so neither field needs synchronization
@@ -38,13 +40,14 @@ public class RunMessage extends BoltMessage {
   private       boolean             converted;
 
   public RunMessage(final String query, final Map<String, Object> parameters, final Map<String, Object> extra) {
-    this(query, parameters, extra, true);
+    this(query, query != null ? "STRING" : "NONE", parameters, extra, true);
   }
 
-  private RunMessage(final String query, final Map<String, Object> parameters, final Map<String, Object> extra,
-      final boolean converted) {
+  private RunMessage(final String query, final String statementType, final Map<String, Object> parameters,
+      final Map<String, Object> extra, final boolean converted) {
     super(RUN);
     this.query = query;
+    this.statementType = statementType;
     this.parameters = parameters != null ? parameters : Map.of();
     this.extra = extra != null ? extra : Map.of();
     this.converted = converted || this.parameters.isEmpty();
@@ -56,12 +59,22 @@ public class RunMessage extends BoltMessage {
    * handler of a request the connection's state accepts calls. A request is parsed before its state is checked, so the
    * conversion, which costs as much as the parameters are large, is not paid for a request that is refused.
    */
-  static RunMessage decoded(final String query, final Map<String, Object> parameters, final Map<String, Object> extra) {
-    return new RunMessage(query, parameters, extra, false);
+  static RunMessage decoded(final Object statement, final Map<String, Object> parameters, final Map<String, Object> extra) {
+    return new RunMessage(statement instanceof String text ? text : null, typeNameOf(statement), parameters, extra, false);
   }
 
+  /** The statement to run, or null when the request carries none or carries a value that is not a string (issue #13826). */
   public String getQuery() {
     return query;
+  }
+
+  /**
+   * The PackStream type of the statement field as it was decoded: {@code STRING} for a statement {@link #getQuery()} returns,
+   * {@code NONE} when the field is absent or null, otherwise the type the client sent in its place (INTEGER, MAP, ...), so a refusal
+   * can name it as Neo4j does.
+   */
+  public String getStatementType() {
+    return statementType;
   }
 
   @SuppressWarnings("unchecked")
@@ -79,6 +92,26 @@ public class RunMessage extends BoltMessage {
 
   public String getDatabase() {
     return (String) extra.get("db");
+  }
+
+  /** The {@code imp_user} of the extra map, the user the request names to run as, exactly as it was decoded: null when absent. */
+  public Object getImpUser() {
+    return extra.get("imp_user");
+  }
+
+  /** The PackStream type name of a decoded value, as Neo4j names it in an "Expected STRING but got ..." refusal. */
+  private static String typeNameOf(final Object value) {
+    return switch (value) {
+      case null -> "NONE";
+      case String ignored -> "STRING";
+      case Boolean ignored -> "BOOLEAN";
+      case Long ignored -> "INTEGER";
+      case Double ignored -> "FLOAT";
+      case byte[] ignored -> "BYTES";
+      case List<?> ignored -> "LIST";
+      case Map<?, ?> ignored -> "MAP";
+      default -> "STRUCTURE";
+    };
   }
 
   @Override

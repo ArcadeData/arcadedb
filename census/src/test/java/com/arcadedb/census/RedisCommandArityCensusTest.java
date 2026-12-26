@@ -85,6 +85,8 @@ class RedisCommandArityCensusTest {
       WIRE_CLASS + "#hello", new NotCommands(Set.of("AUTH", "SETNAME"), "the AUTH and SETNAME options of HELLO"),//
       WIRE_CLASS + "#parseInlineCommand", new NotCommands(Set.of("POST", "HOST:"),
           "the first words of an HTTP request sent to the port, refused as a cross-protocol request"),//
+      QUERY_CLASS + "#executeRedisCommand", new NotCommands(Set.of("TRYAGAIN"),
+          "the RESP error kind of the one refusal answered as retryable instead of as a bad request (issue #14112)"),//
       "redis/RedisCounterOperations#isNonFiniteSpelling", new NotCommands(Set.of("nan", "inf", "infinity"),
           "the spellings of a non-finite number an increment refuses"));
 

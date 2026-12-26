@@ -27,6 +27,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.function.sql.FunctionOptions;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
 import com.arcadedb.index.vector.GroupAdmissionState;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -36,6 +37,7 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.utility.IntHashSet;
 import com.arcadedb.utility.NumberUtils;
 
+import java.lang.reflect.Array;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -71,6 +73,17 @@ import java.util.function.Function;
  */
 public abstract class SQLFunctionVectorAbstract extends SQLFunctionAbstract {
   private static final String VECTOR_PREFIX = "vector.";
+
+  /** The candidates a grouped search is charged for each member slot, see {@link #groupedFetchBudget}. */
+  private static final int GROUPED_CANDIDATES_PER_ROW = 5;
+
+  /**
+   * How many times a grouped search is repeated without the widening its stale candidates ask for, because the candidate budget
+   * does not allow it or a wider pass has nothing to add, see {@link #searchGroupedWithStaleTopUp}. It bounds what a writer that never stops can cost
+   * a search (issue #15727).
+   */
+  static final int MAX_GROUPED_EXTRA_PASSES = 6;
+
   private final String       alias;
   private final List<String> aliases;
 
@@ -173,6 +186,38 @@ public abstract class SQLFunctionVectorAbstract extends SQLFunctionAbstract {
   }
 
   /**
+   * The bytes of a quantization result map, as a stored record reads them back ({@code byte[]}) or as a client sends them (a
+   * list or an array of numbers, each checked by {@link #toInt8Code(Object)}).
+   */
+  protected static byte[] resultBytes(final Map<?, ?> result, final String key, final String functionName) {
+    final Object value = result.get(key);
+    if (value instanceof byte[] bytes)
+      return bytes;
+    if (value instanceof List<?> list) {
+      final byte[] bytes = new byte[list.size()];
+      for (int i = 0; i < bytes.length; i++)
+        bytes[i] = toInt8Code(list.get(i));
+      return bytes;
+    }
+    if (value != null && value.getClass().isArray()) {
+      // Any other array, e.g. the long[] an HTTP parameter brings
+      final byte[] bytes = new byte[Array.getLength(value)];
+      for (int i = 0; i < bytes.length; i++)
+        bytes[i] = toInt8Code(Array.get(value, i));
+      return bytes;
+    }
+    throw new CommandSQLParsingException("A " + functionName + "() result needs an array of bytes under '" + key + "', found: " + value);
+  }
+
+  /** A finite number of a quantization result map, which a stored record or a client may hold as any numeric type. */
+  protected static float resultFloat(final Map<?, ?> result, final String key, final String functionName) {
+    if (result.get(key) instanceof Number number && Float.isFinite(number.floatValue()))
+      return number.floatValue();
+    throw new CommandSQLParsingException(
+        "A " + functionName + "() result needs a finite number under '" + key + "', found: " + result.get(key));
+  }
+
+  /**
    * Reads a positional argument that has to be an integer (a count, a beam width). {@code intValue()} would read
    * {@code 2.5} as 2 and {@code 3000000000} as a negative int, so a number that is not an int is refused, as is a text
    * that does not parse as one (issue #10611).
@@ -205,6 +250,36 @@ public abstract class SQLFunctionVectorAbstract extends SQLFunctionAbstract {
     if (k < 0)
       throw new CommandSQLParsingException(getName() + " k must not be negative, got " + k);
     return k;
+  }
+
+  /**
+   * Reads the optional {@code efSearch} key of an options map, shared by every reader of it so that they cannot drift apart. The
+   * search reads a beam {@code <= 0} as "not set" and walks with the default beam of the index, so an explicit value below 1 is
+   * refused, as the index METADATA and the vector search service refuse it, instead of being silently replaced by the default
+   * (issue #14489). An absent or {@code null} key is the default of the index.
+   *
+   * @param opts   the options map of the call
+   * @param caller the function or procedure name, for the error message
+   *
+   * @return the beam, or {@code -1} when the option is absent
+   *
+   * @throws CommandSQLParsingException if the value is not an integer or is below 1
+   */
+  public static int readEfSearch(final FunctionOptions opts, final String caller) {
+    if (opts.get("efSearch") == null)
+      return -1;
+    return checkEfSearch(opts.getInt("efSearch", -1), caller);
+  }
+
+  /**
+   * Checks an {@code efSearch} the caller gave explicitly (see {@link #readEfSearch}).
+   *
+   * @throws CommandSQLParsingException if {@code efSearch} is below 1
+   */
+  public static int checkEfSearch(final int efSearch, final String caller) {
+    if (efSearch < 1)
+      throw new CommandSQLParsingException(caller + " efSearch must be >= 1, got " + efSearch);
+    return efSearch;
   }
 
   /**
@@ -344,20 +419,6 @@ public abstract class SQLFunctionVectorAbstract extends SQLFunctionAbstract {
   }
 
   /**
-   * The record a candidate row already carries, as the current transaction sees it now, or null when the row carries none for
-   * {@code rid} or the transaction has deleted it since. Reusing it spares the reranker functions a lookup of every candidate the
-   * upstream stage has just loaded (issues #10129, #10170); see {@link #heldRecord} for what a row can carry and
-   * {@link #currentState} for why the carried object is not answered as it is.
-   * <p>
-   * A null answer for a deleted record sends the caller to {@link #candidateRecord}'s load, which finds nothing and drops the
-   * candidate: the rare case pays one failed lookup so that the common one stays a pair of hash probes.
-   */
-  protected static Document carriedRecord(final BasicDatabase db, final Object row, final RID rid) {
-    final Document held = heldRecord(row, rid);
-    return held != null ? currentState(db, held) : null;
-  }
-
-  /**
    * The record object a candidate row holds for {@code rid}, or null when it holds none: the record of a {@link ScoredRecordRow}
    * (the output of {@code vector.neighbors}, {@code vector.fuse}, ...), a bare {@link Document}, the {@code record} entry of a map
    * row, or the element of a {@link Result}. The identity check keeps a user property that happens to be called {@code record}
@@ -379,6 +440,38 @@ public abstract class SQLFunctionVectorAbstract extends SQLFunctionAbstract {
     else
       carried = null;
     return carried instanceof Document document && rid.equals(document.getIdentity()) ? document : null;
+  }
+
+  /**
+   * True when {@code row} carries a record for {@code rid}, or the verdict that the record ranked for it was replaced: what
+   * {@link #candidateRecord} wants the row for. A row that carries neither is only its RID and its score.
+   */
+  protected static boolean carriesRecord(final Object row, final RID rid) {
+    return heldRecord(row, rid) != null || saysItsRecordWasReplaced(row);
+  }
+
+  /** Whether the record the row of a vector search carries, read by now, is the one the search ranked (issue #15392). */
+  protected static boolean carriesTheRankedRecord(final Object row) {
+    if (row instanceof ScoreOverrideRow override)
+      return carriesTheRankedRecord(override.getSource());
+    return !(row instanceof ScoredRecordRow scored) || scored.isTheRankedRecord();
+  }
+
+  /**
+   * Whether {@code row} is, or wraps, or was copied from, a row of a vector search that found its record replaced: such a row
+   * answers its {@code record} key with null, as an entry ({@link ScoredRecordRow}, issue #14881).
+   */
+  protected static boolean saysItsRecordWasReplaced(final Object row) {
+    if (row instanceof ScoreOverrideRow override)
+      return saysItsRecordWasReplaced(override.getSource());
+    if (row instanceof ScoredRecordRow)
+      // it carries its record, and is asked through carriesTheRankedRecord once the record is read
+      return false;
+    if (row instanceof Map<?, ?> map)
+      return map.get(ScoredRecordRow.RECORD) == null && map.containsKey(ScoredRecordRow.RECORD);
+    if (row instanceof Result result)
+      return !result.isElement() && result.getProperty(ScoredRecordRow.RECORD) == null && result.hasProperty(ScoredRecordRow.RECORD);
+    return false;
   }
 
   /**
@@ -419,13 +512,32 @@ public abstract class SQLFunctionVectorAbstract extends SQLFunctionAbstract {
   }
 
   /**
-   * The record of a candidate row: the one it carries ({@link #carriedRecord}), else the one {@code rid} loads. Null when the
-   * record is gone, or is not a document (an internal record such as an edge segment has no properties to read).
+   * The record of a candidate row: the one it carries, as the current transaction sees it now, else the one {@code rid} loads.
+   * Null when the record is gone, or is not a document (an internal record such as an edge segment has no properties to read).
+   * Reusing the carried record spares the reranker functions a lookup of every candidate the upstream stage has just loaded
+   * (issues #10129, #10170); see {@link #heldRecord} for what a row can carry and {@link #currentState} for why the carried
+   * object is not answered as it is. A carried record the transaction deleted goes to the load, which finds nothing and drops the
+   * candidate: the rare case pays one failed lookup so that the common one stays a pair of hash probes.
+   * <p>
+   * Null as well when the row is of a vector search and its record is no longer the one the search ranked (issue #15392): a
+   * commit deleted it and gave its RID to another record, or gave it another vector, since the search scored it. The score of the
+   * row is then that of no vector the record has, so the candidate is dropped, and never loaded by its RID, which would answer
+   * the other record under that score. {@code vector.neighbors} hands such a record on unread (issue #10973), and a function
+   * that takes it off the row with {@link #heldRecord}, instead of reading it through the row, has to ask here.
+   *
+   * @param row the candidate row, or null to load the record of {@code rid}
    */
   protected static Document candidateRecord(final BasicDatabase db, final Object row, final RID rid) {
-    final Document carried = carriedRecord(db, row, rid);
-    if (carried != null)
-      return carried;
+    final Document held = row != null ? heldRecord(row, rid) : null;
+    if (held != null) {
+      // reads a record handed on unread: the question below is asked after the read
+      final Document current = currentState(db, held);
+      if (current == held && !carriesTheRankedRecord(row))
+        return null;
+      if (current != null)
+        return current;
+    } else if (row != null && saysItsRecordWasReplaced(row))
+      return null;
     try {
       return db.lookupByRID(rid, true) instanceof Document document ? document : null;
     } catch (final RecordNotFoundException e) {
@@ -623,7 +735,7 @@ public abstract class SQLFunctionVectorAbstract extends SQLFunctionAbstract {
    * {@code vector.sparseNeighbors} measures it (issue #4071): five candidates per member slot.
    */
   protected static long groupedFetchBudget(final int groups, final int groupSize) {
-    return Math.max((long) groups * groupSize * 5L, (long) groups);
+    return Math.max((long) groups * groupSize * GROUPED_CANDIDATES_PER_ROW, (long) groups);
   }
 
   /**
@@ -633,13 +745,20 @@ public abstract class SQLFunctionVectorAbstract extends SQLFunctionAbstract {
    * index ranked it (issue #10002, see {@link GroupKeyMemo}). Each stale record therefore needs at most one more group
    * and one more member per group, so a short answer re-runs the pass with both budgets widened by the stale count.
    * <p>
-   * Stops when the answer is full ({@code groups * groupSize} rows), when no stale candidate was seen, when the next
-   * budget would exceed {@code maxFetchCandidates}, or when a wider pass answered no more rows than the one before
-   * <em>and</em> met no stale candidate an earlier pass had not already met: the corpus or allow-list has nothing more to
-   * give. A wider pass that did meet new ones says nothing of the kind - under steady churn every pass meets the
-   * records deleted while it ran (issue #10002), and stopping there returned the short answer the top-up exists to
-   * prevent - so it widens again, at least doubling both budgets, which the budget still bounds. A stale entry that never goes away (a
-   * restore leftover) is met again by every pass and so stops the loop as soon as it stops yielding rows.
+   * Stops when the answer is full ({@code groups * groupSize} rows) or when no stale candidate was seen: the corpus or
+   * allow-list has nothing more to give. A stale candidate says a commit overlapped the pass, since a record that is gone for
+   * good (a restore leftover) has no group key and no search ranks it. So a short answer with stale candidates is never
+   * taken for the real one: another pass ranks the records as they are by then. It asks for more as long as that can help:
+   * <ul>
+   *   <li>a pass that met new stale candidates widens both budgets by their number, and at least doubles them when it did not
+   *   grow: under steady churn every pass meets the records deleted while it ran (issue #10002);</li>
+   *   <li>past {@code maxFetchCandidates} the widened budgets are scaled down to it (issue #15727). The stale count is added to
+   *   both dimensions, so a few passes that race a writer get there whatever the corpus holds;</li>
+   *   <li>a pass that did not grow and met only stale candidates the pass before had met keeps its budgets. They are not
+   *   evidence of a lasting state either: an insert takes the RID a delete freed, and the next commit deletes it again.</li>
+   * </ul>
+   * The passes of the last two kinds are bounded by {@link #MAX_GROUPED_EXTRA_PASSES}, the ones that widen by the budget. So the
+   * answer is short of what the corpus holds only when a writer overlapped every one of them.
    * <p>
    * The answer returned is the largest one seen, the fresher on a tie, so when a delete landing between two passes made
    * the later one smaller, the older answer that wins can hold a record deleted since - the same best-effort contract as
@@ -648,9 +767,10 @@ public abstract class SQLFunctionVectorAbstract extends SQLFunctionAbstract {
   protected static ArrayList<Object> searchGroupedWithStaleTopUp(final int groups, final int groupSize,
       final int maxFetchCandidates, final GroupedSearchPass pass) {
     final long fullAnswer = (long) groups * groupSize;
-    final Set<RID> staleSeen = new HashSet<>();
     int fetchGroups = groups;
     int fetchGroupSize = groupSize;
+    int extraPasses = 0;
+    Set<RID> previousStale = Set.of();
     ArrayList<Object> best = null;
     while (true) {
       final Set<RID> stale = new HashSet<>();
@@ -660,16 +780,27 @@ public abstract class SQLFunctionVectorAbstract extends SQLFunctionAbstract {
         best = result;
       if (best.size() >= fullAnswer || stale.isEmpty())
         return best;
-      // addAll() is true when the pass met a stale candidate no earlier pass had met
-      if (!staleSeen.addAll(stale) && !grew)
-        return best;
+      final boolean metNewStale = !previousStale.containsAll(stale);
+      previousStale = stale;
+      if (!grew && !metNewStale) {
+        if (++extraPasses > MAX_GROUPED_EXTRA_PASSES)
+          return best;
+        continue;
+      }
       // A pass that grew needs only room for what it met. One that did not grow while meeting new stale candidates is
       // racing a writer that deletes what the searches rank: it at least doubles both budgets, so the passes such a race
       // costs grow with the log of the budget rather than with it
-      final int nextGroups = fetchGroups + (grew ? stale.size() : Math.max(stale.size(), fetchGroups));
-      final int nextGroupSize = fetchGroupSize + (grew ? stale.size() : Math.max(stale.size(), fetchGroupSize));
-      if (groupedFetchBudget(nextGroups, nextGroupSize) > maxFetchCandidates)
-        return best;
+      int nextGroups = fetchGroups + (grew ? stale.size() : Math.max(stale.size(), fetchGroups));
+      int nextGroupSize = fetchGroupSize + (grew ? stale.size() : Math.max(stale.size(), fetchGroupSize));
+      if (groupedFetchBudget(nextGroups, nextGroupSize) > maxFetchCandidates) {
+        if (++extraPasses > MAX_GROUPED_EXTRA_PASSES)
+          return best;
+        // Both scaled by the same factor, and neither below what the last pass asked for, which fits the cap
+        final int maxRows = maxFetchCandidates / GROUPED_CANDIDATES_PER_ROW;
+        final double scale = Math.sqrt(maxRows / ((double) nextGroups * nextGroupSize));
+        nextGroups = Math.min(Math.max(fetchGroups, (int) (nextGroups * scale)), maxRows / fetchGroupSize);
+        nextGroupSize = Math.max(fetchGroupSize, Math.min(nextGroupSize, maxRows / nextGroups));
+      }
       fetchGroups = nextGroups;
       fetchGroupSize = nextGroupSize;
     }

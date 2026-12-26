@@ -21,6 +21,7 @@ package com.arcadedb.query.sql.method.conversion;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
+import com.arcadedb.schema.Type;
 
 /**
  * @author Johann Sorel (Geomatys)
@@ -43,7 +44,8 @@ public class SQLMethodAsBoolean extends AbstractSQLMethod {
     if (value instanceof String string)
       return Boolean.valueOf(string.trim());
     else if (value instanceof Number number)
-      return number.intValue() != 0;
+      // the rule of convert('BOOLEAN'): intValue() answered false for 0.5 and 4294967296 (issue #15241)
+      return Type.isNonZero(number);
     return Boolean.FALSE;
   }
 }
