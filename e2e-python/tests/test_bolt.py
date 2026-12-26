@@ -39,6 +39,8 @@ import requests
 from neo4j import GraphDatabase, basic_auth
 from testcontainers.core.container import DockerContainer
 
+from container_startup import wait_until_ready
+
 ROOT_PASSWORD = "playwithdata"
 TLS_STORE_PASSWORD = "changeit"
 
@@ -53,28 +55,6 @@ BASE_JAVA_OPTS = (
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TYPE_MATRIX_FIXTURE = REPO_ROOT / "bolt" / "conformance" / "fixtures" / "type-matrix.cypher"
-
-
-def wait_for_http_endpoint(container, path, port, expected_status, timeout=60):
-    """Wait for an HTTP endpoint to return the expected status code."""
-    host = container.get_container_host_ip()
-    url = f"http://{host}:{container.get_exposed_port(port)}{path}"
-
-    start_time = time.time()
-    while time.time() - start_time < timeout:
-        try:
-            response = requests.get(url, timeout=2)
-            if response.status_code == expected_status:
-                return True
-        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
-            pass
-        time.sleep(1)
-    stdout, stderr = container.get_logs()
-    raise TimeoutError(
-        f"Container didn't respond with status {expected_status} at {url} within "
-        f"{timeout} seconds\n--- container stdout ---\n{stdout.decode(errors='replace')}\n"
-        f"--- container stderr ---\n{stderr.decode(errors='replace')}"
-    )
 
 
 def bolt_uri(container, scheme="bolt"):
@@ -217,7 +197,7 @@ def bolt_container():
     )
     container.start()
     try:
-        wait_for_http_endpoint(container, "/api/v1/ready", 2480, 204, 60)
+        wait_until_ready(container)
         create_database(container, "boltscratch")
         seed_type_matrix(container)
         yield container
@@ -273,9 +253,7 @@ def bolt_container_tls_required(tls_certs):
     )
     container.start()
     try:
-        # TLS keystore/truststore loading adds startup latency beyond the default
-        # container's margin, especially on shared CI runners - give it more room.
-        wait_for_http_endpoint(container, "/api/v1/ready", 2480, 204, 120)
+        wait_until_ready(container)
         yield container
     finally:
         container.stop()
@@ -298,8 +276,7 @@ def bolt_container_tls_optional(tls_certs):
     )
     container.start()
     try:
-        # See bolt_container_tls_required's comment: TLS startup needs extra margin.
-        wait_for_http_endpoint(container, "/api/v1/ready", 2480, 204, 120)
+        wait_until_ready(container)
         yield container
     finally:
         container.stop()
