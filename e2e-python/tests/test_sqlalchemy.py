@@ -39,7 +39,11 @@ def get_engine(container):
 @pytest.fixture(scope="module", autouse=True)
 def setup(request):
     arcadedb.start()
-    wait_until_ready(arcadedb)
+    try:
+        wait_until_ready(arcadedb)
+        yield
+    finally:
+        arcadedb.stop()
 
 
 def test_sqlalchemy_connect():

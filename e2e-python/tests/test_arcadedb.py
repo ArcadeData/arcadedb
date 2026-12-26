@@ -49,7 +49,11 @@ def get_connection_params(container):
 @pytest.fixture(scope="module", autouse=True)
 def setup(request):
     arcadedb.start()
-    wait_until_ready(arcadedb)
+    try:
+        wait_until_ready(arcadedb)
+        yield
+    finally:
+        arcadedb.stop()
 
 
 def test_psycopg2_basic_queries():
