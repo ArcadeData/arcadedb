@@ -182,6 +182,9 @@ class RaftGroupCommitter {
   }
 
   /**
+   * The array is not copied: the caller must not change it after this call, not even once the call returned or failed, since the
+   * Raft client can still be sending it.
+   *
    * @return the Raft log index the entry committed at, or -1 when it is not known. Callers that must
    * observe their own write locally (a replica, whose pages are written asynchronously by the state
    * machine) wait for this index; see {@code RaftReplicatedDatabase} and issue #5503.
