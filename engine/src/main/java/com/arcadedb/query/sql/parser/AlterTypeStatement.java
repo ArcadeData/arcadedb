@@ -790,9 +790,10 @@ public class AlterTypeStatement extends DDLStatement {
         type.removeSuperType(superclass);
         if (position > -1)
           undo.push(() -> {
-            type.addSuperType(superclass);
             if (type instanceof LocalDocumentType local)
-              local.restoreSuperTypePosition(superclass, position, subPosition);
+              local.restoreSuperType(superclass, position, subPosition);
+            else
+              type.addSuperType(superclass);
           });
       }
     }

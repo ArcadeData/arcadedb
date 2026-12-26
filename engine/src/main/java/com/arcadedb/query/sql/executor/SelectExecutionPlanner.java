@@ -1960,6 +1960,10 @@ public class SelectExecutionPlanner {
     if (expression == null || !expression.isBaseIdentifier())
       return false;
     final String name = expression.getDefaultAlias().getStringValue();
+    // A $ VARIABLE IS READ FROM THE CONTEXT BEFORE THE ROW: ON THE AGGREGATED ROW OF THE UNSPLIT PATH IT ANSWERS THE LAST RECORD'S VALUE
+    // FOR EVERY GROUP, SO IT HAS TO BE COMPUTED PER RECORD BY THE SPLIT, WHATEVER NAME IT IS PROJECTED UNDER
+    if (name.startsWith("$"))
+      return false;
     for (final Expression key : groupBy.getItems())
       if (name.equals(key.getDefaultAlias().getStringValue()))
         return true;
