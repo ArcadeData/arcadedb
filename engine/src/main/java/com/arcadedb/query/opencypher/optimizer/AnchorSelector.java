@@ -23,6 +23,7 @@ import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.query.opencypher.ast.*;
 import com.arcadedb.query.opencypher.executor.IdSeekValues;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
+import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.executor.operators.IndexNestedLoopJoin;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
@@ -297,7 +298,7 @@ public class AnchorSelector {
     final Map<String, SeekValues> orBranches = extractOrSeekBranches(variable, plan);
 
     // Check for range predicates (>, <, >=, <=, STARTS WITH) in WHERE clause
-    final Map<String, List<RangePredicate>> rangePredicates = extractRangePredicates(variable, plan);
+    final Map<String, List<RangePredicate>> rangePredicates = extractRangePredicates(variable, label, plan);
 
     // CONTAINS, STARTS WITH and ENDS WITH a TEXT index answers by the trigrams of the pattern (issue #13472)
     final Map<String, AnchorSelection.TextSearch> textPredicates = extractTextPredicates(variable, plan);
@@ -1393,7 +1394,8 @@ public class AnchorSelector {
    * - WHERE age > 18 AND age < 65  → {age: [RangePredicate(>, 18), RangePredicate(<, 65)]}
    * - WHERE date >= $start         → {date: [RangePredicate(>=, $start)]}
    */
-  private Map<String, List<RangePredicate>> extractRangePredicates(final String variable, final LogicalPlan plan) {
+  private Map<String, List<RangePredicate>> extractRangePredicates(final String variable, final String label,
+      final LogicalPlan plan) {
     final Map<String, List<RangePredicate>> predicates = new LinkedHashMap<>();
 
     if (plan.getWhereFilters() == null || plan.getWhereFilters().isEmpty()) {
@@ -1406,7 +1408,7 @@ public class AnchorSelector {
         continue;
       }
 
-      extractRangePredicatesFromExpression(variable, condition, predicates);
+      extractRangePredicatesFromExpression(variable, label, condition, predicates);
     }
 
     return predicates;
@@ -1417,6 +1419,7 @@ public class AnchorSelector {
    * Handles AND/OR logic to find all range comparisons.
    */
   private void extractRangePredicatesFromExpression(final String variable,
+                                                     final String label,
                                                      final BooleanExpression expression,
                                                      final Map<String, List<RangePredicate>> predicates) {
     // Handle comparison expressions
@@ -1451,8 +1454,8 @@ public class AnchorSelector {
           } else if (right instanceof ParameterExpression) {
             isParameter = true;
             value = ((ParameterExpression) right).getParameterName();
-          } else if (RowIndependentValues.isParameterDerived(right)) {
-            // A field of a parameter, $d.from: resolved by the scan (issue #11480)
+          } else if (isRangeBound(right, label, propertyName)) {
+            // A field of a parameter, $d.from (issue #11480), or a function of one, datetime($from): resolved by the scan
             value = right;
           } else {
             return; // A bound only a row can give
@@ -1478,7 +1481,7 @@ public class AnchorSelector {
           } else if (left instanceof ParameterExpression) {
             isParameter = true;
             value = ((ParameterExpression) left).getParameterName();
-          } else if (RowIndependentValues.isParameterDerived(left)) {
+          } else if (isRangeBound(left, label, propertyName)) {
             value = left;
           } else {
             return; // A bound only a row can give
@@ -1521,14 +1524,23 @@ public class AnchorSelector {
               (LogicalExpression) expression;
 
       if (logicalExpr.getOperator() == LogicalExpression.Operator.AND) {
-        extractRangePredicatesFromExpression(variable, logicalExpr.getLeft(), predicates);
+        extractRangePredicatesFromExpression(variable, label, logicalExpr.getLeft(), predicates);
         if (logicalExpr.getRight() != null) {
-          extractRangePredicatesFromExpression(variable, logicalExpr.getRight(), predicates);
+          extractRangePredicatesFromExpression(variable, label, logicalExpr.getRight(), predicates);
         }
       }
       // Note: OR expressions are NOT handled for range index scans
       // WHERE age < 18 OR age > 65 cannot use a single range scan
     }
+  }
+
+  /**
+   * Whether the scan can start or end at {@code value}: what the caller passed, or a value computed from it when the property has keys
+   * such a value can bound. Any other computed bound is left to the WHERE: with no other bound, its range is the whole index.
+   */
+  private boolean isRangeBound(final Expression value, final String label, final String propertyName) {
+    return RowIndependentValues.isParameterDerived(value) || RowIndependentValues.isRangeBound(value)
+        && NodeIndexRangeScan.takesComputedBound(statisticsProvider.getPropertyType(label, propertyName));
   }
 
   /**

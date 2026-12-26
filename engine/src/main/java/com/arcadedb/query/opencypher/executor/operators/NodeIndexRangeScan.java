@@ -36,7 +36,11 @@ import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.optimizer.RangePredicate;
+import com.arcadedb.query.opencypher.temporal.CypherDate;
+import com.arcadedb.query.opencypher.temporal.CypherDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
+import com.arcadedb.query.opencypher.temporal.CypherLocalDateTime;
+import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.IndexEntrySkip;
@@ -56,6 +60,9 @@ import com.arcadedb.serializer.BinaryTypes;
 import com.arcadedb.utility.ScanPressureReporter;
 
 import java.math.BigInteger;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.time.temporal.TemporalAmount;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -900,13 +907,35 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
     for (final RangePredicate predicate : predicates) {
       // Resolve the value (may be a parameter)
       Object value = predicate.getValue();
+      boolean inclusive = predicate.isInclusive();
       if (predicate.isParameter() && context.getInputParameters() != null) {
         // Resolve parameter at execution time
         final String paramName = (String) value;
         value = context.getInputParameters().get(paramName);
-      } else if (value instanceof Expression expression)
-        // A row-independent bound such as $d.from (issue #11480)
-        value = RowIndependentValues.resolve(expression, context);
+      } else if (value instanceof Expression expression) {
+        if (RowIndependentValues.isParameterDerived(expression))
+          // A row-independent bound such as $d.from (issue #11480)
+          value = RowIndependentValues.resolve(expression, context);
+        else {
+          // A function of one, datetime($from). What cannot be a bound of the keys is left to the comparison, which is evaluated on
+          // every node read: it raises the error of a value that cannot be computed, and only when there is a node to compare
+          final Object key;
+          try {
+            value = RowIndependentValues.resolve(expression, context);
+            if (value == null)
+              return null; // a comparison with null is true for no node
+            key = computedBound(typeIndex, value, predicate.isLowerBound());
+          } catch (final RuntimeException e) {
+            continue;
+          }
+          // A bound the caller passed on the same side is kept: which of the two is tighter is not known here
+          if (key == null || (predicate.isLowerBound() ? lowerBound : upperBound) != null)
+            continue;
+          // A temporal bound was moved outwards to a whole millisecond, and the filter drops what it adds
+          inclusive |= TemporalUtil.isNativeTemporal(key);
+          value = key;
+        }
+      }
 
       if (predicate.isPrefixSuccessor()) {
         // STARTS WITH (issue #8666): the bound is the string after every one with the prefix. With none (an empty or
@@ -918,10 +947,10 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
 
       if (predicate.isLowerBound()) {
         lowerBound = value;
-        lowerInclusive = predicate.isInclusive();
+        lowerInclusive = inclusive;
       } else if (predicate.isUpperBound()) {
         upperBound = value;
-        upperInclusive = predicate.isInclusive();
+        upperInclusive = inclusive;
       }
     }
 
@@ -930,6 +959,46 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
       return null;
     return new Range(typeIndex, Labels.isInheritedIndex(typeIndex, label), bounds.lower(), bounds.lowerInclusive(),
         bounds.upper(), bounds.upperInclusive());
+  }
+
+  /**
+   * Whether a value the statement computes can bound the keys of a property of {@code keyType}. Not the keys of a ZONED_DATETIME, a
+   * time or a duration, whose order {@link #boundMatchesIndexKey} does not know, and not a property without a declared type.
+   */
+  public static boolean takesComputedBound(final Type keyType) {
+    return keyType != null && (categoryOf(keyType) != 0 || isDateTime(keyType));
+  }
+
+  private static boolean isDateTime(final Type type) {
+    return type == Type.DATETIME || type == Type.DATETIME_SECOND || type == Type.DATETIME_MICROS || type == Type.DATETIME_NANOS;
+  }
+
+  /**
+   * The key a computed value bounds the range with, or null when it is not of the kind of the keys. A Cypher temporal becomes the
+   * {@code java.time} value a parameter of the same type is. A day does not compare with a date-time, so neither bounds the other.
+   * <p>
+   * A date-time is moved outwards to a whole millisecond, down for a lower bound and up for an upper one: with
+   * {@code arcadedb.dateTimeImplementation} set to {@code java.util.Date} or {@code Calendar} a key holds no finer value, and a finer
+   * bound would be cut to a key that the comparison still accepts.
+   */
+  private static Object computedBound(final TypeIndex typeIndex, final Object value, final boolean lower) {
+    final Object temporal = TemporalUtil.fromCoreJavaType(value);
+    if (!(temporal instanceof CypherTemporalValue))
+      return isBoundOfKeyKind(typeIndex, value) ? value : null;
+    final Type keyType = keyTypeOf(typeIndex);
+    if (temporal instanceof CypherDate day)
+      return keyType == Type.DATE ? day.getValue() : null;
+    if (keyType == null || !isDateTime(keyType))
+      return null;
+    final LocalDateTime utc;
+    if (temporal instanceof CypherDateTime zoned)
+      utc = LocalDateTime.ofInstant(zoned.getValue().toInstant(), ZoneOffset.UTC);
+    else if (temporal instanceof CypherLocalDateTime local)
+      utc = local.getValue();
+    else
+      return null;
+    final LocalDateTime millis = utc.truncatedTo(ChronoUnit.MILLIS);
+    return lower || millis.equals(utc) ? millis : millis.plus(1, ChronoUnit.MILLIS);
   }
 
   /** The bounds a range of an index is read between, as its keys hold them; a null bound is an open side. */
