@@ -24,6 +24,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.engine.BasePage;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.MutablePage;
+import com.arcadedb.engine.PageApplyListener;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.exception.DatabaseOperationException;
@@ -105,6 +106,12 @@ public class LSMVectorIndexCompacted extends PaginatedComponent {
 
   @Override
   public Object getMainComponent() {
+    return mainIndex;
+  }
+
+  /** The index, as for the pages of its mutable file. Not announced: a compaction adds and removes no vector. */
+  @Override
+  public PageApplyListener getPageApplyListener() {
     return mainIndex;
   }
 

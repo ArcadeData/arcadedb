@@ -24,6 +24,7 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.withinPercentage;
 
 class SQLFunctionPercentileTest {
 
@@ -123,5 +124,44 @@ class SQLFunctionPercentileTest {
     final List<Number> result = (List<Number>) percentile.getResult();
     assertThat(result.getFirst().doubleValue()).isEqualTo(1.5);
     assertThat(result.get(1).doubleValue()).isEqualTo(4.5);
+  }
+
+  /** Issue #14931: a quantile between an infinity and a finite value is the infinity, not -inf + inf = NaN. */
+  @Test
+  void interpolationNextToAnInfinityAnswersTheInfinity() {
+    assertThat(quantile(0.5, Double.NEGATIVE_INFINITY, -2.0)).isEqualTo(Double.NEGATIVE_INFINITY);
+    assertThat(quantile(0.5, 1.0, Double.POSITIVE_INFINITY)).isEqualTo(Double.POSITIVE_INFINITY);
+    assertThat(quantile(0.25, Double.NEGATIVE_INFINITY, -2.0, 1.5, 3.0)).isEqualTo(Double.NEGATIVE_INFINITY);
+    assertThat(quantile(0.2, Double.NEGATIVE_INFINITY, -2.0, 1.5, 3.0)).isEqualTo(Double.NEGATIVE_INFINITY);
+    assertThat(quantile(0.5, Double.NEGATIVE_INFINITY, -2.0, 1.5, 3.0)).isEqualTo(-0.25);
+    assertThat(quantile(0.5, Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY)).isEqualTo(Double.POSITIVE_INFINITY);
+    // NO VALUE LIES BETWEEN THE TWO INFINITIES
+    assertThat(quantile(0.5, Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY)).isEqualTo(Double.NaN);
+
+    final SQLFunctionMedian median = new SQLFunctionMedian();
+    median.execute(null, null, null, new Object[] { Double.NEGATIVE_INFINITY }, null);
+    median.execute(null, null, null, new Object[] { -2.0 }, null);
+    assertThat(median.getResult()).isEqualTo(Double.NEGATIVE_INFINITY);
+  }
+
+  /** Issue #14931: two finite neighbours whose distance overflows the double are interpolated without going through +inf. */
+  @Test
+  void interpolationBetweenFiniteValuesWhoseDistanceOverflowsStaysFinite() {
+    // MAX - (-MAX) OVERFLOWS TO +INF, WHICH ANSWERED +INF (OR -INF + INF = NaN DOWN THE LINE) FOR A POINT BETWEEN TWO FINITE VALUES
+    assertThat(quantile(0.5, -Double.MAX_VALUE, Double.MAX_VALUE)).isEqualTo(0.0);
+    assertThat(quantile(0.5, -Double.MAX_VALUE, -Double.MAX_VALUE, Double.MAX_VALUE, Double.MAX_VALUE)).isEqualTo(0.0);
+    assertThat((Double) quantile(0.4, -Double.MAX_VALUE, Double.MAX_VALUE)).isCloseTo(-0.6 * Double.MAX_VALUE, withinPercentage(0.0001));
+
+    final SQLFunctionMedian median = new SQLFunctionMedian();
+    median.execute(null, null, null, new Object[] { -Double.MAX_VALUE }, null);
+    median.execute(null, null, null, new Object[] { Double.MAX_VALUE }, null);
+    assertThat(median.getResult()).isEqualTo(0.0);
+  }
+
+  private static Object quantile(final double q, final double... values) {
+    final SQLFunctionPercentile p = new SQLFunctionPercentile();
+    for (final double v : values)
+      p.execute(null, null, null, new Object[] { v, q }, null);
+    return p.getResult();
   }
 }

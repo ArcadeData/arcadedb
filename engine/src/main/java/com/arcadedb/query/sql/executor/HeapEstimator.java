@@ -23,6 +23,12 @@ import com.arcadedb.database.Binary;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -96,8 +102,12 @@ public final class HeapEstimator {
   // A record read from storage: the document or graph element, its RID, the Binary and the ByteBuffer that wrap its bytes
   private static final int RECORD_BYTES     = 176;
   private static final int LIST_BYTES       = 40;
+  // A TraverseHops (HEADER, HEAD, ARRAY, FLAG) AND THE Hop IT ADDS (HEADER, PREVIOUS, IDENTITY, SIZE)
+  static final         int TRAVERSE_HOPS_BYTES = 24 + 24;
   private static final int MAP_BYTES        = 64;
   private static final int ARRAY_BYTES      = 16;
+  /** From this depth the tree of a JSON value is not followed: the stack that wrote it is what bounds it, and the walk must not need more. */
+  private static final int MAX_JSON_DEPTH   = 256;
 
   private HeapEstimator() {
   }
@@ -325,6 +335,50 @@ public final class HeapEstimator {
     return estimate(value, 0, null);
   }
 
+  /**
+   * The estimated heap the tree of {@code json} takes: a node for each member of an object and each slot of an array, the text of
+   * each string and the object that wraps each number. Every value is counted, none is sampled: the tree is already built, so
+   * walking it costs a fraction of what building it did, and what a response holds is only known by its content. The keys of the
+   * members are the property names every row shares, so they are not counted.
+   */
+  public static long estimateJson(final JSONObject json) {
+    return estimateJson(json.getInternal(), 0);
+  }
+
+  /** The estimated heap the tree of {@code json} takes, see {@link #estimateJson(JSONObject)}. */
+  public static long estimateJson(final JSONArray json) {
+    return estimateJson(json.getInternal(), 0);
+  }
+
+  private static long estimateJson(final JsonElement element, final int depth) {
+    if (element instanceof JsonPrimitive primitive) {
+      if (primitive.isString())
+        return OBJECT_BYTES + STRING_BYTES + primitive.getAsString().length();
+      // A BOOLEAN IS ONE OF THE TWO SHARED VALUES, A NUMBER IS ONE OBJECT MORE
+      return primitive.isBoolean() ? OBJECT_BYTES : OBJECT_BYTES + 24L;
+    }
+    if (element instanceof JsonObject object) {
+      long bytes = MAP_BYTES;
+      if (depth >= MAX_JSON_DEPTH)
+        // A TREE NESTED THIS DEEP IS NOT FOLLOWED: IT IS CHARGED FOR THE MEMBERS IT HOLDS AT THIS LEVEL
+        return bytes + (long) HASH_ENTRY_BYTES * object.size();
+      for (final Map.Entry<String, JsonElement> member : object.entrySet())
+        bytes += HASH_ENTRY_BYTES + estimateJson(member.getValue(), depth + 1);
+      return bytes;
+    }
+    if (element instanceof JsonArray array) {
+      final int size = array.size();
+      long bytes = LIST_BYTES + (long) REFERENCE_BYTES * size;
+      if (depth >= MAX_JSON_DEPTH)
+        return bytes;
+      for (int i = 0; i < size; i++)
+        bytes += estimateJson(array.get(i), depth + 1);
+      return bytes;
+    }
+    // JsonNull, THE ONE SHARED INSTANCE
+    return 0L;
+  }
+
   private static long estimate(final Object value, final int depth, final Shared shared) {
     if (value == null || value instanceof Boolean)
       // NULL, OR ONE OF THE TWO SHARED BOOLEANS
@@ -534,7 +588,9 @@ public final class HeapEstimator {
    * The estimated heap an entry of a TRAVERSE frontier takes (issue #10115): the row, its record, and the {@code $path} and
    * {@code $stack} lists of its metadata, which are counted by their slots only. The identities those lists hold are the
    * records' own, shared by the record they identify and by every other entry whose path runs through them: counting them in
-   * full would charge a path of n hops n times over, once per entry it is the prefix of.
+   * full would charge a path of n hops n times over, once per entry it is the prefix of. A {@link TraverseHops} list shares every
+   * hop but its last with the row it was reached from (#14292), so it is charged that list and that hop, plus the array it keeps
+   * once a caller read it by position.
    */
   static long estimateTraverseEntry(final ResultInternal entry) {
     long bytes = estimateResultWithoutMetadata(entry, 0, null);
@@ -543,7 +599,13 @@ public final class HeapEstimator {
     bytes += MAP_BYTES + (long) HASH_ENTRY_BYTES * entry.metadata.size();
     for (final Map.Entry<String, Object> metadata : entry.metadata.entrySet()) {
       final String key = metadata.getKey();
-      if (metadata.getValue() instanceof List<?> identities && ("$path".equals(key) || "$stack".equals(key)))
+      if (metadata.getValue() instanceof TraverseHops hops && ("$path".equals(key) || "$stack".equals(key))) {
+        // THE HOPS BEFORE THE LAST ONE ARE THE PARENT ROW'S, SHARED: THE ROW ADDS ITS LIST AND ONE HOP (#14292)
+        bytes += TRAVERSE_HOPS_BYTES;
+        final int cached = hops.cachedSlots();
+        if (cached > 0)
+          bytes += ARRAY_BYTES + (long) REFERENCE_BYTES * cached;
+      } else if (metadata.getValue() instanceof List<?> identities && ("$path".equals(key) || "$stack".equals(key)))
         bytes += LIST_BYTES + (long) REFERENCE_BYTES * identities.size();
       else
         bytes += estimate(metadata.getValue(), 1, null);

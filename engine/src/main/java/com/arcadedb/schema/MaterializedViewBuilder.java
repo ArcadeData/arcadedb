@@ -387,6 +387,9 @@ public class MaterializedViewBuilder {
         events.registerListener((BeforeRecordDeleteListener) listener);
       }
     }
+    // Once registered on every source type (issue #15582): a transaction open now that wrote to a source type before this point
+    // captured nothing for the view, and its commit hands the view the pass that reads its writes
+    listener.registered(((DatabaseInternal) schema.getDatabase()).getTransactionManager().materializedViewListenersRegistered());
   }
 
   static void unregisterListeners(final LocalSchema schema, final MaterializedViewImpl view) {

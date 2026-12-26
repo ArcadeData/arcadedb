@@ -31,6 +31,7 @@ import com.arcadedb.integration.importer.format.RDFImporterFormat;
 import com.arcadedb.integration.importer.format.Word2VecImporterFormat;
 import com.arcadedb.integration.importer.format.XMLImporterFormat;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.SafeHttpFetcher;
 
@@ -71,6 +72,10 @@ public class SourceDiscovery {
    * the enum for (PR #7755 review).
    */
   private              ContextConfiguration configuration;
+  /** The directories local sources may be read from, as the caller resolved them, or null to read the process-wide setting. */
+  private              String  allowedLocalPaths;
+  /** The user the import runs as, or null when none is bound (a CLI or embedded caller). */
+  private              SecurityDatabaseUser user;
   private              long    limitBytes         = 10000000;
   private              long    limitEntries       = 0;
 
@@ -129,10 +134,20 @@ public class SourceDiscovery {
       // redirects unvalidated); getSourceFromURL now validates inside the connection open itself, on every hop.
       source = getSourceFromURL(url);
     } else {
-      ImportSecurityValidator.validateLocalURL(url);
+      ImportSecurityValidator.validateLocalURL(url, allowedLocalPaths, user);
       source = getSourceFromFile(url);
     }
     return source;
+  }
+
+  /**
+   * Hands this discovery what decides which local files it may open: the directories the caller resolved from the configuration
+   * it runs with (null reads the process-wide setting) and the user the import runs as (null when none is bound).
+   */
+  public SourceDiscovery setLocalAccess(final String allowedLocalPaths, final SecurityDatabaseUser user) {
+    this.allowedLocalPaths = allowedLocalPaths;
+    this.user = user;
+    return this;
   }
 
   /**
@@ -181,11 +196,9 @@ public class SourceDiscovery {
 
             if (source.inputStream instanceof GZIPInputStream)
               source.inputStream = new GZIPInputStream(body1, 2048);
-            else if (source.inputStream instanceof ZipInputStream) {
-              final ZipInputStream zip = new ZipInputStream(body1);
-              positionZipStream(zip, resource);
-              source.inputStream = zip;
-            } else
+            else if (source.inputStream instanceof ZipInputStream)
+              source.inputStream = reopenZipStream(body1, resource);
+            else
               source.inputStream = new BufferedInputStream(body1);
           } catch (final Exception e) {
             throw new ImportException("Error on reset remote resource", e);
@@ -219,11 +232,9 @@ public class SourceDiscovery {
         source.inputStream.close();
         if (source.inputStream instanceof GZIPInputStream)
           source.inputStream = new GZIPInputStream(openLocalStream(file, resolvedPath), 2048);
-        else if (source.inputStream instanceof ZipInputStream) {
-          final ZipInputStream zip = new ZipInputStream(openLocalStream(file, resolvedPath));
-          positionZipStream(zip, resource);
-          source.inputStream = zip;
-        } else
+        else if (source.inputStream instanceof ZipInputStream)
+          source.inputStream = reopenZipStream(openLocalStream(file, resolvedPath), resource);
+        else
           source.inputStream = openLocalStream(file, resolvedPath);
       } catch (final IOException e) {
         throw new ImportException("Error on reset local resource", e);
@@ -372,6 +383,10 @@ public class SourceDiscovery {
           throw htmlPageRefusal();
         return knownFormat;
       }
+      // A FILE TYPE THE USER NAMED IS NOT A GUESS: AN UNKNOWN ONE (fileType = csvx) WAS LOGGED AND REPLACED BY THE SNIFFING, SO THE
+      // IMPORT RAN AS THE USER DID NOT ASK AND ANSWERED OK. ONLY A TYPE TAKEN FROM THE NAME OF THE SOURCE FALLS BACK TO THE SNIFFING
+      if (!fileTypeFromExtension)
+        throw new ImportException("File type '" + knownFileType + "' is not supported. Supported file types: " + String.join(", ", SUPPORTED_FILE_TYPES));
       LogManager.instance()
           .log(this, Level.WARNING, "File type '%s' is not supported. Trying to understand file type...", knownFileType);
     }
@@ -386,8 +401,11 @@ public class SourceDiscovery {
     return analyzeText(parser, settings, logger, userDelimiter, sourceUrl);
   }
 
+  /** The file types {@link #formatOfFileType} knows, in the order of its cases. ImporterSettingValuesTest checks each resolves. */
+  static final List<String> SUPPORTED_FILE_TYPES = List.of("csv", "json", "jsonl", "xml", "graphml", "graphson");
+
   /** The importer of a file type the user named or the extension gave, or null for one that is not supported. */
-  private static FormatImporter formatOfFileType(final String fileType, final String userDelimiter) {
+  static FormatImporter formatOfFileType(final String fileType, final String userDelimiter) {
     return switch (fileType.toLowerCase(Locale.ENGLISH)) {
       case "csv" -> new CSVImporterFormat(userDelimiter);
       case "json" -> new JSONImporterFormat();
@@ -1215,6 +1233,9 @@ public class SourceDiscovery {
         if (resource != null)
           // SEARCH FOR THE RIGHT ENTRY
           seekZipEntry(zip, entry, resource);
+        else
+          // THE FIRST ENTRY THAT IS A FILE: A DIRECTORY ENTRY HAS NO CONTENT, AND THE ARCHIVE OF A FOLDER (zip -r) STARTS WITH ONE
+          skipDirectoryEntries(zip, entry);
 
         return new Source(url, zip, totalSize, true, resetCallback, closeCallback);
       }
@@ -1253,15 +1274,51 @@ public class SourceDiscovery {
 
   /**
    * Positions a freshly opened {@link ZipInputStream} exactly the way {@link #getSourceFromContent} positioned the
-   * original one: on the entry named {@code resource}, or on the first entry when no resource was requested. The
-   * reset callbacks used to call {@code getNextEntry()} on the <b>old</b>, already closed stream instead, so the new
-   * one was left with no current entry - and a {@link ZipInputStream} with no current entry reads as an empty file
-   * rather than failing, which turned every ZIP import into a silent "0 records imported, completed" (issue #6810).
+   * original one: on the entry named {@code resource}, or on the first entry that is not a directory when no resource
+   * was requested. The reset callbacks used to call {@code getNextEntry()} on the <b>old</b>, already closed stream
+   * instead, so the new one was left with no current entry - and a {@link ZipInputStream} with no current entry reads
+   * as an empty file rather than failing, which turned every ZIP import into a silent "0 records imported, completed"
+   * (issue #6810).
    */
   private static void positionZipStream(final ZipInputStream zip, final String resource) throws IOException {
     final ZipEntry entry = zip.getNextEntry();
     if (resource != null)
       seekZipEntry(zip, entry, resource);
+    else
+      skipDirectoryEntries(zip, entry);
+  }
+
+  /**
+   * Opens {@code in} as the ZIP stream a reset replaces the consumed one with, positioned by {@link #positionZipStream}.
+   * The positioning reads the archive, so it can fail (the archive changed since the first read, the requested entry is
+   * gone, the remote body broke off): the stream is closed before the failure leaves, because the caller has not stored
+   * it anywhere yet and nothing else would ever close it.
+   */
+  private static ZipInputStream reopenZipStream(final InputStream in, final String resource) throws IOException {
+    final ZipInputStream zip = new ZipInputStream(in);
+    try {
+      positionZipStream(zip, resource);
+    } catch (final IOException | RuntimeException e) {
+      try {
+        zip.close();
+      } catch (final IOException closeFailure) {
+        e.addSuppressed(closeFailure);
+      }
+      throw e;
+    }
+    return zip;
+  }
+
+  /**
+   * Advances {@code zip} from {@code entry} to the first entry that is not a directory. A {@link ZipInputStream} positioned on a
+   * directory entry reads as an empty file, so the import of an archive that starts with one (every {@code zip -r folder}) was refused
+   * as "empty" although it holds the file.
+   */
+  private static void skipDirectoryEntries(final ZipInputStream zip, ZipEntry entry) throws IOException {
+    while (entry != null && entry.isDirectory()) {
+      zip.closeEntry();
+      entry = zip.getNextEntry();
+    }
   }
 
   /**

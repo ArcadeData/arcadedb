@@ -649,6 +649,16 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
         transactions.get(i).reportWriteCommittedByAnotherNode();
     }
 
+    /**
+     * Records on EVERY transaction stacked on this thread a schema change a statement made (issue #14550). See
+     * {@link TransactionContext#reportSchemaChange()}. All of them, for the reason {@link #reportWriteCommittedByAnotherNode()} gives:
+     * a retry loop samples the context that was open when its block started, which a nested commit may have popped since.
+     */
+    public void reportSchemaChange() {
+      for (int i = 0; i < transactions.size(); ++i)
+        transactions.get(i).reportSchemaChange();
+    }
+
     /** Whether any transaction stacked on this thread is still active. */
     public boolean hasActiveTransaction() {
       for (int i = transactions.size() - 1; i > -1; --i)
@@ -669,10 +679,24 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
       if (transactions.isEmpty())
         return null;
 
-      if (transactions.size() > 1)
-        return transactions.removeLast();
+      if (transactions.size() > 1) {
+        final TransactionContext nested = transactions.removeLast();
+        // the statements the nested transaction ran are statements of the one it was nested in (issue #15389)
+        transactions.getLast().inheritStatementsBegun(nested);
+        return nested;
+      }
 
       return transactions.getFirst();
+    }
+
+    /**
+     * Moves the statements the innermost transaction ran to the one it is nested in, if any (issue #15389). Asked by a commit before
+     * it runs the after-commit callbacks, which can begin the same context again and end it, and pop it, themselves.
+     */
+    public void handStatementsToOuterTransaction() {
+      final int size = transactions.size();
+      if (size > 1)
+        transactions.get(size - 2).inheritStatementsBegun(transactions.getLast());
     }
 
     public int getMaxNested() {

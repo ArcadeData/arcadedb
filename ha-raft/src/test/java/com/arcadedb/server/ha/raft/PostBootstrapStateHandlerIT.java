@@ -132,9 +132,43 @@ class PostBootstrapStateHandlerIT extends BaseRaftHATest {
     assertThat(state.snapshotTermIndex()).isEqualTo(marker);
     assertThat(state.databases()).as("markerOnly skips the fingerprinting").isEmpty();
 
-    // The full request still lists the databases, so the flag is what made the difference.
-    assertThat(LeaderDatabaseQuery.fetch(raft.getLocalPeerId().toString(), "localhost:" + getServerHttpPort(0), null, raft.getClusterToken(), 30_000L,
+    // The names-only request still lists the databases, so the flag is what made the difference.
+    assertThat(LeaderDatabaseQuery.fetchDatabaseNames(raft.getLocalPeerId().toString(), "localhost:" + getServerHttpPort(0), null, raft.getClusterToken(), 30_000L,
         getServer(0)).databases()).isNotEmpty();
+  }
+
+  /**
+   * Issue #15526: the auto-acquire reconcile and the presence matrix ask with {@code namesOnly}, and the peer answers
+   * with the name of every database it holds and its marker, hashing nothing: the fingerprinting answer grew with the
+   * data the leader held and timed out, which finished snapshot installs without the databases the follower lacked.
+   * Driven through {@link LeaderDatabaseQuery#fetchDatabaseNames}, with the real cluster-token authentication.
+   */
+  @Test
+  void namesOnlyRequestListsEveryDatabaseWithoutFingerprintingThem() throws Exception {
+    final RaftHAServer raft = getRaftPlugin(0).getRaftHAServer();
+    final ArcadeStateMachine sm = raft.getStateMachine();
+    assertThat(sm.takeSnapshot()).isGreaterThanOrEqualTo(0L);
+    final TermIndex marker = sm.getLatestSnapshotTermIndex();
+
+    final JSONObject response = postBootstrapState(0, new JSONObject().put(PostBootstrapStateHandler.NAMES_ONLY, true));
+    final JSONArray dbs = response.getJSONArray("databases");
+    final JSONArray full = postBootstrapState(0).getJSONArray("databases");
+    assertThat(dbs.length()).as("the same databases the full listing names").isEqualTo(full.length()).isGreaterThanOrEqualTo(1);
+    for (int i = 0; i < dbs.length(); i++) {
+      final JSONObject db = dbs.getJSONObject(i);
+      assertThat(db.getString("name")).isNotEmpty().doesNotStartWith(".");
+      assertThat(db.has("fingerprint")).as("nothing is hashed").isFalse();
+      assertThat(db.has("lastTxId")).isFalse();
+    }
+    assertThat(response.getString("peerId")).isEqualTo(raft.getLocalPeerId().toString());
+    assertThat(response.getLong("snapshotIndex")).isEqualTo(marker.getIndex());
+
+    final LeaderDatabaseQuery.BootstrapState state = LeaderDatabaseQuery.fetchDatabaseNames(raft.getLocalPeerId().toString(),
+        "localhost:" + getServerHttpPort(0), null, raft.getClusterToken(), 30_000L, getServer(0));
+    assertThat(state.snapshotTermIndex()).isEqualTo(marker);
+    assertThat(state.databases()).extracting(LeaderDatabaseQuery.DatabaseInfo::name).contains(getDatabaseName());
+    assertThat(state.databases()).as("a name alone is never reported unreadable")
+        .noneMatch(LeaderDatabaseQuery.DatabaseInfo::unreadable);
   }
 
   /** Two peers should agree on the fingerprint of an identical, just-created database. */
@@ -165,6 +199,10 @@ class PostBootstrapStateHandlerIT extends BaseRaftHATest {
   }
 
   private JSONObject postBootstrapState(final int serverIndex) throws Exception {
+    return postBootstrapState(serverIndex, new JSONObject());
+  }
+
+  private JSONObject postBootstrapState(final int serverIndex, final JSONObject request) throws Exception {
     final int httpPort = getServerHttpPort(serverIndex);
     final URL url = new URL("http://localhost:" + httpPort + "/api/v1/cluster/bootstrap-state");
     final HttpURLConnection conn = (HttpURLConnection) url.openConnection();
@@ -174,7 +212,7 @@ class PostBootstrapStateHandlerIT extends BaseRaftHATest {
         "Basic " + Base64.getEncoder().encodeToString(
             ("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes(StandardCharsets.UTF_8)));
     conn.setRequestProperty("Content-Type", "application/json");
-    conn.getOutputStream().write("{}".getBytes(StandardCharsets.UTF_8));
+    conn.getOutputStream().write(request.toString().getBytes(StandardCharsets.UTF_8));
 
     try {
       assertThat(conn.getResponseCode()).isEqualTo(200);

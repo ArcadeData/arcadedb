@@ -22,6 +22,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.server.FakeArcadeDBServer;
 import com.arcadedb.server.ServerDatabase;
+import com.arcadedb.server.monitor.DroppedDatabaseMetrics;
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.Timer;
 import io.undertow.server.HttpServerExchange;
@@ -30,6 +31,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
@@ -116,6 +119,67 @@ class AbstractServerHttpHandlerMetricsTest {
     } finally {
       AbstractServerHttpHandler.invalidateTimerCache();
     }
+  }
+
+  /**
+   * Issue #15083: the timers of a dropped database leave the cache and the registries; the values of the tag that name no
+   * database ("none", "unknown", "other") are not a dropped database, and nobody else's timers are touched.
+   */
+  @Test
+  void aDroppedDatabaseTakesItsHttpTimersWithIt() {
+    AbstractServerHttpHandler.invalidateTimerCache();
+    try {
+      AbstractServerHttpHandler.httpRequestTimer("POST", "/drop15083/{database}", "200", "dropped15083");
+      AbstractServerHttpHandler.httpRequestTimer("POST", "/drop15083/{database}", "500", "dropped15083");
+      final Timer kept = AbstractServerHttpHandler.httpRequestTimer("POST", "/drop15083/{database}", "200", "kept15083");
+      final String[] reservedValues = { "none", "unknown", "other" };
+      final Timer[] reserved = new Timer[reservedValues.length];
+      for (int i = 0; i < reservedValues.length; i++)
+        reserved[i] = AbstractServerHttpHandler.httpRequestTimer("POST", "/drop15083/{database}", "200", reservedValues[i]);
+      assertThat(httpTimersOf("dropped15083")).hasSize(2);
+
+      DroppedDatabaseMetrics.remove("dropped15083");
+      for (final String value : reservedValues)
+        DroppedDatabaseMetrics.remove(value);
+
+      assertThat(httpTimersOf("dropped15083")).as("the series of the dropped database are out of the registry").isEmpty();
+      assertThat(AbstractServerHttpHandler.httpRequestTimerCacheSize()).as("and out of the cache").isEqualTo(4);
+      assertThat(httpTimersOf("kept15083")).containsExactly(kept);
+      for (int i = 0; i < reservedValues.length; i++)
+        assertThat(httpTimersOf(reservedValues[i])).as("db=%s", reservedValues[i]).containsExactly(reserved[i]);
+    } finally {
+      AbstractServerHttpHandler.invalidateTimerCache();
+      new ArrayList<>(Metrics.globalRegistry.find("arcadedb.http.requests").tag("path", "/drop15083/{database}").meters())
+          .forEach(Metrics.globalRegistry::remove);
+    }
+  }
+
+  /**
+   * Issue #15083: a request is tagged with its database right before its timer is resolved, so one that was tagged a moment
+   * before the drop resolves the timer a moment after. It registered a series under the dropped name again, which nothing
+   * removed until the name was dropped once more. It is counted as a request tagged after the drop is: under "unknown".
+   */
+  @Test
+  void aRequestTimedAfterTheDropDoesNotRegisterTheSeriesAgain() {
+    AbstractServerHttpHandler.invalidateTimerCache();
+    try {
+      AbstractServerHttpHandler.httpRequestTimer("POST", "/drop15083/{database}", "200", "lateHttp15083");
+      DroppedDatabaseMetrics.remove("lateHttp15083");
+
+      final Timer late = AbstractServerHttpHandler.httpRequestTimer("POST", "/drop15083/{database}", "200", "lateHttp15083");
+
+      assertThat(late.getId().getTag("db")).as("the late request is counted, as one of no known database").isEqualTo("unknown");
+      assertThat(httpTimersOf("lateHttp15083")).isEmpty();
+      assertThat(AbstractServerHttpHandler.httpRequestTimerCacheSize()).isEqualTo(1);
+    } finally {
+      AbstractServerHttpHandler.invalidateTimerCache();
+      new ArrayList<>(Metrics.globalRegistry.find("arcadedb.http.requests").tag("path", "/drop15083/{database}").meters())
+          .forEach(Metrics.globalRegistry::remove);
+    }
+  }
+
+  private static Collection<Timer> httpTimersOf(final String database) {
+    return Metrics.globalRegistry.find("arcadedb.http.requests").tag("path", "/drop15083/{database}").tag("db", database).timers();
   }
 
   @Test

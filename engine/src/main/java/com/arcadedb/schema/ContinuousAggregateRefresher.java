@@ -25,8 +25,10 @@ import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
+import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.DateUtils;
@@ -446,7 +448,8 @@ public class ContinuousAggregateRefresher {
 
   /**
    * Runs the refresh of {@code impl} once the transaction open ENDS, whether it commits or rolls back (issue #10687), or at once with
-   * none. Logs a failure, never raises.
+   * none. Logs a failure, never raises. A refresh that would run inside a statement asked to stop runs in the background instead
+   * (issue #13430).
    */
   private static void scheduleRefresh(final DatabaseInternal database, final ContinuousAggregateImpl impl,
       final String sourceTypeName, final boolean inTransaction) {
@@ -454,18 +457,50 @@ public class ContinuousAggregateRefresher {
       // run at the end of a transaction, which a close does not wait for: a closed database has nothing to refresh
       if (!database.isOpen())
         return;
+      // Issue #13430: the refresh runs when the transaction ends, or later still on the background thread, and the aggregate may
+      // have been dropped meanwhile. Its backing type is found by name, and that name may now be the one of an ordinary type, whose
+      // records the refresh would replace: the aggregate registered under the name NOW is the one refreshed, and none is owed nothing
+      final ContinuousAggregateImpl registered = database.getSchema().getEmbedded().getContinuousAggregateOrNull(impl.getName());
+      if (registered != null)
+        incrementalRefresh(database, registered);
+    };
+    final Runnable inBackground = () -> {
       try {
-        incrementalRefresh(database, impl);
+        refresh.run();
       } catch (final Exception e) {
-        LogManager.instance().log(ContinuousAggregateRefresher.class, Level.WARNING,
-            "Error refreshing continuous aggregate '%s' after a change of its source type '%s': %s", e, impl.getName(),
-            sourceTypeName, e.getMessage());
+        logRefreshFailure(impl, sourceTypeName, e);
+      }
+    };
+    // Issue #13430: a statement asked to stop (terminate query, a client that went away) fails, and what it appended before is
+    // stored. The refresh those samples owe runs while the statement is still the current one of the thread, at the rollback of its
+    // transaction or as it closes, and its own commit is refused as the commit of a terminated statement (#9680): it was logged and
+    // never run again. It runs on the background thread of the database instead, where no statement is current: when the statement
+    // is known to be stopping, and when the refresh finds out as it runs. One that cannot be handed over (the database is closing)
+    // is tried here, as before
+    final Runnable owed = () -> {
+      final RunningQuery statement = RunningQuery.current();
+      final LocalSchema schema = database.getSchema().getEmbedded();
+      if (statement != null && statement.isTerminated() && !statement.isEnded() && schema.runOwedInBackground(inBackground, null))
+        return;
+      try {
+        refresh.run();
+      } catch (final QueryTerminatedException e) {
+        if (!schema.runOwedInBackground(inBackground, null))
+          logRefreshFailure(impl, sourceTypeName, e);
+      } catch (final Exception e) {
+        logRefreshFailure(impl, sourceTypeName, e);
       }
     };
     if (inTransaction)
-      database.getTransaction().addAfterCompletionCallbackIfAbsent(refreshCallbackKey(impl.getName()), refresh);
+      database.getTransaction().addAfterCompletionCallbackIfAbsent(refreshCallbackKey(impl.getName()), owed);
     else
-      refresh.run();
+      owed.run();
+  }
+
+  private static void logRefreshFailure(final ContinuousAggregateImpl impl, final String sourceTypeName, final Exception e) {
+    LogManager.instance().log(ContinuousAggregateRefresher.class, Level.WARNING,
+        "Error refreshing continuous aggregate '%s' after a change of its source type '%s': %s", e, impl.getName(), sourceTypeName,
+        e.getMessage());
   }
 
   /**

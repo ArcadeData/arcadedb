@@ -26,6 +26,7 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.mcp.MCPDispatcher.MCPResponse;
+import com.arcadedb.server.http.handler.ResponseHeap;
 import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
@@ -166,8 +167,9 @@ public class MCPStdioServer {
         if (line.isBlank())
           continue;
 
-        try {
-          final String response = dispatch(line.trim());
+        // The heap the answer takes, charged to the budget the queries share until it has been written
+        try (final ResponseHeap heap = new ResponseHeap(MCPDispatcher.HEAP_OPERATION)) {
+          final String response = dispatch(line.trim(), heap);
           if (response != null) {
             output.println(response);
             output.flush();
@@ -195,18 +197,18 @@ public class MCPStdioServer {
    * Dispatches one newline-delimited message, which MCP 2025-03-26 allows to be either a single JSON-RPC
    * object or a batch array. Returns the line to write back, or null when there is nothing to answer.
    */
-  private String dispatch(final String line) {
+  private String dispatch(final String line, final ResponseHeap heap) {
     if (line.charAt(0) == '[') {
       final JSONArray batch = new JSONArray(line);
       if (batch.isEmpty())
         return jsonRpcError(null, -32600, "Invalid Request: empty batch");
 
-      final JSONArray responses = dispatcher.dispatchBatch(batch, user, STDIO_CLIENT);
+      final JSONArray responses = dispatcher.dispatchBatch(batch, user, STDIO_CLIENT, heap);
       // A batch containing only notifications and/or responses produces no output.
       return responses.isEmpty() ? null : responses.toString();
     }
 
-    final MCPResponse response = dispatcher.dispatch(new JSONObject(line), user, STDIO_CLIENT);
+    final MCPResponse response = dispatcher.dispatch(new JSONObject(line), user, STDIO_CLIENT, heap);
 
     // A null body is a one-way notification or response, which is written back as nothing at all.
     return response.json() == null ? null : response.json().toString();

@@ -200,7 +200,7 @@ final class BootstrapInstaller {
 
       final long persistedApplied = sm.appliedIndexes.readPersistedAppliedIndex(databaseName);
       if (persistedApplied >= entryIndex) {
-        if (localServer != null && localServer.existsDatabase(databaseName)) {
+        if (localServer != null && localServer.isDatabaseOpenOrIdle(databaseName)) {
           LogManager.instance().log(sm, Level.INFO,
               "Database '%s' already reinstalled by this entry in a previous session (persistedAppliedIndex=%d >= "
                   + "entryIndex=%d) and is registered on this node; skipping the snapshot re-download",
@@ -242,7 +242,7 @@ final class BootstrapInstaller {
     }
 
     // Normal create flow: skip if the database is already present locally.
-    if (sm.server.existsDatabase(databaseName)) {
+    if (sm.server.isDatabaseOpenOrIdle(databaseName)) {
       HALog.log(sm, HALog.TRACE, "Database '%s' already present, skipping install-database entry", databaseName);
       return;
     }
@@ -373,7 +373,7 @@ final class BootstrapInstaller {
     // per-database directories rather than a file inside them, so the wipe-and-resync recovery this repo's own
     // runbook prescribes - stop the follower, delete the bad copy, start it again - leaves the entry intact
     // while the database it describes is gone.
-    final boolean registeredLocally = sm.server.existsDatabase(dbName);
+    final boolean registeredLocally = sm.server.isDatabaseOpenOrIdle(dbName);
 
     if (persistedApplied >= index && registeredLocally) {
       HALog.log(sm, HALog.BASIC,
@@ -675,7 +675,7 @@ final class BootstrapInstaller {
 
     // No local copy, so the full resync above has nothing to iterate over: it reinstalls the databases this
     // server has REGISTERED, and this one is exactly the one it does not have. Retry the targeted install.
-    if (sm.server.existsDatabase(dbName)) {
+    if (sm.server.isDatabaseOpenOrIdle(dbName)) {
       LogManager.instance().log(sm, Level.INFO,
           "Bootstrap snapshot retry skipped for '%s': the database is registered again, another path installed it", dbName);
       return;

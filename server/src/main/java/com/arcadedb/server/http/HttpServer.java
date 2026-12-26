@@ -25,6 +25,7 @@ import com.arcadedb.network.binary.SocketFactory;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ServerException;
 import com.arcadedb.server.ServerPlugin;
+import com.arcadedb.server.http.handler.BackupArchiveHandler;
 import com.arcadedb.server.http.handler.DeleteApiTokenHandler;
 import com.arcadedb.server.http.handler.DeleteGroupHandler;
 import com.arcadedb.server.http.handler.DeleteUserHandler;
@@ -391,6 +392,8 @@ public class HttpServer implements ServerPlugin {
     final GetReadyHandler readyHandler = new GetReadyHandler(this);
     final GetHealthHandler healthHandler = new GetHealthHandler(this);
 
+    final BackupArchiveHandler backupArchiveHandler = new BackupArchiveHandler(this);
+
     routes.addPrefixPath("/ws", new WebSocketConnectionHandler(this, webSocketEventBus));
     routes.addPrefixPath("/api/v1", basicRoutes
         .post("/batch/{database}", newPostBatchHandler())
@@ -425,6 +428,8 @@ public class HttpServer implements ServerPlugin {
         .post("/server/users", new PostUserHandler(this))
         .put("/server/users", new PutUserHandler(this))
         .delete("/server/users", new DeleteUserHandler(this))
+        .get("/server/backups/{database}/{archive}", backupArchiveHandler)
+        .delete("/server/backups/{database}/{archive}", backupArchiveHandler)
         .get("/server/support", new SupportHandler(this, SupportHandler.Action.STATUS))
         .post("/server/support/register", new SupportHandler(this, SupportHandler.Action.REGISTER))
         .delete("/server/support/register", new SupportHandler(this, SupportHandler.Action.UNREGISTER))

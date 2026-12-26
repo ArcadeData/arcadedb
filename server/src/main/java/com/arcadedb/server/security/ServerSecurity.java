@@ -906,6 +906,7 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     final String name = userConfiguration.getString("name");
     // Before the replication below: the entry it submits is applied by every peer, which does not check the name again
     UserNameCheck.requireStorableName(name);
+    requireReadableDatabases(userConfiguration);
 
     final HAServerPlugin ha = server != null ? server.getHA() : null;
     if (ha == null) {
@@ -1008,6 +1009,23 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
             + "copy, or restore '%s' to the cluster's version. Nothing was changed",
         what, document, installed, live, fileName, users ? "" : ", including the migration of legacy plaintext "
             + "tokens it triggers", document, fileName));
+  }
+
+  /**
+   * Refuses a new user whose per-database group lists the permission evaluator cannot read (see {@link SecurityDefinitionCheck}).
+   * Stored as it came, such a user answered every request that reached a database with an internal error, and an HA cluster
+   * replicated it. Before the replication, like the name check: the entry is applied by every peer, which does not check it again.
+   * <p>
+   * Only for a user being created, whose whole document is the caller's. An update is checked where the caller's part of it
+   * is still apart from the stored one ({@code ServerControlPlane.updateUser}): checked here, on the merged document, a
+   * password change of a user whose stored grants predate the check would be refused for something the request did not send.
+   */
+  private static void requireReadableDatabases(final JSONObject userConfiguration) {
+    if (!userConfiguration.has("databases"))
+      return;
+    final String problem = SecurityDefinitionCheck.userDatabasesProblem(userConfiguration.get("databases"));
+    if (problem != null)
+      throw new IllegalArgumentException(problem);
   }
 
   /**
@@ -1205,9 +1223,9 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
    * {@code POST /api/v1/server} forward, the gRPC admin RPCs refuse off-leader, and openCypher
    * {@code CREATE/ALTER/DROP USER} reach these entry points only after {@code RaftReplicatedDatabase.command} has
    * forwarded the non-idempotent statement. What remained was host code running with the engine's privileges: a
-   * JavaScript/Java trigger or a {@code LANGUAGE js} function gets the real {@code database} object, so it can call
-   * {@code database.getSecurity().createUser(...)}, and a function called from an idempotent {@code SELECT} runs on
-   * a follower without any forward. There the mutation was built from the follower's own, possibly lagging, view of
+   * Java trigger gets the real {@code database} object, so it can call {@code database.getSecurity().createUser(...)}, and
+   * what an idempotent {@code SELECT} calls runs on a follower without any forward (a script reaches no member of the
+   * {@link SecurityManager}, on any node). There the mutation was built from the follower's own, possibly lagging, view of
    * the user list and decided off the leader. The compare-and-set of #7509 kept that safe but not cheap: the stale
    * payload could be refused and retried, and deciding whether to attach the precondition could dial every peer
    * synchronously ({@code RaftHAPlugin.preconditionEveryPeerCanRead}) while this node's security monitor was held.

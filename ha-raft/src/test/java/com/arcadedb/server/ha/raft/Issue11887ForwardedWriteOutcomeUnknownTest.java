@@ -104,6 +104,8 @@ class Issue11887ForwardedWriteOutcomeUnknownTest {
     final ArcadeDBServer server = TestServerHelper.unstartedServer((String) null, cfg);
     final LocalDatabase local = mock(LocalDatabase.class);
     when(local.getConfiguration()).thenReturn(server.getConfiguration());
+    // Open: an in-process caller of a closed database is not forwarded
+    when(local.isOpen()).thenReturn(true);
     final FakeRaftHAServer raft = FakeRaftHAServer.detached();
     raft.leaderHttpAddress(leaderHttpAddress);
     raft.clusterToken("test-token");

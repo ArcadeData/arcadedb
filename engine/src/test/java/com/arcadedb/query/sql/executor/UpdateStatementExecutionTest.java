@@ -747,9 +747,9 @@ public class UpdateStatementExecutionTest extends TestHelper {
     assertThat(result.hasNext()).isTrue();
     final Result item = result.next();
     assertThat(item).isNotNull();
-    final Map<String, Object> before = item.getProperty("emb");
-    assertThat((String) before.get("sub")).isEqualTo("foo");
-    assertThat((String) before.get("aaa")).isEqualTo("bar");
+    final EmbeddedDocument before = item.getProperty("emb");
+    assertThat(before.getString("sub")).isEqualTo("foo");
+    assertThat(before.getString("aaa")).isEqualTo("bar");
     assertThat(result.hasNext()).isFalse();
     result.close();
 
@@ -759,6 +759,108 @@ public class UpdateStatementExecutionTest extends TestHelper {
     assertThat(after.getPropertyNames().contains("sub")).isFalse();
     assertThat(after.getString("aaa")).isEqualTo("bar");
     persisted.close();
+  }
+
+  /**
+   * Issue #14811: the BEFORE image of an embedded document is an embedded document of the same type, as RETURN AFTER and SELECT
+   * answer it, and not a plain map without its @type, at the top level and as the element of a LIST OF a document type. It stays
+   * a snapshot (issue #6517): a field removed by the statement is still in it.
+   */
+  @Test
+  void returnBeforeKeepsTheTypeOfAnEmbeddedDocument() {
+    final String ownerType = "returnBeforeEmbOwner";
+    final String embeddedType = "returnBeforeEmb";
+    final DocumentType owner = database.getSchema().createDocumentType(ownerType);
+    database.getSchema().createDocumentType(embeddedType);
+    owner.createProperty("l", Type.LIST, embeddedType);
+    database.command("sql", "INSERT INTO " + ownerType + " SET k = 1, e = {'@type': '" + embeddedType + "', 'x': 1, 'y': 2}, "
+        + "l = [{'@type': '" + embeddedType + "', 'x': 3, 'y': 4}]").close();
+
+    try (final ResultSet result = database.command("sql",
+        "UPDATE " + ownerType + " REMOVE e.x RETURN BEFORE e, e.@type AS et, l WHERE k = 1")) {
+      final Result item = result.next();
+      assertThat(item.<String>getProperty("et")).isEqualTo(embeddedType);
+      final EmbeddedDocument before = item.getProperty("e");
+      assertThat(before.getTypeName()).isEqualTo(embeddedType);
+      assertThat(before.getInteger("x")).as("the removed field is still in the BEFORE image").isEqualTo(1);
+      assertThat(before.getInteger("y")).isEqualTo(2);
+      final List<EmbeddedDocument> list = item.getProperty("l");
+      assertThat(list.getFirst().getTypeName()).isEqualTo(embeddedType);
+      assertThat(list.getFirst().getInteger("x")).isEqualTo(3);
+      assertThat(result.hasNext()).isFalse();
+    }
+
+    try (final ResultSet persisted = database.query("sql", "SELECT e FROM " + ownerType)) {
+      assertThat(persisted.next().<EmbeddedDocument>getProperty("e").has("x")).isFalse();
+    }
+  }
+
+  /**
+   * Issue #14811: an embedded document held as a value of a MAP property is an embedded document of its type in the BEFORE image
+   * too, as SELECT answers it, and the map around it stays a map.
+   */
+  @Test
+  void returnBeforeKeepsTheTypeOfAnEmbeddedDocumentInsideAMap() {
+    final String ownerType = "returnBeforeEmbInMapOwner";
+    final String embeddedType = "returnBeforeEmbInMap";
+    database.getSchema().createDocumentType(ownerType).createProperty("m", Type.MAP);
+    database.getSchema().createDocumentType(embeddedType);
+    database.transaction(() -> {
+      final MutableDocument doc = database.newDocument(ownerType).set("k", 1);
+      final Map<String, Object> map = new HashMap<>();
+      map.put("b", new HashMap<>(Map.of("z", 2)));
+      doc.set("m", map);
+      doc.newEmbeddedDocument(embeddedType, "m", "a").set("x", 1);
+      doc.save();
+    });
+
+    try (final ResultSet stored = database.query("sql", "SELECT m FROM " + ownerType)) {
+      final Map<String, Object> map = stored.next().getProperty("m");
+      assertThat(map.get("a")).as("the fixture stores an embedded document inside the map").isInstanceOf(EmbeddedDocument.class);
+    }
+
+    try (final ResultSet result = database.command("sql", "UPDATE " + ownerType + " SET k = 2 RETURN BEFORE m WHERE k = 1")) {
+      final Map<String, Object> before = result.next().getProperty("m");
+      assertThat(before.get("a")).isInstanceOf(EmbeddedDocument.class);
+      final EmbeddedDocument embedded = (EmbeddedDocument) before.get("a");
+      assertThat(embedded.getTypeName()).isEqualTo(embeddedType);
+      assertThat(embedded.getInteger("x")).isEqualTo(1);
+      assertThat(before.get("b")).isInstanceOf(Map.class);
+      assertThat(result.hasNext()).isFalse();
+    }
+  }
+
+  /**
+   * Issue #14811: the BEFORE image copies the stored properties of an embedded document as they are. A non-reserved
+   * {@code @}-prefixed property is a legal name and is kept, and a value written before a property of that name was declared
+   * on the embedded type is answered as stored, not converted to the declared type (which would fail the statement).
+   */
+  @Test
+  void returnBeforeCopiesTheStoredPropertiesOfAnEmbeddedDocumentAsTheyAre() {
+    final String ownerType = "returnBeforeEmbAsStoredOwner";
+    final String embeddedType = "returnBeforeEmbAsStored";
+    database.getSchema().createDocumentType(ownerType);
+    final DocumentType embedded = database.getSchema().createDocumentType(embeddedType);
+    database.transaction(() -> {
+      final MutableDocument doc = database.newDocument(ownerType).set("k", 1);
+      doc.newEmbeddedDocument(embeddedType, "e").set("@special", "kept").set("x", "abc");
+      doc.save();
+    });
+    embedded.createProperty("x", Type.INTEGER);
+
+    try (final ResultSet stored = database.query("sql", "SELECT e FROM " + ownerType)) {
+      final EmbeddedDocument e = stored.next().getProperty("e");
+      assertThat(e.getString("@special")).as("the fixture stores the @-prefixed property").isEqualTo("kept");
+      assertThat(e.get("x")).isEqualTo("abc");
+    }
+
+    try (final ResultSet result = database.command("sql", "UPDATE " + ownerType + " SET k = 2 RETURN BEFORE e WHERE k = 1")) {
+      final EmbeddedDocument before = result.next().getProperty("e");
+      assertThat(before.getTypeName()).isEqualTo(embeddedType);
+      assertThat(before.getString("@special")).isEqualTo("kept");
+      assertThat(before.get("x")).isEqualTo("abc");
+      assertThat(result.hasNext()).isFalse();
+    }
   }
 
   @Test

@@ -38,6 +38,16 @@ public class AndBlock extends BooleanExpression {
   // What each child sets ($score, $similarity), worked out on the first evaluation: one array, so a concurrent execution sees
   // either nothing or all of it
   private byte[] scoringChildren;
+  // The order the children are evaluated in, worked out on the first evaluation (issue #13962)
+  private transient EvaluationOrder evaluationOrder;
+
+  /**
+   * The children in the order they are evaluated: the {@link BooleanExpression#isCheapAndInfallible() cheap and infallible} ones
+   * first, then the others, each group in the order it was written. {@code indexes} is null when that is the written order.
+   * {@code size} is the number of children it was worked out for.
+   */
+  private record EvaluationOrder(int size, int[] indexes) {
+  }
 
   public AndBlock() {
     this.subBlocks = new ArrayList<>();
@@ -56,10 +66,12 @@ public class AndBlock extends BooleanExpression {
       return true;
 
     final byte[] scoring = scoringChildren(context);
+    final int[] order = evaluationOrder();
     Float kept = null;
     Float keptSimilarity = null;
     Boolean hasNull = false;
-    for (int i = 0; i < subBlocks.size(); i++) {
+    for (int k = 0; k < subBlocks.size(); k++) {
+      final int i = order == null ? k : order[k];
       final Boolean result = subBlocks.get(i).evaluate(currentRecord, context);
       if (result == null) {
         hasNull = true;
@@ -93,6 +105,68 @@ public class AndBlock extends BooleanExpression {
     return current;
   }
 
+  /**
+   * The indexes of the children in the order to evaluate them, or null for the written order (issue #13962). A conjunct that only
+   * compares or null-tests plain property reads is evaluated before the ones written ahead of it, so {@code costly(x) AND kind =
+   * 'a'} does not pay {@code costly(x)} for the rows {@code kind = 'a'} rejects. Only such a conjunct moves: it has no side effect
+   * and cannot throw, so it cannot fail on a row an earlier conjunct guarded it from, and the others keep their written order
+   * among themselves, so {@code x.size() > 0 AND risky(x)} still guards. The answer does not move either: an AND is false as soon
+   * as one conjunct is, and UNKNOWN only when none is false, whatever the order.
+   */
+  private int[] evaluationOrder() {
+    EvaluationOrder current = evaluationOrder;
+    final int size = subBlocks.size();
+    if (current == null || current.size != size) {
+      // benign race: a concurrent execution computes the same value
+      current = new EvaluationOrder(size, cheapFirst());
+      evaluationOrder = current;
+    }
+    return current.indexes;
+  }
+
+  private int[] cheapFirst() {
+    final int size = subBlocks.size();
+    boolean[] cheap = null;
+    boolean costlyBefore = false;
+    boolean reordered = false;
+    for (int i = 0; i < size; i++) {
+      final BooleanExpression child = subBlocks.get(i);
+      if (child != null && child.isCheapAndInfallible()) {
+        if (cheap == null)
+          cheap = new boolean[size];
+        cheap[i] = true;
+        if (costlyBefore)
+          reordered = true;
+      } else
+        costlyBefore = true;
+    }
+    if (!reordered)
+      return null;
+
+    final int[] indexes = new int[size];
+    int next = 0;
+    for (int i = 0; i < size; i++)
+      if (cheap[i])
+        indexes[next++] = i;
+    for (int i = 0; i < size; i++)
+      if (!cheap[i])
+        indexes[next++] = i;
+    return indexes;
+  }
+
+  /**
+   * An AND of cheap and infallible conjuncts is cheap and infallible too (issue #13962).
+   */
+  @Override
+  public boolean isCheapAndInfallible() {
+    if (subBlocks.isEmpty())
+      return false;
+    for (final BooleanExpression child : subBlocks)
+      if (child == null || !child.isCheapAndInfallible())
+        return false;
+    return true;
+  }
+
   /** What each child sets, worked out once: {@link #NO_SCORING_CHILD} when no child sets {@code $score}. */
   private byte[] scoringChildren(final CommandContext context) {
     byte[] children = scoringChildren;
@@ -119,10 +193,12 @@ public class AndBlock extends BooleanExpression {
 
     // UNKNOWN AND FALSE is FALSE: a later false operand still decides the result (SQL three-valued logic)
     final byte[] scoring = scoringChildren(context);
+    final int[] order = evaluationOrder();
     Float kept = null;
     Float keptSimilarity = null;
     boolean hasNull = false;
-    for (int i = 0; i < subBlocks.size(); i++) {
+    for (int k = 0; k < subBlocks.size(); k++) {
+      final int i = order == null ? k : order[k];
       final Boolean result = subBlocks.get(i).evaluate(currentRecord, context);
       if (result == null)
         hasNull = true;

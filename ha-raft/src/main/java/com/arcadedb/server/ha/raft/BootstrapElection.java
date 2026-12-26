@@ -995,7 +995,7 @@ class BootstrapElection {
   Map<String, PeerState> computeLocalStates(final RaftPeerId localId, final Set<String> dbFilter) {
     final Map<String, PeerState> result = new HashMap<>();
     final long settleDeadline = System.currentTimeMillis() + BootstrapFingerprint.SETTLE_MAX_WAIT_MILLIS;
-    for (final String dbName : server.getDatabaseNames()) {
+    for (final String dbName : server.getOpenOrIdleDatabaseNames()) {
       if (!dbFilter.contains(dbName))
         continue;
       try {
@@ -1014,7 +1014,7 @@ class BootstrapElection {
 
   private List<String> collectLocalDatabaseNames() {
     final List<String> out = new ArrayList<>();
-    for (final String dbName : server.getDatabaseNames())
+    for (final String dbName : server.getOpenOrIdleDatabaseNames())
       if (!ArcadeDBServer.isReservedDatabaseName(dbName))
         out.add(dbName);
     return out;

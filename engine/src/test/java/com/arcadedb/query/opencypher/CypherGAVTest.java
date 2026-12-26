@@ -1871,8 +1871,8 @@ class CypherGAVTest {
     }
 
     /**
-     * The count is taken from the walks only where nothing else reads the rows: another RETURN item, a predicate besides
-     * {@code b <> a}, or a count that is not DISTINCT keeps the rows and the aggregation. Every form answers what the rows answer.
+     * The count is taken from the walks only where nothing else reads the rows: another RETURN item, a predicate that
+     * reads both ends besides {@code b <> a}, or a count that is not DISTINCT keeps the rows and the aggregation. Every form answers what the rows answer.
      */
     @Test
     void theCountIsFusedOnlyWhereNothingElseReadsTheRows() {
@@ -1897,9 +1897,10 @@ class CypherGAVTest {
           // the end the walk starts from: counted when its walk reaches an end vertex
           "MATCH (a:V {id: 2})-[:E*1..3]->(b:V) WHERE b <> a RETURN count(DISTINCT a) AS c",
           "MATCH (a:V)-[:E*1..3]->(b:W) RETURN count(DISTINCT a) AS c",
-          "MATCH (a:V)-[:E*1..1]->(b:V) WHERE b <> a RETURN count(DISTINCT a) AS c" };
+          "MATCH (a:V)-[:E*1..1]->(b:V) WHERE b <> a RETURN count(DISTINCT a) AS c",
+          // a condition that reads only the end the walk reaches is tested on it (issue #15730)
+          "MATCH (a:V)-[:E*1..3]->(b:V) WHERE b <> a AND b.id > 1 RETURN count(DISTINCT b) AS c" };
       final String[] notFused = {
-          "MATCH (a:V)-[:E*1..3]->(b:V) WHERE b <> a AND b.id > 1 RETURN count(DISTINCT b) AS c",
           "MATCH (a:V)-[:E*1..3]->(b:V) WHERE b.id <> a.id RETURN count(DISTINCT b) AS c",
           "MATCH (a:V)-[:E*1..3]->(b:V) RETURN count(DISTINCT b) AS c, count(DISTINCT a) AS d",
           "MATCH (a:V)-[:E*1..3]->(b:V) RETURN count(DISTINCT b.id) AS c" };

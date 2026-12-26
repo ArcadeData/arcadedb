@@ -248,6 +248,10 @@ class RaftPropertiesBuilder {
    * decoded entries on its heap before it applied a single one, which on a 1GB heap left no room for the page cache and
    * the catch-up itself. Once running, the cache holds the open segment plus this many closed ones, which is what the
    * budget is divided by.
+   * <p>
+   * That eviction only drops a closed segment Ratis deems safe to evict, and after a restart Ratis 3.3.1 deems none past
+   * the snapshot safe until the open segment rolls: the replay of the log tail decoded every one of them and kept it
+   * (issue #15490). {@link RaftLogReplayCacheRelease} lifts that once the server has started.
    */
   static int cachedClosedSegmentsMax(final long cacheBytes, final long segmentBytes) {
     final long segments = cacheBytes / Math.max(1L, segmentBytes) - 1; // the open segment is always cached

@@ -27,7 +27,10 @@ import com.arcadedb.utility.DateUtils;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -35,6 +38,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.Timer;
@@ -490,9 +494,20 @@ public class ServerQueryProfiler {
         if (!dir.mkdirs())
           return;
 
+      // The name has a resolution of one second, and a run is never allowed to replace another one: two runs stopped within the
+      // same second (a script that profiles one statement after the other) get a sequence number after the timestamp
       final String timestamp = LocalDateTime.now().format(DateUtils.FILE_NAME_TIMESTAMP_SECONDS);
-      final File file = new File(dir, "profiler-run-" + timestamp + ".json");
-      Files.writeString(file.toPath(), results.toString(2));
+      final byte[] content = results.toString(2).getBytes(StandardCharsets.UTF_8);
+      File file;
+      for (int sequence = 0; ; sequence++) {
+        file = new File(dir, runFileName(timestamp, sequence));
+        try {
+          Files.write(file.toPath(), content, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+          break;
+        } catch (final FileAlreadyExistsException e) {
+          // TAKEN BY AN EARLIER RUN OF THE SAME SECOND: TRY THE NEXT SEQUENCE
+        }
+      }
 
       // Enforce retention
       cleanOldFiles(dir);
@@ -501,6 +516,19 @@ public class ServerQueryProfiler {
     } catch (final IOException e) {
       LogManager.instance().log(this, Level.WARNING, "Error saving profiler results to disk", e);
     }
+  }
+
+  /**
+   * The name of the run saved at {@code timestamp} with the given sequence within that second (issue #15050): the first run
+   * of a second has none, the next ones {@code _001}, {@code _002}, ... A run of one second can share its modification
+   * time with the others on a filesystem with a coarse one, and {@link #listSavedRuns()} and {@link #cleanOldFiles(File)}
+   * break that tie by name, so each name must sort after the one saved before it: '_' sorts after the '.' of the unsuffixed
+   * name, and the zero padding puts the tenth after the ninth.
+   */
+  static String runFileName(final String timestamp, final int sequence) {
+    if (sequence == 0)
+      return "profiler-run-" + timestamp + ".json";
+    return "profiler-run-" + timestamp + "_" + String.format(Locale.ROOT, "%03d", sequence) + ".json";
   }
 
   static void cleanOldFiles(final File dir) {

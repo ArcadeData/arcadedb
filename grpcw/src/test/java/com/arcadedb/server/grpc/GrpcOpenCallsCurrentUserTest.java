@@ -644,6 +644,26 @@ class GrpcOpenCallsCurrentUserTest extends BaseGraphServerTest {
     assertThat(countOf("Open")).isZero();
   }
 
+  // Issue #14529: the chunk sequence is checked after the user, so a user that was dropped is told so and not that its chunk
+  // was numbered badly
+  @Test
+  void aBidirectionalInsertEndsWhenItsUserWasDroppedBeforeAChunkSequenceBelowOneIsRefused() {
+    final BidiOutcome outcome = new BidiOutcome();
+    final StreamObserver<InsertRequest> stream = service.insertBidirectional(outcome);
+
+    stream.onNext(start());
+    await().atMost(Duration.ofSeconds(30)).until(() -> outcome.started);
+    stream.onNext(bidiChunk("a", 1));
+    await().atMost(Duration.ofSeconds(30)).until(() -> outcome.acknowledged >= 1);
+    getServer(0).getSecurity().dropUser(USER);
+    stream.onNext(bidiChunk("b", 0));
+    await().atMost(Duration.ofSeconds(30)).until(() -> outcome.error != null);
+
+    assertThat(Status.fromThrowable(outcome.error).getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+    assertThat(outcome.acknowledged).isEqualTo(1);
+    assertThat(countOf("Open")).isZero();
+  }
+
   @Test
   void aBidirectionalInsertDoesNotCommitWhenItsUserWasDropped() {
     final BidiOutcome outcome = new BidiOutcome();

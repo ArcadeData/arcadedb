@@ -171,6 +171,8 @@ class GavEdgePropertyDeclarationTest extends TestHelper {
     assertThat(view.hasEdgeProperties()).isTrue();
     assertThat(view.getEdgePropertyFilter()).containsExactly("w");
     assertThat(view.hasEdgeProperty("R", "w")).as("the column the weighted calls read").isTrue();
+    // the S edge holds w = 2.5 and S does not declare it: the INTEGER column of R would serve 2.0 (issue #13188)
+    assertThat(view.hasEdgeProperty("S", "w")).as("no column that cannot hold the value of the S edge").isFalse();
   }
 
   /**

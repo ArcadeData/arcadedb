@@ -57,6 +57,10 @@ import java.util.TreeSet;
  */
 public class LogicalPlan {
   private final CypherStatement statement;
+  /** The MATCH clauses the plan is made of: the statement's, or those of one of its segments (#15769). */
+  private final List<MatchClause> matchClauses;
+  /** Whether the WHERE of the statement itself is one of the filters: not for a segment, which is only some of its clauses. */
+  private final boolean wholeStatement;
   private final Map<String, LogicalNode> nodes;
   /**
    * Every node written in a pattern, anonymous ones included, keyed by the variable the plan binds it
@@ -78,13 +82,15 @@ public class LogicalPlan {
   private final ReturnClause returnClause;
   private int anonNodeCounter = 0;
 
-  private LogicalPlan(final CypherStatement statement) {
+  private LogicalPlan(final CypherStatement statement, final List<MatchClause> matchClauses, final boolean wholeStatement) {
     this.statement = statement;
+    this.matchClauses = matchClauses;
+    this.wholeStatement = wholeStatement;
     this.nodes = new HashMap<>();
     this.patternNodes = new LinkedHashMap<>();
     this.relationships = new ArrayList<>();
     this.whereFilters = new ArrayList<>();
-    this.returnClause = statement.getReturnClause();
+    this.returnClause = wholeStatement ? statement.getReturnClause() : null;
   }
 
   /**
@@ -95,6 +101,8 @@ public class LogicalPlan {
    */
   LogicalPlan(final Map<String, LogicalNode> nodes) {
     this.statement = null;
+    this.matchClauses = null;
+    this.wholeStatement = true;
     this.nodes = new HashMap<>(nodes);
     this.patternNodes = new LinkedHashMap<>(nodes);
     this.relationships = new ArrayList<>();
@@ -120,7 +128,21 @@ public class LogicalPlan {
    * @return logical plan
    */
   public static LogicalPlan fromAST(final CypherStatement statement) {
-    final LogicalPlan plan = new LogicalPlan(statement);
+    return build(new LogicalPlan(statement, statement.getMatchClauses(), true));
+  }
+
+  /**
+   * Extracts the logical plan of some MATCH clauses of a statement, one of its segments (#15769): their patterns and the WHERE of
+   * each of them, without the WHERE of the statement itself. The relationships are numbered by their clause among {@code matches}.
+   *
+   * @param statement the statement the clauses are part of
+   * @param matches   the clauses
+   */
+  public static LogicalPlan fromMatches(final CypherStatement statement, final List<MatchClause> matches) {
+    return build(new LogicalPlan(statement, matches, false));
+  }
+
+  private static LogicalPlan build(final LogicalPlan plan) {
     plan.extractPatterns();
     plan.extractFilters();
     plan.lowerInlinePropertiesToFilters();
@@ -131,7 +153,6 @@ public class LogicalPlan {
    * Extracts node and relationship patterns from MATCH clauses.
    */
   private void extractPatterns() {
-    final List<MatchClause> matchClauses = statement.getMatchClauses();
     if (matchClauses == null || matchClauses.isEmpty()) {
       return;
     }
@@ -152,9 +173,7 @@ public class LogicalPlan {
    * Extracts nodes and relationships from a single path pattern.
    * Anonymous nodes (no variable) receive a synthetic internal name so that
    * consecutive hops can refer to the same intermediate vertex, but they are
-   * NOT added to the nodes map. Only named nodes go into the map so that the
-   * AnchorSelector keeps its existing behavior (anonymous-only patterns fall
-   * back via an empty nodes map, which is relied on by count push-down).
+   * NOT added to the nodes map, which holds what the query named.
    * The synthetic prefix "  __anon" (two leading spaces) mirrors the convention
    * in CypherExecutionPlan and cannot collide with user-defined variable names.
    * <p>
@@ -293,26 +312,21 @@ public class LogicalPlan {
 
   /**
    * Returns true when every node in the pattern carries a label set the physical operators can
-   * represent: exactly one label, a disjunction the anchor scan can enumerate, or no label at all on a
-   * node a relationship reaches.
+   * represent: exactly one label, a disjunction the anchor scan can enumerate, or no label at all.
    * <p>
    * {@code (a:A:B)} - written that way, or arrived at by merging {@code (a:A)} with a later
    * {@code (a:B)} - names the composite type {@code A~B}, which a vertex labelled {@code A:B:C} does
    * not extend, so a scan of it would miss rows. A disjunction merged with any further label is not
    * expressible at all. Both send the query to the ordinary pipeline, which evaluates the labels one
-   * by one (issue #6322). A node with no label is only ever reached by an expansion, which accepts any
-   * vertex: the anchor selection never starts from it (issue #11904). A lone one would have to be a scan of
-   * every vertex type, which no anchor operator is.
+   * by one (issue #6322). A node with no label is reached by an expansion, which accepts any vertex, or scanned
+   * over every vertex type (#15730).
    */
   public boolean hasRepresentableLabelSets() {
     if (!mixedLabelDisjunctions.isEmpty())
       return false;
-    for (final LogicalNode node : patternNodes.values()) {
-      if (node.getLabels().isEmpty() && !isNodeConnected(node.getVariable()))
-        return false;
+    for (final LogicalNode node : patternNodes.values())
       if (node.getLabels().size() > 1 && !node.isLabelDisjunction())
         return false;
-    }
     return true;
   }
 
@@ -321,13 +335,12 @@ public class LogicalPlan {
    */
   private void extractFilters() {
     // Statement-level WHERE clause
-    final WhereClause statementWhere = statement.getWhereClause();
+    final WhereClause statementWhere = wholeStatement ? statement.getWhereClause() : null;
     if (statementWhere != null) {
       whereFilters.add(statementWhere);
     }
 
     // MATCH-level WHERE clauses
-    final List<MatchClause> matchClauses = statement.getMatchClauses();
     if (matchClauses != null) {
       for (final MatchClause matchClause : matchClauses) {
         final WhereClause matchWhere = matchClause.getWhereClause();

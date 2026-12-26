@@ -23,6 +23,16 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.StaticBaseServerTest;
 import com.arcadedb.utility.FileUtils;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.xnio.OptionMap;
+import org.xnio.Options;
+import org.xnio.Xnio;
+import org.xnio.XnioWorker;
+
 import java.io.File;
 import java.io.IOException;
 import java.net.BindException;
@@ -39,11 +49,6 @@ import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Nested;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.Timeout;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -52,7 +57,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * How the HTTP/HTTPS listeners bind: every address a host name resolves to, advancing through the port ranges, and
- * releasing a listener whose start failed half way.
+ * releasing a listener whose start failed half way, and finding the XNIO accept and IO threads of a listener.
  */
 class HttpListenerBindingTest {
   // Regression: #8692 localhost bound only its first resolved address
@@ -534,5 +539,35 @@ class HttpListenerBindingTest {
         connection.disconnect();
       }
     }
+  }
+
+  // Regression: #12552
+  // An {@code OutOfMemoryError} ended the thread {@code XNIO-1 Accept} and the node kept
+  // accepting TCP connections on its HTTP port that nobody answered. The HTTP server now keeps the XNIO threads it runs on
+  // and reports one that has ended, which the readiness probe reads.
+  // Regression for #12552: the accept and I/O threads of a worker are found, and their end is seen
+  @Test
+  @Timeout(value = 2, unit = TimeUnit.MINUTES) // hang detector only
+  void theXnioAcceptAndIoThreadsAreFoundAndTheirEndIsSeen() throws Exception {
+    final XnioWorker worker = Xnio.getInstance().createWorker(OptionMap.builder().set(Options.WORKER_IO_THREADS, 2).getMap());
+    final List<Thread> threads;
+    try {
+      threads = HttpServer.xnioListenerThreads(worker);
+      assertThat(threads).hasSize(3);
+      assertThat(threads).extracting(Thread::getName).contains(worker.getName() + " Accept");
+      assertThat(threads).allMatch(Thread::isAlive);
+    } finally {
+      worker.shutdownNow();
+      worker.awaitTermination(30, TimeUnit.SECONDS);
+    }
+    for (final Thread thread : threads)
+      thread.join(TimeUnit.SECONDS.toMillis(30));
+    assertThat(threads).noneMatch(Thread::isAlive);
+  }
+
+  // Regression for #12552
+  @Test
+  void noWorkerHasNoThreads() {
+    assertThat(HttpServer.xnioListenerThreads(null)).isEmpty();
   }
 }

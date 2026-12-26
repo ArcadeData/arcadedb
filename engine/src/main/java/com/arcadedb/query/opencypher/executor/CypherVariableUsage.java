@@ -42,6 +42,7 @@ import com.arcadedb.query.opencypher.ast.UnionStatement;
 import com.arcadedb.query.opencypher.ast.UnwindClause;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WithClause;
+import com.arcadedb.query.opencypher.executor.steps.SubqueryStep;
 import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
 
 import java.util.ArrayList;
@@ -199,7 +200,15 @@ public final class CypherVariableUsage {
     if (scope != null && scope.contains(variable))
       return true;
     // Otherwise inspect the inner statement's clauses (e.g. CALL { WITH r ... DELETE r }).
-    return innerStatementReferencesVariable(subqueryClause.getInnerStatement(), variable);
+    if (innerStatementReferencesVariable(subqueryClause.getInnerStatement(), variable))
+      return true;
+    // CALL (*) and an importing WITH * import every variable without naming one, so a MATCH of the body (its patterns and its
+    // WHERE) or the ORDER BY of its RETURN can be the only place that names this one (issue #15829).
+    if (SubqueryStep.computeImportedVariables(subqueryClause) != null)
+      return false;
+    final VariableReferenceFinder finder = new VariableReferenceFinder(Set.of(variable));
+    CypherExpressionWalker.walk(subqueryClause.getInnerStatement(), finder);
+    return finder.found;
   }
 
   /**
@@ -235,7 +244,8 @@ public final class CypherVariableUsage {
    * <p>
    * A {@code MATCH} answers false here because the caller reads it differently: a re-mention of the variable in a
    * pattern is counted against the pattern that binds it, and a {@code MATCH ... WHERE} is checked with the
-   * statement's own predicates.
+   * statement's own predicates. The {@code MATCH} of a {@code CALL} body that imports every variable is read by
+   * {@link #subqueryReferencesVariable}.
    */
   private static boolean clauseReadsVariable(final ClauseEntry entry, final String variable) {
     return switch (entry.getType()) {
@@ -243,8 +253,11 @@ public final class CypherVariableUsage {
     case RETURN -> returnItemsReadVariable(((ReturnClause) entry.getTypedClause()).getReturnItems(), variable);
     case WITH -> {
       final WithClause wc = entry.getTypedClause();
+      // The star of a WITH hands the row on and reads nothing of it, unless DISTINCT compares the rows: two rows that differ only in
+      // the relationship are then two rows (issue #15829). The star of an aggregating WITH is written out by the parser.
       // The ORDER BY of a WITH sorts the rows before the projection, so it reads the row's variables (issue #13139)
-      yield returnItemsReadVariable(wc.getItems(), variable)
+      yield wc.isDistinct() && hasStar(wc.getItems())
+          || returnItemsReadVariable(wc.getItems(), variable)
           || wc.getWhereClause() != null && expressionReferencesVariable(wc.getWhereClause().getConditionExpression(), variable)
           || orderByReadsVariable(wc.getOrderByClause(), variable);
     }
@@ -310,6 +323,13 @@ public final class CypherVariableUsage {
     finder.declaringPatterns.add(path);
     CypherExpressionWalker.walk(path, finder);
     return finder.found;
+  }
+
+  private static boolean hasStar(final List<ReturnClause.ReturnItem> items) {
+    for (final ReturnClause.ReturnItem item : items)
+      if (item.isStar())
+        return true;
+    return false;
   }
 
   private static boolean returnItemsReadVariable(final List<ReturnClause.ReturnItem> items, final String variable) {

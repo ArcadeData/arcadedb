@@ -228,13 +228,13 @@ class PostgresCopyStatementTest {
   void textFormatEscapesWhatTheReaderUnescapes() {
     final PostgresCopyStatement copy = PostgresCopyStatement.parse("COPY t TO STDOUT");
     final StringBuilder out = new StringBuilder();
-    copy.appendRow(out, new String[] { "a\tb\nc\rd\\e\u000Bf\bg\fh", null, "" }, new String[] { "x", "y", "z" });
+    appendRow(copy, out, new String[] { "a\tb\nc\rd\\e\u000Bf\bg\fh", null, "" }, new String[] { "x", "y", "z" });
     assertThat(out.toString()).isEqualTo("a\\tb\\nc\\rd\\\\e\\vf\\bg\\fh\t\\N\t\n");
 
     // A custom delimiter is escaped inside a value, so the reader does not split on it.
     final PostgresCopyStatement semicolon = PostgresCopyStatement.parse("COPY t TO STDOUT (DELIMITER ';', NULL 'nil')");
     out.setLength(0);
-    semicolon.appendRow(out, new String[] { "a;b", null }, new String[] { "x", "y" });
+    appendRow(semicolon, out, new String[] { "a;b", null }, new String[] { "x", "y" });
     assertThat(out.toString()).isEqualTo("a\\;b;nil\n");
 
     out.setLength(0);
@@ -248,7 +248,7 @@ class PostgresCopyStatementTest {
     final String[] names = { "a", "b", "c", "d", "e", "f" };
     final StringBuilder out = new StringBuilder();
     // plain | holds the delimiter | holds a quote (doubled) | holds a line break | NULL | empty string
-    copy.appendRow(out, new String[] { "plain", "x,y", "say \"hi\"", "two\nlines", null, "" }, names);
+    appendRow(copy, out, new String[] { "plain", "x,y", "say \"hi\"", "two\nlines", null, "" }, names);
     assertThat(out.toString())
         .as("an empty string is quoted so it can be told from NULL, which is the empty null string")
         .isEqualTo("plain,\"x,y\",\"say \"\"hi\"\"\",\"two\nlines\",,\"\"\n");
@@ -256,27 +256,34 @@ class PostgresCopyStatementTest {
     // A value equal to the NULL string is quoted, or the reader would read it back as NULL.
     final PostgresCopyStatement nullWord = PostgresCopyStatement.parse("COPY t TO STDOUT (FORMAT csv, NULL 'NULL')");
     out.setLength(0);
-    nullWord.appendRow(out, new String[] { "NULL", null, "" }, new String[] { "a", "b", "c" });
+    appendRow(nullWord, out, new String[] { "NULL", null, "" }, new String[] { "a", "b", "c" });
     assertThat(out.toString()).isEqualTo("\"NULL\",NULL,\n");
 
     // FORCE_QUOTE, by name and for every column; and an escape character other than the quote.
     final PostgresCopyStatement forced = PostgresCopyStatement.parse("COPY t TO STDOUT (FORMAT csv, FORCE_QUOTE (b), ESCAPE '\\')");
     out.setLength(0);
-    forced.appendRow(out, new String[] { "a\"b\\c", "plain" }, new String[] { "a", "b" });
+    appendRow(forced, out, new String[] { "a\"b\\c", "plain" }, new String[] { "a", "b" });
     assertThat(out.toString()).isEqualTo("\"a\\\"b\\\\c\",\"plain\"\n");
 
     final PostgresCopyStatement all = PostgresCopyStatement.parse("COPY t TO STDOUT CSV FORCE QUOTE *");
     out.setLength(0);
-    all.appendRow(out, new String[] { "1", null }, new String[] { "a", "b" });
+    appendRow(all, out, new String[] { "1", null }, new String[] { "a", "b" });
     assertThat(out.toString()).as("NULL is never quoted, even under FORCE_QUOTE").isEqualTo("\"1\",\n");
 
     // The end-of-data marker alone on a line is quoted, in a single-column result only.
     out.setLength(0);
-    copy.appendRow(out, new String[] { "\\." }, new String[] { "a" });
+    appendRow(copy, out, new String[] { "\\." }, new String[] { "a" });
     assertThat(out.toString()).isEqualTo("\"\\.\"\n");
 
     out.setLength(0);
     PostgresCopyStatement.parse("COPY t TO STDOUT (FORMAT csv, HEADER)").appendHeader(out, List.of("id", "first,last"));
     assertThat(out.toString()).isEqualTo("id,\"first,last\"\n");
+  }
+
+  /** One whole row, as the executor writes it: a value at a time. */
+  static void appendRow(final PostgresCopyStatement copy, final StringBuilder out, final String[] values, final String[] names) {
+    for (int i = 0; i < values.length; i++)
+      copy.appendValue(out, values[i], names, i);
+    copy.endRow(out);
   }
 }

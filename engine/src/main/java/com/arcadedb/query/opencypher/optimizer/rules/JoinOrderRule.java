@@ -217,22 +217,14 @@ public class JoinOrderRule implements OptimizationRule {
       return 10.0;
     }
 
-    // Get source and target node labels
-    String sourceLabel = null;
-    String targetLabel = null;
-
-    final LogicalNode sourceNode = logicalPlan.getNodes().get(rel.getSourceVariable());
-    if (sourceNode != null) {
-      sourceLabel = sourceNode.getFirstLabel();
-    }
-
-    final LogicalNode targetNode = logicalPlan.getNodes().get(rel.getTargetVariable());
-    if (targetNode != null) {
-      targetLabel = targetNode.getFirstLabel();
-    }
-
     // Get actual average degree from statistics
-    return statisticsProvider.getAverageDegree(relationshipType, sourceLabel, targetLabel);
+    return statisticsProvider.getAverageDegree(relationshipType, labelsOf(logicalPlan, rel.getSourceVariable()),
+        labelsOf(logicalPlan, rel.getTargetVariable()));
+  }
+
+  private static List<String> labelsOf(final LogicalPlan logicalPlan, final String variable) {
+    final LogicalNode node = logicalPlan.getNodes().get(variable);
+    return node != null ? node.getLabels() : List.of();
   }
 
   /**

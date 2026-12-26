@@ -32,11 +32,20 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.GroupPrincipal;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFileAttributes;
+import java.nio.file.attribute.UserPrincipal;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.Locale;
+import java.util.UUID;
 import java.util.logging.Level;
 
 public abstract class AbstractExporterFormat {
@@ -84,6 +93,168 @@ public abstract class AbstractExporterFormat {
     } catch (final IOException | RuntimeException e) {
       fileOut.close();
       throw e;
+    }
+  }
+
+  /**
+   * Creates the staged temp file beside {@code exportFile} (issue #15976): the export writes there first and is
+   * published onto the target by {@link #commitExportFile(File, File)} only once complete, so a mid-export
+   * failure leaves no half-written archive at the requested name and never truncates a previous export. Same
+   * directory, so publishing is a rename, not a copy.
+   * <p>
+   * The name is a short fixed prefix plus a UUID, never the target's (a 230-character basename fits a 255-byte
+   * limit with its lock, but not also as this prefix). {@link Files#createFile} - not {@code createTempFile},
+   * owner-only on POSIX - gives it the umask permissions a directly written export had; when overwriting, an
+   * existing target's owner, group and permissions are applied at creation too, so the dump is not readable
+   * wider while it is written. Delete it with
+   * {@link #deleteTempExportFile(File)} if the export does not commit; a killed JVM cannot, and its temp is
+   * left for an operator (sweeping the shared prefix could delete an in-flight export's staged file).
+   */
+  protected final File createTempExportFile(final File exportFile) throws IOException {
+    final File parent = exportFile.getParentFile();
+    final Path directory = parent != null ? parent.toPath() : Path.of(".");
+    while (true) {
+      try {
+        final File temp = Files.createFile(directory.resolve(".arcadedb-export-" + UUID.randomUUID() + ".tmp")).toFile();
+        if (settings.overwriteFile) {
+          try {
+            // BEFORE ANY WRITING: THE TEMP HOLDS A DATABASE DUMP WHILE IT FILLS, SO IT MUST NOT BE READABLE
+            // WIDER THAN THE EXPORT IT WILL REPLACE (THE COMMIT COPIES THE PERMISSIONS AGAIN)
+            preserveExistingTargetPermissions(temp, exportFile.toPath());
+          } catch (final IOException e) {
+            deleteTempExportFile(temp);
+            throw e;
+          }
+        }
+        return temp;
+      } catch (final FileAlreadyExistsException e) {
+        // A UUID COLLISED WITH A STALE TEMPORARY FROM A CRASHED EXPORT: PICK ANOTHER NAME AND TRY AGAIN.
+      }
+    }
+  }
+
+  /**
+   * Publishes a completed staged temp at {@code exportFile} (issue #15976); call only after its writer was
+   * closed. With {@code overwriteFile} this replaces any previous export (a symlink target itself, not written
+   * through), after copying its owner, group and POSIX permissions onto the temp. Without it, hard-links the
+   * temp onto the target: {@code createLink} fails atomically if the target exists, unlike {@code ATOMIC_MOVE}
+   * {@code REPLACE_EXISTING}, which on OpenJDK still replaces it. A filesystem without hard links makes
+   * {@code createLink} throw {@link UnsupportedOperationException} or another {@link IOException}; then this
+   * falls back to rechecking the target ({@link #refuseExistingTarget(File)}) and renaming without
+   * {@code REPLACE_EXISTING} - the claim serializes this server's own exports, so only a writer ignoring it
+   * could race the rename.
+   */
+  protected final void commitExportFile(final File tempFile, final File exportFile) throws IOException {
+    final Path target = exportFile.toPath();
+    final Path temp = tempFile.toPath();
+
+    if (settings.overwriteFile) {
+      preserveExistingTargetPermissions(tempFile, target);
+      try {
+        Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+      } catch (final AtomicMoveNotSupportedException e) {
+        // SAME DIRECTORY, SO A PLAIN MOVE IS THE SAME RENAME: only the atomicity guarantee is given up, and only on
+        // a filesystem that does not offer it even for one directory.
+        Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+      }
+      return;
+    }
+
+    try {
+      linkTempToTarget(target, temp);
+    } catch (final FileAlreadyExistsException e) {
+      throw e;
+    } catch (final UnsupportedOperationException | IOException e) {
+      // NO HARD LINKS ON THIS FILESYSTEM (NETWORK MOUNT, SOME CONTAINER VOLUMES, FAT/EXFAT): FALL BACK TO A RENAME
+      publishByRenameWithoutReplacing(tempFile, exportFile);
+      return;
+    }
+    // THE TARGET PUBLISHED: DROP THE TEMP NAME. IF THAT FAILS, WARN - THE EXPORT IS ALREADY AT THE TARGET.
+    try {
+      Files.delete(temp);
+    } catch (final IOException e) {
+      LogManager.instance().log(this, Level.WARNING,
+          "Could not delete the staged export temp file '%s' after publishing it at '%s': both names now point at the complete export and the temp name should be removed",
+          null, tempFile, exportFile);
+    }
+  }
+
+  /**
+   * Hard-links the staged temp onto {@code target} for a no-overwrite commit: fails atomically if {@code target}
+   * exists. Extracted so tests can simulate a filesystem without hard links.
+   */
+  protected void linkTempToTarget(final Path target, final Path temp) throws IOException {
+    Files.createLink(target, temp);
+  }
+
+  /**
+   * Publishes by rename, without {@code REPLACE_EXISTING}, when hard links are unavailable. The target is
+   * rechecked immediately before the rename - by existence here and by {@link #refuseExistingTarget(File)} -
+   * and an existing target is still refused with {@link FileAlreadyExistsException}.
+   */
+  private void publishByRenameWithoutReplacing(final File tempFile, final File exportFile) throws IOException {
+    final Path target = exportFile.toPath();
+    if (Files.exists(target, LinkOption.NOFOLLOW_LINKS))
+      throw new FileAlreadyExistsException(target.toString());
+    refuseExistingTarget(exportFile);
+    try {
+      Files.move(tempFile.toPath(), target, StandardCopyOption.ATOMIC_MOVE);
+    } catch (final AtomicMoveNotSupportedException e) {
+      if (Files.exists(target, LinkOption.NOFOLLOW_LINKS))
+        throw new FileAlreadyExistsException(target.toString());
+      Files.move(tempFile.toPath(), target);
+    }
+  }
+
+  /**
+   * Copies an existing target's owner, group and POSIX permissions onto the temp an overwrite publishes over
+   * it, so the overwrite keeps all three, as truncating in place did - a fresh temp would otherwise belong to
+   * the creator's user and group. Mode bits only for ACLs: extended ACLs have no standard NIO view on Linux
+   * ({@code AclFileAttributeView} is unavailable there), so named ACL entries are not carried over. If the
+   * owner, group or permissions cannot be applied this throws and nothing is published, rather than widening
+   * access to the dump. Non-regular targets and targets without a POSIX view keep the temp's own attributes.
+   */
+  private void preserveExistingTargetPermissions(final File tempFile, final Path target) throws IOException {
+    if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS))
+      return;
+    final PosixFileAttributeView targetView = Files.getFileAttributeView(target, PosixFileAttributeView.class,
+        LinkOption.NOFOLLOW_LINKS);
+    if (targetView == null)
+      return;
+    final PosixFileAttributes targetAttrs = targetView.readAttributes();
+    final PosixFileAttributeView tempView = Files.getFileAttributeView(tempFile.toPath(), PosixFileAttributeView.class);
+    if (tempView == null)
+      throw new IOException("Cannot preserve the owner, group and permissions of '%s' on its staged temp".formatted(target));
+    applyPreservedOwnerAndGroup(tempView, targetAttrs.owner(), targetAttrs.group());
+    tempView.setPermissions(targetAttrs.permissions());
+  }
+
+  /**
+   * Applies the preserved owner and group to a staged temp, only where they differ from its current ones.
+   * Extracted so tests can simulate the failure (issue #15976 review).
+   */
+  protected void applyPreservedOwnerAndGroup(final PosixFileAttributeView tempView, final UserPrincipal owner,
+      final GroupPrincipal group) throws IOException {
+    final PosixFileAttributes tempAttrs = tempView.readAttributes();
+    if (!owner.equals(tempAttrs.owner()))
+      tempView.setOwner(owner);
+    if (!group.equals(tempAttrs.group()))
+      tempView.setGroup(group);
+  }
+
+  /**
+   * Deletes the temp of an export that did not commit (issue #15976). Logs and never throws - the caller is on
+   * a failure path, and a log line naming the leftover beats a second exception masking the first. {@code null}
+   * (creation never succeeded) is a no-op.
+   */
+  protected final void deleteTempExportFile(final File tempFile) {
+    if (tempFile == null)
+      return;
+    try {
+      Files.deleteIfExists(tempFile.toPath());
+    } catch (final IOException e) {
+      LogManager.instance().log(this, Level.WARNING,
+          "Could not delete the incomplete export temp file '%s': it is a partial archive and should be removed", null, tempFile);
     }
   }
 

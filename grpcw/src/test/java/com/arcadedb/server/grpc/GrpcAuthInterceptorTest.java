@@ -56,6 +56,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -163,6 +164,30 @@ class GrpcAuthInterceptorTest {
 
     // Handler's startCall should be invoked (call proceeds)
     verify(mockHandler).startCall(any(), any());
+    verify(mockCall, never()).close(any(), any());
+  }
+
+  // Regression for #14600: the scheme of the authorization header is case-insensitive (RFC 9110 11.1). "bearer <token>" fell
+  // through to the user and password headers and the call was closed as "Authentication required"
+  @Test
+  void aBearerTokenIsAcceptedWhateverTheCaseOfTheScheme() {
+    final ServerSecurityUser user = TestServerHelper.securityUser("testuser");
+    mockSecurity.returns("getUsers", Collections.singleton("testuser"));
+    mockSecurity.on("getUser", args -> "testuser".equals(args[0]) ? user : null);
+    final GrpcAuthInterceptor interceptorWithSession = new GrpcAuthInterceptor(mockSecurity, sessionManager, sessionResolver);
+    when(mockMethodDescriptor.getFullMethodName()).thenReturn("com.arcadedb.grpc.ArcadeDbService/Query");
+
+    int accepted = 0;
+    for (final String scheme : new String[] { "bearer", "BEARER", "bEaReR" }) {
+      final Metadata headers = new Metadata();
+      headers.put(Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER),
+          scheme + " " + sessionManager.createSession(user).getToken());
+      headers.put(Metadata.Key.of("x-arcade-database", Metadata.ASCII_STRING_MARSHALLER), "testdb");
+
+      interceptorWithSession.interceptCall(mockCall, headers, mockHandler);
+
+      verify(mockHandler, times(++accepted)).startCall(any(), any());
+    }
     verify(mockCall, never()).close(any(), any());
   }
 

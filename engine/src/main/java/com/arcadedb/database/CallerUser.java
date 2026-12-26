@@ -29,6 +29,9 @@ import java.util.concurrent.Callable;
  * the engine's own (the user code of the script and java engines) is given that user. The pool threads outlive the command, so
  * the user is bound for the duration of the task only and the one the thread had before is put back when the task ends, however
  * it ends.
+ * <p>
+ * How deep the caller is inside functions and triggers ({@link UserCodeNesting}) is carried the same way: what a function hands to
+ * another thread is still run by that function.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
@@ -50,7 +53,9 @@ public final class CallerUser {
     final DatabaseContext.DatabaseContextTL callerContext = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
     final SecurityDatabaseUser user = callerContext != null ? callerContext.getCurrentUser() : null;
 
-    return () -> {
+    final int nesting = UserCodeNesting.current();
+
+    final Callable<T> asUser = () -> {
       // A THREAD THAT ALREADY HAS ITS CONTEXT KEEPS IT, TRANSACTION INCLUDED: A POOL THAT RUNS THE TASK ON THE SUBMITTING THREAD
       // (SATURATED) ENDS HERE, WITH THE SAME USER BOUND AS BEFORE
       DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
@@ -69,6 +74,15 @@ public final class CallerUser {
         return task.call();
       } finally {
         context.setCurrentUser(previous);
+      }
+    };
+
+    return () -> {
+      final int previousNesting = UserCodeNesting.resume(nesting);
+      try {
+        return asUser.call();
+      } finally {
+        UserCodeNesting.exit(previousNesting);
       }
     };
   }

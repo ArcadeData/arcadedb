@@ -21,6 +21,7 @@ package com.arcadedb.database.async;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -40,6 +41,8 @@ public class DatabaseAsyncCommand extends DatabaseAsyncAbstractTask {
   // thread's DatabaseContext before execution so the engine per-user permission gates enforce on the async path too
   // (GHSA-5j4x-3jfw-8xv3). Null in embedded/internal use, where no user is bound and the gates are a no-op.
   public final SecurityDatabaseUser   requestUser;
+  // How deep inside functions and triggers the command was submitted, continued on the thread that runs it
+  private final int                   nesting = UserCodeNesting.current();
 
   public DatabaseAsyncCommand(final ContextConfiguration configuration, final boolean idempotent, final String language,
       final String command, final Object[] parameters,
@@ -107,6 +110,7 @@ public class DatabaseAsyncCommand extends DatabaseAsyncAbstractTask {
     final SecurityDatabaseUser previousUser = dbContext != null ? dbContext.getCurrentUser() : null;
     if (dbContext != null)
       dbContext.setCurrentUser(requestUser);
+    final int previousNesting = UserCodeNesting.resume(nesting);
 
     // A query takes no configuration: Database has no query(..., ContextConfiguration, ...) twin of command(), so
     // passing it here bound the configuration as the first query parameter (issue #9941).
@@ -158,6 +162,7 @@ public class DatabaseAsyncCommand extends DatabaseAsyncAbstractTask {
 
       notifyError(e);
     } finally {
+      UserCodeNesting.exit(previousNesting);
       if (dbContext != null)
         dbContext.setCurrentUser(previousUser);
     }

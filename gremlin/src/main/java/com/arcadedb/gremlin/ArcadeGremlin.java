@@ -27,6 +27,7 @@ import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.QueryTerminatedException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.RunningQuery;
@@ -152,14 +153,18 @@ public class ArcadeGremlin extends ArcadeQuery {
 
       return result;
 
-    } catch (final QueryTerminatedException e) {
+    } catch (final QueryTerminatedException | TimeoutException e) {
       throw e;
     } catch (final ScriptException e) {
-      // An eager terminal step stopped by a terminate: the termination, not a gremlin failure (issue #9689)
+      // An eager terminal step stopped by a terminate or by the time limit: the termination or the timeout, not a gremlin failure
+      // (issue #9689)
       int depth = 0;
-      for (Throwable t = e.getCause(); t != null && depth++ < 16; t = t.getCause())
+      for (Throwable t = e.getCause(); t != null && depth++ < 16; t = t.getCause()) {
         if (t instanceof QueryTerminatedException terminated)
           throw terminated;
+        if (t instanceof TimeoutException timeout)
+          throw timeout;
+      }
       // eval() both builds the traversal and, for eager terminal steps such as .next()/.value(), iterates it.
       // A ScriptException can therefore be either a genuine parse/build failure (e.g. a Groovy closure like
       // `filter { ... }` or any syntax the secure gremlin-lang engine rejects, root cause GremlinParserException)

@@ -370,6 +370,101 @@ class BoltChunkedIOTest {
     }
   }
 
+  // ============ Limit before authentication ============
+
+  private static byte[] chunkedMessage(final int size) throws IOException {
+    final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    new BoltChunkedOutput(bytes).writeMessage(new byte[size]);
+    return bytes.toByteArray();
+  }
+
+  /** The limit of a connection that has not authenticated is smaller than the configured one. */
+  @Test
+  void aMessageOverThePreAuthenticationLimitIsRefused() throws Exception {
+    final BoltChunkedInput chunkedInput = new BoltChunkedInput(
+        new ByteArrayInputStream(chunkedMessage(BoltChunkedInput.PRE_AUTH_MAX_MESSAGE_SIZE + 1)));
+    chunkedInput.setPreAuthentication(true);
+
+    assertThatThrownBy(chunkedInput::readMessage).isExactlyInstanceOf(IOException.class).hasMessageContaining("too large");
+  }
+
+  /** The configured limit applies once the connection has authenticated, and again after it is taken back. */
+  @Test
+  void theLimitFollowsTheAuthenticationOfTheConnection() throws Exception {
+    final int size = BoltChunkedInput.PRE_AUTH_MAX_MESSAGE_SIZE + 1;
+    final ByteArrayOutputStream stream = new ByteArrayOutputStream();
+    stream.write(chunkedMessage(size));
+    stream.write(chunkedMessage(size));
+
+    final BoltChunkedInput chunkedInput = new BoltChunkedInput(new ByteArrayInputStream(stream.toByteArray()));
+    chunkedInput.setPreAuthentication(true);
+    chunkedInput.setPreAuthentication(false);
+    assertThat(chunkedInput.readMessage()).hasSize(size);
+
+    chunkedInput.setPreAuthentication(true);
+    assertThatThrownBy(chunkedInput::readMessage).isExactlyInstanceOf(IOException.class).hasMessageContaining("too large");
+  }
+
+  @Test
+  void aMessageOfThePreAuthenticationLimitIsRead() throws Exception {
+    final BoltChunkedInput chunkedInput = new BoltChunkedInput(
+        new ByteArrayInputStream(chunkedMessage(BoltChunkedInput.PRE_AUTH_MAX_MESSAGE_SIZE)));
+    chunkedInput.setPreAuthentication(true);
+
+    assertThat(chunkedInput.readMessage()).hasSize(BoltChunkedInput.PRE_AUTH_MAX_MESSAGE_SIZE);
+  }
+
+  /** The largest token a client has a reason to send, with room for the rest of the message around it. */
+  @Test
+  void aMessageCarryingATokenOfOneMegabyteIsReadBeforeAuthentication() throws Exception {
+    final int size = 1024 * 1024 + 1024;
+    final BoltChunkedInput chunkedInput = new BoltChunkedInput(new ByteArrayInputStream(chunkedMessage(size)));
+    chunkedInput.setPreAuthentication(true);
+
+    assertThat(chunkedInput.readMessage()).hasSize(size);
+  }
+
+  /** A configured limit below the one of a connection that has not authenticated is the limit, authenticated or not. */
+  @Test
+  void aConfiguredLimitBelowThePreAuthenticationLimitStillApplies() {
+    final BoltChunkedInput chunkedInput = new BoltChunkedInput(new ByteArrayInputStream(new byte[] { 0x00, 0x0B, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }), 10);
+    chunkedInput.setPreAuthentication(true);
+
+    assertThatThrownBy(chunkedInput::readMessage).isExactlyInstanceOf(IOException.class).hasMessageContaining("too large");
+  }
+
+  /** Chunks of one message are added up, however many and however small. */
+  @Test
+  void manySmallChunksAddUpToTheMessageAgainstTheLimit() throws Exception {
+    final int chunks = 4 * BoltChunkedInput.PRE_AUTH_MAX_MESSAGE_SIZE / 1024;
+    final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    for (int i = 0; i < chunks; i++) {
+      bytes.write(0x04);
+      bytes.write(0x00);
+      bytes.write(new byte[1024]);
+    }
+    bytes.write(new byte[] { 0x00, 0x00 });
+
+    final BoltChunkedInput chunkedInput = new BoltChunkedInput(new ByteArrayInputStream(bytes.toByteArray()));
+    chunkedInput.setPreAuthentication(true);
+
+    assertThatThrownBy(chunkedInput::readMessage).isExactlyInstanceOf(IOException.class).hasMessageContaining("too large");
+  }
+
+  @Test
+  void aMessageOfSeveralChunksIsJoinedInOrder() throws Exception {
+    final byte[] message = new byte[3 * 65535 + 17];
+    for (int i = 0; i < message.length; i++)
+      message[i] = (byte) (i * 31);
+    final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    new BoltChunkedOutput(bytes).writeMessage(message);
+
+    final BoltChunkedInput chunkedInput = new BoltChunkedInput(new ByteArrayInputStream(bytes.toByteArray()));
+    chunkedInput.setPreAuthentication(true);
+
+    assertThat(chunkedInput.readMessage()).isEqualTo(message);
+  }
+
   // ============ Round-trip tests ============
 
   @Test

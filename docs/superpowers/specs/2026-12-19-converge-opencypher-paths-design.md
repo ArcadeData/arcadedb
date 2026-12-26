@@ -1,0 +1,194 @@
+# Converge the two openCypher execution paths (#15593)
+
+Phase 4 of the engine architecture plan (#15594). Parent issue: #15593.
+
+## Why
+
+An openCypher `MATCH` runs on one of two paths:
+
+- **The optimizer path**: `CypherOptimizer` builds a `PhysicalPlan` of operators (`executor/operators/`).
+- **The legacy path**: `MatchStepBuilder` chains steps (`executor/steps/`).
+
+A change to how a pattern is matched therefore often has to be made twice, and a fix made on one path leaves the other wrong. The plan (#15594) exists to cut regressions. This phase removes the second copy of the matching code, one query shape at a time, without changing what any query returns.
+
+## How the two paths meet today
+
+- **The gate.** `CypherExecutionPlanner.shouldUseOptimizer()` decides which path runs a statement's `MATCH` clauses. It has 22 ways of answering "legacy".
+- **Second refusals.**
+  - When the gate accepts, `optimize()` can still return `null` (no plan). The legacy path then runs the statement silently.
+  - `CypherExecutionPlan.canUseOptimizedPhysicalPlan()` refuses a few more statements: UNWIND, WITH or a write before the first `MATCH`, and any subquery.
+- **The seam.** The optimizer plans only the `MATCH` clauses with their `WHERE`.
+  - `CypherStepBuilder.buildExecutionStepsWithOptimizer` wraps the whole operator tree in one `OptimizedMatchStep`, which runs every `MATCH` first.
+  - Then it chains the same clause steps the legacy path uses: projection, aggregation, `ORDER BY`, `SKIP`/`LIMIT`, writes, `UNWIND`, `LOAD CSV`.
+  - So only pattern matching is duplicated. The clause steps are shared.
+- **No equivalence check exists.** No test runs one query through both paths and compares the rows, and nothing can force the legacy path. A test can force it by overriding `CypherExecutionPlanner.optimize()` to return `null`, as `OptimizerFailureTest` overrides it to throw.
+- **The size of the legacy-only code.**
+  - About 4.2k lines of steps serve only shapes the gate rejects: `OptionalMatchStep`, `ShortestPathStep`, `QuantifiedPathStep`, `ExpandPathStep`, `ZeroLengthPathStep`, `UnsatisfiableMatchStep` and `BoundNodeCheckStep`.
+  - About 5.7k more lines are the general fallback: `MatchNodeStep`, `MatchRelationshipStep` and `MatchStepBuilder`. Their fixed-length hop logic duplicates `ExpandAll`/`ExpandInto`.
+
+## Which shapes the gate sends to the legacy path
+
+Measured on 2026-12-19 by counting, per query, the gate branch that answered. The run covered the engine openCypher tests (17,295 tests) and the openCypher TCK (3,897 scenarios), on `main` at `037c72f631`. Engine-test counts are inflated by tests that run one query thousands of times, so read them as an order, not a share.
+
+| Reason (gate line at `037c72f631`) | Engine tests | TCK |
+|---|---|---|
+| No `MATCH` at all (167) | 482,738 | 3,322 |
+| Unlabelled node where an anchor is needed, e.g. `MATCH (n)`, `MATCH ()-[r]->()` (324) | 145,041 | 545 |
+| `MATCH` after `WITH`/`UNWIND` (378) | 32,383 | 27 |
+| Properties or `WHERE` on a fixed-length relationship, e.g. `-[:KNOWS {since: 2020}]->` (307) | 26,388 | 3 |
+| Gate accepts, `optimize()` returns no plan, mostly unlabelled multi-hop patterns (`OPTIMIZE_NULL`) | 14,887 | 122 |
+| `CALL` / `FOREACH` (383) | 4,061 | 0 |
+| `OPTIONAL MATCH` (265) | 3,398 | 69 |
+| Write before a row source (376) | 434 | 14 |
+| Multi-label conjunction `(n:A:B)` (339) | 361 | 2 |
+| Path variable on anything but one variable-length hop (287) | 224 | 65 |
+| `shortestPath` / `allShortestPaths` (279) | 227 | 0 |
+| Quantified path pattern (303) | 167 | 0 |
+| Disconnected multi-hop patterns across `MATCH` clauses (211) | 138 | 8 |
+| Inline node `WHERE` or dynamic labels (315) | 76 | 0 |
+| Repeated relationship variable (259 and 243) | 76 | 12 |
+| Others (219, 271, 408) | 43 | 3 |
+| **Accepted by the optimizer** | 254,576 | 300 |
+
+A statement with no `MATCH` is not duplication: it runs only the shared clause steps. It is out of scope.
+
+**Not counted by this census:** plans that are built without the gate and always run the legacy `MATCH` code.
+- The bodies of `CALL { }` (`SubqueryStep`) and of `EXISTS { }`, `COUNT { }`, `COLLECT { }` (`CorrelatedSubqueryRunner`).
+- Seeded `UNION` branches, and `executeWithSeedRow`, which always builds with `buildExecutionStepsWithOrder`.
+- The folded count plan and the disconnected count parts.
+
+They are in scope (decided). Step 0's census counts them.
+
+**Also not counted:** the "no plan" exits inside `CypherOptimizer.optimize()`. There are about 46 `return null`s, and only their total is in the table above. Step 0's census counts them per exit.
+
+## Goals
+
+- Every shape that has a `MATCH` runs on the optimizer path. The gate's rejection branches go away one by one.
+- Each legacy step is deleted in the same PR that moves its last shape to the optimizer.
+- A both-paths equivalence harness proves every move, and measures the optimizer's reliability on our own tests and the TCK. That measurement is what #15593 was waiting for from a release.
+
+## Non-goals
+
+- No change in the rows a query returns. The other observable changes are listed under Constraints.
+- No new Cypher features, and no change to the clause steps after `MATCH`.
+- Statements with no `MATCH` are out of scope.
+- No cost-model work beyond what a moved shape needs to plan as well as the legacy path did.
+
+## Anti-goals: these would make the phase a failure
+
+- A move that changes the rows of a query, or makes a common query slower.
+- New optimizer operators built beside the legacy steps while the gate keeps routing to the steps. The old copy has to go in the same PR.
+- An optimizer operator that wraps a legacy step and calls it "converged". That is approach 2 below, which was rejected.
+
+## Constraints
+
+These are the rules of #15594, restated for this phase.
+- **One issue, one PR, one shape.** A bug found on the way gets its own issue.
+- **Pin tests first.** They must pass on the legacy path before the move, and on both paths after it.
+- **Rows must match.** Rows are compared as a multiset when the query has no `ORDER BY`, and in order when it has one. Cypher promises no order without `ORDER BY`, so a move may change that order (decided, see Calls). `EXPLAIN` and `PROFILE` output change by design.
+- **Performance.** No regression in the nightly performance run, and no new allocation on the query hot path for shapes that do not use the new operator. A move can make a shape slower as well as faster, so each move runs the openCypher benchmarks before and after, twice each.
+- **Rolling upgrades are unaffected.** Query plans are local to a node, and nothing here touches the wire or the Raft log.
+
+## Approaches considered
+
+1. **One shape at a time, most common first, legacy steps deleted as their last shape moves (chosen).** Every step is small, proven by the harness, and attributable in the nightly. It is the slowest of the three.
+2. **The optimizer as the only entry, with an adapter operator that runs a legacy step for shapes it cannot plan.** Routing converges fast, but the duplicated matching code stays, and that duplication is the cost this phase exists to remove. Rejected.
+3. **Retire the optimizer and keep the legacy path.** It gives up the optimizer's performance and breaks the "no slower" rule. Rejected.
+
+## The work, in order
+
+Each item is one issue and one PR, opened as a sub-issue of #15593. The order follows the census, and the builder may reorder within a tier if a dependency demands it.
+
+**Step 0: the equivalence harness.** Test code, with one test-only hook in the planner.
+- It runs a query once on the legacy path, by forcing `optimize()` to return no plan, and once on the optimizer path, then compares the rows.
+- **A per-test form** for pin tests: `assertBothPathsAgree(db, query, params)`.
+- **A corpus form**, a "shadow" mode enabled by a system property in test runs only:
+  - every statement the gate accepts is also run on the legacy path;
+  - read-only statements only (writes are skipped and counted);
+  - a mismatch is recorded with the query text;
+  - a report lists mismatches and failures per shape.
+- The census of this document, extended to count the plans built without the gate (subquery bodies, seeded branches, count plans) and each "no plan" exit of `optimize()` on its own, is part of the harness and is re-run after each tier.
+- Run over the engine openCypher tests and the TCK. Mismatches found on shapes the optimizer already serves are bugs, filed one issue each, and they block the move of their shape.
+
+**Tier 1: the shapes that dominate the census.**
+1. Unlabelled anchors (line 324), which need an all-nodes scan anchor (or an edge-type scan) in the optimizer, and the label-scan decline of #11904 (#15730).
+
+   The other no-plan exits (`OPTIMIZE_NULL`) are mostly label alternatives, `(a)-->(b:A|B)`, away from the anchor. They are not unlabelled patterns and have their own item (#15731). **Done in #15731:** the expansion operators test every alternative of the node they reach, and the only no-plan exit left is `UNREPRESENTABLE_LABEL_SET` (Tier 2). With #15730 this completes Tier 1 item 1.
+2. **A `MATCH` that receives input rows.** This covers:
+   - `MATCH` after `WITH`/`UNWIND` (line 378), plus the `canUseOptimizedPhysicalPlan` refusals of UNWIND/WITH before `MATCH`;
+   - the bodies of `CALL { }`, `EXISTS { }`, `COUNT { }` and `COLLECT { }`;
+   - seeded `UNION` branches, and `executeWithSeedRow`.
+
+   **Done in #15769 (step 3a):** in a statement that only reads, a run of `MATCH` clauses that is not `OPTIONAL` and whose every connected part holds a node the input rows bind (`MATCH (a:A) WITH a MATCH (a)-[:R]->(b)`) runs on the optimizer, planned once per statement by an `InputRows` leaf that streams the rows of the clause before. Still on the steps: a `MATCH` with a part that binds no node of the input (`UNWIND $rows AS r MATCH (n:T {id: r.id})`, step 3b), `OPTIONAL MATCH`, statements that write, subquery bodies, a pattern that names a relationship an earlier clause bound, and whatever `legacyRoute()` refuses for the pattern itself.
+
+   **Done in #15778 (step 3b):** in a statement that only reads, a `MATCH` after another clause with a part of its pattern that holds no node the input rows bind (`UNWIND $rows AS r MATCH (n:T {id: r.id})`, `LOAD CSV ... AS row MATCH (n:T) WHERE n.id = row.id`, `WITH x MATCH (n:T {k: x})`, `WITH a MATCH (n:T)`), and a segment with no bound node at all, runs on the optimizer. Each such part gets one entry node joined onto the rows of the `InputRows` leaf by `IndexNestedLoopJoin` (an index takes a key read from the row), `MultiTypeIndexNestedLoopJoin`, `IdNestedLoopJoin` (a record id read from the row), `ValueHashJoin` or `CartesianProduct`, chosen by `DisconnectedPatternJoinPlanner`; the join keeps the input order, never builds on the input side, and a join over a large right side re-executes it past the buffer budget instead of failing. Still on the steps: statements that write, the bodies of subqueries, `OPTIONAL MATCH`, a segment preceded by a clause that is not a row source (anything but `MATCH`, `WITH`, `UNWIND` or `LOAD CSV`, such as `CALL` or `FOREACH`: `CALL_OR_FOREACH`), a pattern that names a relationship or a path an earlier clause bound (`RELATIONSHIP_BOUND_BEFORE`), a range or `STARTS WITH` bound read from the input row on a property an ordered index covers (`RANGE_FROM_THE_INPUT_ROW`, a named route), and whatever `legacyRoute()` refuses for the pattern itself.
+
+   **Done in #15799 (step 3c):** the segments of steps 3a and 3b run on the optimizer in a statement that writes too: `UNWIND $rows AS r MATCH (n:T {id: r.id}) SET n.x = r.x`, the same with `CREATE`, `MERGE`, `REMOVE` or `DELETE`, and a write after a row source (`MATCH (a:A) WITH a SET a.x = 1`, `WRITE_AFTER_ROW_SOURCE`, moved here from item 7). The read/write barriers are decided from the clauses, so a segment gets the ones its steps had. At first no hop of a segment read a graph analytical view in such a statement, out of caution, which cost time where the steps read one: a one-hop walk from 5,000 nodes with an aggregation before the `SET` took 42 ms instead of 23.
+
+   When such a segment has no more rows, it reads what its operators left of the input rows to the end, so that an error of one of them refuses the statement as on the steps, also where a join found its other side empty or a `WHERE` is always false. Two errors still differ from the steps. An expression inside the pattern or the `WHERE` of the segment is evaluated only for the pairs a join makes, so its error can be missed (`UNWIND [1, 2] AS k MATCH (m:N {id: 1 / (k - 1)}) WITH count(*) AS c CREATE (:Log {id: c})` with no node `N`), or raised where the steps never got to it. And a `LIMIT` reached before the failing row ends the statement without the error, which the steps may meet in the batch of rows they read ahead.
+
+   The shadow census compares statements that write as well, each path in a transaction that is rolled back. Run with `main` (b7169f322a) merged into the branch: 6020 seen, 2415 compared (2116 agree, 299 refused by both paths), 0 differ, 3605 skipped, mostly because the transaction of the test already held changes.
+
+   **Done in #15961:** those segments read a view under the rules of a statement that only reads: the view is ready, covers every type of the walk, the user may read all it holds, and the transaction holds no changes when the statement is planned. The view holds the graph from before the statement, which is what a segment reads, since a `MATCH` after a write stays on the steps, and a node read from a view reads what the statement wrote (#15816). Two things had to change for it:
+   - the branches of a `UNION` are planned before the first one runs, so a view picked for a later branch does not hold what an earlier one wrote. No branch of a `UNION` reads a view when another branch writes. That was already wrong for a later branch that only reads, and for one the optimizer plans whole: both read the graph from before the statement;
+   - a node of a view looks its record up when it is first asked for more than the view holds. A row a `DELETE` hands on loads it, as a later row may delete the node.
+
+   Still on the steps in a statement that writes, each under a named route:
+   - a segment after a `CREATE`, `MERGE`, `SET`, `REMOVE` or `DELETE` (`MATCH_AFTER_WRITE`);
+   - a segment whose rows reach a write in a body, that is a `FOREACH`, a `CALL { }` that writes, or a function that may run a body (`WRITES_IN_A_BODY`): what the steps answer there depends on their pull batches of 100 rows;
+   - a statement with several `MERGE`, or a `MERGE` and a `DELETE`, behind its leading `MATCH` clauses, `MATCH (a:A) MERGE (:B {id: a.id}) MERGE (:C {id: a.id})` (`SEVERAL_MERGES_OR_MERGE_WITH_DELETE`): the gate refuses it whole, so it is not planned by its segments;
+   - a statement in which a `CALL` or `FOREACH` follows the leading `MATCH` clauses, `MATCH (a:A) CALL db.labels() YIELD label SET a.x = label` (`CALL_OR_FOREACH`), refused whole in the same way;
+   - what step 3b leaves there: a segment after a `CALL` or `FOREACH` (`CALL_OR_FOREACH` too), `RELATIONSHIP_BOUND_BEFORE`, `RANGE_FROM_THE_INPUT_ROW`, `OPTIONAL MATCH`, the bodies of subqueries, and whatever `legacyRoute()` refuses for the pattern itself.
+
+   **Done in #15960:** a segment whose nodes or relationships a `DELETE` behind a later `WITH` removes (`UNWIND $rows AS r MATCH (n:T {id: r.id}) WITH n DELETE n`) runs on the optimizer too. #15799 kept it on the steps under a route of its own, `DELETE_BEHIND_A_WITH`, out of caution: since #15817 such a `DELETE` waits for the rows after it, and where it waits is decided from the clauses, not from the path that reads the segment. The route is gone. The comparison of the two paths found one difference, which the forms without a `WITH` had since they moved: a relationship between two nodes bound before it was handed over unread (`ExpandInto`), so `DETACH DELETE endNode(r)` failed on the second row that held it. In a statement that writes the hop loads the relationship it binds to a name, as `ExpandAll` does.
+
+   They all need one capability: the optimizer plans a `MATCH` whose variables can be bound by rows from outside, not only the first `MATCH` of a statement. This item is expected to split into several PRs, one per kind of input.
+3. Properties and `WHERE` on a fixed-length relationship (line 307). `VarLengthExpand` already handles them, so the fixed-length expand gets the same filter.
+
+**Tier 2: whole legacy steps.**
+
+4. `OPTIONAL MATCH` (line 265). Deletes `OptionalMatchStep`.
+5. Path variables (line 287). Deletes `ExpandPathStep` and `ZeroLengthPathStep`.
+6. Disconnected multi-hop patterns (line 211), repeated relationship variables (lines 243 and 259), multi-label conjunctions (line 339).
+
+**Tier 3: the rare and the large.**
+
+7. `CALL`/`FOREACH` interleaved with `MATCH` (line 383), and a `MATCH` after a write (`MATCH_AFTER_WRITE`). The write after a row source (line 376), listed here at first as a write before one, moved with item 2 in #15799.
+8. Inline node `WHERE` and dynamic labels (line 315).
+9. Quantified path patterns (line 303). Deletes `QuantifiedPathStep`.
+10. `shortestPath`/`allShortestPaths` (line 279). Deletes `ShortestPathStep`.
+
+**Last step: delete the gate and the legacy `MATCH` machinery.** This removes `MatchNodeStep`, `MatchRelationshipStep` and `MatchStepBuilder`, and the optimizer-failure fallback to the legacy path goes with them. See "Open" below.
+
+## Calls made by the designer
+
+- **Statements with no `MATCH` are out of scope.** Moving them would move shared code, not remove duplication.
+- **Row order without `ORDER BY` may change.** Cypher does not define it, and every move would otherwise have to reproduce the legacy step's iteration order.
+- **Shadow mode is test-only**, behind a JVM system property read once, like the strict mode of #15585. It never ships enabled, and it costs one cached boolean per statement.
+- **Re-measure after each tier.** The census is re-run after each tier, and the order of the next tier may change with it.
+- **How a move is proven.** Each move is one PR with at least two commits:
+  - the first adds the optimizer support with both paths still alive, and the harness shows the rows agree;
+  - the last deletes the legacy step and the gate branch.
+
+  After the move, the pin tests run on the optimizer path only.
+- **"No plan" exits.** The "no plan" exits of `optimize()` are assigned to tiers from Step 0's census. The last step requires that `optimize()` never declines a statement with a `MATCH`.
+- **Legacy fast paths.** Before a move deletes anything, it checks for a legacy fast path that serves its shape and ports it to the optimizer first, under the "no slower" rule. The fast paths are:
+  - the count push-down (`tryCountPushDown`), `AggregationShortcutPlanner` and `CountEdgesReturnStep`;
+  - the legacy seeks and scans: `IndexSeekStep`, `MatchEdgeByIndexStep`, `MatchEdgeByTypeScanStep`, `MatchEdgeByIdStep`, `GAVOneHopScanStep`, `ExpandIntoStep`, `BoundRelationshipEndpointStep`.
+
+  The last step also removes the second legacy builder, `CypherStepBuilder.buildExecutionStepsLegacy`.
+- **Benchmarks.** The nightly performance run is the gate. Each PR also runs the openCypher benchmark classes that exercise its shape (`@Tag("benchmark")` under `query/opencypher`), twice before and twice after, the same way the vector split did. A difference within the spread of the before runs is noise. A larger one is investigated before merge.
+- **Other matchers are out of scope.** `MERGE`, pattern predicates and pattern comprehensions each match patterns with their own code. A helper they share with a deleted step moves, it is not deleted.
+
+## When the optimizer fails (decided)
+
+A moved shape has no fallback.
+- **Moved shapes.** Once a shape moves and its legacy step is deleted, an optimizer failure on that shape is an error returned to the user. Engine tests already run with the optimizer in strict mode.
+- **Shapes not moved yet** keep today's behavior: the failure is logged and counted (#15585), and the query runs on the legacy path.
+- **The general fallback** (`MatchStepBuilder`, `MatchNodeStep`, `MatchRelationshipStep`) goes in the last step, once no shape routes to it. Before that step lands, the production failure counter of #15585 (`OptimizerFailures`) must read zero over the latest release in the field reports available. Shadow mode never runs in production and gives no such data.
+
+## Left to the builder
+
+- The harness's API and where it lives in the test sources.
+- How each shape is represented in the logical plan and the cost model.
+- The split of a tier item into more than one PR, when one shape turns out to be several.

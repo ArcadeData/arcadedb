@@ -25,6 +25,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
 import com.arcadedb.query.sql.executor.SqlAstInspector;
 import com.arcadedb.query.sql.grammar.SQLParser;
 import com.arcadedb.query.sql.parser.AndBlock;
@@ -179,7 +180,9 @@ final class MaterializedViewGroupedPlan {
 
       final List<String> keys = new ArrayList<>();
       for (final Expression item : select.getGroupBy().getItems()) {
-        final String key = plainProperty(item.toString());
+        // a position (GROUP BY 1) groups by the expression of the column it names, as the query plan does (issue #14590)
+        final ProjectionItem positionalColumn = SelectExecutionPlanner.selectListColumn(projection, item, "GROUP BY");
+        final String key = plainProperty((positionalColumn != null ? positionalColumn.getExpression() : item).toString());
         if (key == null || keys.contains(key))
           return null;
         keys.add(key);

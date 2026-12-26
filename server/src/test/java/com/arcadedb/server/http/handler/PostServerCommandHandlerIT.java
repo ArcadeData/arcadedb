@@ -179,7 +179,9 @@ class PostServerCommandHandlerIT extends BaseGraphServerTest {
         CREATE USER {"name":"shortpwuser","password":"short"}
         """);
 
-    assertThat(response.statusCode()).isEqualTo(403);
+    // 400 and not 403: a credential the policy refuses is a malformed request the caller can fix, and it is the answer
+    // POST /api/v1/server/users gives for the same body (issue #14075)
+    assertThat(response.statusCode()).isEqualTo(400);
     assertThat(response.body()).contains("User password too short");
   }
 

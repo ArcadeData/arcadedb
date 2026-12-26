@@ -21,10 +21,14 @@ package com.arcadedb.server.http.handler;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.server.http.HttpServer;
+import io.undertow.server.ConduitWrapper;
 import io.undertow.server.HttpServerExchange;
 import io.undertow.server.ServerConnection;
+import io.undertow.server.protocol.http2.Http2ServerConnection;
+import io.undertow.util.ConduitFactory;
 import org.xnio.IoUtils;
 import org.xnio.XnioIoThread;
+import org.xnio.conduits.StreamSinkConduit;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -45,19 +49,20 @@ import java.util.logging.Level;
  * <p>
  * Every streamed response this server writes - the NDJSON answer of {@code POST /api/v1/batch}, the NDJSON query
  * encoding of {@code /query} and {@code /command}, the Server-Sent Events of the AI chat and of the long-running
- * server commands, and a follower's relay of any of them - is written through a blocking {@code write()} on a
- * worker thread, and its size is not bounded by anything the server controls: it grows with the size of a load,
- * of a result set, of a conversation. A client that stops reading (an exception in its own row loop, a paused
- * debugger, a proxy that went away, a client that uploads everything before reading anything) stops draining the
- * socket; once the buffers between the two fill, the server blocks inside that {@code write()}, and the worker
+ * server commands, a follower's relay of any of them, and the download of a backup archive - is written through a
+ * blocking {@code write()} on a worker thread, and its size is not bounded by anything the server controls: it grows
+ * with the size of a load, of a result set, of a conversation, of a database. A client that stops reading (an exception
+ * in its own row loop, a paused debugger, a proxy that went away, a client that uploads everything before reading
+ * anything) stops draining the socket; once the buffers between the two fill, the server blocks inside that {@code write()}, and the worker
  * thread is held for as long as the client keeps the connection open.
  * <p>
  * The bound does NOT prevent the stall - nothing that does not know the buffer sizes can - it converts it into a
- * failure with a diagnosis: the connection is closed, the blocked call fails with an {@link IOException}, and the
+ * failure with a diagnosis: the response is ended, the blocked call fails with an {@link IOException}, and the
  * worker thread is released.
  * <p>
  * A client that reads while it is written to never arms anything that fires, so nothing about the cadence or the
- * content of a stream changes for it. And the timer exists only while a write is in progress, so a long pause
+ * content of a stream changes for it. On HTTP/2 progress also depends on the client granting window, so a client that
+ * reads very slowly can be cut. And the timer exists only while a write is in progress, so a long pause
  * BETWEEN two writes - a commit between two batch progress lines, a slow query producing its next row, a tool call
  * between two chat events - never trips it.
  * <p>
@@ -76,6 +81,14 @@ public final class WriteBoundedOutputStream extends OutputStream {
     };
 
     Runnable arm();
+
+    /**
+     * Whether the bound fired in a way the interrupted call may not have noticed: a flush that waits on an HTTP/2 stream returns as if it
+     * had succeeded once the stream is closed under it.
+     */
+    default boolean hasAbandonedResponse() {
+      return false;
+    }
   }
 
   /** Writes that fit here arm no timer: they cannot reach the socket. */
@@ -118,7 +131,7 @@ public final class WriteBoundedOutputStream extends OutputStream {
   }
 
   /**
-   * The watchdog that bounds one blocking write of a streamed response on this exchange: it closes the connection
+   * The watchdog that bounds one blocking write of a streamed response on this exchange: it ends the response
    * when the write has made no progress for the budget, which is what turns an indefinite block into an I/O failure
    * the caller can report.
    * <p>
@@ -140,10 +153,14 @@ public final class WriteBoundedOutputStream extends OutputStream {
    * never have the connection closed under the request that follows it on the same keep-alive connection:
    * whichever of the two wins the flag, the other does nothing.
    * <p>
-   * Closing the CONNECTION is the only lever a streamed response has - a body already on the wire cannot be
-   * retracted - and it is the same lever Undertow's own write-timeout conduit pulls. On an HTTP/2 connection that
-   * also ends the sibling streams multiplexed on it; the alternative is holding a worker thread for a peer that has
-   * stopped reading.
+   * On HTTP/1.1 closing the CONNECTION is the only way to end a streamed response early - a body already on the wire
+   * cannot be retracted - and it is the same lever Undertow's own write-timeout conduit pulls.
+   * <p>
+   * On HTTP/2 closing the {@link ServerConnection} is not enough (issue #15629): it resets the stream but does not wake the thread
+   * waiting to write to it, and on a request that came as an {@code h2c} upgrade it fails before it resets anything. So there the
+   * response's own stream is ended, which does both, and the connection normally survives with its other streams.
+   * <p>
+   * To be called before the response is started, which is when the stream can be had.
    *
    * @return {@link WriteWatchdog#NONE} when the budget is not positive, which is how the setting switches the
    *         bound off
@@ -153,26 +170,75 @@ public final class WriteBoundedOutputStream extends OutputStream {
     if (timeoutMs <= 0)
       return WriteWatchdog.NONE;
 
-    final ServerConnection connection = exchange.getConnection();
-    final XnioIoThread ioThread = exchange.getIoThread();
-    return () -> {
+    final ConnectionWatchdog watchdog = new ConnectionWatchdog(exchange, timeoutMs, what);
+    if (exchange.getConnection() instanceof Http2ServerConnection && !exchange.isResponseStarted())
+      exchange.addResponseWrapper(watchdog);
+    return watchdog;
+  }
+
+  private static final class ConnectionWatchdog implements WriteWatchdog, ConduitWrapper<StreamSinkConduit> {
+    private final    ServerConnection  connection;
+    private final    XnioIoThread      ioThread;
+    private final    int               timeoutMs;
+    private final    Supplier<String>  what;
+    /** The HTTP/2 stream of the response once it is started. Set by the writing thread, read by the I/O thread. */
+    private volatile StreamSinkConduit http2Stream;
+    private volatile boolean           abandoned;
+
+    private ConnectionWatchdog(final HttpServerExchange exchange, final int timeoutMs, final Supplier<String> what) {
+      this.connection = exchange.getConnection();
+      this.ioThread = exchange.getIoThread();
+      this.timeoutMs = timeoutMs;
+      this.what = what;
+    }
+
+    /** Changes nothing in the response: it only keeps hold of the stream. */
+    @Override
+    public StreamSinkConduit wrap(final ConduitFactory<StreamSinkConduit> factory, final HttpServerExchange exchange) {
+      http2Stream = factory.create();
+      return http2Stream;
+    }
+
+    @Override
+    public Runnable arm() {
       final AtomicBoolean armed = new AtomicBoolean(true);
       final Runnable cancel = IoThreadTimer.schedule(ioThread, () -> {
-        if (!armed.compareAndSet(true, false))
-          // The write returned between this task being dequeued and this line. Closing now would take down a
-          // connection that is already serving something else.
-          return;
-        LogManager.instance().log(WriteBoundedOutputStream.class, Level.WARNING,
-            "%s could not be written for %,d ms - the client is not reading it - so the connection is closed "
-                + "rather than holding a worker thread indefinitely. Raise '%s' to allow a longer block", null,
-            capitalize(what.get()), timeoutMs, GlobalConfiguration.SERVER_HTTP_STREAMING_WRITE_TIMEOUT.getKey());
-        IoUtils.safeClose(connection);
+        // When the write returned between this task being dequeued and this line, closing would take down a connection that is already
+        // serving something else
+        if (armed.compareAndSet(true, false))
+          giveUp();
       }, timeoutMs);
       return () -> {
         if (armed.compareAndSet(true, false))
           cancel.run();
       };
-    };
+    }
+
+    @Override
+    public boolean hasAbandonedResponse() {
+      return abandoned;
+    }
+
+    private void giveUp() {
+      LogManager.instance().log(WriteBoundedOutputStream.class, Level.WARNING,
+          "%s could not be written for %,d ms - the client is not reading it - so the response is ended "
+              + "rather than holding a worker thread indefinitely. Raise '%s' to allow a longer block", null,
+          capitalize(what.get()), timeoutMs, GlobalConfiguration.SERVER_HTTP_STREAMING_WRITE_TIMEOUT.getKey());
+
+      final StreamSinkConduit stream = http2Stream;
+      if (stream == null) {
+        IoUtils.safeClose(connection);
+        return;
+      }
+      // Before the writer is woken, which then looks at it
+      abandoned = true;
+      try {
+        stream.truncateWrites();
+      } catch (final IOException e) {
+        LogManager.instance().log(WriteBoundedOutputStream.class, Level.FINE, "Error closing the HTTP/2 stream of a response: %s", e,
+            e.getMessage());
+      }
+    }
   }
 
   @Override
@@ -218,6 +284,7 @@ public final class WriteBoundedOutputStream extends OutputStream {
     try {
       writePending();
       out.flush();
+      checkNotAbandoned();
     } finally {
       disarm.run();
     }
@@ -243,6 +310,7 @@ public final class WriteBoundedOutputStream extends OutputStream {
         throw e;
       }
       out.close();
+      checkNotAbandoned();
     } finally {
       disarm.run();
     }
@@ -273,11 +341,17 @@ public final class WriteBoundedOutputStream extends OutputStream {
       final Runnable disarm = watchdog.arm();
       try {
         out.write(b, pos, chunk);
+        checkNotAbandoned();
       } finally {
         disarm.run();
       }
       pos += chunk;
     }
+  }
+
+  private void checkNotAbandoned() throws IOException {
+    if (watchdog.hasAbandonedResponse())
+      throw new IOException("The response was given up on: the client is not reading it");
   }
 
   private static String capitalize(final String text) {

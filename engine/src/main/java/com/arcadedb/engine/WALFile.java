@@ -943,8 +943,9 @@ public class WALFile extends LockContext {
   }
 
   /**
-   * The flush mode a database's {@code configuration} sets through {@link GlobalConfiguration#TX_WAL_FLUSH}, read whenever a
-   * transaction context is built. Every writer of external text refuses a value outside 0..2 before storing it, but
+   * The flush mode a database's {@code configuration} sets through {@link GlobalConfiguration#TX_WAL_FLUSH}, read when a
+   * transaction context is built and again after the configuration changed (issue #15265). Every writer of external text refuses
+   * a value outside 0..2 before storing it, but
    * {@link ContextConfiguration#setValue(GlobalConfiguration, Object)} stores what the API hands it: such a value falls back to the
    * global one with a warning instead of failing every transaction of the database, its open and its drop included (issue #12817).
    */

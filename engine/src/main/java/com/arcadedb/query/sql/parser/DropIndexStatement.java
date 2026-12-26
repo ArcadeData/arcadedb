@@ -73,16 +73,22 @@ public class DropIndexStatement extends DDLStatement {
       // the logical indexes over several types (issue #11014) are read first: their per-type indexes go with the rest, and the names
       // are forgotten once they have
       final List<MultiTypeIndexes.Entry> logicalIndexes = MultiTypeIndexes.entries(db.getSchema());
-      db.getSchema().getEmbedded().dropIndexes(toDrop);
+      // the definitions of the indexes a truncate dropped and did not create again go too, in the same save (issue #14339): left, the
+      // next open would create them again
+      final List<String> forgotten = db.getSchema().getEmbedded().dropIndexesForgettingPendingRebuilds(toDrop);
       for (final MultiTypeIndexes.Entry logical : logicalIndexes)
         MultiTypeIndexes.remove(db.getSchema(), logical.name());
 
-      for (final Index idx : indexes) {
+      final List<String> dropped = new ArrayList<>(indexes.length + forgotten.size());
+      for (final Index idx : indexes)
+        dropped.add(idx.getName());
+      dropped.addAll(forgotten);
+      for (final String droppedName : dropped) {
         final ResultInternal result = new ResultInternal(db);
         result.setProperty("operation", "drop index");
-        result.setProperty("indexName", idx.getName());
+        result.setProperty("indexName", droppedName);
         // kept for the clients that read it before indexName was added: it is the index name, not a bucket's
-        result.setProperty("bucketName", idx.getName());
+        result.setProperty("bucketName", droppedName);
         rs.add(result);
       }
 
@@ -100,7 +106,8 @@ public class DropIndexStatement extends DDLStatement {
         // the bucket index of a type index goes with the type index, never alone (#11303)
         TypeIndex.requireNotABucketIndex(schema, indexName);
         schema.dropIndex(indexName);
-      } else if (!ifExists)
+      } else if (!schema.getEmbedded().forgetPendingIndexRebuild(indexName) && !ifExists)
+        // neither an index nor the definition of one a truncate dropped and did not create again, which the test discards (#14339)
         throw new SchemaException("Index not found: " + indexName);
       // IF EXISTS on an index that does not exist changes nothing: dropIndex() still opened a schema session, saved schema.json and,
       // on an HA cluster, shipped a schema entry every follower applied (issue #11815)

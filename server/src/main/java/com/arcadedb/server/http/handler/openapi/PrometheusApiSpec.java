@@ -152,7 +152,8 @@ public class PrometheusApiSpec implements OpenApiContributor {
         """
             Evaluates a PromQL expression at one point in time. Compatible with the Prometheus \
             /api/v1/query endpoint, so Grafana's Prometheus data source and promtool can target it \
-            directly.""");
+            directly. A selector or a range window that would hold more samples than \
+            arcadedb.queryMaxHeapElementsAllowedPerOp allows answers 400.""");
     get.addParametersItem(SpecBuilders.pathParam("database", "Database name"));
     get.addParametersItem(SpecBuilders.sessionHeaderParam());
     get.addParametersItem(SpecBuilders.queryParam("query", "PromQL expression", true));
@@ -175,7 +176,9 @@ public class PrometheusApiSpec implements OpenApiContributor {
         """
             Evaluates a PromQL expression at every step across a range. Compatible with the \
             Prometheus /api/v1/query_range endpoint. 'step' must be positive; a non-positive step \
-            answers 400.""");
+            answers 400. As in Prometheus, a range spans at most 11000 steps: a larger one answers 400, \
+            as does a range that would hold more points than arcadedb.queryMaxHeapElementsAllowedPerOp \
+            allows.""");
     get.addParametersItem(SpecBuilders.pathParam("database", "Database name"));
     get.addParametersItem(SpecBuilders.sessionHeaderParam());
     get.addParametersItem(SpecBuilders.queryParam("query", "PromQL expression", true));

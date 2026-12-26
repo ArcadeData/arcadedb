@@ -710,14 +710,19 @@ class IndexRangeBoundsTest extends TestHelper {
         database.newDocument(type).set("a", false, "b", false).save();
       });
 
-      for (final Object v : new Object[] { true, "true", "TRUE", 1 }) {
+      for (final Object v : new Object[] { true, "true", "TRUE" }) {
         assertThat(count("SELECT FROM " + type + " WHERE b = ?", v)).as(index + " b = " + v).isEqualTo(1);
         assertThat(count("SELECT FROM " + type + " WHERE a = ?", v)).as(index + " a = " + v).isEqualTo(1);
         assertThat(count("SELECT FROM " + type + " WHERE a IN [?]", v)).as(index + " a IN " + v).isEqualTo(1);
       }
       assertThat(count("SELECT FROM " + type + " WHERE a = 'true'")).isEqualTo(1);
       assertThat(count("SELECT FROM " + type + " WHERE a = ?", "false")).isEqualTo(1);
-      assertThat(count("SELECT FROM " + type + " WHERE a = ?", 0)).isEqualTo(1);
+      // a boolean is no number, with the index and without it (issue #14487)
+      for (final Object v : new Object[] { 1, 0, 1L, 0.5 }) {
+        assertThat(count("SELECT FROM " + type + " WHERE b = ?", v)).as(index + " b = " + v).isEqualTo(0);
+        assertThat(count("SELECT FROM " + type + " WHERE a = ?", v)).as(index + " a = " + v).isEqualTo(0);
+        assertThat(count("SELECT FROM " + type + " WHERE a IN [?]", v)).as(index + " a IN " + v).isEqualTo(0);
+      }
       // a key that does not read as a boolean matches nothing, as the scan does
       assertThat(count("SELECT FROM " + type + " WHERE a = ?", "maybe")).isEqualTo(0);
       assertThat(count("SELECT FROM " + type + " WHERE b = ?", "maybe")).isEqualTo(0);

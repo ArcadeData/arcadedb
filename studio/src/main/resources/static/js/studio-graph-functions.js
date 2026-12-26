@@ -25,28 +25,24 @@ function searchInGraph() {
 
     let selected = globalCy.nodes(":selected");
 
-    for (let i in globalCy.elements()) {
-      let el = globalCy.elements()[i];
-      if (!el.data) continue;
-
+    // One pass over the elements: fetching the element list again at every step is quadratic in the graph's size.
+    let matched = globalCy.elements().filter(function (el) {
       let data = el.data();
 
-      if (text == data.id) el.select();
-
-      if (data.label != null && data.label.indexOf(text) > -1) el.select();
-
-      if (data.type != null && data.type.indexOf(text) > -1) el.select();
+      if (text == data.id) return true;
+      if (data.label != null && data.label.indexOf(text) > -1) return true;
+      if (data.type != null && data.type.indexOf(text) > -1) return true;
 
       for (let prop in data.properties) {
         let value = data.properties[prop];
-        if (value != null && value.toString().indexOf(text) > -1) {
-          el.select();
-          break;
-        }
+        if (value != null && value.toString().indexOf(text) > -1) return true;
       }
-    }
+      return false;
+    });
+    matched.select();
 
-    if (!globalGraphSettings.cumulativeSelection) selected.unselect();
+    // what was selected before and did not match; a match that was selected already stays selected
+    if (!globalGraphSettings.cumulativeSelection) selected.not(matched).unselect();
   });
 }
 
@@ -54,7 +50,13 @@ function selectGraphElementByType(type) {
   graphOperationInBatch(function () {
     let selected = globalCy.nodes(":selected");
 
-    globalCy.elements("[type = '" + type + "']").select();
+    // A type name is free-form: it is compared as it is, never spliced into a selector where a quote would end the value early
+    globalCy
+      .elements()
+      .filter(function (ele) {
+        return ele.data("type") === type;
+      })
+      .select();
 
     if (!globalGraphSettings.cumulativeSelection) selected.unselect();
   });
@@ -98,7 +100,8 @@ function selectNeighbors(depth) {
     out.select();
     inc.select();
 
-    if (!globalGraphSettings.cumulativeSelection) selected.unselect();
+    // the neighbours that were selected already stay selected
+    if (!globalGraphSettings.cumulativeSelection) selected.not(out).not(inc).unselect();
   });
 }
 

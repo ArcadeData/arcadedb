@@ -50,13 +50,21 @@ import java.util.Map;
  */
 public class CypherPlanCache {
   private final DatabaseInternal database;
-  private final MostUsedCache<String, PhysicalPlan> plans;
-  private final Map<String, PhysicalPlan> cache;
+  /** Keyed by the query string, or by {@link WithoutViews} for a plan made while the Graph Analytical Views were withheld. */
+  private final MostUsedCache<Object, PhysicalPlan> plans;
+  private final Map<Object, PhysicalPlan> cache;
   /**
    * How many times this cache has been invalidated. A counter rather than a timestamp (#8635): a plan built in the same
    * millisecond as the invalidation before it was refused by the millisecond-granular comparison this replaces.
    */
   private volatile long invalidationEpoch = 0;
+
+  /**
+   * The key of the plan a transaction holding uncommitted changes runs for {@code query} in a database with Graph Analytical Views
+   * (issue #15852). That plan reads no view, while the one under the query string may, so neither can stand in for the other.
+   */
+  private record WithoutViews(String query) {
+  }
 
   /**
    * Creates a new plan cache.
@@ -83,6 +91,16 @@ public class CypherPlanCache {
   }
 
   /**
+   * Gets the plan cached for the executions of a query that are given no Graph Analytical View, see {@link #putWithoutViews}.
+   *
+   * @param query the OpenCypher query string
+   * @return the cached PhysicalPlan, or null if not in cache
+   */
+  public PhysicalPlan getWithoutViews(final String query) {
+    return cache.get(new WithoutViews(query));
+  }
+
+  /**
    * Puts a physical plan into the cache, unless a DDL has invalidated the cache since {@code planningEpoch} - the
    * epoch read when the caller began building this plan. Without this guard a plan built against a schema that a concurrent
    * {@code DROP INDEX}/{@code ALTER TYPE}/create-index already made stale could be cached right after the
@@ -95,10 +113,22 @@ public class CypherPlanCache {
    * @param plan          the optimized PhysicalPlan to cache
    * @param planningEpoch the {@link #getInvalidationEpoch()} read before planning began
    */
-  public synchronized void put(final String query, final PhysicalPlan plan, final long planningEpoch) {
+  public void put(final String query, final PhysicalPlan plan, final long planningEpoch) {
+    putPlan(query, plan, planningEpoch);
+  }
+
+  /**
+   * As {@link #put}, for a plan made while the Graph Analytical Views of the database were withheld from the transaction: only
+   * {@link #getWithoutViews} returns it. It counts towards the size of the cache as any other plan.
+   */
+  public void putWithoutViews(final String query, final PhysicalPlan plan, final long planningEpoch) {
+    putPlan(new WithoutViews(query), plan, planningEpoch);
+  }
+
+  private synchronized void putPlan(final Object key, final PhysicalPlan plan, final long planningEpoch) {
     if (invalidationEpoch != planningEpoch)
       return;
-    cache.put(query, plan);
+    cache.put(key, plan);
   }
 
   /**

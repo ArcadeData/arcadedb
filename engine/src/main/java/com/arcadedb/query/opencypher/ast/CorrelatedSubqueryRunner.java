@@ -18,6 +18,8 @@
  */
 package com.arcadedb.query.opencypher.ast;
 
+import com.arcadedb.query.opencypher.planner.GatelessPlan;
+import com.arcadedb.query.opencypher.planner.CypherPlanningObserver;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
 import com.arcadedb.query.opencypher.executor.SubqueryPlans;
@@ -101,6 +103,26 @@ public final class CorrelatedSubqueryRunner {
   }
 
   /**
+   * Whether {@code body} produces a row against {@code outerRow}. The body is asked for one row at a time, so its steps stop
+   * at the first match instead of filling a batch: over a pattern with many matches that is the difference between one path
+   * walked and a hundred, or every candidate when few of them match (issue #13967).
+   */
+  public static boolean hasRows(final CypherStatement body, final Result outerRow, final CommandContext context) {
+    try (final ResultSet resultSet = planFor(body, context).executeWithSeedRow(seedRow(outerRow), context, 1)) {
+      return resultSet.hasNext();
+    }
+  }
+
+  /**
+   * {@link #run}, reading the body {@code batchSize} rows at a time. {@code EXISTS { }} asks for one: its answer is decided by
+   * the first row, and a batch of a hundred drained a first {@code UNION ALL} branch with fewer rows than that and ran the next
+   * one, after the witness was already found (issue #15425).
+   */
+  public static ResultSet run(final CypherStatement body, final Result outerRow, final CommandContext context, final int batchSize) {
+    return planFor(body, context).executeWithSeedRow(seedRow(outerRow), context, batchSize);
+  }
+
+  /**
    * How many rows {@code body} produces against {@code outerRow}, which is all {@code COUNT { }} wants.
    * <p>
    * Asking for the number rather than for the rows is what lets a body whose row count is its match count be
@@ -125,9 +147,11 @@ public final class CorrelatedSubqueryRunner {
     final Map<String, Object> parameters = context.getInputParameters();
 
     // No physical plan: the optimizer is keyed on a query string this body never had, and the seed row is exactly the
-    // input the physical operators do not model.
+    // input the physical operators do not model. The outer variables are global to the body: a WITH of it that does not list them
+    // leaves them readable (issue #14315)
     final CypherExecutionPlan plan = new CypherExecutionPlan(database, body, parameters != null ? parameters : Map.of(),
-        database.getConfiguration(), null, OpenCypherQueryEngine.getExpressionEvaluator());
+        context.getConfiguration(), null, OpenCypherQueryEngine.getExpressionEvaluator()).withSeedGlobalToBody(true);
+    CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.EXISTS_COUNT_COLLECT_BODY, body);
     if (subqueryPlans != null)
       subqueryPlans.put(body, plan);
     return plan;

@@ -18,14 +18,18 @@
  */
 package com.arcadedb.query.opencypher.executor;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.QueryHeapBudgetTestSupport;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.utility.LongRangeList;
 import org.junit.jupiter.api.AfterEach;
@@ -692,5 +696,160 @@ class LabelReplacementsTest {
     replacements.restore(before);
     assertThat(isHeld(rid)).isFalse();
     assertThat(replacements.isEmpty()).isTrue();
+  }
+
+  /**
+   * Every replacement is charged to the heap budget of the queries, by what it leaves in heap until the statement ends, and the
+   * end of the statement gives the charge back (issue #15421).
+   */
+  @Test
+  void aReplacementIsChargedToTheHeapBudgetUntilTheStatementEnds() {
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    final LabelReplacements replacements = LabelReplacements.of(context);
+    try {
+      database.transaction(() -> {
+        final MutableVertex bare = database.newVertex("A").save();
+        replacements.replace(bare, "B");
+        final long forABareVertex = replacements.chargedHeapBytes();
+        assertThat(forABareVertex).isEqualTo(LabelReplacements.REPLACED_VERTEX_BYTES);
+
+        // The properties of the vertex, its edges and their properties are held too
+        final MutableVertex rich = database.newVertex("A").set("name", "n".repeat(1_000)).save();
+        final MutableVertex other = database.newVertex("A").save();
+        other.newEdge("E", rich, "w", "w".repeat(2_000));
+        rich.newEdge("Light", other);
+        Vertex current = replacements.replace(rich, "B");
+        final long forARichVertex = replacements.chargedHeapBytes() - forABareVertex;
+        assertThat(forARichVertex).isGreaterThan(
+            LabelReplacements.REPLACED_VERTEX_BYTES + 2L * LabelReplacements.REPLACED_EDGE_BYTES + 3_000);
+
+        // The same node again: one more replacement held, charged the same
+        current = replacements.replace(current, "C");
+        assertThat(replacements.chargedHeapBytes()).isEqualTo(forABareVertex + 2 * forARichVertex);
+        assertThat(context.getQueryHeapTracker().getUsedBytes()).isLessThanOrEqualTo(replacements.chargedHeapBytes());
+
+        // A nested plan borrows the map: only the statement's own context ends it
+        final BasicCommandContext nested = new BasicCommandContext();
+        nested.setDatabase(database);
+        LabelReplacements.inherit(nested, context);
+        LabelReplacements.endOfStatement(nested);
+        assertThat(replacements.chargedHeapBytes()).isGreaterThan(0L);
+
+        LabelReplacements.endOfStatement(context);
+        assertThat(replacements.chargedHeapBytes()).isZero();
+        assertThat(context.getQueryHeapTracker().getUsedBytes()).isZero();
+
+        // Nothing would give back a charge made after the end of the statement: none is made
+        replacements.replace(current, "A");
+        assertThat(replacements.chargedHeapBytes()).isZero();
+      });
+    } finally {
+      replacements.releaseHeldPositions();
+    }
+  }
+
+  /** A statement that is refused heap by the budget is refused before the replacement writes anything (issue #15421). */
+  @Test
+  void aReplacementRefusedByTheHeapBudgetWritesNothing() {
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    final LabelReplacements replacements = LabelReplacements.of(context);
+    QueryHeapBudgetTestSupport.awaitNoReservationLeft();
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1L);
+    try {
+      database.transaction(() -> {
+        final MutableVertex vertex = database.newVertex("A").set("name", "n".repeat(2 * 1024 * 1024)).save();
+        final RID rid = vertex.getIdentity();
+
+        assertThatThrownBy(() -> replacements.replace(vertex, "B")).isInstanceOf(HeapLimitExceededException.class)
+            .hasMessageContaining(LabelReplacements.HEAP_OPERATION)
+            .hasMessageContaining(GlobalConfiguration.QUERY_MAX_HEAP_RAM.getKey());
+
+        assertThat(replacements.isEmpty()).isTrue();
+        assertThat(replacements.chargedHeapBytes()).isZero();
+        assertThat(isHeld(rid)).isFalse();
+        assertThat(rid.asVertex(true).getTypeName()).isEqualTo("A");
+        assertThat(database.countType("B", false)).isZero();
+      });
+    } finally {
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.reset();
+      replacements.releaseHeldPositions();
+    }
+  }
+
+  /** The replacements of a rolled-back attempt hold no heap: restoring the snapshot gives back what they were charged (issue #15421). */
+  @Test
+  void restoringASnapshotGivesBackTheHeapTheDiscardedEntriesWereCharged() {
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    final LabelReplacements replacements = LabelReplacements.of(context);
+    final Vertex[] vertices = new Vertex[2];
+    database.transaction(() -> {
+      vertices[0] = database.newVertex("A").save();
+      vertices[1] = database.newVertex("A").set("name", "second").save();
+    });
+    try {
+      database.begin();
+      replacements.replace(vertices[0], "B");
+      final long kept = replacements.chargedHeapBytes();
+      final LabelReplacements.Snapshot before = replacements.copy();
+      replacements.replace(vertices[1], "B");
+      assertThat(replacements.chargedHeapBytes()).isGreaterThan(kept);
+
+      replacements.restore(before);
+      assertThat(replacements.chargedHeapBytes()).isEqualTo(kept);
+      replacements.release(before);
+      database.rollback();
+    } finally {
+      replacements.releaseHeldPositions();
+    }
+    assertThat(replacements.chargedHeapBytes()).isZero();
+  }
+
+  /**
+   * Reading a binding points its entry straight at the live record, so the rows that all name a node as it was matched do not
+   * walk a chain one replacement longer each (issue #15421). The shortcut is undone with the replacement it leads to.
+   */
+  @Test
+  void aChainShortenedByAReadIsUndoneWithItsSnapshot() {
+    database.transaction(() -> {
+      final LabelReplacements replacements = new LabelReplacements();
+      final MutableVertex original = database.newVertex("A").set("name", "n").save();
+      final MutableVertex other = database.newVertex("A").save();
+      final Edge edge = other.newEdge("E", original, "w", 1);
+      final Vertex once = replacements.replace(original, "B");
+      final Edge edgeOnce = replacements.resolveEdge(edge);
+
+      final LabelReplacements.Snapshot snapshot = replacements.copy();
+      final Vertex twice = replacements.replace(once, "C");
+      final Vertex thrice = replacements.replace(twice, "A");
+      // Read twice: through the chain, then through the shortened entry
+      assertThat(replacements.resolve(original)).isSameAs(thrice);
+      assertThat(replacements.resolve(original)).isSameAs(thrice);
+      assertThat(replacements.resolve(once)).isSameAs(thrice);
+      final Edge edgeThrice = replacements.resolveEdge(edge);
+      assertThat(edgeThrice.getIn()).isEqualTo(thrice.getIdentity());
+      assertThat(replacements.resolveEdge(edge)).isSameAs(edgeThrice);
+      assertThat(replacements.resolveEdge(edgeOnce)).isSameAs(edgeThrice);
+
+      replacements.restore(snapshot);
+      replacements.release(snapshot);
+      assertThat(replacements.resolve(original)).isSameAs(once);
+      assertThat(replacements.resolve(once)).isSameAs(once);
+      assertThat(replacements.resolveEdge(edge)).isSameAs(edgeOnce);
+      replacements.releaseHeldPositions();
+    });
+  }
+
+  /** A private map belongs to no statement, so it has no query to charge. */
+  @Test
+  void aPrivateMapChargesNothing() {
+    final LabelReplacements replacements = new LabelReplacements();
+    database.transaction(() -> {
+      replacements.replace(database.newVertex("A").save(), "B");
+      assertThat(replacements.chargedHeapBytes()).isZero();
+    });
+    replacements.releaseHeldPositions();
   }
 }

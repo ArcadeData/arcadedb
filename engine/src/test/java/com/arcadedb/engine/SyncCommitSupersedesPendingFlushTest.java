@@ -148,8 +148,9 @@ class SyncCommitSupersedesPendingFlushTest {
       final Map<String, Integer> before;
       try (final Database db = new DatabaseFactory(DATABASE_PATH).create()) {
         try {
+          // Before the synchronous writes: they take a copy that is only queued out of the pipeline, and then nothing is in flight
+          assertThat(held.await(30, TimeUnit.SECONDS)).as("the flush thread must be held on dictionary page 0").isTrue();
           before = declareSchemaSynchronously(db);
-          assertThat(held.getCount()).as("the flush thread must have been held on dictionary page 0").isZero();
         } finally {
           // Before the close, which waits for the held flush thread
           release.countDown();

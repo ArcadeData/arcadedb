@@ -184,6 +184,38 @@ class CypherVectorQueryRelationshipsTest extends TestHelper {
     assertThat(new LinkedHashSet<>(uuids(rows))).as("rows %s must be distinct relationships", uuids(rows)).hasSize(5);
   }
 
+  /**
+   * The {@code MATCH} a {@code SEARCH} binds a relationship of starts from the ends of each relationship found (issue #14347): it
+   * used to scan every {@code Entity} for each of them and read all the source's relationships to find the one the row holds,
+   * so every relationship of the source was read once per row.
+   */
+  @Test
+  void theSearchClauseMatchReadsNoRelationshipBeyondTheOnesFound() {
+    final Map<RID, Integer> reads = new HashMap<>();
+    final AfterRecordReadListener listener = record -> {
+      reads.merge(record.getIdentity(), 1, Integer::sum);
+      return record;
+    };
+    final String search = "MATCH (a:Entity)-[r:RELATES_TO]->(b:Entity) SEARCH r IN (VECTOR INDEX $idx FOR $v LIMIT 5) "
+        + "RETURN r.uuid AS uuid, a.id AS source, b.id AS target";
+    final Map<String, Object> params = Map.of("idx", "RELATES_TO[fact_embedding]", "v", vector(3));
+    database.getSchema().getType("RELATES_TO").getEvents().registerListener(listener);
+    try {
+      // the first search builds the index graph, which reads the edges: the one that follows reads only the 5 it answers
+      query(search, params);
+      reads.clear();
+
+      final List<Result> rows = query(search, params);
+      assertThat(rows).hasSize(5).allSatisfy(row -> {
+        assertThat(row.<String>getProperty("source")).isEqualTo("a");
+        assertThat(row.<String>getProperty("target")).isEqualTo("b");
+      });
+      assertThat(reads).hasSize(5).allSatisfy((rid, count) -> assertThat(count).as("reads of %s", rid).isEqualTo(1));
+    } finally {
+      database.getSchema().getType("RELATES_TO").getEvents().unregisterListener(listener);
+    }
+  }
+
   /** The search's own {@code WHERE} is tested by the index on each candidate, as it is for a node. */
   @Test
   void theSearchClauseWhereFiltersARelationshipVariableDuringTheSearch() {

@@ -23,12 +23,16 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
- * text.random(length, [chars]) - Generate random string.
+ * text.random(length, [chars]) - Generate random string. The ranges {@code A-Z}, {@code a-z} and {@code 0-9} in {@code chars} stand
+ * for their whole alphabets, as in APOC.
  *
  * @author Luca Garulli (l.garulli--(at)--arcadedata.com)
  */
 public class TextRandom extends AbstractTextFunction {
-  private static final String DEFAULT_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  private static final String UPPER         = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  private static final String LOWER         = "abcdefghijklmnopqrstuvwxyz";
+  private static final String DIGITS        = "0123456789";
+  private static final String DEFAULT_CHARS = UPPER + LOWER + DIGITS;
 
   @Override
   protected String getSimpleName() {
@@ -61,7 +65,7 @@ public class TextRandom extends AbstractTextFunction {
       throw new IllegalArgumentException("Length exceeds maximum allowed (" + MAX_RESULT_LENGTH + "): " + length);
 
     final String chars = args.length > 1 ? asString(args[1]) : DEFAULT_CHARS;
-    final String charSet = chars != null && !chars.isEmpty() ? chars : DEFAULT_CHARS;
+    final String charSet = chars != null && !chars.isEmpty() ? expandRanges(chars) : DEFAULT_CHARS;
 
     final ThreadLocalRandom random = ThreadLocalRandom.current();
     final StringBuilder result = new StringBuilder(length);
@@ -78,5 +82,16 @@ public class TextRandom extends AbstractTextFunction {
     }
 
     return result.toString();
+  }
+
+  /**
+   * The three ranges APOC's {@code Strings.random} expands before drawing, and only those: {@code A-Z}, {@code a-z} and
+   * {@code 0-9} stand for their whole alphabets (its own default is {@code A-Za-z0-9}), any other {@code -} is a literal
+   * character (issue #14799).
+   */
+  private static String expandRanges(final String chars) {
+    if (chars.indexOf('-') < 0)
+      return chars;
+    return chars.replace("A-Z", UPPER).replace("a-z", LOWER).replace("0-9", DIGITS);
   }
 }

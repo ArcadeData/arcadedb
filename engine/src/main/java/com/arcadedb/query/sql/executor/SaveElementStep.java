@@ -29,6 +29,7 @@ import com.arcadedb.engine.timeseries.TimeSeriesColumnConstraints;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.index.IndexCursor;
@@ -264,7 +265,7 @@ public class SaveElementStep extends AbstractExecutionStep {
    * <p>
    * A TAG/FIELD value reaches this method as the statement produced it (the document layer leaves it alone, see
    * {@link LocalTimeSeriesType#skipsDocumentConversion}), so every refusal of a value is raised here, as a
-   * {@link CommandExecutionException} naming the column; the constraints declared on the columns are then held to the value the
+   * {@link InvalidArgumentException} naming the column; the constraints declared on the columns are then held to the value the
    * column stores ({@link TimeSeriesColumnConstraints}, issue #10238), and a violation raises the {@link ValidationException} a
    * document property raises.
    *
@@ -281,7 +282,7 @@ public class SaveElementStep extends AbstractExecutionStep {
     if (rejectUndeclared)
       for (final String property : doc.getPropertyNames())
         if (!tsType.isDeclaredColumn(property))
-          throw new CommandExecutionException("Cannot insert into the TIMESERIES type '" + tsType.getName() + "': property '"
+          throw new InvalidArgumentException("Cannot insert into the TIMESERIES type '" + tsType.getName() + "': property '"
               + property + "' is not a declared column. Declare it on the type, fix the name, or set "
               + GlobalConfiguration.TIMESERIES_UNDECLARED_KEYS.getKey() + "=ignore to discard such properties");
 
@@ -310,7 +311,7 @@ public class SaveElementStep extends AbstractExecutionStep {
         try {
           stored = col.storableValue(database, col.isTemporal() ? sqlTemporal(database, tsType, col, value) : value);
         } catch (final IllegalArgumentException e) {
-          throw new CommandExecutionException(e.getMessage(), e);
+          throw new InvalidArgumentException(e.getMessage(), e);
         }
         if (constraints != null)
           refuseViolation(tsType, col, value, constraints.check(colIdx, stored, deadline));
@@ -333,7 +334,7 @@ public class SaveElementStep extends AbstractExecutionStep {
    * DATE) and text is read with the database's date formats (issues #9643, #9724). The line protocol, gRPC and Prometheus read a
    * number, and text of digits, as a count in the column's own unit instead: that is their contract and stays theirs (issue
    * #10233). Converted here rather than by the document layer, so that a value the column refuses is refused like every other value
-   * of this step, by a {@link CommandExecutionException} naming the column.
+   * of this step, by an {@link InvalidArgumentException} naming the column.
    */
   private static Object sqlTemporal(final Database database, final LocalTimeSeriesType tsType, final ColumnDefinition col,
       final Object value) {
@@ -439,11 +440,11 @@ public class SaveElementStep extends AbstractExecutionStep {
         try {
           return LocalDate.parse(s).atStartOfDay(zoneId).toInstant().toEpochMilli();
         } catch (final Exception e2) {
-          throw new CommandExecutionException("Cannot parse timestamp: '" + s + "'", e);
+          throw new InvalidArgumentException("Cannot parse timestamp: '" + s + "'", e);
         }
       }
     }
-    throw new CommandExecutionException("Cannot convert to timestamp: " + (value != null ? value.getClass().getName() : "null"));
+    throw new InvalidArgumentException("Cannot convert to timestamp: " + (value != null ? value.getClass().getName() : "null"));
   }
 
   @Override

@@ -118,12 +118,33 @@ public class ProjectionItem extends SimpleNode {
     if (all) {
       result = currentRecord;
     } else {
-      result = expression.execute(currentRecord, context);
+      result = executeExpression(currentRecord, context);
     }
     if (nestedProjection != null) {
       result = nestedProjection.apply(expression, result, context);
     }
     return convert(result);
+  }
+
+  /**
+   * The value of the expression. A nested projection reads the records it is applied to, and the parser takes it out of the expression:
+   * the expression is told, so that an edge endpoint ({@code @in:{name}}, {@code outE().in:{name}}) is answered as the vertex looked up
+   * through the graph and not as its RID (issue #15036, see {@link SuffixIdentifier#endpointVertex}).
+   */
+  private Object executeExpression(final Identifiable currentRecord, final CommandContext context) {
+    final BaseExpression base = nestedlyProjectedIdentifier();
+    return base != null ? base.execute(currentRecord, context, true) : expression.execute(currentRecord, context);
+  }
+
+  /** As {@link #executeExpression(Identifiable, CommandContext)}, off a row. */
+  private Object executeExpression(final Result currentRecord, final CommandContext context) {
+    final BaseExpression base = nestedlyProjectedIdentifier();
+    return base != null ? base.execute(currentRecord, context, true) : expression.execute(currentRecord, context);
+  }
+
+  /** The expression when a nested projection reads what an identifier of it answers, null otherwise. */
+  private BaseExpression nestedlyProjectedIdentifier() {
+    return nestedProjection != null && expression.mathExpression instanceof BaseExpression base && base.identifier != null ? base : null;
   }
 
   public Object convert(Object value) {
@@ -146,7 +167,7 @@ public class ProjectionItem extends SimpleNode {
     if (all) {
       result = currentRecord;
     } else {
-      result = expression.execute(currentRecord, context);
+      result = executeExpression(currentRecord, context);
     }
     if (nestedProjection != null) {
       if (result instanceof Document document && document.getPropertyNames().isEmpty()) {

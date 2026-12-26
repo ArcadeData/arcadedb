@@ -249,7 +249,7 @@ public class ExpandToDistinctEnds extends AbstractPhysicalOperator {
             continue;
           }
         }
-        if (lastHop.getTargetLabel() != null && !x.getType().instanceOf(lastHop.getTargetLabel()))
+        if (lastHop.getTargetLabels() != null && !lastHop.getTargetLabels().matches(x))
           continue;
         if (found.add(x.getIdentity())) {
           ends.add(x);
@@ -302,7 +302,7 @@ public class ExpandToDistinctEnds extends AbstractPhysicalOperator {
         }
         path[depth] = null;
       }
-      if (hop.getTargetLabel() != null && !target.getType().instanceOf(hop.getTargetLabel()))
+      if (hop.getTargetLabels() != null && !hop.getTargetLabels().matches(target))
         continue;
 
       vertices[depth + 1] = target;
@@ -495,8 +495,8 @@ public class ExpandToDistinctEnds extends AbstractPhysicalOperator {
       sb.append(hop.getDirection() == Direction.OUT ? "]->(" : "]-(");
       if (hop == hops[hops.length - 1])
         sb.append(hop.getTargetVariable());
-      if (hop.getTargetLabel() != null)
-        sb.append(":").append(hop.getTargetLabel());
+      if (hop.getTargetLabels() != null)
+        sb.append(":").append(hop.getTargetLabels());
       sb.append(")");
     }
     sb.append(" [distinct ends, cost=").append(String.format(Locale.US, "%.2f", estimatedCost));

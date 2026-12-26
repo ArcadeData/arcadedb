@@ -25,14 +25,17 @@ import com.arcadedb.engine.BasePage;
 import com.arcadedb.engine.ComponentFactory;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.MutablePage;
+import com.arcadedb.engine.PageApplyListener;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.schema.Type;
+import com.arcadedb.utility.FailPoints;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -83,7 +86,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-public class TimeSeriesBucket extends PaginatedComponent {
+public class TimeSeriesBucket extends PaginatedComponent implements PageApplyListener {
 
   public static final  String BUCKET_EXT       = "tstb";
   public static final  int    MAX_STRING_BYTES = 256;
@@ -301,11 +304,17 @@ public class TimeSeriesBucket extends PaginatedComponent {
     super.rename(newComponentName);
     try {
       final String directory = database.getDatabasePath() + File.separator;
+      // LISTED BEFORE IT MOVES, AS THE COMPONENT WAS (ISSUE #15775). NOTHING TO LIST FOR A SHARD THAT NEVER SEALED A BLOCK
+      final File sealedFile = new File(directory + oldComponentName + TimeSeriesSealedStore.FILE_EXTENSION);
+      if (sealedFile.exists())
+        database.getSchema().getEmbedded()
+            .journalFileRename(sealedFile.toPath(), Path.of(directory + newComponentName + TimeSeriesSealedStore.FILE_EXTENSION));
       final TimeSeriesSealedStore store = sealedStore;
       if (store != null)
         store.rename(directory + newComponentName);
       else
         TimeSeriesSealedStore.renameFile(directory + oldComponentName, directory + newComponentName);
+      FailPoints.hit(FailPoints.TYPE_RENAME_AFTER_FILE_MOVED);
     } catch (final IOException | RuntimeException e) {
       try {
         super.rename(oldComponentName);
@@ -1069,11 +1078,21 @@ public class TimeSeriesBucket extends PaginatedComponent {
     return true;
   }
 
+  @Override
+  public PageApplyListener getPageApplyListener() {
+    return this;
+  }
+
   /**
-   * Returns the tag summary of the page, building and caching it when the cached one is missing or describes
-   * another image of the page. {@code null} for a page modified by the current transaction: its version only moves
-   * at commit, so neither a cached summary nor one built from it could be told apart from the committed image.
+   * A replay can rewrite a page at its SAME version (a torn-write repair), so a tag summary cached for that version may describe bytes the
+   * page no longer holds (issue #8574). A newer version needs nothing: the summary is keyed on the version it was built from.
    */
+  @Override
+  public void pageApplied(final MutablePage page, final boolean sameVersion) {
+    if (sameVersion)
+      invalidatePageTagSummary(page.getPageId().getPageNumber());
+  }
+
   /**
    * Drops the cached tag summary of one data page. Called when the page is rewritten outside a transaction of this
    * process, by WAL recovery or HA replay: a torn-write repair rewrites a page at the version it already had, which
@@ -1088,6 +1107,11 @@ public class TimeSeriesBucket extends PaginatedComponent {
       cache[pageNum] = null;
   }
 
+  /**
+   * Returns the tag summary of the page, building and caching it when the cached one is missing or describes
+   * another image of the page. {@code null} for a page modified by the current transaction: its version only moves
+   * at commit, so neither a cached summary nor one built from it could be told apart from the committed image.
+   */
   private PageTagSummary pageTagSummary(final BasePage page, final int pageNum, final int sampleCount, final long generation) {
     if (page instanceof MutablePage)
       return null;

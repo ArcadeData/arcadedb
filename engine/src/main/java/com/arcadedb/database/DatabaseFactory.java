@@ -113,10 +113,17 @@ public class DatabaseFactory implements AutoCloseable {
   }
 
   public boolean exists() {
-    boolean exists = new File(databasePath + File.separator + LocalSchema.SCHEMA_FILE_NAME).exists();
-    if (!exists)
-      exists = new File(databasePath + File.separator + LocalSchema.SCHEMA_PREV_FILE_NAME).exists();
-    return exists;
+    return holdsDatabase(new File(databasePath));
+  }
+
+  /**
+   * The one definition of "this directory holds a database", shared by {@link #exists()}, {@link LocalDatabase#open()} and
+   * {@link LocalDatabase#create()} so the three cannot drift apart (issue #14365): the schema file, or the previous copy the schema
+   * writer keeps while it replaces it. A directory that exists but holds neither is no database, whatever else it contains.
+   */
+  static boolean holdsDatabase(final File databaseDirectory) {
+    return new File(databaseDirectory, LocalSchema.SCHEMA_FILE_NAME).exists() || new File(databaseDirectory,
+        LocalSchema.SCHEMA_PREV_FILE_NAME).exists();
   }
 
   public String getDatabasePath() {

@@ -19,13 +19,21 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DocumentValidator;
+import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.UnknownFunctionException;
+import com.arcadedb.exception.ValidationException;
+import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.index.Index;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.SqlAstInspector;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.parser.Expression;
+import com.arcadedb.query.sql.parser.FunctionCall;
 import com.arcadedb.query.sql.parser.SuffixIdentifier;
 import com.arcadedb.serializer.json.JSONObject;
 
@@ -224,6 +232,8 @@ public abstract class AbstractProperty implements Property {
    * <li>a default written as literals alone that cannot be converted to the property's type ({@code INTEGER DEFAULT 'dflt'},
    * {@code DATE DEFAULT 'notadate'}), which failed every record create of the type (issue #12040). A default that calls a
    * function is evaluated per record, and stays a per-record question.</li>
+   * <li>a default that calls a function that does not exist ({@code DATETIME DEFAULT now()}), which failed every record create
+   * of the type the same way (issue #14482). The function is looked up, not run, and only once the schema is loaded.</li>
    * </ul>
    * While the schema is still hydrating from {@code schema.json} this never throws: an existing database whose schema
    * already holds an invalid default must still open. Such a default is logged as a warning and left uncompiled, which
@@ -266,17 +276,43 @@ public abstract class AbstractProperty implements Property {
       }
     }
 
+    // A default that calls a function nobody registered fails every record create of the type, as an unconvertible literal does
+    // (issue #14482). The calls are resolved, never run: evaluating the expression here would call sysdate() or uuid() for
+    // nothing, and a user function for real. Every call of the expression is looked up, the nested ones included
+    // (ifnull(null, now()), 1 + now()), with the lookup the execution uses. Not while the schema loads: the types are read
+    // before the function libraries a default may call, and a function registered through the Java API comes after the open,
+    // so a lookup made now would refuse a default that works.
+    final boolean schemaLoaded = owner.getSchema().getEmbedded().isSchemaLoaded();
+    RuntimeException unresolvedCall = null;
+    if (reason == null && schemaLoaded && !compiled.isLiteral()) {
+      try {
+        final SQLQueryEngine sql = (SQLQueryEngine) database.getQueryEngine("sql");
+        SqlAstInspector.allNodesMatch(compiled, node -> {
+          if (node instanceof FunctionCall call && call.getName() != null)
+            sql.getFunction(call.getName().getStringValue());
+          return true;
+        });
+      } catch (final UnknownFunctionException e) {
+        unresolvedCall = e;
+        reason = "it calls a function that does not exist" + (e.getMessage() == null ? "" : ": " + e.getMessage());
+      } catch (final RuntimeException e) {
+        // any refusal of the lookup, not only an unknown name: `distinct(x)` is refused with another exception
+        unresolvedCall = e;
+        reason = "it calls a function that cannot be resolved" + (e.getMessage() == null ? "" : ": " + e.getMessage());
+      }
+    }
+
     if (reason == null)
       return compiled;
 
     final String message =
         "Invalid default value `" + text + "` on property '" + owner.getName() + "." + name + "' because " + reason;
 
-    // Every rejection leaves as a SchemaException whatever the parser threw, because the catch above turns any
-    // Exception into a `reason` first. OrientDBImporter.setImportedDefaultValue keys its fallback off exactly this
-    // type, so do not let another one escape from here.
-    if (owner.getSchema().getEmbedded().isSchemaLoaded())
-      throw new SchemaException(message);
+    // Every rejection leaves as a SchemaException whatever the parser or the function lookup threw, because the catches
+    // above turn any exception into a `reason` first. OrientDBImporter.setImportedDefaultValue keys its fallback off exactly
+    // this type, so do not let another one escape from here.
+    if (schemaLoaded)
+      throw unresolvedCall != null ? new SchemaException(message, unresolvedCall) : new SchemaException(message);
 
     // Schema load: never block the database from opening over a default an earlier release accepted.
     LogManager.instance().log(this, Level.WARNING, message + (compiled == null ?
@@ -289,6 +325,56 @@ public abstract class AbstractProperty implements Property {
     // a bare identifier compiled, and keeping it preserves the null it has always evaluated to; an unparseable one is
     // null here, which is what makes getDefaultValue() fall back to the source text.
     return compiled;
+  }
+
+  /**
+   * Refuses a default with one fixed value that the property's own MIN, MAX or REGEXP refuse: every record create that leaves the
+   * property out gets that value and fails validation, so the declaration could never be satisfied by a record that relies on it
+   * (issue #14482). The fixed value is the one a record create stores: a default written as literals alone, converted as
+   * {@link #requireConvertible} does, or a value set through the API ({@code setDefaultValue(5)}), which is used as it is. A
+   * default that calls a function has a value per record and stays a per-record question.
+   * <p>
+   * Only the constraints passed are asked, so the caller passes the ones it is declaring: a bound being cleared is {@code null}
+   * and asks nothing, which is what lets a pair an older release accepted be repaired one attribute at a time. For the same
+   * reason a schema being loaded is not refused: a database written before this rule may carry such a pair, and must still open.
+   * <p>
+   * One detached record, one context and one compiled pattern per call: this runs on a schema change, never on a record.
+   *
+   * @param declared the default to check, the current one or the one about to be published
+   */
+  protected void requireDefaultWithin(final DefaultValue declared, final String min, final String max, final String regexp) {
+    if ((min == null && max == null && regexp == null) || declared.value() == DEFAULT_NOT_SET || owner.getSchema().getEmbedded()
+        .isReadingFromFile())
+      return;
+
+    final Expression expression = declared.expression();
+    if (expression == null ? declared.value() instanceof String : !expression.isLiteral())
+      // a function call, or a text an older release stored that does not compile: no fixed value to check
+      return;
+
+    final Database database = owner.getSchema().getEmbedded().getDatabase();
+    final MutableDocument probe;
+    try {
+      final Object value = expression == null ?
+          declared.value() :
+          Type.convert(database, expression.execute((Record) null, new BasicCommandContext().setDatabase(database)), type.javaDefaultType);
+      if (value == null)
+        return;
+      // an edge cannot be made without its endpoints through its type, and needs none to hold a value
+      probe = owner instanceof EdgeType edgeType ? new MutableEdge(database, edgeType, null) : owner.newRecord();
+      probe.set(name, value);
+    } catch (final RuntimeException e) {
+      // A default no record can take is not this check's to report: it is refused where it is declared, and one loaded from an
+      // older schema was warned about at the open. Failing here would refuse the ALTER PROPERTY of another attribute
+      return;
+    }
+
+    try {
+      DocumentValidator.validateStoredValue(probe, this, DocumentValidator.StoredValueConstraints.of(database, false, min, max, regexp));
+    } catch (final ValidationException e) {
+      throw new SchemaException("The default value of property '" + owner.getName() + "." + name + "' is refused by the property's own constraint, so a record that relies on it could not be saved: "
+          + e.getMessage(), e);
+    }
   }
 
   /**
@@ -405,6 +491,30 @@ public abstract class AbstractProperty implements Property {
     final Object previous = value == null ? copy.remove(key) : copy.put(key, value);
     custom = Collections.unmodifiableMap(copy);
     return previous;
+  }
+
+  /**
+   * {@link #replaceCustomValue} for every entry of {@code values}, in one copy of the map published once: n values cost n
+   * insertions rather than the n^2 / 2 of a copy per value (issue #14831).
+   */
+  protected void replaceCustomValues(final Map<String, Object> values) {
+    custom = withCustomValues(custom, values);
+  }
+
+  /**
+   * A new unmodifiable map holding {@code current} with every entry of {@code values} applied, a null value removing its key: one
+   * copy for all the values, where a copy per value costs n^2 / 2 insertions (issue #14831). The custom values of a property and of
+   * a type ({@link LocalDocumentType#setCustomValues}) are both published this way, so a reader never sees its map change under it.
+   */
+  static Map<String, Object> withCustomValues(final Map<String, Object> current, final Map<String, Object> values) {
+    final Map<String, Object> copy = HashMap.newHashMap(current.size() + values.size());
+    copy.putAll(current);
+    for (final Map.Entry<String, Object> entry : values.entrySet())
+      if (entry.getValue() == null)
+        copy.remove(entry.getKey());
+      else
+        copy.put(entry.getKey(), entry.getValue());
+    return Collections.unmodifiableMap(copy);
   }
 
   @Override

@@ -28,6 +28,7 @@ import com.arcadedb.graph.GAVVertex;
 import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
+import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.graph.Vertex;
@@ -50,6 +51,7 @@ import com.arcadedb.graph.EdgeIdentitySet;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -366,7 +368,7 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
                   // Standard path: load edges (needs full Vertex)
                   if (sourceVertex == null)
                     sourceVertex = (Vertex) sourceObj;
-                  currentEdges = getEdges(sourceVertex, lastResult);
+                  currentEdges = getEdges(sourceVertex, lastResult, boundRelationshipEdge);
                   currentVertices = null;
                   currentGavNeighborIds = null;
                   seenEdges = getEffectiveDirection() == Direction.BOTH ? new EdgeIdentitySet() : null;
@@ -770,8 +772,17 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
   /**
    * Gets edges from a vertex based on the relationship pattern.
    */
-  private Iterator<Edge> getEdges(final Vertex vertex, final Result lastResult) {
+  private Iterator<Edge> getEdges(final Vertex vertex, final Result lastResult, final Edge boundEdge) {
     final Direction direction = getEffectiveDirection();
+
+    // A relationship an earlier clause bound is the only edge the hop can match: it is checked from here on as any edge of the
+    // source's list is, instead of walking every edge of the source to find it (issue #14347). Only an edge with a record of its
+    // own, whose presence the bucket answers without reading it: one deleted since it was bound left the source's list too
+    if (boundEdge != null && boundEdge.getIdentity().getPosition() >= 0)
+      return leavesFrom(boundEdge, vertex.getIdentity(), direction) && context.getDatabase().existsRecord(boundEdge.getIdentity()) ?
+          List.of(boundEdge).iterator() :
+          Collections.emptyIterator();
+
     final String[] types = pattern.hasTypes() ?
         pattern.getTypes().toArray(new String[0]) :
         null;
@@ -809,6 +820,15 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
     } else {
       return vertex.getEdges(direction.toArcadeDirection(), types).iterator();
     }
+  }
+
+  /** Whether {@code edge} is one the source's edge list holds in {@code direction}: an edge out of it, into it, or either. */
+  private static boolean leavesFrom(final Edge edge, final RID source, final Direction direction) {
+    return switch (direction) {
+      case OUT -> edge.getOut().equals(source);
+      case IN -> edge.getIn().equals(source);
+      default -> edge.getOut().equals(source) || edge.getIn().equals(source);
+    };
   }
 
   /**
@@ -965,7 +985,8 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
     if (!gavProviderResolved) {
       final Database db = context.getDatabase();
       // Pinned for the statement: every row of this step, and every operator the rows go on to, reads one snapshot (issue #10415)
-      final GraphTraversalProvider resolved = GraphTraversalProviderRegistry.findProvider(context, edgeTypes);
+      final GraphTraversalProvider resolved =
+          GraphViewPins.withholdsNodes(context) ? null : GraphTraversalProviderRegistry.findProvider(context, edgeTypes);
       if (resolved == null && context.isProfiling()) {
         final List<GraphTraversalProvider> allProviders = GraphTraversalProviderRegistry.getProviders(db);
         gavProviderDebug = "db=" + db.getClass().getSimpleName() + ", providers=" + allProviders.size();

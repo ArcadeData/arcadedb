@@ -38,6 +38,7 @@ import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
+import com.arcadedb.query.opencypher.query.CypherPlanCache;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.Result;
@@ -750,7 +751,8 @@ class GavViewQueryTest {
     @CsvSource(delimiter = '|', value = {
         "MATCH (a:P)-[:K]->(b:Q) RETURN a.id AS a, b.id AS b | GAVExpandAll",
         "MATCH (a:P)-[:K]->(b:Q)-[:L]->(c:Q) RETURN a.id AS a, c.id AS b | GAVFusedChain",
-        "MATCH (a:P)-[:K]->(b:Q) WITH a, b MATCH (b)-[:L]->(c:Q) RETURN a.id AS a, c.id AS b | MATCH RELATIONSHIP" })
+        "MATCH (a:P)-[:K]->(b:Q) WITH a, b MATCH (b)-[:L]->(c:Q) RETURN a.id AS a, c.id AS b | InputRows(b)",
+        "MATCH (a:P)-[:K]->(b:Q) WITH a, b OPTIONAL MATCH (b)-[:L]->(c:Q) RETURN a.id AS a, c.id AS b | MATCH RELATIONSHIP" })
     void aRebuildWhileTheRowsStreamDoesNotChangeTheVerticesTheyName(final String query, final String operator) {
       final GraphAnalyticalView view = createView();
       try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + query)) {
@@ -1660,6 +1662,45 @@ class GavViewQueryTest {
       assertThat(cachedPlanReadsTheView()).as("the build is over, so the query reads the view").isTrue();
     }
 
+    /** A MATCH after another clause is planned on its own, and planned again too once the view it passed over is built (#15769). */
+    @Test
+    void aRunOfMatchClausesCachedWhileTheFirstBuildRanReadsTheBuiltView() {
+      final String query = "MATCH (a:P) WITH a MATCH (a)-[:K]->(b:P) RETURN count(*) AS n";
+      final GraphAnalyticalView view;
+      GraphAnalyticalView.acquireAllBuildPermitsForTest();
+      try {
+        view = GraphAnalyticalView.builder(database)
+            .withName(VIEW_NAME)
+            .withVertexTypes("P")
+            .withEdgeTypes("K")
+            .withUpdateMode(GraphAnalyticalView.UpdateMode.OFF)
+            .buildAsync();
+        assertThat(view.isReady()).isFalse();
+        assertThat(count(query)).isEqualTo(12L);
+        assertThat(cachedRunsOfMatchClauses(query)).as("planned while the view was building").doesNotContain("provider=" + VIEW_NAME);
+      } finally {
+        GraphAnalyticalView.releaseAllBuildPermitsForTest();
+      }
+
+      assertThat(view.awaitReady(30, TimeUnit.SECONDS)).isTrue();
+
+      assertThat(count(query)).isEqualTo(12L);
+      assertThat(cachedRunsOfMatchClauses(query)).as("the build is over, so the run reads the view").contains("provider=" + VIEW_NAME);
+    }
+
+    private long count(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        return ((Number) rs.next().getProperty("n")).longValue();
+      }
+    }
+
+    private String cachedRunsOfMatchClauses(final String query) {
+      final PhysicalPlan plan = ((DatabaseInternal) database).getCypherPlanCache().get(query);
+      assertThat(plan).as("the query's plan is cached").isNotNull();
+      assertThat(plan.hasSegments()).isTrue();
+      return plan.explain();
+    }
+
     @Test
     void aPlanCachedWhileTheViewWasStaleReadsItOnceRefreshed() {
       database.getConfiguration().setValue(GlobalConfiguration.GAV_USE_WHEN_STALE, false);
@@ -1760,8 +1801,129 @@ class GavViewQueryTest {
       assertThat(cachedPlan()).as("a ready view is selected, never recorded: no re-plan on every execution").isSameAs(readsTheFirst);
     }
 
+    /**
+     * Regression for #15852: a transaction holding changes, which gets no view, planned every statement again on each execution.
+     * Its plans are cached apart, so they neither replace nor are taken for the plans that read the view.
+     */
     @Test
-    void aPlanBuiltInsideAWriteTransactionIsNotCached() {
+    void aTransactionHoldingChangesReusesAPlanOfItsOwn() {
+      final GraphAnalyticalView view = createView(database, GraphAnalyticalView.UpdateMode.SYNCHRONOUS);
+      assertThat(count()).isEqualTo(EXPECTED);
+      final PhysicalPlan readsTheView = cachedPlan();
+      assertThat(cachedPlanReadsTheView()).isTrue();
+
+      database.transaction(() -> {
+        final MutableVertex added = database.newVertex("P").set("pid", 6).save();
+        assertThat(count()).isEqualTo(EXPECTED);
+        final PhysicalPlan walksTheRecords = cachedPlanWithoutViews();
+        assertThat(walksTheRecords).as("cached for the transactions holding changes").isNotNull();
+        assertThat(walksTheRecords.getRootOperator().explain(0)).doesNotContain("provider=");
+
+        // 2 paths more: from the new vertex, over each of the 2 edges of the vertex it points to
+        added.newEdge("K", database.query("sql", "SELECT FROM P WHERE pid = 0").next().getVertex().get());
+        assertThat(count()).as("the reused plan reads the transaction's own writes").isEqualTo(EXPECTED + 2);
+        assertThat(cachedPlanWithoutViews()).as("not planned again").isSameAs(walksTheRecords);
+        assertThat(cachedPlan()).as("the plan of the clean executions is left alone").isSameAs(readsTheView);
+      });
+
+      assertThat(view.isReady()).isTrue();
+      assertThat(count()).isEqualTo(EXPECTED + 2);
+      assertThat(cachedPlan()).isSameAs(readsTheView);
+    }
+
+    /** The same for a statement that writes: the plan of its MATCH is reused, and sees what the transaction wrote (#15852). */
+    @Test
+    void aWritingStatementInATransactionHoldingChangesReusesItsPlan() {
+      createView(database, GraphAnalyticalView.UpdateMode.SYNCHRONOUS);
+      final String query = "MATCH (a:P)-[:K]->(b:P) WHERE a.pid = $from SET b.seen = true RETURN count(b) AS n";
+      final CypherPlanCache cache = ((DatabaseInternal) database).getCypherPlanCache();
+
+      database.transaction(() -> {
+        final MutableVertex added = database.newVertex("P").set("pid", 6).save();
+        assertThat(write(query, 6)).isZero();
+        final PhysicalPlan cached = cache.getWithoutViews(query);
+        assertThat(cached).isNotNull();
+        added.newEdge("K", database.query("sql", "SELECT FROM P WHERE pid = 0").next().getVertex().get());
+        assertThat(write(query, 6)).isEqualTo(1L);
+        assertThat(cache.getWithoutViews(query)).isSameAs(cached);
+        assertThat(cache.get(query)).isNull();
+      });
+    }
+
+    /** A view of another database withholds nothing from this one, which keeps one plan for all its executions (#15852). */
+    @Test
+    void aViewOfAnotherDatabaseLeavesThePlansOfThisOneAlone() {
+      final DatabaseFactory factory = new DatabaseFactory(DB_PATH + "-other");
+      if (factory.exists())
+        factory.open().drop();
+      final Database other = factory.create();
+      try {
+        other.getSchema().createVertexType("P");
+        other.getSchema().createEdgeType("K");
+        createView(other, GraphAnalyticalView.UpdateMode.OFF);
+
+        database.transaction(() -> {
+          database.newVertex("P").set("pid", 6).save();
+          assertThat(GraphTraversalProviderRegistry.isWithheld(database)).isTrue();
+          assertThat(GraphTraversalProviderRegistry.isAnyProviderWithheld(database)).isFalse();
+          assertThat(count()).isEqualTo(EXPECTED);
+          final PhysicalPlan cached = cachedPlan();
+          assertThat(cached).isNotNull();
+          assertThat(count()).isEqualTo(EXPECTED);
+          assertThat(cachedPlan()).isSameAs(cached);
+          assertThat(cachedPlanWithoutViews()).isNull();
+        });
+      } finally {
+        other.drop();
+      }
+    }
+
+    /** A view with no name is not saved in the schema, so only its registration can empty the cache of the plans without it. */
+    @Test
+    void aPlanCachedByATransactionHoldingChangesBeforeTheViewExistedDoesNotOutliveItsCreation() {
+      database.transaction(() -> {
+        database.newVertex("P").set("pid", 6).save();
+        assertThat(count()).isEqualTo(EXPECTED);
+        assertThat(cachedPlan()).as("no view: one plan for every execution").isNotNull();
+      });
+
+      final GraphAnalyticalView unnamed = GraphAnalyticalView.builder(database)
+          .withVertexTypes("P")
+          .withEdgeTypes("K")
+          .withUpdateMode(GraphAnalyticalView.UpdateMode.OFF)
+          .build();
+      try {
+        assertThat(cachedPlan()).isNull();
+        assertThat(count()).isEqualTo(EXPECTED);
+        assertThat(cachedPlan().getRootOperator().explain(0)).contains("provider=");
+      } finally {
+        unnamed.drop();
+      }
+    }
+
+    private GraphAnalyticalView createView(final Database db, final GraphAnalyticalView.UpdateMode updateMode) {
+      final GraphAnalyticalView view = GraphAnalyticalView.builder(db)
+          .withName(VIEW_NAME)
+          .withVertexTypes("P")
+          .withEdgeTypes("K")
+          .withUpdateMode(updateMode)
+          .build();
+      assertThat(view.isReady()).isTrue();
+      return view;
+    }
+
+    private long write(final String query, final int from) {
+      try (final ResultSet rs = database.command("opencypher", query, Map.of("from", from))) {
+        return rs.next().<Number>getProperty("n").longValue();
+      }
+    }
+
+    private PhysicalPlan cachedPlanWithoutViews() {
+      return ((DatabaseInternal) database).getCypherPlanCache().getWithoutViews(QUERY);
+    }
+
+    @Test
+    void aPlanBuiltInsideAWriteTransactionIsNotReusedOutsideIt() {
       final GraphAnalyticalView view = GraphAnalyticalView.builder(database)
           .withName(VIEW_NAME)
           .withVertexTypes("P")
@@ -1770,7 +1932,8 @@ class GavViewQueryTest {
           .build();
       assertThat(view.isReady()).isTrue();
 
-      // the view is withheld from a transaction holding uncommitted changes: its plan walks the records and must not be cached
+      // the view is withheld from a transaction holding uncommitted changes: its plan walks the records and must not be
+      // cached for the executions that may read the view
       database.transaction(() -> {
         database.newVertex("P").set("pid", 6).save();
         assertThat(count()).isEqualTo(EXPECTED);

@@ -48,6 +48,7 @@ import com.arcadedb.mcp.tools.SetServerSettingTool;
 import com.arcadedb.mcp.tools.UpsertEntityTool;
 import com.arcadedb.mcp.tools.UpsertRelationshipTool;
 import com.arcadedb.mcp.tools.VectorSearchTool;
+import com.arcadedb.server.http.handler.ResponseHeap;
 import com.arcadedb.server.security.ServerSecurityUser;
 
 import java.util.ArrayList;
@@ -195,6 +196,9 @@ public class MCPDispatcher {
    */
   private static final MCPResponse NO_RESPONSE = new MCPResponse(202, null);
 
+  /** What holds the heap of an answer, as the refusal names it. */
+  public static final String HEAP_OPERATION = "MCP answer";
+
   /** How many characters of a name or a URI sent by the client a log line carries. */
   private static final int LOGGED_NAME_LENGTH   = 200;
   /** The same for the longer texts: the arguments of a call and the message of a failure, which can quote the request. */
@@ -220,6 +224,18 @@ public class MCPDispatcher {
    *               per message rather than held, because one HTTP dispatcher serves every client of the endpoint
    */
   public MCPResponse dispatch(final JSONObject request, final ServerSecurityUser user, final RunningQuery.Client client) {
+    try (final ResponseHeap heap = new ResponseHeap(HEAP_OPERATION)) {
+      return dispatch(request, user, client, heap);
+    }
+  }
+
+  /**
+   * {@link #dispatch(JSONObject, ServerSecurityUser, RunningQuery.Client)} for a transport that holds the answer until it is sent.
+   *
+   * @param heap what the answer is charged to while it is built: the caller closes it when the answer is gone
+   */
+  public MCPResponse dispatch(final JSONObject request, final ServerSecurityUser user, final RunningQuery.Client client,
+      final ResponseHeap heap) {
     // A response acknowledges a server-to-client request and must never receive another response. ArcadeDB
     // does not currently issue such requests, so valid responses are accepted and discarded.
     if (isResponse(request))
@@ -288,7 +304,7 @@ public class MCPDispatcher {
       return switch (method) {
         case "initialize" -> result(id, initialize(effectiveProfile(user)));
         case "tools/list" -> result(id, new JSONObject().put("tools", toolsForProfile(effectiveProfile(user))));
-        case "tools/call" -> toolsCall(id, params, user, effectiveProfile(user), client);
+        case "tools/call" -> toolsCall(id, params, user, effectiveProfile(user), client, heap);
         case "resources/list" -> resourcesList(id, user);
         case "resources/read" -> resourcesRead(id, params, user, client);
         case "prompts/list" -> promptsList(id, effectiveProfile(user)::allows);
@@ -411,18 +427,19 @@ public class MCPDispatcher {
     }
   }
 
-  private JSONObject runTool(final String toolName, final ServerSecurityUser user, final JSONObject args) throws Exception {
+  private JSONObject runTool(final String toolName, final ServerSecurityUser user, final JSONObject args,
+      final ResponseHeap heap) throws Exception {
     return switch (toolName) {
       case "list_databases" -> ListDatabasesTool.execute(server, user, args, config);
       case "get_schema" -> GetSchemaTool.execute(server, user, args, config);
-      case "query" -> QueryTool.execute(server, user, args, config);
-      case "execute_command" -> ExecuteCommandTool.execute(server, user, args, config);
-      case "sample_records" -> SampleRecordsTool.execute(server, user, args, config);
-      case "vector_search" -> VectorSearchTool.execute(server, user, args, config);
-      case "full_text_search" -> FullTextSearchTool.execute(server, user, args, config);
-      case "hybrid_search" -> HybridSearchTool.execute(server, user, args, config);
-      case "upsert_entity" -> UpsertEntityTool.execute(server, user, args, config);
-      case "upsert_relationship" -> UpsertRelationshipTool.execute(server, user, args, config);
+      case "query" -> QueryTool.execute(server, user, args, config, heap);
+      case "execute_command" -> ExecuteCommandTool.execute(server, user, args, config, heap);
+      case "sample_records" -> SampleRecordsTool.execute(server, user, args, config, heap);
+      case "vector_search" -> VectorSearchTool.execute(server, user, args, config, heap);
+      case "full_text_search" -> FullTextSearchTool.execute(server, user, args, config, heap);
+      case "hybrid_search" -> HybridSearchTool.execute(server, user, args, config, heap);
+      case "upsert_entity" -> UpsertEntityTool.execute(server, user, args, config, heap);
+      case "upsert_relationship" -> UpsertRelationshipTool.execute(server, user, args, config, heap);
       case "server_status" -> ServerStatusTool.execute(server, user, args, config);
       case "profiler_start" -> ProfilerStartTool.execute(server, user, args, config);
       case "profiler_stop" -> ProfilerStopTool.execute(server, user, args, config);
@@ -444,8 +461,7 @@ public class MCPDispatcher {
     // what tells two agents apart, since an MCP endpoint typically serves all of them as one principal (issue #9962)
     final RunningQuery entry = server.getRunningQueries()
         .register(textMember(args, "database"), user.getName(), MCP_PROTOCOL, null, null, client);
-    final String text = "query".equals(toolName) ? textMember(args, "query") :
-        "execute_command".equals(toolName) ? textMember(args, "command") : null;
+    final String text = statementOf(toolName, args);
     if (text != null) {
       final String language = textMember(args, "language");
       entry.setStatement(language != null ? language : "cypher", text);
@@ -454,8 +470,17 @@ public class MCPDispatcher {
     return entry;
   }
 
+  /**
+   * The statement a {@code query} or an {@code execute_command} call runs, as the caller wrote it, or null when the tool runs none
+   * (or the argument is not a string).
+   */
+  private static String statementOf(final String toolName, final JSONObject args) {
+    return "query".equals(toolName) ? textMember(args, "query") :
+        "execute_command".equals(toolName) ? textMember(args, "command") : null;
+  }
+
   private MCPResponse toolsCall(final Object id, final JSONObject params, final ServerSecurityUser user,
-      final EffectiveToolProfile profile, final RunningQuery.Client client) {
+      final EffectiveToolProfile profile, final RunningQuery.Client client, final ResponseHeap heap) {
     // Guarded for the same reason as the request members in dispatch: a member present but of the wrong JSON type
     // raises out of the read, and these reads sit above the try below. A malformed member here is invalid params
     // rather than a failed tool call, so it answers with a JSON-RPC error rather than an isError tool envelope.
@@ -492,13 +517,20 @@ public class MCPDispatcher {
       final JSONObject toolResult;
       final QueryAdmissionGate.Ticket admission = isAdmittedTool(toolName) ? QueryAdmissionGate.getInstance().admit() : null;
       RunningQuery entry = null;
+      final long heldBefore = heap.heldBytes();
+      boolean answered = false;
       try {
         // Listed by "list queries" / SHOW TRANSACTIONS and stopped by a terminate over the same window as the slot, like the
         // database work of every other protocol (issue #9774)
         if (isListedTool(toolName))
           entry = registerRunningQuery(toolName, args, user, client);
-        toolResult = runTool(toolName, user, args);
+        heap.beginStatement();
+        toolResult = runTool(toolName, user, args, heap);
+        answered = true;
       } finally {
+        if (!answered)
+          // The rows of a call that failed are dropped, while the other answers of its batch are still to come
+          heap.giveBackTo(heldBefore);
         try {
           if (admission != null)
             admission.close();
@@ -531,7 +563,7 @@ public class MCPDispatcher {
           detailForLog(RunningQuery.maskCredentials(ErrorConcealment.describe(e))));
       return toolError(id, ErrorConcealment.describe(e));
     } catch (final Exception e) {
-      return toolError(id, failureMessage("tools/call '" + toolName + "'", e));
+      return toolError(id, failureMessage("tools/call '" + toolName + "'", e, statementOf(toolName, args)));
     } catch (final StackOverflowError e) {
       // A reply that cannot be written out: the call fails like any other, and the transport goes on serving
       LogManager.instance().log(this, Level.WARNING, "MCP[%s] tools/call '%s' -> error: %s", transport, toolName, NESTING_TOO_DEEP_MESSAGE);
@@ -619,11 +651,22 @@ public class MCPDispatcher {
    * transport does: it is an address the cluster put there, not engine detail.
    */
   String failureMessage(final String operation, final Exception e) {
+    return failureMessage(operation, e, null);
+  }
+
+  /**
+   * {@link #failureMessage(String, Exception)} for a call that ran {@code statement}: the refusal of that statement at compilation (it
+   * does not parse, or names a function or a variable nothing answers) is answered in full in every mode (issue #15765). It is built
+   * from the text the agent sent, which is what it needs to correct a generated query, and carries no stored data.
+   *
+   * @param statement the statement of the call exactly as the tool handed it to the engine; null when the tool runs none
+   */
+  String failureMessage(final String operation, final Exception e, final String statement) {
     // The type when there is no message, like every other surface (issue #10092): a text block whose text is JSON null is
     // rejected by a strict client and reads "null" to a lenient one, and the agent is told the tool failed and nothing about why
     final String detail = ErrorConcealment.describe(e);
     final String text;
-    if (ErrorConcealment.isConcealing(server))
+    if (ErrorConcealment.isConcealing(server, e, statement))
       text = clientMessage(operation + " -> " + detail, e);
     else {
       // The trace when the message cannot say where it came from: a failure with none, or a fault of the server's own
@@ -1031,13 +1074,16 @@ public class MCPDispatcher {
    * Routes a JSON-RPC batch, which MCP 2025-03-26 requires every receiver to support. Each element is
    * dispatched independently and only the elements that are requests contribute a response, so a batch made
    * only of notifications and/or responses yields an empty array and the transport answers with no body.
+   *
+   * @param heap what the answers are charged to, all of them together: the caller closes it when they are gone
    */
-  public JSONArray dispatchBatch(final JSONArray batch, final ServerSecurityUser user, final RunningQuery.Client client) {
+  public JSONArray dispatchBatch(final JSONArray batch, final ServerSecurityUser user, final RunningQuery.Client client,
+      final ResponseHeap heap) {
     final JSONArray responses = new JSONArray();
     for (int i = 0; i < batch.length(); i++) {
       final Object element = batch.get(i);
       if (element instanceof JSONObject request) {
-        final MCPResponse response = dispatch(request, user, client);
+        final MCPResponse response = dispatch(request, user, client, heap);
         if (response.json() != null)
           responses.put(response.json());
       } else

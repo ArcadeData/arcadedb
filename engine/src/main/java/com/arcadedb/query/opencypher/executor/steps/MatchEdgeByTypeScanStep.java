@@ -43,6 +43,7 @@ import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityHelper;
+import com.arcadedb.utility.ScanPressureReporter;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -90,8 +91,12 @@ public class MatchEdgeByTypeScanStep extends AbstractExecutionStep implements Pa
 
   private boolean started;
   private boolean servedInParallel;
+  /** Told when this step scans in parallel, null when nobody asked. */
+  private Runnable onParallelScan;
   /** The rows of the parallel scan a result set of this step is reading, null when none is open. */
   private ResultSet openParallelRows;
+  // The sequential scan in progress
+  private Iterator<Record> openRecords;
 
   /**
    * The single-hop pattern the scan binds: what the step-by-step plan and the cost-based plan's {@code EdgeTypeScan} both hand
@@ -204,6 +209,7 @@ public class MatchEdgeByTypeScanStep extends AbstractExecutionStep implements Pa
               return;
             }
             records = context.getDatabase().iterateType(edgeTypes.get(typeIndex), true);
+            openRecords = records;
             continue;
           }
 
@@ -247,6 +253,9 @@ public class MatchEdgeByTypeScanStep extends AbstractExecutionStep implements Pa
       openParallelRows = null;
       open.close();
     }
+    // A sequential scan stopped the same way gives its read-ahead back to the pool now, not when it is collected
+    ScanPressureReporter.release(openRecords);
+    openRecords = null;
     super.close();
   }
 
@@ -272,9 +281,25 @@ public class MatchEdgeByTypeScanStep extends AbstractExecutionStep implements Pa
    */
   @Override
   public String parallelVariable() {
+    return parallelVariable(direction, edgeTypes, relationshipVariable, sourceVariable);
+  }
+
+  /** {@link #parallelVariable()} of a step that scans {@code pattern}. */
+  public static String parallelVariable(final Pattern pattern) {
+    return parallelVariable(pattern.direction(), pattern.edgeTypes(), pattern.relationshipVariable(), pattern.sourceVariable());
+  }
+
+  private static String parallelVariable(final Direction direction, final List<String> edgeTypes,
+      final String relationshipVariable, final String sourceVariable) {
     if (direction == Direction.BOTH || edgeTypes.size() != 1)
       return null;
     return relationshipVariable != null ? relationshipVariable : sourceVariable;
+  }
+
+  /** Has {@code listener} told when this step scans in parallel, on the thread that plans the scan. */
+  public MatchEdgeByTypeScanStep onParallelScan(final Runnable listener) {
+    onParallelScan = listener;
+    return this;
   }
 
   @Override
@@ -332,6 +357,8 @@ public class MatchEdgeByTypeScanStep extends AbstractExecutionStep implements Pa
     final BooleanExpression rowFilter = extra;
     final ParallelRecordScan scan = ParallelRecordScan.plan(context, edgeTypes.getFirst(), () -> new EdgeRows(rowFilter));
     servedInParallel = scan != null;
+    if (servedInParallel && onParallelScan != null)
+      onParallelScan.run();
     return scan;
   }
 

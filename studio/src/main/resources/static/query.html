@@ -1,13 +1,13 @@
 <div class="tab-pane fade show active" id="tab-query" role="tabpanel">
   <div class="d-flex align-items-center flex-shrink-0" style="padding: 10px 12px 6px;" id="queryPanel">
     <div class="d-flex align-items-center gap-2">
-      <i class="fa fa-terminal" style="font-size: 1.2rem; color: #00aeee;"></i>
+      <i class="fa fa-terminal" style="font-size: 1.2rem; color: var(--color-brand-text);"></i>
       <label>Connected as&nbsp;</label><label id="queryUser"></label>@
       <div id="queryDbSelectContainer" class="searchable-db-select"></div>
     </div>
   </div>
 
-  <div class="d-flex" style="flex: 1; min-height: 0;">
+  <div class="d-flex" id="queryLayout" style="flex: 1; min-height: 0;">
     <!-- Icon Sidebar -->
     <div id="queryIconSidebar">
       <button class="icon-sidebar-btn active" data-panel="overview" data-on-click="switchSidebarPanel" data-args='["overview"]' title="Database Overview">
@@ -63,7 +63,7 @@
 
       <div class="row mb-2" id="queryControlsRow">
         <div class="col-4">
-          <select id="inputLanguage" class="form-select" style="color: var(--color-brand)">
+          <select id="inputLanguage" class="form-select" style="color: var(--color-brand-text)">
             <option value="sql" selected>SQL</option>
             <option value="sqlScript">SQL Script</option>
             <option value="opencypher">Open Cypher (New Native Engine)</option>
@@ -130,6 +130,7 @@
           <div class="query-editor-container">
             <div class="query-editor-area" id="queryEditorTextArea">
               <textarea id="inputCommand" name="inputCommand"></textarea>
+              <span id="queryEditorKeyboardHint" class="visually-hidden">Tab indents. Press Escape, then Tab or Shift+Tab, to move focus out of the editor.</span>
             </div>
             <!-- Index search form (Vector, Hybrid, Full-text languages): mirrored into the editor as JSON -->
             <div class="query-editor-area p-2" id="searchFormArea" style="display: none;">
@@ -246,6 +247,13 @@
             <div id="commandProgressLabel" style="font-size: 12px;"></div>
             <div class="progress" style="height: 6px;">
               <div id="commandProgressBar" class="progress-bar progress-bar-striped progress-bar-animated" role="progressbar" style="width: 0%"></div>
+            </div>
+          </div>
+          <div id="queryError" class="query-error" role="alert" style="display: none;">
+            <i class="fa fa-circle-exclamation query-error-icon"></i>
+            <div>
+              <div id="queryErrorTitle" class="query-error-title"></div>
+              <div id="queryErrorMessage" class="query-error-message"></div>
             </div>
           </div>
         </div>

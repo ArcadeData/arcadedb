@@ -113,6 +113,14 @@ public final class HealthMonitor {
     }
 
     /**
+     * Rebuilds this node's outbound Raft channel to every peer whose host no longer resolves to any address it had
+     * (issue #15637), so a node that does not lead can still reach the peers recreated after it when it has to ask
+     * them for a vote. The mirror, for the outbound side, of {@link #refreshPeerAllowlist()}. Never blocks the tick.
+     */
+    default void refreshOutboundPeerChannels() {
+    }
+
+    /**
      * Logs Raft log catch-up resync progress when this node is a follower that is behind the leader.
      * No-op on the leader, when resync logging is disabled, or while a snapshot install is in progress.
      */
@@ -595,6 +603,9 @@ public final class HealthMonitor {
     // state, so a returned peer's new pod IP is admitted proactively (issue #4696). The filter throttles
     // the actual re-resolution to its configured refresh interval.
     target.refreshPeerAllowlist();
+    // The outbound side of the same event (issue #15637): a channel this node built to a peer that has since been
+    // recreated under a new address. Queued on the channel-recovery worker; this tick does not wait for it.
+    target.refreshOutboundPeerChannels();
     target.reportResyncProgress();
     // Independent of the lag checks below, which are structurally blind to an unfilled snapshot gap
     // (issue #6111). Self-throttled by the target.

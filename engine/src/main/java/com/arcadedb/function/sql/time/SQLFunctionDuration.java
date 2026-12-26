@@ -78,27 +78,21 @@ public class SQLFunctionDuration extends SQLFunctionAbstract {
     }
 
     // A java.time.Duration is an exact amount of time, so it accepts only units with an exact length. Weeks have one
-    // (7 days) and are converted; years and months do not - their length depends on which year or month - and used to
-    // reach Duration.of() as an unsupported estimated unit, which threw UnsupportedTemporalTypeException (issue #6388).
-    if (unit == ChronoUnit.WEEKS) {
-      try {
-        return Duration.ofDays(Math.multiplyExact(amount, 7));
-      } catch (final ArithmeticException e) {
-        // The conversion is the only place an amount can overflow, and a bare ArithmeticException here would be the
-        // one error path in this family still answering 500 for a mistake in the call.
-        throw new IllegalArgumentException(
-            NAME + "() cannot build a duration of " + amount + " weeks: the amount overflows the range of a duration", e);
-      }
-    }
-
-    // DAYS is the one estimated unit Duration.of() accepts (as exactly 24 hours); every other one - YEARS, MONTHS -
-    // it rejects, which is precisely the set to refuse here with an explanation rather than let through.
-    if (unit.isDurationEstimated() && unit != ChronoUnit.DAYS)
+    // (7 days) and are converted; DAYS is the one estimated unit Duration.of() accepts (as exactly 24 hours). Years and
+    // months have none - their length depends on which year or month - and used to reach Duration.of() as an unsupported
+    // estimated unit, which threw UnsupportedTemporalTypeException (issue #6388).
+    if (unit.isDurationEstimated() && unit != ChronoUnit.DAYS && unit != ChronoUnit.WEEKS)
       throw new IllegalArgumentException(
           NAME + "() cannot build a duration of '" + unitName + "': a duration is an exact amount of time and a "
               + unitName + " has no fixed length. Use days, hours, minutes, seconds or smaller");
 
-    return Duration.of(amount, unit);
+    try {
+      return unit == ChronoUnit.WEEKS ? Duration.ofDays(Math.multiplyExact(amount, 7)) : Duration.of(amount, unit);
+    } catch (final ArithmeticException e) {
+      // an amount too large for its unit is the caller's mistake in every unit, not only in weeks (issue #14882)
+      throw new IllegalArgumentException(
+          NAME + "() cannot build a duration of " + amount + " " + unitName + ": the amount overflows the range of a duration", e);
+    }
   }
 
   /**

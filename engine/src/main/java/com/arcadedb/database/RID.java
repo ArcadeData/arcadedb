@@ -52,7 +52,8 @@ public class RID implements Identifiable, Comparable<Object>, Serializable {
   public RID(final String value) {
     // THE CANONICAL FORM, #<bucket>:<position> WITH PLAIN ASCII DIGITS, IS READ IN PLACE: NO SUBSTRING, NO LIST, NO BOXED PARTS (A FILTER OF
     // THOUSANDS OF RID STRINGS PAID ABOUT 370 BYTES PER RID FOR THE GENERAL PATH BELOW, TWICE). ANYTHING ELSE TAKES THE GENERAL PATH, SO
-    // THE SIGNS, THE NON-ASCII DIGITS, THE EXTRA PARTS AND EVERY WAY A STRING CAN BE MALFORMED KEEP THEIR RESULT AND THEIR EXCEPTION
+    // THE SIGNS, THE NON-ASCII DIGITS, THE EXTRA PARTS AND EVERY WAY A STRING CAN BE MALFORMED KEEP THEIR RESULT AND THEIR EXCEPTION, WHICH IS
+    // ALWAYS AN IllegalArgumentException (NumberFormatException IS ONE)
     final int colon = value.indexOf(':');
     final long bucket = colon > 1 && colon <= 1 + MAX_BUCKET_DIGITS && value.charAt(0) == '#' ? plainDigits(value, 1, colon) : -1;
     final long position = bucket >= 0 ? plainDigits(value, colon + 1, value.length()) : -1;
@@ -67,6 +68,10 @@ public class RID implements Identifiable, Comparable<Object>, Serializable {
 
     final String stripped = value.substring(1);
     final List<String> parts = CodeUtils.split(stripped, ':', 2);
+    // A TEXT WITH NO SEPARATOR OR WITH NOTHING AFTER IT ("#", "#1", "#1:") IS REFUSED AS THE MALFORMED RID IT IS. IT USED TO ESCAPE AS THE
+    // LIST'S OWN NoSuchElementException OR IndexOutOfBoundsException, WHICH NO CALLER READS AS A BAD ARGUMENT (ISSUE #14048)
+    if (parts.size() != 2)
+      throw new IllegalArgumentException("The RID '" + value + "' is not valid");
     this.bucketId = Integer.parseInt(parts.getFirst());
     this.offset = Long.parseLong(parts.get(1));
   }
@@ -213,7 +218,8 @@ public class RID implements Identifiable, Comparable<Object>, Serializable {
       return false;
 
     final RID o = ((Identifiable) obj).getIdentity();
-    if (bucketId != o.bucketId || offset != o.offset)
+    // A RECORD THAT WAS NOT SAVED YET IS AN Identifiable WITH NO RID
+    if (o == null || bucketId != o.bucketId || offset != o.offset)
       return false;
 
     // A negative offset means "no record": the bucket/offset pair is then a type marker rather than an address, so

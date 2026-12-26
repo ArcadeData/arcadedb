@@ -88,7 +88,10 @@ public final class IssueText {
     final String base = m.getBaseRef();
     final String ref = m.getRef();
     final StringBuilder sb = new StringBuilder();
-    if (nightly)
+    if (nightly && medianBaseline(m))
+      sb.append("Lines worse in the nightly run of `").append(shortRef(m.getTrigger(), ref))
+          .append("` (a metric: in the run before it too) than in the nightly runs up to `").append(shortRef(m.getTrigger(), base)).append("`");
+    else if (nightly)
       sb.append("Lines worse in the nightly run of `").append(shortRef(m.getTrigger(), ref)).append("` than in the previous nightly run of `")
           .append(shortRef(m.getTrigger(), base)).append("`");
     else
@@ -108,7 +111,10 @@ public final class IssueText {
       final String lineBase = e.getString("baseRef", null);
       if (lineBase != null && !lineBase.equals(base))
         sb.append(" at `").append(shortRef(m.getTrigger(), lineBase)).append('`');
-      sb.append(rawLink(e.getString("baseRunId", null))).append(" | ").append(value(e, "worse"))
+      sb.append(rawLink(e.getString("baseRunId", null)));
+      if (e.getInt("baseRuns", 0) > 1)
+        sb.append(", median of ").append(e.getInt("baseRuns")).append(" runs");
+      sb.append(" | ").append(value(e, "worse"))
           .append(rawLink(e.getString("worseRunId", null))).append(" | ").append(change(e, "worse")).append(" | ").append(band(e, "worse"))
           .append(" |\n");
     }
@@ -133,9 +139,25 @@ public final class IssueText {
     sb.append("\nA line recovers when its newest ").append(nightly ? "nightly run" : "release")
         .append(" is back within the band of the baseline above, or its status is `ok` again. This issue closes itself when every line has recovered ")
         .append(nightly ? "on 2 consecutive nightly runs" : "on 1 later release").append(".\n\n");
-    sb.append("If the change is expected, close this issue to accept the regression: its lines are not reported again against the same baseline.\n\n");
+    sb.append("If the change is expected, close this issue to accept the regression: its lines are then judged against the runs from this one on.\n\n");
     sb.append(m.render()).append('\n');
     return sb.toString();
+  }
+
+  /**
+   * Whether the metric lines of the marker, at least one, were all judged against the median of earlier runs. False for an issue opened
+   * before the gate did so, also when a line judged that way joined it later: the row of that line says so.
+   */
+  private static boolean medianBaseline(final Marker m) {
+    boolean any = false;
+    for (final String id : m.lineIds()) {
+      final JSONObject e = m.line(id);
+      if (e.has("baseRuns"))
+        any = true;
+      else if (e.has("baseMedian"))
+        return false;
+    }
+    return any;
   }
 
   /** "and N more lines: see the dashboard: " and a dashboard link per workload of the lines left out. */

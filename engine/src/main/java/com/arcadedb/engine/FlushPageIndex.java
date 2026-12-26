@@ -19,6 +19,7 @@
 package com.arcadedb.engine;
 
 import com.arcadedb.database.BasicDatabase;
+import com.arcadedb.database.DatabaseInternal;
 
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
@@ -150,11 +151,13 @@ class FlushPageIndex {
       }
       counter.incrementAndGet();
       final MutablePage replaced = pages.put(pageId, page);
-      if (replaced != null)
+      if (replaced != null) {
+        inheritMissingFromFile(replaced, page);
         // REPLACED A COPY THAT WAS ALREADY COUNTED (A LATER TX SUPERSEDING A PAGE STILL QUEUED, ISSUE #4544) -
         // decrementing the REPLACED page's OWN counter, not necessarily this one (issue #6440 review): see
         // releaseReplacedCounter.
         releaseReplacedCounter(replaced, database, counter);
+      }
     }
   }
 
@@ -165,8 +168,57 @@ class FlushPageIndex {
     final AtomicInteger counter = counterOf(database);
     counter.incrementAndGet();
     final MutablePage replaced = pages.put(pageId, page);
-    if (replaced != null)
+    if (replaced != null) {
+      inheritMissingFromFile(replaced, page);
       releaseReplacedCounter(replaced, database, counter);
+    }
+  }
+
+  /**
+   * Indexes again a page the replay took out, and could neither write nor register for a retry (issue #16001). Unlike {@link #put} it
+   * decides in one step on the map, since a newer copy can have been indexed meanwhile: that one is kept, and marked as missing from
+   * the file. Replaced, it would leave the older copy behind, because {@link #removeIfSame} takes out only the copy that was written.
+   */
+  void putBackFailed(final MutablePage page) {
+    final PageId pageId = page.getPageId();
+    final BasicDatabase database = pageId.getDatabase();
+    final MutablePage[] replaced = new MutablePage[1];
+    final AtomicInteger counter = counterOf(database);
+    counter.incrementAndGet();
+    final MutablePage indexed = pages.compute(pageId, (id, current) -> {
+      if (current == null)
+        return page;
+      if (PageManagerFlushThread.newerFailedCopy(current, page) == current) {
+        inheritMissingFromFile(page, current);
+        return current;
+      }
+      inheritMissingFromFile(current, page);
+      replaced[0] = current;
+      return page;
+    });
+    if (indexed != page)
+      // Not indexed after all: through release(), or a drain that saw the count above zero would miss its wake-up
+      release(database);
+    else if (replaced[0] != null)
+      releaseReplacedCounter(replaced[0], database, counter);
+  }
+
+  /** The file misses the image of {@code from} until {@code to} is written, unless they belong to two instances of the path (#16001). */
+  private static void inheritMissingFromFile(final MutablePage from, final MutablePage to) {
+    if (from.isMissingFromFile() && isSameInstance(from.getPageId().getDatabase(), to.getPageId().getDatabase()))
+      to.markMissingFromFile();
+  }
+
+  /**
+   * Whether the two are one open database, and not two instances of the same path, which are {@code equals()}. A {@link PageId} can
+   * carry the embedded database or a wrapper of it: a mark lost between the two would let a snapshot hold half a transaction.
+   */
+  private static boolean isSameInstance(final BasicDatabase a, final BasicDatabase b) {
+    return a == b || embeddedOf(a) == embeddedOf(b);
+  }
+
+  private static BasicDatabase embeddedOf(final BasicDatabase database) {
+    return database instanceof final DatabaseInternal internal ? internal.getEmbedded() : database;
   }
 
   /**
@@ -324,6 +376,35 @@ class FlushPageIndex {
 
   boolean hasPendingOf(final BasicDatabase database) {
     return pendingOf(database) > 0;
+  }
+
+  /**
+   * Marks the indexed copy of a page whose write failed and could not be registered (issue #15919): the copy that failed, or a newer
+   * one that replaced it and is still to be written. In one step on the map, so a copy replacing it meanwhile inherits the mark.
+   * <p>
+   * Only a copy of the same database instance (issue #16001): the failure can be reported late, by an instance already closed, when
+   * another one opened at its path has indexed its own copy. The instance is the one the indexed VALUE names, not the retained key.
+   */
+  void markMissingFromFile(final PageId pageId) {
+    pages.computeIfPresent(pageId, (id, indexed) -> {
+      if (isSameInstance(indexed.getPageId().getDatabase(), pageId.getDatabase()))
+        indexed.markMissingFromFile();
+      return indexed;
+    });
+  }
+
+  /**
+   * Whether a page of the database could be neither written nor registered, and no newer image of it reached the file yet (issue
+   * #15919). It walks the index, but only when the database still has pending pages: its caller asks after a drain, which normally
+   * leaves none.
+   */
+  boolean hasMissingFromFileOf(final BasicDatabase database) {
+    if (!hasPendingOf(database))
+      return false;
+    for (final MutablePage page : pages.values())
+      if (page.isMissingFromFile() && page.getPageId().getDatabase() == database)
+        return true;
+    return false;
   }
 
   /**

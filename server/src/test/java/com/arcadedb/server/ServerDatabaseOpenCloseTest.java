@@ -27,6 +27,7 @@ import com.arcadedb.exception.DatabaseIsReopeningException;
 import com.arcadedb.exception.DatabaseNotAvailableException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
@@ -52,6 +53,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 
 /**
  * How the server opens, reuses and closes its databases: the narrow "not available" error of a lookup that may not load,
@@ -482,6 +484,73 @@ class ServerDatabaseOpenCloseTest {
       assertThat(server.getAvailableDatabaseNames()).doesNotContain(SECOND);
       assertThat(server.isDatabaseAvailable(SECOND)).isFalse();
       new ServerControlPlane(server).openDatabase(SECOND);
+    }
+
+    /** Issue #15621: what a node of a cluster answers its peers, which must not take an idle close for the loss of the database. */
+    @Test
+    void aDatabaseClosedForIdlenessIsStillInService() throws Exception {
+      final ArcadeDBServer server = getServer(0);
+      idleTimeout(1);
+      assertThat(closeIdle()).isEqualTo(1);
+
+      assertThat(server.isDatabaseOpenOrIdle(getDatabaseName())).isTrue();
+      assertThat(server.getOpenOrIdleDatabaseNames()).contains(getDatabaseName());
+      assertThat(server.existsDatabase(getDatabaseName())).as("asking does not open it").isFalse();
+      assertThat(server.isDatabaseOpenOrIdle("idle15621unknown")).isFalse();
+      assertThat(server.isDatabaseOpenOrIdle(null)).isFalse();
+
+      // One an operator closed is out of service, whatever closed it before
+      new ServerControlPlane(server).openDatabase(getDatabaseName());
+      new ServerControlPlane(server).closeDatabase(getDatabaseName());
+      assertThat(server.isDatabaseOpenOrIdle(getDatabaseName())).isFalse();
+      assertThat(server.getOpenOrIdleDatabaseNames()).doesNotContain(getDatabaseName());
+      new ServerControlPlane(server).openDatabase(getDatabaseName());
+      assertThat(server.isDatabaseOpenOrIdle(getDatabaseName())).isTrue();
+    }
+
+    /** Issue #15621: work that moves no activity count, such as shipping the files to another node, holds the database open. */
+    @Test
+    void aDatabaseKeptOpenIsNotClosedUntilTheLastHolderEnds() throws Exception {
+      idleTimeout(1);
+      final DatabaseIdleCloser closer = getServer(0).getDatabaseIdleCloser();
+      final DatabaseIdleCloser.KeepOpen first = closer.keepOpen(getDatabaseName());
+      final DatabaseIdleCloser.KeepOpen second = closer.keepOpen(getDatabaseName());
+      assertThat(closeIdle()).isZero();
+      first.close();
+      first.close();
+      assertThat(closeIdle()).as("ended twice, it counts once").isZero();
+      second.close();
+      assertThat(closeIdle()).isEqualTo(1);
+    }
+
+    // Regression: #13430
+    /**
+     * The work a rolled back transaction owes (the refresh of a continuous aggregate) and that was handed to the background thread of
+     * the database is no transaction, statement or session until it begins: the database says it is owed, and stays open for it.
+     */
+    @Test
+    void aDatabaseWithWorkOwedInTheBackgroundIsNotClosedUntilItHasRun() throws Exception {
+      idleTimeout(1);
+      final LocalSchema schema = getServerDatabase(0, getDatabaseName()).getSchema().getEmbedded();
+      final CountDownLatch started = new CountDownLatch(1);
+      final CountDownLatch release = new CountDownLatch(1);
+      try {
+        assertThat(schema.runOwedInBackground(() -> {
+          started.countDown();
+          try {
+            release.await(60, TimeUnit.SECONDS);
+          } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+        }, null)).isTrue();
+        assertThat(started.await(30, TimeUnit.SECONDS)).isTrue();
+
+        assertThat(closeIdle()).as("the work owed keeps the database open").isZero();
+      } finally {
+        release.countDown();
+      }
+      await().atMost(30, TimeUnit.SECONDS).until(() -> !schema.hasOwedWorkInBackground());
+      assertThat(closeIdle()).isEqualTo(1);
     }
 
     private void idleTimeout(final long millis) {

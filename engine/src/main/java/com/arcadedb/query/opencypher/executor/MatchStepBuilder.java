@@ -28,8 +28,12 @@ import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.InExpression;
+import com.arcadedb.query.opencypher.ast.ListExpression;
+import com.arcadedb.query.opencypher.ast.LiteralExpression;
+import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.MatchClause;
 import com.arcadedb.query.opencypher.ast.NodePattern;
+import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.ast.PathPattern;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
@@ -37,10 +41,13 @@ import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.ShortestPathPattern;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
+import com.arcadedb.query.opencypher.executor.steps.AcyclicPathCheckStep;
 import com.arcadedb.query.opencypher.executor.steps.BoundNodeCheckStep;
+import com.arcadedb.query.opencypher.executor.steps.BoundRelationshipEndpointStep;
 import com.arcadedb.query.opencypher.executor.steps.ExpandPathStep;
 import com.arcadedb.query.opencypher.executor.steps.FilterPropertiesStep;
 import com.arcadedb.query.opencypher.executor.steps.IndexSeekStep;
+import com.arcadedb.query.opencypher.executor.steps.MatchEdgeByIdStep;
 import com.arcadedb.query.opencypher.executor.steps.MatchEdgeByIndexStep;
 import com.arcadedb.query.opencypher.executor.steps.MatchEdgeByTypeScanStep;
 import com.arcadedb.query.opencypher.executor.steps.MatchNodeStep;
@@ -49,20 +56,28 @@ import com.arcadedb.query.opencypher.executor.steps.OptionalMatchStep;
 import com.arcadedb.query.opencypher.executor.steps.QuantifiedPathStep;
 import com.arcadedb.query.opencypher.executor.steps.ShortestPathStep;
 import com.arcadedb.query.opencypher.executor.steps.UniqueKeyAnchor;
+import com.arcadedb.query.opencypher.executor.steps.UnsatisfiableMatchStep;
 import com.arcadedb.query.opencypher.executor.steps.ZeroLengthPathStep;
+import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
+import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.MultiValue;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -130,6 +145,22 @@ final class MatchStepBuilder {
       return currentStep;
     }
 
+    // A relationship variable named by two patterns of this clause is a relationship that would be in the row twice, which
+    // relationship uniqueness forbids: the clause cannot match, and answers no row (issue #13867). Decided here, before any
+    // scan is built, rather than by binding the variable again in the second pattern, which answered the same edge twice.
+    // CypherExecutionPlanner.legacyRoute() keeps such a clause off the optimizer, so this is its only plan.
+    final String repeatedRelationshipVariable = matchClause.unsatisfiableRepeatedRelationshipVariable();
+    if (repeatedRelationshipVariable != null)
+      return buildUnsatisfiableMatchStep(matchClause, UnsatisfiableMatchStep.repeatedRelationshipVariable(repeatedRelationshipVariable,
+          context), currentStep, context, boundVariables);
+
+    // A conjunct of the WHERE made of literals that is never true (WHERE false) leaves the clause nothing to match, whichever rows
+    // reach it: no scan is opened to filter every vertex it reads away (issue #15432)
+    if (matchClause.hasWhereClause() && RowIndependentPredicates.hasConjunctThatNeverHolds(
+        matchClause.getWhereClause().getConditionExpression(), context))
+      return buildUnsatisfiableMatchStep(matchClause, UnsatisfiableMatchStep.whereNeverHolds(labelsOf(matchClause), context),
+          currentStep, context, boundVariables);
+
     final AbstractExecutionStep stepBeforeMatch = currentStep;
     // Handed to every relationship step of this clause BY REFERENCE, never copied: a step built for an early
     // hop has to observe the names later hops add, and it does because planning finishes long before the first
@@ -139,21 +170,43 @@ final class MatchStepBuilder {
     final Set<String> matchVariables = new HashSet<>();
     // The other half of the relationship-uniqueness scope: see HopEdgeTrackingAnalyzer.clauseRelationshipVariables().
     final Set<String> clauseRelVariables = HopEdgeTrackingAnalyzer.clauseRelationshipVariables(matchClause);
+    // The variables the shortestPath() / allShortestPaths() patterns of this clause bind (the path and its relationship list), and
+    // the relationship-uniqueness scope the hop steps check: see uniquenessScopeOf()
+    final List<String> shortestPathVariables = hasShortestPathPattern(matchClause) ? new ArrayList<>(2) : null;
+    final Set<String> uniquenessScope = uniquenessScopeOf(matchVariables, shortestPathVariables);
     final boolean isOptional = matchClause.isOptional();
     // The WHERE conjuncts a node step of this clause already decides on every row it passes on: a later node step does not take
     // them again, and the clause's filter applies only the rest (issue #11102). By identity: the conjuncts are the parsed nodes.
     final Set<BooleanExpression> pushedConjuncts = Collections.newSetFromMap(new IdentityHashMap<>());
 
+    // The WHERE conjuncts that read only what the clauses before this one bound answer the same on every row the patterns produce from
+    // one input row: they filter the input rows, once each, before the patterns fan out, where the clause's filter evaluated them once
+    // per row produced (issues #15390, #15417)
+    if (!isOptional && stepBeforeMatch != null && matchClause.hasWhereClause()) {
+      final List<BooleanExpression> inputConjuncts = FilterPushdown.extractInputConjuncts(matchClause, boundVariables,
+          statement.isReadOnly());
+      if (!inputConjuncts.isEmpty()) {
+        BooleanExpression condition = null;
+        for (final BooleanExpression conjunct : inputConjuncts)
+          condition = condition == null ? conjunct : new LogicalExpression(LogicalExpression.Operator.AND, condition, conjunct);
+        final FilterPropertiesStep inputFilter = new FilterPropertiesStep(new WhereClause(condition), context);
+        inputFilter.setPrevious(currentStep);
+        currentStep = inputFilter;
+        pushedConjuncts.addAll(inputConjuncts);
+      }
+    }
+
     // Reorder independent (disconnected) comma-separated pattern parts so the expensive edge-bearing
     // component drives the Cartesian product as the outer loop regardless of the written order
     // (issue #5117). The legacy path chains parts left-deep and re-executes every later part once per
     // outer row; writing a cheap standalone node first would otherwise re-run an expensive traversal
-    // once per node. Scoped to a leading, non-optional MATCH (no prior input row) so it never
-    // interacts with input-driven reverse-traversal or OPTIONAL null semantics. Cartesian product is
-    // commutative, so the result set is unchanged.
-    List<PathPattern> pathPatterns = (!isOptional && stepBeforeMatch == null
-        && matchClause.getPathPatterns().size() > 1)
-        ? reorderIndependentComponents(matchClause.getPathPatterns())
+    // once per node. The passes that rank independent components are scoped to a leading, non-optional MATCH (no prior input
+    // row) so they never interact with input-driven reverse-traversal or OPTIONAL null semantics; the connectivity order of the
+    // parts of one component (issue #14373) also applies to a MATCH after another clause and to an OPTIONAL MATCH, whose
+    // matches are the same whatever order its patterns are walked in, and which know the variables the earlier clauses bound.
+    // Cartesian product is commutative, so the result set is unchanged.
+    List<PathPattern> pathPatterns = matchClause.getPathPatterns().size() > 1
+        ? reorderIndependentComponents(matchClause.getPathPatterns(), stepBeforeMatch == null && !isOptional ? null : boundVariables)
         : matchClause.getPathPatterns();
     // Never written back to the parsed clause: the patterns this clause walks back to front go in a copy
     boolean pathPatternsCopied = false;
@@ -166,7 +219,10 @@ final class MatchStepBuilder {
 
     for (int patternIndex = 0; patternIndex < pathPatterns.size(); patternIndex++) {
       // Issue #13621: a chain of fixed-length hops from an unbound node to one the row already holds is walked from the bound end
-      if (startsFromBoundLastNode(pathPatterns.get(patternIndex), stepBeforeMatch, whereClause, boundVariables, matchVariables)) {
+      // Issue #13603: so is a chain that ends on a node an index seek answers, when it starts from an unconstrained scan
+      if (startsFromBoundLastNode(pathPatterns, patternIndex, stepBeforeMatch, whereClause, boundVariables, matchVariables)
+          || startsFromIndexedLastNode(pathPatterns.get(patternIndex), isOptional, whereClause, boundVariables, matchVariables,
+          context)) {
         if (!pathPatternsCopied) {
           pathPatterns = new ArrayList<>(pathPatterns);
           pathPatternsCopied = true;
@@ -213,7 +269,7 @@ final class MatchStepBuilder {
         }
 
         // OPTIMIZATION: Extract ID filter for this variable to avoid Cartesian product
-        final String idFilter = plan.extractIdFilter(whereClause, variable);
+        final InListValues idFilter = CypherExecutionPlan.extractIdFilter(whereClause, variable);
         // OPTIMIZATION: Extract WHERE predicates referencing only available variables for pushdown
         final BooleanExpression pushdownFilter = filterPushdown.extractPushdownFilter(whereClause, variable,
             boundVariables, matchVariables, pushedConjuncts);
@@ -268,7 +324,7 @@ final class MatchStepBuilder {
 
         // Source node matching (if not already bound)
         if (!boundVariables.contains(sourceVar) && !matchVariables.contains(sourceVar)) {
-          final String sourceIdFilter = plan.extractIdFilter(whereClause, sourceVar);
+          final InListValues sourceIdFilter = CypherExecutionPlan.extractIdFilter(whereClause, sourceVar);
           final BooleanExpression sourcePushdown = filterPushdown.extractPushdownFilter(whereClause, sourceVar,
               boundVariables, matchVariables, pushedConjuncts);
           final MatchNodeStep sourceStep = FilterPushdown.takePushdown(new MatchNodeStep(sourceVar, sourceNode, context, sourceIdFilter,
@@ -284,7 +340,7 @@ final class MatchStepBuilder {
 
         // Target node matching (if not already bound)
         if (!boundVariables.contains(targetVar) && !matchVariables.contains(targetVar)) {
-          final String targetIdFilter = plan.extractIdFilter(whereClause, targetVar);
+          final InListValues targetIdFilter = CypherExecutionPlan.extractIdFilter(whereClause, targetVar);
           final BooleanExpression targetPushdown = filterPushdown.extractPushdownFilter(whereClause, targetVar,
               boundVariables, matchVariables, pushedConjuncts);
           final MatchNodeStep targetStep = FilterPushdown.takePushdown(new MatchNodeStep(targetVar, targetNode, context, targetIdFilter,
@@ -300,15 +356,22 @@ final class MatchStepBuilder {
 
         // Now add the ShortestPathStep to compute the path. A WHERE conjunct on the path variable restricts the paths the search
         // may answer, not only the one it found first (issue #13574)
-        final ShortestPathStep shortestStep = new ShortestPathStep(sourceVar, targetVar, pathVariable,
-            shortestPathPattern, FilterPushdown.extractShortestPathPredicate(whereClause, pathVariable, boundVariables,
-            matchVariables), context);
+        final String relationshipVariable = ShortestPathStep.newRelationshipVariableOf(shortestPathPattern, boundVariables, matchVariables);
+        final ShortestPathStep shortestStep = new ShortestPathStep(sourceVar, targetVar, pathVariable, shortestPathPattern,
+            FilterPushdown.extractShortestPathPredicate(whereClause, pathVariable, relationshipVariable, boundVariables, matchVariables,
+                matchClause, statement), context);
         if (currentStep != null) {
           shortestStep.setPrevious(currentStep);
         }
         currentStep = shortestStep;
-        if (pathVariable != null)
+        if (pathVariable != null) {
           matchVariables.add(pathVariable);
+          shortestPathVariables.add(pathVariable);
+        }
+        if (relationshipVariable != null) {
+          matchVariables.add(relationshipVariable);
+          shortestPathVariables.add(relationshipVariable);
+        }
 
         if (isOptional && matchChainStart == null) {
           matchChainStart = shortestStep;
@@ -319,6 +382,13 @@ final class MatchStepBuilder {
         // path. Only attempted as the leading (seed) step of a non-optional MATCH whose WHERE clause is
         // re-applied above, so the index seek is always a safe prefilter.
         if (!isOptional && currentStep == null) {
+          // A relationship the WHERE clause pins by id is fetched by RID with its endpoints (issue #12134)
+          final MatchEdgeByIdStep edgeIdSeed = tryBuildEdgeIdSeed(matchClause, pathPatterns, patternIndex, boundVariables,
+              matchVariables, context);
+          if (edgeIdSeed != null) {
+            currentStep = edgeIdSeed;
+            continue;
+          }
           final MatchEdgeByIndexStep edgeIndexSeed = tryBuildEdgeIndexScanSeed(matchClause, pathPatterns, patternIndex,
               boundVariables, matchVariables, context);
           if (edgeIndexSeed != null) {
@@ -360,12 +430,18 @@ final class MatchStepBuilder {
         // Example: OPTIONAL MATCH (c:Comment)-[:COMMENTED_ON]->(q) where q is bound
         // Without reversal: scan all Comments → check if each connects to q (slow!)
         // With reversal: start from q → follow INCOMING COMMENTED_ON edges (fast!)
+        // The target is bound by a clause before this MATCH or by an earlier pattern of it, MATCH (q), (c:Comment)-[:COMMENTED_ON]->(q)
+        // being no different from MATCH (q) MATCH (c:Comment)-[:COMMENTED_ON]->(q) (issue #14403); a source an earlier pattern
+        // bound too is a check between two bound nodes, which stays a walk from the source. So does a hop whose relationship or
+        // target reads a variable the walk back binds after it checks them (reversedHopReadsOnlyWhatTheRowHolds).
+        // A variable-length hop is walked back the same way when the walk back reaches the same paths (issue #15418)
         if (!reversed && !sourceAlreadyBound && pathPattern.getRelationshipCount() == 1
-            && !pathPattern.getRelationship(0).isVariableLength()) {
+            && (!pathPattern.getRelationship(0).isVariableLength() || isWalkableBackwards(pathPattern, boundVariables, matchVariables))) {
           final NodePattern targetNode = pathPattern.getLastNode();
           final String targetVar = targetNode.getVariable();
-          if (targetVar != null && stepBeforeMatch != null
-              && (boundVariables.contains(targetVar) || matchVariables.contains(targetVar))) {
+          if (rowHoldsLastNode(pathPatterns, patternIndex, targetVar, stepBeforeMatch, whereClause, boundVariables, matchVariables)
+              && (stepBeforeMatch != null || !matchVariables.contains(sourceVar))
+              && reversedHopReadsOnlyWhatTheRowHolds(pathPattern, boundVariables, matchVariables)) {
             // Target IS bound - reverse the traversal. Over an edge type declared unidirectional the reversed hop
             // reads the incoming side no vertex stores, which the step answers through the query's lookup
             // (issue #8625): one scan of the type instead of a scan of the source side for every bound target.
@@ -376,10 +452,38 @@ final class MatchStepBuilder {
           }
         }
 
+        // Issue #14347: a first relationship an earlier clause bound (a SEARCH, a WITH, an UNWIND, a CALL ... YIELD) starts the
+        // pattern from the end of that edge the hop leaves from, instead of a scan of every vertex the source allows, repeated
+        // for every row, and a walk of all their edges to find the one the row holds
+        final String seedRelationshipVar = !reversed && !sourceAlreadyBound && stepBeforeMatch != null
+            && pathPattern.getRelationshipCount() > 0 && isBoundRelationship(pathPattern.getRelationship(0), boundVariables) ?
+            pathPattern.getRelationship(0).getVariable() :
+            null;
+
+        // Issue #12134: a single hop whose target the WHERE clause pins by id, and whose source it does not, starts from the target:
+        // one lookup by RID and a walk of its edges, instead of a scan of every source vertex and a filter on what it reaches.
+        // Not when the target's own pattern or the relationship reads a row value (an inline map such as {x: a.x}, a dynamic label,
+        // an inline WHERE): matched first, it would read the source before the source is bound and reject the match
+        if (!reversed && !sourceAlreadyBound && seedRelationshipVar == null && !isOptional && !pathPattern.hasPathVariable()
+            && pathPattern.getRelationshipCount() == 1 && !pathPattern.getRelationship(0).isVariableLength()
+            && !(pathPattern.getRelationship(0) instanceof QuantifiedPathPattern)
+            && isRowIndependentRelationship(pathPattern.getRelationship(0))) {
+          final NodePattern targetNode = pathPattern.getLastNode();
+          final String targetVar = targetNode.getVariable();
+          if (targetVar != null && !targetVar.equals(sourceVar) && !boundVariables.contains(targetVar)
+              && !matchVariables.contains(targetVar) && isRowIndependentPattern(targetNode)
+              && CypherExecutionPlan.extractIdFilter(whereClause, targetVar) != null
+              && CypherExecutionPlan.extractIdFilter(whereClause, sourceVar) == null) {
+            reversed = true;
+            sourceNode = targetNode;
+            sourceVar = targetVar;
+          }
+        }
+
         // Issue #12149: a single hop from an unlabelled, unconstrained source to a target a UNIQUE index pins starts from the
         // target: an index lookup and a walk of its relationships backwards, instead of a scan of every vertex of every type
         // (repeated for every row an UNWIND or a WITH hands over) and an expansion of all of them
-        if (!reversed && !sourceAlreadyBound
+        if (!reversed && !sourceAlreadyBound && seedRelationshipVar == null
             && startsFromUniquelyKeyedTarget(pathPattern, sourceNode, sourceVar, whereClause, isOptional, boundVariables,
             matchVariables)) {
           final NodePattern targetNode = pathPattern.getLastNode();
@@ -394,9 +498,21 @@ final class MatchStepBuilder {
 
         // Always create MatchNodeStep even for bound variables - it handles them
         // correctly (uses bound vertex and validates labels/properties)
-        final String sourceIdFilter = sourceAlreadyBound ? null : plan.extractIdFilter(whereClause, sourceVar);
-        final BooleanExpression sourcePushdown = sourceAlreadyBound ? null :
+        // A source seeded from a bound relationship is bound when its node step runs, which then checks only its labels and
+        // inline map: the WHERE stays with the clause's filter
+        final boolean sourceBoundWhenMatched = sourceAlreadyBound || seedRelationshipVar != null;
+        final InListValues sourceIdFilter = sourceBoundWhenMatched ? null : CypherExecutionPlan.extractIdFilter(whereClause, sourceVar);
+        final BooleanExpression sourcePushdown = sourceBoundWhenMatched ? null :
             filterPushdown.extractPushdownFilter(whereClause, sourceVar, boundVariables, matchVariables, pushedConjuncts);
+        if (seedRelationshipVar != null) {
+          final BoundRelationshipEndpointStep seedStep = new BoundRelationshipEndpointStep(seedRelationshipVar, sourceVar,
+              pathPattern.getRelationship(0).getDirection(), context);
+          if (isOptional && matchChainStart == null)
+            matchChainStart = seedStep;
+          else
+            seedStep.setPrevious(currentStep);
+          currentStep = seedStep;
+        }
         final AbstractExecutionStep sourceStep;
         if (reversedFromIndexedAnchor && physicalPlan.getAnchor().getPropertyValue() instanceof InListValues) {
           // The seek decides none of the pushdown: it stays with the clause's filter
@@ -481,7 +597,7 @@ final class MatchStepBuilder {
           // When reversed, swap source/target variables and use the original source as target.
           // This mapping only holds for a single-relationship pattern: the written source is the
           // end of the one reversed hop. Every entry point into `reversed` enforces that (the
-          // bound-target reversal above, the uniquely keyed target one of issue #12149 and
+          // bound-target reversal above, the id-pinned target one of issue #12134, the uniquely keyed target one of issue #12149 and
           // shouldReverseVariableLengthPathFromIndexedAnchor);
           // reversing a longer pattern requires rebuilding the whole pattern back to front.
           final String effectiveSourceVar;
@@ -533,9 +649,16 @@ final class MatchStepBuilder {
             for (final String groupVariable : quantified.getGroupVariables())
               if (!boundVariables.contains(groupVariable))
                 matchVariables.add(groupVariable);
+            // the edges of an anonymous inner relationship go on the row when another hop could walk them again (issue #14097)
+            final String[] anonymousRelationships = QuantifiedPathStep.anonymousRelationshipVariables(quantified,
+                hopNeedsEdgeTracking[i], this::nextAnonymousId);
+            if (anonymousRelationships != null)
+              for (final String hidden : anonymousRelationships)
+                if (hidden != null)
+                  matchVariables.add(hidden);
             nextStep = new QuantifiedPathStep(effectiveSourceVar, effectiveTargetVar, pathVariable,
-                quantified, effectiveTargetNode, matchVariables,
-                clauseRelVariables, context);
+                quantified, effectiveTargetNode, uniquenessScope,
+                clauseRelVariables, anonymousRelationships, pathPattern.getEffectivePathMode(), context);
           } else if (relPattern.isVariableLength()) {
             // DFS, not BFS: DFS's active stack is bounded by maxHops regardless of branching
             // factor, while BFS's frontier queue must hold an entire level's children before it
@@ -543,7 +666,7 @@ final class MatchStepBuilder {
             // way around that. A MATCH's result order is unspecified without ORDER BY, so this is
             // a pure implementation-strategy change, not a semantic one (#6097).
             final ExpandPathStep expandPath = new ExpandPathStep(effectiveSourceVar, pathVariable, relVar, effectiveTargetVar,
-                relPattern, false, effectiveTargetNode, pathPattern.getEffectivePathMode(), matchVariables,
+                relPattern, false, effectiveTargetNode, pathPattern.getEffectivePathMode(), uniquenessScope,
                 clauseRelVariables, directionOverride, reversed, context);
             // Nothing downstream can tell two paths between the same pair apart: report each end vertex once (#10062)
             if (VariableLengthDistinctEndpoints.applies(statement, pathPattern, relPattern,
@@ -570,7 +693,7 @@ final class MatchStepBuilder {
             // answers it through the query's lookup (issue #8625), so the hop is walked as written. The
             // relationship-uniqueness scope is published once the clause is complete.
             nextStep = new MatchRelationshipStep(effectiveSourceVar, relVar, effectiveTargetVar, relPattern,
-                pathVariable, effectiveTargetNode, targetIdentityVars, matchVariables, clauseRelVariables,
+                pathVariable, effectiveTargetNode, targetIdentityVars, uniquenessScope, clauseRelVariables,
                 directionOverride, reversed, context);
           }
 
@@ -585,6 +708,9 @@ final class MatchStepBuilder {
             currentStep = nextStep;
           }
         }
+
+        // ACYCLIC over the whole path, which no hop of it sees (issue #14826)
+        currentStep = AcyclicPathCheckStep.appendIfNeeded(pathPattern, pathVariable, currentStep, context);
       }
     }
 
@@ -619,8 +745,148 @@ final class MatchStepBuilder {
 
     // Update bound variables with newly bound variables from this MATCH
     boundVariables.addAll(matchVariables);
+    publishUniquenessScope(uniquenessScope, matchVariables, shortestPathVariables);
 
     return currentStep;
+  }
+
+  /** Whether a pattern of {@code matchClause} is a shortestPath() / allShortestPaths() pattern. */
+  static boolean hasShortestPathPattern(final MatchClause matchClause) {
+    for (final PathPattern pathPattern : matchClause.getPathPatterns())
+      if (pathPattern instanceof ShortestPathPattern)
+        return true;
+    return false;
+  }
+
+  /**
+   * The relationship-uniqueness scope the hop steps of a MATCH clause check (their {@code clauseVariables}), handed to them by
+   * reference like {@code matchVariables}: the variables the clause binds, less the path and relationship variables of its
+   * shortestPath() / allShortestPaths() patterns. A shortest path takes part in no relationship uniqueness with the other patterns
+   * of its clause, in either order, so a hop written after it must still be able to bind an edge of the path (issue #14996).
+   * <p>
+   * {@code matchVariables} itself when the clause has no shortest path ({@code shortestPathVariables} null), so the commonest plan
+   * allocates nothing. Otherwise an empty set, which {@link #publishUniquenessScope} fills once the clause is planned: that is
+   * before any row is pulled, and {@code matchVariables} keeps meaning "what this clause binds" for every other reader (filter
+   * pushdown, the OPTIONAL MATCH null list, the refusal of a relationship variable bound twice, the variables bound for later
+   * clauses).
+   */
+  static Set<String> uniquenessScopeOf(final Set<String> matchVariables, final List<String> shortestPathVariables) {
+    return shortestPathVariables == null ? matchVariables : new HashSet<>();
+  }
+
+  /**
+   * Fills a scope {@link #uniquenessScopeOf} returned, once the clause it belongs to is planned. Nothing to do when the clause has
+   * no shortest path ({@code shortestPathVariables} null): the scope is then {@code matchVariables} itself.
+   */
+  static void publishUniquenessScope(final Set<String> uniquenessScope, final Set<String> matchVariables,
+      final List<String> shortestPathVariables) {
+    if (shortestPathVariables == null)
+      return;
+    uniquenessScope.addAll(matchVariables);
+    uniquenessScope.removeAll(shortestPathVariables);
+  }
+
+  /**
+   * Plans a MATCH clause that cannot match by its semantics (issues #13867, #15432): the {@link UnsatisfiableMatchStep} in place of
+   * the scans and expansions of its patterns, which would only produce rows to throw away. Under OPTIONAL MATCH it is the
+   * whole optional chain, so each input row comes out once with the clause's variables null; under MATCH no row comes out.
+   */
+  private AbstractExecutionStep buildUnsatisfiableMatchStep(final MatchClause matchClause, final UnsatisfiableMatchStep noMatch,
+      final AbstractExecutionStep currentStep, final CommandContext context, final Set<String> boundVariables) {
+    final Set<String> matchVariables = new HashSet<>();
+    for (final PathPattern pathPattern : matchClause.getPathPatterns()) {
+      // No pattern is built for this clause, so the refusal shortestPath() gives a relationship variable bound before it, a
+      // query error that no empty answer may hide, is asked here (issue #13944)
+      if (pathPattern instanceof ShortestPathPattern shortestPathPattern)
+        ShortestPathStep.newRelationshipVariableOf(shortestPathPattern, boundVariables, matchVariables);
+      if (pathPattern.hasPathVariable())
+        matchVariables.add(pathPattern.getPathVariable());
+      for (final NodePattern node : pathPattern.getNodes())
+        if (node.getVariable() != null && !boundVariables.contains(node.getVariable()))
+          matchVariables.add(node.getVariable());
+      for (final RelationshipPattern relationship : pathPattern.getRelationships())
+        if (relationship.getVariable() != null && !relationship.getVariable().isEmpty()
+            && !boundVariables.contains(relationship.getVariable()))
+          matchVariables.add(relationship.getVariable());
+    }
+
+    final AbstractExecutionStep step;
+    if (matchClause.isOptional())
+      step = new OptionalMatchStep(noMatch, noMatch, matchVariables, context);
+    else
+      step = noMatch;
+    if (currentStep != null)
+      step.setPrevious(currentStep);
+
+    boundVariables.addAll(matchVariables);
+    return step;
+  }
+
+  /** The labels the nodes of the patterns of {@code matchClause} are written with. */
+  private static List<String> labelsOf(final MatchClause matchClause) {
+    final List<String> labels = new ArrayList<>();
+    for (final PathPattern pathPattern : matchClause.getPathPatterns())
+      for (final NodePattern node : pathPattern.getNodes())
+        if (node.hasLabels())
+          labels.addAll(node.getLabels());
+    return labels;
+  }
+
+  /**
+   * Builds a {@link MatchEdgeByIdStep} seed for a single-hop pattern whose named relationship the MATCH's {@code WHERE} clause pins
+   * by id, {@code elementId(r) = $id} or {@code id(r) IN $ids} (issue #12134): the edges are fetched by RID and bound with both
+   * endpoints, where the plan otherwise scanned every source vertex and walked its edges to filter on the id. Returns {@code null}
+   * - deferring to the index seed or the ordinary plan - when a precondition is not met: the same shapes
+   * {@link #tryBuildEdgeIndexScanSeed} takes, over relationship types that hold no lightweight edge (which no RID fetches). On
+   * success it registers the source, target and edge variables in {@code matchVariables}. The WHERE clause is re-applied above.
+   */
+  private MatchEdgeByIdStep tryBuildEdgeIdSeed(final MatchClause matchClause, final List<PathPattern> pathPatterns,
+      final int patternIndex, final Set<String> boundVariables, final Set<String> matchVariables, final CommandContext context) {
+    if (!matchClause.hasWhereClause() || matchClause.getWhereClause() == null)
+      return null;
+    final PathPattern pathPattern = pathPatterns.get(patternIndex);
+    if (pathPattern.hasPathVariable() || pathPattern.getRelationshipCount() != 1)
+      return null;
+
+    final RelationshipPattern rel = pathPattern.getRelationship(0);
+    if (rel instanceof QuantifiedPathPattern || rel.isVariableLength() || rel.hasWhereExpression()
+        || rel.getPropertiesParameterName() != null)
+      return null;
+    // An undirected hop binds each edge in both orders of its endpoints, a self-loop once, as its expansion does (issue #15225)
+    final Direction dir = rel.getDirection();
+    if (dir != Direction.OUT && dir != Direction.IN && dir != Direction.BOTH)
+      return null;
+
+    final String edgeVar = rel.getVariable();
+    if (edgeVar == null || edgeVar.isEmpty() || boundVariables.contains(edgeVar) || matchVariables.contains(edgeVar))
+      return null;
+    final Map<String, Object> relProperties = rel.hasProperties() ? rel.getProperties() : null;
+    if (!EdgeIndexSeedPlanner.isRowIndependent(relProperties))
+      return null;
+
+    final BooleanExpression where = matchClause.getWhereClause().getConditionExpression();
+    final InListValues ids = IdSeekValues.find(where, edgeVar);
+    if (ids == null)
+      return null;
+    final List<String> types = rel.hasTypes() ? rel.getTypes() : List.of();
+    if (!IdSeekValues.relationshipsHaveRecords(context.getDatabase().getSchema(), types))
+      return null;
+
+    // One edge per id at most: an endpoint's inline map is checked on it, as an exact index seek checks it
+    final NodePattern srcNode = pathPattern.getFirstNode();
+    final NodePattern tgtNode = pathPattern.getLastNode();
+    if (!isSeedableEndpoint(srcNode, where, true, boundVariables, matchVariables)
+        || !isSeedableEndpoint(tgtNode, where, true, boundVariables, matchVariables))
+      return null;
+
+    final String effectiveSourceVar = srcNode.getVariable() != null ? srcNode.getVariable() : ("  src" + nextAnonymousId());
+    final String effectiveTargetVar = tgtNode.getVariable() != null ? tgtNode.getVariable() : ("  tgt" + nextAnonymousId());
+    matchVariables.add(effectiveSourceVar);
+    matchVariables.add(effectiveTargetVar);
+    matchVariables.add(edgeVar);
+
+    return new MatchEdgeByIdStep(ids, types, dir, effectiveSourceVar, edgeVar, effectiveTargetVar,
+        EdgeIndexSeedPlanner.EndpointFilter.of(srcNode), EdgeIndexSeedPlanner.EndpointFilter.of(tgtNode), relProperties, context);
   }
 
   /**
@@ -650,9 +916,10 @@ final class MatchStepBuilder {
         || rel.getPropertiesParameterName() != null || !rel.hasTypes())
       return null;
 
-    // Only a directed hop maps unambiguously to the edge's out/in endpoints; BOTH is skipped.
+    // A directed hop maps to the edge's out/in endpoints, an undirected one to both orders of them, which the step binds one after the
+    // other (issue #13268)
     final Direction dir = rel.getDirection();
-    if (dir != Direction.OUT && dir != Direction.IN)
+    if (dir != Direction.OUT && dir != Direction.IN && dir != Direction.BOTH)
       return null;
 
     // A named relationship must still be free; an anonymous one can be pinned by its inline map alone
@@ -737,6 +1004,24 @@ final class MatchStepBuilder {
       return pinned.isEmpty();
     }
     return true;
+  }
+
+  /**
+   * Whether everything a node pattern asks of its node can be checked before any other variable of its hop is bound: no dynamic
+   * label, no inline {@code WHERE}, no property map given as a whole parameter and no inline value that reads a variable
+   * (issue #12134).
+   */
+  private static boolean isRowIndependentPattern(final NodePattern node) {
+    if (node.hasDynamicLabels() || node.hasWhereExpression() || node.getPropertiesParameterName() != null)
+      return false;
+    return !node.hasProperties() || EdgeIndexSeedPlanner.isRowIndependent(node.getProperties());
+  }
+
+  /** The same for a relationship pattern: no inline {@code WHERE}, no whole-parameter map, no inline value that reads a variable. */
+  private static boolean isRowIndependentRelationship(final RelationshipPattern relationship) {
+    if (relationship.hasWhereExpression() || relationship.getPropertiesParameterName() != null)
+      return false;
+    return !relationship.hasProperties() || EdgeIndexSeedPlanner.isRowIndependent(relationship.getProperties());
   }
 
   /**
@@ -902,7 +1187,7 @@ final class MatchStepBuilder {
       return false;
     final Set<String> inline = node.hasProperties() ? node.getProperties().keySet() : Set.of();
     for (final TypeIndex index : schema.getType(node.getLabels().getFirst()).getAllIndexes(true)) {
-      final List<String> keys = index.isUnique() && index.isReadyForQueries() ? index.getPropertyNamesIfExactKeyLookup() : null;
+      final List<String> keys = uniqueKeyPropertiesOf(index);
       if (keys == null)
         continue;
       int listedOnly = 0;
@@ -922,6 +1207,15 @@ final class MatchStepBuilder {
   }
 
   /**
+   * The properties of a UNIQUE index a lookup can seek by, or null when it is not one now. {@link TypeIndex#isUnique()} is asked last:
+   * it fails on an index a concurrent DDL took away, which the last attempt of a read, planned with no key index, must not see.
+   */
+  private static List<String> uniqueKeyPropertiesOf(final TypeIndex index) {
+    final List<String> keys = index.isReadyForQueries() ? WithoutKeyIndexes.keyPropertiesOf(index) : null;
+    return keys != null && index.isUnique() ? keys : null;
+  }
+
+  /**
    * A UNIQUE index of the one label of a node pattern whose every column the pattern's property map pins by an equality, or null
    * when there is none (issues #11699, #11594).
    */
@@ -933,7 +1227,7 @@ final class MatchStepBuilder {
     if (!schema.existsType(node.getLabels().getFirst()))
       return null;
     for (final TypeIndex index : schema.getType(node.getLabels().getFirst()).getAllIndexes(true)) {
-      final List<String> keys = index.isUnique() && index.isReadyForQueries() ? index.getPropertyNamesIfExactKeyLookup() : null;
+      final List<String> keys = uniqueKeyPropertiesOf(index);
       if (keys != null && node.getProperties().keySet().containsAll(keys))
         return index;
     }
@@ -943,7 +1237,8 @@ final class MatchStepBuilder {
   /**
    * The vertex a node pattern pins by an equality on every column of a UNIQUE index, as a key to look up when the count runs
    * (issue #11594), or null when there is no such index or a value of the key is not a literal or a parameter given a scalar
-   * value. A null key is not a key: the index holds an entry per record whose key is null, while the equality matches none.
+   * value. A null key is not a key: the index holds an entry per record whose key is null, while the equality matches none. Nor is a
+   * DOUBLE or FLOAT value of a DECIMAL column, which can equal several keys.
    *
    * @param node    the pattern node, with the equalities of the {@code WHERE} clause added to its property map
    * @param written the node as the pattern writes it, whose own property map is compared through {@link InlineProperties}
@@ -953,7 +1248,7 @@ final class MatchStepBuilder {
     // a document or an edge type holding the key is no vertex: the label walk matches nothing there, as a node pattern must
     if (index != null && !(database.getSchema().getType(node.getLabels().getFirst()) instanceof VertexType))
       return null;
-    final List<String> keys = index != null ? index.getPropertyNamesIfExactKeyLookup() : null;
+    final List<String> keys = index != null ? WithoutKeyIndexes.keyPropertiesOf(index) : null;
     if (keys == null)
       return null;
     final Object[] key = new Object[keys.size()];
@@ -966,11 +1261,15 @@ final class MatchStepBuilder {
         return null;
       // The = of a WHERE equality reads a RID spelled as text as the id it encodes in a numeric column (issue #11933). The pattern's
       // own map compares through InlineProperties, which does not, so its value is sought as written: the id would find a vertex
-      // the map rejects, and a text no id encodes would refuse the count where the walk answers no row
+      // the map rejects
       final Object indexKey = TemporalUtil.toIndexKey(value);
       final boolean fromWrittenMap = written.hasProperties() && written.getProperties().get(keys.get(i)) == declared;
       key[i] = fromWrittenMap ? indexKey : RidTextKeys.keyFor(indexKey, index.getKeyTypes(), i);
     }
+    // A DOUBLE or a FLOAT is equal to every decimal that narrows to it, each under a key of its own even in a UNIQUE index: the key pins no
+    // single vertex, and the label walk applies the equality (issue #15849)
+    if (FloatingKeyBound.hasLossyDecimal(index.getKeyTypes(), key))
+      return null;
     return new UniqueKeyAnchor(index, key);
   }
 
@@ -1000,20 +1299,149 @@ final class MatchStepBuilder {
   }
 
   /**
+   * Whether the row holds the last node of a pattern when the pattern is planned, so that the pattern can be walked back from it:
+   * a clause before the MATCH bound it or, in a MATCH of several patterns, an earlier pattern of it did (issue #14403). In a
+   * leading MATCH, not a variable a correlated subquery pins ({@link #pinnedAsACorrelatedSubqueryDoes}).
+   */
+  private static boolean rowHoldsLastNode(final List<PathPattern> pathPatterns, final int patternIndex, final String lastVar,
+      final AbstractExecutionStep stepBeforeMatch, final WhereClause whereClause, final Set<String> boundVariables,
+      final Set<String> matchVariables) {
+    if (lastVar == null)
+      return false;
+    if (stepBeforeMatch != null)
+      return boundVariables.contains(lastVar) || matchVariables.contains(lastVar);
+    return matchVariables.contains(lastVar) && !pinnedAsACorrelatedSubqueryDoes(pathPatterns, patternIndex, lastVar, whereClause);
+  }
+
+  /**
+   * Whether a single hop walked back from its bound last node checks only what the row holds by then. The walk back checks the
+   * last node first (its property map, its dynamic labels), then the relationship (its property map, its inline {@code WHERE}),
+   * and binds the written first node last. One of those reading a variable the row does not hold yet, {@code (m)-[:R]->(p {id:
+   * m.x})} or {@code (m)-[:R {w: m.x}]->(p)}, would be checked against a null and reject every row, so such a hop keeps the
+   * written walk (issue #14403). The inline {@code WHERE} of the relationship may also read the relationship itself.
+   */
+  private static boolean reversedHopReadsOnlyWhatTheRowHolds(final PathPattern pathPattern, final Set<String> boundVariables,
+      final Set<String> matchVariables) {
+    final RelationshipPattern relationship = pathPattern.getRelationship(0);
+    final NodePattern last = pathPattern.getLastNode();
+    if (!relationship.hasProperties() && !relationship.hasWhereExpression() && !last.hasProperties() && !last.hasDynamicLabels()
+        && !last.hasWhereExpression())
+      return true;
+
+    final Set<String> held = new HashSet<>(boundVariables);
+    held.addAll(matchVariables);
+    if (!readsOnlyEarlierClauses(relationship.getProperties(), held) || !readsOnlyEarlierClauses(last.getProperties(), held))
+      return false;
+    if (last.hasDynamicLabels())
+      for (final Expression label : last.getDynamicLabels())
+        if (!valueReadsOnlyEarlierClauses(label, held))
+          return false;
+    if (last.hasWhereExpression() && !predicateReadsOnly(last.getWhereExpression(), held))
+      return false;
+    if (!relationship.hasWhereExpression())
+      return true;
+    final String relationshipVar = relationship.getVariable();
+    if (relationshipVar != null && !relationshipVar.isEmpty())
+      held.add(relationshipVar);
+    return predicateReadsOnly(relationship.getWhereExpression(), held);
+  }
+
+  /**
+   * Whether a single variable-length hop from an unbound node to the node the row holds can be walked back from that node (issue
+   * #15418): the expansion then starts from the bound node with the direction reversed and hands the path and its relationship
+   * list back in the written order ({@link ExpandPathStep}'s {@code reverseResultPath}), where the written walk scans every vertex
+   * the first node allows and expands each of them, for every row. The set of paths between two nodes is the same read from either
+   * end, so the rows are too.
+   * <p>
+   * Not for a quantified group, nor over a relationship of no type or of a unidirectional type, whose incoming side no vertex stores,
+   * so the walk back would miss what the written walk follows. The written first node becomes the target of the expansion, which
+   * checks its labels and property map only: one carrying what only a node step checks (an inline WHERE, dynamic labels, a
+   * parameter map), or a map that reads a variable the expansion binds, keeps the written walk.
+   */
+  private boolean isWalkableBackwards(final PathPattern pathPattern, final Set<String> boundVariables,
+      final Set<String> matchVariables) {
+    final RelationshipPattern relationship = pathPattern.getRelationship(0);
+    if (relationship instanceof QuantifiedPathPattern || !relationship.hasTypes()
+        || plan.isAnyEdgeTypeUnidirectional(relationship.getTypes()))
+      return false;
+    final NodePattern first = pathPattern.getFirstNode();
+    if (first.hasWhereExpression() || first.hasDynamicLabels() || first.getPropertiesParameterName() != null)
+      return false;
+    if (!first.hasProperties())
+      return true;
+    final Set<String> held = new HashSet<>(boundVariables);
+    held.addAll(matchVariables);
+    return readsOnlyEarlierClauses(first.getProperties(), held);
+  }
+
+  /** Whether a predicate reads no variable but the ones given. */
+  private static boolean predicateReadsOnly(final BooleanExpression predicate, final Set<String> held) {
+    final CypherReferencedVariables referenced = CypherReferencedVariables.of(predicate);
+    return referenced.isComplete() && held.containsAll(referenced.getNames());
+  }
+
+  /**
+   * Whether the variable is one a correlated subquery pins to the vertex it takes from the outer row. The body of an EXISTS, a
+   * COUNT, a pattern predicate or a pattern comprehension is run as {@code MATCH (q), <body> WHERE id(q) = $id}
+   * ({@code CorrelatedSubqueryRewriter}): a bare node, with no label, no property and no predicate, in front of the patterns of
+   * the body, and its id in the {@code WHERE}. Such a body keeps the written walk: the answers it gives a user denied a type
+   * are the ones the edge-list fast path of the same expression gives, which follows the written walk (issue #11891). A bare
+   * node the {@code WHERE} does not pin by id is a scan of every vertex, the case the walk back is for.
+   */
+  private static boolean pinnedAsACorrelatedSubqueryDoes(final List<PathPattern> pathPatterns, final int patternIndex,
+      final String variable, final WhereClause whereClause) {
+    return CypherExecutionPlan.extractIdFilter(whereClause, variable) != null
+        && namedOnlyByBareNodes(pathPatterns, patternIndex, variable);
+  }
+
+  /**
+   * Whether every pattern before {@code patternIndex} that names the variable names it as a bare node, {@code (q)}: no label,
+   * no property, no predicate.
+   */
+  private static boolean namedOnlyByBareNodes(final List<PathPattern> pathPatterns, final int patternIndex, final String variable) {
+    for (int i = 0; i < patternIndex; i++) {
+      final PathPattern earlier = pathPatterns.get(i);
+      for (final NodePattern node : earlier.getNodes())
+        if (variable.equals(node.getVariable())
+            && (!earlier.isSingleNode() || node.hasLabels() || node.hasProperties() || node.hasWhereExpression()
+            || node.hasDynamicLabels() || node.getPropertiesParameterName() != null))
+          return false;
+    }
+    return true;
+  }
+
+  /**
+   * Whether a fixed-length relationship of a pattern is one an earlier clause already bound (issue #14347): the row then holds the
+   * one edge it can match, so a plan can start from that edge's ends. A variable-length or quantified relationship binds a list.
+   */
+  private static boolean isBoundRelationship(final RelationshipPattern relationship, final Set<String> boundVariables) {
+    if (relationship instanceof QuantifiedPathPattern || relationship.isVariableLength())
+      return false;
+    final String variable = relationship.getVariable();
+    return variable != null && !variable.isEmpty() && boundVariables.contains(variable);
+  }
+
+  /**
    * Whether a chain of two or more fixed-length hops is planned back to front (issue #13621): its first node is new to the row
    * and its last node is one the row already holds, so the written order starts from a scan of every vertex the first node
    * allows, repeated for every input row, and expands all of them to find the few that reach the bound node. Read from the
-   * bound node the same chain is a walk of its relationships. A single hop has its own rules (the bound-target reversal below
-   * and issue #12149). A chain with a path variable or a path mode keeps the written order, which is the order of the path it
+   * bound node the same chain is a walk of its relationships. The row holds a node when a clause before the MATCH bound it or,
+   * in a MATCH of several patterns, an earlier pattern of it did (issue #14403). A last relationship an earlier clause bound
+   * counts as a bound last node (issue #14347): the reversed chain starts from the end of that edge. A single hop has its own
+   * rules (the bound-target reversal below and issue #12149). A chain with a path variable or a path mode keeps the written
+   * order, which is the order of the path it
    * binds, and so does one with a variable-length or quantified hop, whose relationship lists follow the written direction.
    * A first node an index seek or an id answers stays where it is: one lookup per row is no worse than the walk. So does one
    * that carries what only a node step checks (an inline WHERE, dynamic labels, a parameter map of properties), as the
    * reversed chain reaches it through a hop, and so does a chain whose other nodes or relationships read a variable of the chain
    * in a property map or an inline WHERE, which the reversed chain would check before it binds that variable.
    */
-  private boolean startsFromBoundLastNode(final PathPattern pathPattern, final AbstractExecutionStep stepBeforeMatch,
-      final WhereClause whereClause, final Set<String> boundVariables, final Set<String> matchVariables) {
-    if (stepBeforeMatch == null || pathPattern instanceof ShortestPathPattern || pathPattern.hasPathVariable()
+  private boolean startsFromBoundLastNode(final List<PathPattern> pathPatterns, final int patternIndex,
+      final AbstractExecutionStep stepBeforeMatch, final WhereClause whereClause, final Set<String> boundVariables,
+      final Set<String> matchVariables) {
+    final PathPattern pathPattern = pathPatterns.get(patternIndex);
+    if ((stepBeforeMatch == null && matchVariables.isEmpty()) || pathPattern instanceof ShortestPathPattern
+        || pathPattern.hasPathVariable()
         || pathPattern.getPathMode() != null || pathPattern.getRelationshipCount() < 2)
       return false;
     for (final RelationshipPattern relationship : pathPattern.getRelationships())
@@ -1021,7 +1449,12 @@ final class MatchStepBuilder {
         return false;
 
     final String lastVar = pathPattern.getLastNode().getVariable();
-    if (lastVar == null || !(boundVariables.contains(lastVar) || matchVariables.contains(lastVar)))
+    // Issue #14347: a last relationship an earlier clause bound pins the chain's far end as a bound last node does, unless the
+    // first relationship is bound too, which seeds the chain as written
+    final boolean lastNodeBound = rowHoldsLastNode(pathPatterns, patternIndex, lastVar, stepBeforeMatch, whereClause, boundVariables,
+        matchVariables);
+    if (!lastNodeBound && (!isBoundRelationship(pathPattern.getRelationship(pathPattern.getRelationshipCount() - 1), boundVariables)
+        || isBoundRelationship(pathPattern.getRelationship(0), boundVariables)))
       return false;
 
     final NodePattern first = pathPattern.getFirstNode();
@@ -1032,8 +1465,21 @@ final class MatchStepBuilder {
       return false;
     if (isUniquelyKeyed(first) && readsOnlyEarlierClauses(first.getProperties(), boundVariables))
       return false;
-    // Every map the reversed chain checks before it reaches the first node may read only what the row holds when the chain
-    // starts: one naming a variable of the chain (`(b {id: a.id})`, `[:R {w: a.x}]`) would be checked before that variable is bound
+    if (!reversedChainChecksReadOnlyEarlierClauses(pathPattern, boundVariables, matchVariables))
+      return false;
+    if (firstVar == null)
+      return true;
+    final BooleanExpression where = whereClause != null ? whereClause.getConditionExpression() : null;
+    return CypherExecutionPlan.extractIdFilter(whereClause, firstVar) == null && !isUniquelyKeyedByWhere(first, firstVar, where, boundVariables);
+  }
+
+  /**
+   * Whether every map the chain checks may be read when the chain is walked back to front: a property map or an inline
+   * {@code WHERE} of a hop or of a node after the first may read only what the row holds when the chain starts. One naming a
+   * variable of the chain (`(b {id: a.id})`, `[:R {w: a.x}]`) would be checked before that variable is bound.
+   */
+  private boolean reversedChainChecksReadOnlyEarlierClauses(final PathPattern pathPattern, final Set<String> boundVariables,
+      final Set<String> matchVariables) {
     final Set<String> boundBefore;
     if (matchVariables.isEmpty())
       boundBefore = boundVariables;
@@ -1049,10 +1495,166 @@ final class MatchStepBuilder {
           || !readsOnlyEarlierClauses(node.getProperties(), boundBefore))
         return false;
     }
-    if (firstVar == null)
-      return true;
+    return true;
+  }
+
+  /**
+   * Whether a chain of fixed-length hops is planned back to front because its last node is one an index seek answers (issue
+   * #13603): the first node is new to the row, carries labels and nothing else narrows it, so the written order scans every
+   * vertex of its labels and expands each of them, repeated for every input row, to find the few that reach the node the last
+   * node's index pins. Read from that node the same chain is one seek and a walk of its relationships. This is the anchor a single
+   * {@code MATCH} gets from the optimizer when the value is a literal or a parameter, and an indexed seek is always preferred
+   * there over an unfiltered scan; here the value may be a variable an earlier clause bound ({@code UNWIND}, {@code WITH}, the
+   * variable a {@code CALL} subquery imports), which the optimizer does not plan.
+   * <p>
+   * The last node must carry one label of a vertex type, and an equality on every column of an index of it (through its inline
+   * map or the {@code WHERE} clause) whose values are literals, parameters or variables an earlier clause bound. The seek is
+   * estimated as the optimizer estimates it ({@link StatisticsProvider#estimateRowsPerKey}, once per item of an IN-list of a
+   * known size), and the chain is reversed only when that is fewer than
+   * the vertices of the first node's labels, which the written order starts from. Every hop is typed and of a bidirectional
+   * type, so the reversed walk reads a stored incoming list. Not for an
+   * OPTIONAL MATCH, a path variable or a path mode, which bind the pattern in the order written, nor for a first node that
+   * carries what only a node step checks (an inline WHERE, dynamic labels, a parameter map, properties, an id or a WHERE
+   * predicate of its own), nor for a variable-length or quantified hop.
+   */
+  private boolean startsFromIndexedLastNode(final PathPattern pathPattern, final boolean isOptional, final WhereClause whereClause,
+      final Set<String> boundVariables, final Set<String> matchVariables, final CommandContext context) {
+    if (isOptional || pathPattern instanceof ShortestPathPattern || pathPattern.hasPathVariable() || pathPattern.getPathMode() != null
+        || pathPattern.getRelationshipCount() < 1)
+      return false;
+    for (final RelationshipPattern relationship : pathPattern.getRelationships()) {
+      if (relationship instanceof QuantifiedPathPattern || relationship.isVariableLength() || !relationship.hasTypes())
+        return false;
+      for (final String type : relationship.getTypes())
+        if (!(database.getSchema().getTypeOrNull(type) instanceof EdgeType edgeType) || !edgeType.isBidirectional())
+          return false;
+    }
+
     final BooleanExpression where = whereClause != null ? whereClause.getConditionExpression() : null;
-    return plan.extractIdFilter(whereClause, firstVar) == null && !isUniquelyKeyedByWhere(first, firstVar, where, boundVariables);
+    final NodePattern first = pathPattern.getFirstNode();
+    final String firstVar = first.getVariable();
+    if (firstVar != null && (boundVariables.contains(firstVar) || matchVariables.contains(firstVar)))
+      return false;
+    if (first.hasWhereExpression() || first.hasDynamicLabels() || first.getPropertiesParameterName() != null || first.hasProperties()
+        || (firstVar != null && (CypherExecutionPlan.extractIdFilter(whereClause, firstVar) != null
+        || !wherePinnedProperties(firstVar, where, value -> true).isEmpty())))
+      return false;
+
+    final NodePattern last = pathPattern.getLastNode();
+    final String lastVar = last.getVariable();
+    if (lastVar != null && (lastVar.equals(firstVar) || boundVariables.contains(lastVar) || matchVariables.contains(lastVar)))
+      return false;
+    if (last.hasDynamicLabels() || last.hasWhereExpression() || last.getPropertiesParameterName() != null || !last.hasLabels()
+        || last.getLabels().size() != 1 || last.isLabelDisjunction())
+      return false;
+    final String lastLabel = last.getLabels().getFirst();
+    if (!(database.getSchema().getTypeOrNull(lastLabel) instanceof VertexType lastType))
+      return false;
+    if (!readsOnlyEarlierClauses(last.getProperties(), boundVariables))
+      return false;
+
+    // The index the node step will seek, in its order of preference: the inline map, the equalities of the WHERE, an IN-list
+    TypeIndex sought = longestKeyIndex(lastType, last.hasProperties() ? last.getProperties().keySet() : Set.of());
+    long values = 1;
+    if (sought == null && lastVar != null) {
+      final Set<String> equal = wherePinnedProperties(lastVar, where, value -> valueReadsOnlyEarlierClauses(value, boundVariables));
+      equal.removeAll(whereListedProperties(lastVar, where));
+      sought = longestKeyIndex(lastType, equal);
+      if (sought == null) {
+        values = Long.MAX_VALUE;
+        for (final BooleanExpression conjunct : CountPushDownPredicates.conjuncts(where)) {
+          if (!(conjunct instanceof InExpression in && in.getExpression() instanceof PropertyAccessExpression property
+              && lastVar.equals(property.getVariableName())))
+            continue;
+          // an IN-list is sought through a single-property index only
+          final TypeIndex index = longestKeyIndex(lastType, Set.of(property.getPropertyName()));
+          if (index == null)
+            continue;
+          final long size = listSize(in, index.getKeyTypes(), context);
+          // the node step takes the list of the fewest keys, so one of a size only a row knows may be the one it takes
+          if (size < 0)
+            return false;
+          if (size < values) {
+            values = size;
+            sought = index;
+          }
+        }
+      }
+    }
+    if (sought == null || !reversedChainChecksReadOnlyEarlierClauses(pathPattern, boundVariables, matchVariables))
+      return false;
+
+    // An unlabelled first node is the case of issue #12149, which seeks only a key a UNIQUE index pins: a seek of any other key may
+    // read more vertices than the written order's scan of the labels it narrows
+    if (!first.hasLabels())
+      return false;
+    try {
+      final long seekRows = CostModel.saturatingCardinalityProduct(values, new StatisticsProvider(database).estimateRowsPerKey(
+          sought.getName(), sought.getPropertyNames().size(), database.countType(lastLabel, true)));
+      long scanRows = 0;
+      for (final DocumentType type : Labels.matchingVertexTypes(database.getSchema(), first.getLabels(), first.isLabelDisjunction()))
+        scanRows += database.countType(type.getName(), false);
+      return seekRows < scanRows;
+    } catch (final SecurityException e) {
+      // a type whose buckets the user may not count gives no estimate to compare, so the chain keeps the order it was written in
+      return false;
+    }
+  }
+
+  /**
+   * The key index of the type the node step seeks for an equality on these properties: the one with the most columns among those
+   * they cover whole, the first of them on a tie ({@code MatchNodeStep.bestKeyIndex}).
+   */
+  private static TypeIndex longestKeyIndex(final DocumentType type, final Set<String> bound) {
+    TypeIndex best = null;
+    int columns = 0;
+    for (final TypeIndex index : TypeIndex.filterReadyForQueries(type.getAllIndexes(true))) {
+      final List<String> keys = WithoutKeyIndexes.keyPropertiesOf(index);
+      if (keys != null && keys.size() > columns && bound.containsAll(keys)) {
+        best = index;
+        columns = keys.size();
+      }
+    }
+    return best;
+  }
+
+  /**
+   * How many keys the node step seeks for an IN-list, its distinct non-null values ({@link DistinctKeySeek#keysOf}), -1 when
+   * only the execution knows (the list is a variable or is computed: {@code range()}, a property of a map) or when an element is
+   * no key (a list or a map), which leaves the node step scanning.
+   */
+  private static long listSize(final InExpression in, final Type[] keyTypes, final CommandContext context) {
+    List<Expression> list = in.getList();
+    Iterable<?> items = null;
+    if (list.size() == 1) {
+      if (list.getFirst() instanceof ListExpression literal)
+        list = literal.getElements();
+      else if (list.getFirst() instanceof ParameterExpression parameter) {
+        final Object bound = parameterValue(parameter, context);
+        items = bound instanceof Collection<?> collection ? collection :
+            MultiValue.isSequenceArray(bound) ? MultiValue.getMultiValueAsList(bound) : null;
+        if (items == null)
+          return -1L;
+      } else
+        return -1L;
+    }
+    if (items == null) {
+      final List<Object> values = new ArrayList<>(list.size());
+      for (final Expression element : list)
+        if (element instanceof LiteralExpression literal)
+          values.add(literal.getValue());
+        else if (element instanceof ParameterExpression parameter)
+          values.add(parameterValue(parameter, context));
+        else
+          return -1L;
+      items = values;
+    }
+    final List<Object[]> keys = DistinctKeySeek.keysOf(items, keyTypes);
+    return keys != null ? keys.size() : -1L;
+  }
+
+  private static Object parameterValue(final ParameterExpression parameter, final CommandContext context) {
+    return context.getInputParameters() != null ? context.getInputParameters().get(parameter.getParameterName()) : null;
   }
 
   /**
@@ -1082,7 +1684,7 @@ final class MatchStepBuilder {
     // the source is a scan of every vertex: no label, no property, no inline predicate, no id, no equality or IN-list of the WHERE
     final BooleanExpression where = whereClause != null ? whereClause.getConditionExpression() : null;
     if (sourceNode.hasLabels() || sourceNode.hasDynamicLabels() || sourceNode.hasProperties() || sourceNode.hasWhereExpression()
-        || boundVariables.contains(sourceVar) || matchVariables.contains(sourceVar) || plan.extractIdFilter(whereClause, sourceVar) != null
+        || boundVariables.contains(sourceVar) || matchVariables.contains(sourceVar) || CypherExecutionPlan.extractIdFilter(whereClause, sourceVar) != null
         || !wherePinnedProperties(sourceVar, where, value -> true).isEmpty())
       return false;
 
@@ -1111,11 +1713,37 @@ final class MatchStepBuilder {
     if (pinned.isEmpty())
       return false;
     for (final TypeIndex index : database.getSchema().getType(node.getLabels().getFirst()).getAllIndexes(true)) {
-      final List<String> keys = index.isUnique() && index.isReadyForQueries() ? index.getPropertyNamesIfExactKeyLookup() : null;
+      final List<String> keys = uniqueKeyPropertiesOf(index);
       if (keys != null && pinned.containsAll(keys))
         return true;
     }
     return false;
+  }
+
+  /** The properties of {@code variable} that an IN-list of the {@code WHERE} clause pins (and no equality does). */
+  private static Set<String> whereListedProperties(final String variable, final BooleanExpression where) {
+    final Set<String> listed = new HashSet<>();
+    if (where == null)
+      return listed;
+    final Map<String, Object> rowIndependent = new LinkedHashMap<>();
+    EdgeIndexSeedPlanner.collectWherePredicates(variable, where, rowIndependent);
+    rowIndependent.forEach((name, value) -> {
+      if (value instanceof InListValues)
+        listed.add(name);
+    });
+    for (final BooleanExpression conjunct : CountPushDownPredicates.conjuncts(where))
+      if (conjunct instanceof InExpression in && in.getExpression() instanceof PropertyAccessExpression property
+          && variable.equals(property.getVariableName()))
+        listed.add(property.getPropertyName());
+    // an equality on the same property, as a conjunct, pins one value whatever the list says
+    for (final BooleanExpression conjunct : CountPushDownPredicates.conjuncts(where))
+      if (conjunct instanceof ComparisonExpression comparison && comparison.getOperator() == ComparisonExpression.Operator.EQUALS) {
+        if (comparison.getLeft() instanceof PropertyAccessExpression left && variable.equals(left.getVariableName()))
+          listed.remove(left.getPropertyName());
+        else if (comparison.getRight() instanceof PropertyAccessExpression right && variable.equals(right.getVariableName()))
+          listed.remove(right.getPropertyName());
+      }
+    return listed;
   }
 
   /**
@@ -1202,32 +1830,42 @@ final class MatchStepBuilder {
    * <p>
    * Parts that share at least one node variable belong to the same connected component and keep
    * their written order (intra-component order drives the reverse-traversal / bound-variable
-   * optimizations and must be preserved). Independent components are stable-sorted by descending
+   * optimizations and must be preserved), except that a chain which shares no variable with the parts
+   * before it waits for the first part that connects it (issue #14373: {@code (x)-[]->(a), (y)-[]->(b),
+   * (x)-[]-(y)} would otherwise build every (x, y) pair before the last part filters them). Independent
+   * components are stable-sorted by descending
    * relationship count: an edge-bearing component is more expensive to re-execute and typically more
    * selective, so it must drive the left-deep nested-loop Cartesian product as the outer loop, while
    * cheap standalone-node components become the inner loop that is re-scanned per outer row.
    * <p>
    * The Cartesian product of disconnected parts is commutative, so the returned order yields the same
-   * result set. When there is a single connected component the input list is returned unchanged.
+   * result set. When there is a single connected component whose parts each share a variable with the
+   * ones before them the input list is returned unchanged.
    * <p>
-   * Safety gate: reordering is only attempted when every part is <i>structurally pure</i> - it has no
-   * inline node/relationship properties, no dynamic labels, and no inline relationship WHERE. Those
-   * are the only places one part can reference a variable defined by another part (e.g. the
-   * correlated {@code MATCH (person), (p:Person {name: person.name})...} rewrite emitted by
-   * {@code COUNT { ... }}). Such a reference is a data dependency that forbids moving the referencing
-   * part ahead of its producer; when any part is impure we conservatively keep the written order. The
+   * Safety gate: reordering is only attempted when no part can read a variable another part defines.
+   * That can only happen in an inline node/relationship property that is an expression reading a
+   * variable no earlier clause bound, a dynamic label or an inline WHERE (e.g. the correlated {@code MATCH (person), (p:Person {name: person.name})...}
+   * rewrite emitted by {@code COUNT { ... }}). Such a reference is a data dependency that forbids moving
+   * the referencing part ahead of its producer; when any part has one we conservatively keep the written
+   * order. The two passes that rank parts by their shape (the labels of a node, the relationships of a
+   * component) run only when every part is <i>structurally pure</i>: no inline properties at all. The
    * top-level WHERE is intentionally ignored here because it is re-applied by a filter step after the
    * whole match chain, so it never constrains the safe ordering.
    */
-  private static List<PathPattern> reorderIndependentComponents(final List<PathPattern> pathPatterns) {
+  private static List<PathPattern> reorderIndependentComponents(final List<PathPattern> pathPatterns, final Set<String> outerBound) {
     final int n = pathPatterns.size();
 
     // Node variables per pattern part (anonymous nodes never bridge two parts). Bail out entirely if
-    // any part is impure, since an inline expression could reference another part's variable.
+    // any part could read another part's variable.
+    final Set<String> earlierClauses = outerBound == null ? Set.of() : outerBound;
+    boolean pure = true;
     final List<Set<String>> partVars = new ArrayList<>(n);
     for (final PathPattern part : pathPatterns) {
-      if (!isStructurallyPure(part))
-        return pathPatterns;
+      if (!isStructurallyPure(part)) {
+        if (readsVariables(part, earlierClauses))
+          return pathPatterns;
+        pure = false;
+      }
       final Set<String> vars = new HashSet<>();
       for (final NodePattern node : part.getNodes())
         if (node.getVariable() != null)
@@ -1249,6 +1887,11 @@ final class MatchStepBuilder {
     for (int i = 0; i < n; i++)
       components.computeIfAbsent(find(parent, i), k -> new ArrayList<>()).add(i);
 
+    // Parts with constant properties, and every part of a MATCH that follows another clause, are ordered by connectivity only,
+    // inside the slots they already hold
+    if (!pure || outerBound != null)
+      return connectWithinSlots(pathPatterns, components.values(), partVars, earlierClauses);
+
     // Order the parts inside every component so the most selective occurrence of a shared variable
     // binds first (issue #5116). A node variable may repeat across single-node parts with different
     // label constraints (e.g. (n0), (n0:L1:L5)); chaining the bare occurrence first would bind n0 to
@@ -1256,8 +1899,10 @@ final class MatchStepBuilder {
     // parts by descending label count lifts the labeled occurrence ahead of the bare one, so the
     // variable is bound to the small label class and the bare occurrence is then skipped. Relationship
     // parts (the traversal spine) keep their absolute positions, so this never reorders a traversal.
-    for (final List<Integer> component : components.values())
-      reorderSingleNodePartsBySelectivity(pathPatterns, component);
+    for (final Map.Entry<Integer, List<Integer>> entry : components.entrySet()) {
+      reorderSingleNodePartsBySelectivity(pathPatterns, entry.getValue());
+      entry.setValue(connectedOrder(pathPatterns, entry.getValue(), partVars, Set.of()));
+    }
 
     if (components.size() < 2)
       return rebuild(pathPatterns, components.values()); // single component: only within-part order changed
@@ -1291,6 +1936,93 @@ final class MatchStepBuilder {
       for (final int idx : component)
         result.add(pathPatterns.get(idx));
     return result;
+  }
+
+  /**
+   * Orders the parts of one connected component so that a chain (a part with a relationship) never waits for a
+   * part that connects it (issue #14373): the chains take the chain positions of the component in the order in which each
+   * one shares a node variable with the parts placed before it. Left where it is, a chain that shares none would run once per
+   * row the earlier parts produced - the Cartesian product of two chains, filtered afterwards by the part that joins them.
+   * A single node costs one scan or seek wherever it stands, so every single node keeps its written position; a component
+   * that is connected in the order it is written is returned as is. A component with a shortestPath() or a variable-length
+   * hop is returned as is too: a shortestPath() needs both of its ends bound, and a variable-length hop walked from one end
+   * only would enumerate every path before the other end checks it. After another clause, {@code outerBound} holds the
+   * variables the row already has, and counts as placed.
+   */
+  private static List<Integer> connectedOrder(final List<PathPattern> pathPatterns, final List<Integer> component,
+      final List<Set<String>> partVars, final Set<String> outerBound) {
+    // two parts of one component always share a variable; after another clause one of them may be the only one that shares
+    // a variable the row holds, and then it goes first
+    if (component.size() < (outerBound.isEmpty() ? 3 : 2))
+      return component;
+    final List<Integer> chains = new ArrayList<>(component.size());
+    for (final int index : component) {
+      final PathPattern part = pathPatterns.get(index);
+      if (part instanceof ShortestPathPattern || part.hasVariableLengthRelationships())
+        return component;
+      if (part.getRelationshipCount() > 0)
+        chains.add(index);
+    }
+    if (chains.size() < 2)
+      return component;
+
+    final List<Integer> ordered = new ArrayList<>(component.size());
+    final Set<String> bound = new HashSet<>(outerBound);
+    for (final int fixed : component) {
+      int part = fixed;
+      if (pathPatterns.get(fixed).getRelationshipCount() > 0) {
+        // the first chain that shares a variable with what is placed, else the first one written
+        int pick = 0;
+        for (int k = 0; k < chains.size(); k++)
+          if (!Collections.disjoint(partVars.get(chains.get(k)), bound)) {
+            pick = k;
+            break;
+          }
+        part = chains.remove(pick);
+      }
+      ordered.add(part);
+      bound.addAll(partVars.get(part));
+    }
+    return ordered.equals(component) ? component : ordered;
+  }
+
+  /**
+   * {@link #connectedOrder} for a MATCH whose parts carry property maps, which the passes that rank parts by their
+   * shape leave alone: the parts of each component are reordered among the positions the component already holds, so
+   * the order of the components themselves is the one written.
+   */
+  private static List<PathPattern> connectWithinSlots(final List<PathPattern> pathPatterns,
+      final Iterable<List<Integer>> components, final List<Set<String>> partVars, final Set<String> outerBound) {
+    List<PathPattern> result = null;
+    for (final List<Integer> slots : components) {
+      final List<Integer> ordered = connectedOrder(pathPatterns, slots, partVars, outerBound);
+      if (ordered.equals(slots))
+        continue;
+      if (result == null)
+        result = new ArrayList<>(pathPatterns);
+      for (int k = 0; k < slots.size(); k++)
+        result.set(slots.get(k), pathPatterns.get(ordered.get(k)));
+    }
+    return result == null ? pathPatterns : result;
+  }
+
+  /**
+   * A part may read a variable of another part when an inline property is an expression that reads a variable no earlier
+   * clause bound ({@code outerBound}), or that is not deterministic or not fully analysable, or when it carries a dynamic
+   * label or an inline WHERE: the part then depends on the part that binds the variable and cannot be moved ahead of it.
+   * A constant or a parameter (stored as a plain value), and an expression reading only what the row already holds
+   * ({@code UNWIND $rows AS r MATCH (a {id: r.a}), ...}), read nothing a part of this MATCH binds.
+   */
+  private static boolean readsVariables(final PathPattern part, final Set<String> outerBound) {
+    for (final NodePattern node : part.getNodes())
+      if (node.hasDynamicLabels() || node.hasWhereExpression() || !readsOnlyEarlierClauses(node.getProperties(), outerBound))
+        return true;
+    for (int i = 0; i < part.getRelationshipCount(); i++) {
+      final RelationshipPattern rel = part.getRelationship(i);
+      if (rel.hasWhereExpression() || !readsOnlyEarlierClauses(rel.getProperties(), outerBound))
+        return true;
+    }
+    return false;
   }
 
   /**

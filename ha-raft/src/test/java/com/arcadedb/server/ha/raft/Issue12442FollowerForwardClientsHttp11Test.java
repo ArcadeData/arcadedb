@@ -39,7 +39,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * {@code HaForwardedLongCommandIT} and {@code HaForwardedLongCommandTlsIT}, which run in the integration lane. This is the
  * cheap guard that runs everywhere: it fails the moment one of the two forward clients of this module is built without the
  * pin. The plain-HTTP clients of {@code LeaderCommandForwarder} and {@code PostBatchHandler} are pinned by
- * {@code Issue12442ForwardClientsSpeakHttp11Test} in the {@code server} module, where they live.
+ * {@code ForwarderClientLifecycleTest.ForwardClientsSpeakHttp11} in the {@code server} module, where they live.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
