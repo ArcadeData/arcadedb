@@ -289,12 +289,7 @@ public class PostCommandHandler extends AbstractQueryHandler {
     // and a command can legitimately carry HTML entities (e.g. &quot;, &amp;) inside its data. Decoding
     // them here corrupts the payload (e.g. breaks the embedded JSON of an INSERT ... CONTENT { ... }).
     String command = requireStringField(requestMap, "command");
-    Integer statedLimit = optionalIntField(requestMap, "limit");
-    // A peer's forward for a caller that stated none: cut at the ceiling, never refused for it (issue #15996). A limit at the
-    // ceiling is not one the ceiling lowered, which is what makes a longer answer a 413 and rolls the write back
-    if (statedLimit == null && exchange.getAttachment(FORWARDED_NO_DEFAULT_LIMIT) != null)
-      statedLimit = getMaxResultRows() > 0 ? getMaxResultRows() : -1;
-    final Integer requestLimit = statedLimit;
+    final Integer requestLimit = optionalIntField(requestMap, "limit");
     final String serializer = requireStringField(requestMap, "serializer", "record");
     final String profileExecution = requireStringField(requestMap, "profileExecution", null);
     // Issue #5812: off unless the caller explicitly asks for the @props type hint on non-element rows.
@@ -364,7 +359,11 @@ public class PostCommandHandler extends AbstractQueryHandler {
     // materializeResultSet before any cap could look at it. With the ceiling in the cap the engine stops one row past it (issue #5719).
     // Only the caller's own value needs clamping here: getDefaultRowLimit() is already bounded by the ceiling.
     final int maxResultRows = getMaxResultRows();
-    final int responseCap = requestLimit != null ? applyMaxResultRows(requestLimit, maxResultRows) : getDefaultRowLimit();
+    // A peer's forward for a caller that is no HTTP client: the ceiling takes the place of the default (issue #15996), so a longer
+    // answer is cut there, while a LIMIT of the command above the ceiling is refused as for any caller
+    final boolean noDefaultLimit = exchange.getAttachment(FORWARDED_NO_DEFAULT_LIMIT) != null;
+    final int defaultLimit = !noDefaultLimit ? getDefaultRowLimit() : maxResultRows > 0 ? maxResultRows : -1;
+    final int responseCap = requestLimit != null ? applyMaxResultRows(requestLimit, maxResultRows) : defaultLimit;
     final boolean rowCapped = appliesRowCap(command, language, responseCap, database);
     // The text as it came, for the log and the running query (the script gets its closing semicolon below)
     final String originalCommand = command;
@@ -426,7 +425,7 @@ public class PostCommandHandler extends AbstractQueryHandler {
         // caller), the configured default. Only the last one can drop rows the caller never asked to drop, and that is
         // exactly what 'truncated' reports below (issue #5711).
         final int planLimit = rowCapped ? 0 : getPlanLimit(qResult);
-        final int limit = resolveLimit(requestLimit, planLimit);
+        final int limit = resolveLimit(requestLimit, planLimit, defaultLimit);
         final SerializationOutcome outcome;
 
         if (streaming)
@@ -497,7 +496,9 @@ public class PostCommandHandler extends AbstractQueryHandler {
         }
 
         reportLimits(response, limit, outcome);
-        logIfTruncatedByDefault(database.getName(), originalCommand, limit, requestLimit, planLimit, outcome);
+        // the node that forwarded it tells its own log
+        if (!noDefaultLimit)
+          logIfTruncatedByDefault(database.getName(), originalCommand, limit, requestLimit, planLimit, outcome);
 
         if (detailedProfile)
           response.put("profile", profile.toJSON());

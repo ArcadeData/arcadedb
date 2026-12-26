@@ -21,12 +21,16 @@ package com.arcadedb.server.ha.raft;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.ProtocolContext;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.server.ForwardedRequestIdContext;
 
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A write that a follower forwards to the leader answers with all its rows: the default row limit of the HTTP endpoint, which
@@ -111,6 +115,36 @@ class RaftForwardedResultLimitIT extends BaseRaftHATest {
 
     assertThat(getServerDatabase(leader, getDatabaseName()).query("sql", "SELECT n FROM Once").next().<Integer>getProperty("n"))
         .isEqualTo(1);
+  }
+
+  @Test
+  void aLimitOfTheCommandAboveTheCeilingIsRefusedAndNothingIsWritten() {
+    final int leader = findLeaderIndex();
+    final Database follower = createRows(leader, "Stated", CEILING + 1);
+
+    assertThatThrownBy(() -> count(follower, "sql", "UPDATE Stated SET n = 1000 RETURN AFTER LIMIT " + CEILING * 10))
+        .hasStackTraceContaining(GlobalConfiguration.SERVER_HTTP_QUERY_MAX_RESULT_ROWS.getKey());
+
+    assertThat(getServerDatabase(leader, getDatabaseName()).query("sql", "SELECT count(*) AS c FROM Stated WHERE n = 1000").next()
+        .<Long>getProperty("c")).isZero();
+  }
+
+  @Test
+  void aForwardForAnHttpClientKeepsTheDefaultLimit() {
+    final int leader = findLeaderIndex();
+    final int node = leader == 0 ? 1 : 0;
+    final Database follower = createRows(leader, "Web", ROWS);
+    // what an HTTP worker carries: its protocol, and the authenticated user without which nothing is forwarded for it
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.init((DatabaseInternal) follower);
+    context.setCurrentUser(getServer(node).getSecurity().getUser("root").getDatabaseUser((DatabaseInternal) follower));
+    final String protocol = ProtocolContext.get();
+    ProtocolContext.set("http");
+    try {
+      assertThat(count(follower, "sql", "UPDATE Web SET n = n + 1 RETURN AFTER")).isEqualTo(DEFAULT_LIMIT);
+    } finally {
+      ProtocolContext.set(protocol);
+      context.setCurrentUser(null);
+    }
   }
 
   /** Creates a vertex type with {@code rows} records on the leader and returns the database of a follower. */

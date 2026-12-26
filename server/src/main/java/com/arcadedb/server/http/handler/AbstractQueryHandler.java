@@ -161,9 +161,13 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
    *                     does not expose it
    */
   protected int resolveLimit(final Integer requestLimit, final int planLimit) {
+    return resolveLimit(requestLimit, planLimit, getDefaultRowLimit());
+  }
+
+  /** As {@link #resolveLimit(Integer, int)}, with another default than the configured one. */
+  protected static int resolveLimit(final Integer requestLimit, final int planLimit, final int defaultLimit) {
     if (requestLimit != null)
       return requestLimit;
-    final int defaultLimit = getDefaultRowLimit();
     // A non-positive default means the operator removed the cap: nothing to raise.
     return defaultLimit > 0 ? Math.max(planLimit, defaultLimit) : defaultLimit;
   }

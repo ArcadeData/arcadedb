@@ -2447,8 +2447,8 @@ public enum GlobalConfiguration {
       silently truncating: a truncated response indistinguishable from a complete one is the defect issue #5711 \
       fixed. A caller that states no limit at all is never refused: 'arcadedb.server.httpQueryDefaultLimit' is \
       itself lowered to this ceiling, so such a caller gets the ordinary reported truncation instead. A command a follower \
-      forwards to the leader for a caller that stated no limit is cut at this ceiling too: the write is applied in full, the \
-      follower logs a warning, and its caller gets no flag. Note that \
+      forwards to the leader for a caller that is no HTTP client, and that has no LIMIT of its own, is cut at this ceiling too: \
+      the write is applied in full, the follower logs a warning, and its caller gets no flag. Note that \
       this bounds the SIZE of a response, not the peak cost of refusing one - the rows are serialized up to the \
       ceiling before the result is found to exceed it - nor the work a command does before returning: a write \
       that returns its rows applies to every matching record, and is then rolled back with the refusal. Set to \

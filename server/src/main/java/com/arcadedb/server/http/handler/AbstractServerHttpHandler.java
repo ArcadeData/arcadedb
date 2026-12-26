@@ -907,10 +907,11 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
             exchange.getRequestHeaders().getFirst(ForwardedRequestIdContext.FORWARD_ORDINAL_HEADER));
         trustedClientKey = ForwardedRequestIdContext.parseClientKey(
             exchange.getRequestHeaders().getFirst(ForwardedRequestIdContext.CLIENT_KEY_HEADER));
-        // Which statement of the peer's this request is, so a terminate there reaches the work here (issue #9689). Under
-        // the same gate: from a client it would let a request pass itself off as another node's statement
+        // The HTTP default limit is not for a peer's forward whose caller stated none (issue #15996)
         if (exchange.getRequestHeaders().contains(LeaderForwardContext.FORWARDED_NO_DEFAULT_LIMIT_HEADER))
           exchange.putAttachment(FORWARDED_NO_DEFAULT_LIMIT, Boolean.TRUE);
+        // Which statement of the peer's this request is, so a terminate there reaches the work here (issue #9689). Under
+        // the same gate: from a client it would let a request pass itself off as another node's statement
         final String forwardedQuery = exchange.getRequestHeaders().getFirst(LeaderForwardContext.FORWARDED_QUERY_HEADER);
         if (isForwardedQueryId(forwardedQuery))
           exchange.putAttachment(FORWARDED_QUERY_ID, forwardedQuery.strip());

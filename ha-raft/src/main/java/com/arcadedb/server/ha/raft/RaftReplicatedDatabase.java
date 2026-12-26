@@ -6871,9 +6871,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       }
     }
 
-    // A body built here states no limit, and this node's caller asked for no HTTP default: said in a header, so the body, and
-    // with it the leader's replay key, does not depend on this node (issue #15996)
-    if (wholeRequest == null)
+    // The leader's default row limit is for HTTP clients, and this node's caller is none (one that is gets that limit here as
+    // well): said in a header, so the body, and with it the leader's replay key, does not depend on this node (issue #15996)
+    final boolean noDefaultLimit = wholeRequest == null && !"http".equals(ProtocolContext.get());
+    if (noDefaultLimit)
       builder.header(LeaderForwardContext.FORWARDED_NO_DEFAULT_LIMIT_HEADER, "true");
 
     // The statement this forward is the work of, on this node (issue #9689). The leader records this node's id for it,
@@ -6940,9 +6941,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         });
 
       final JSONObject answer = new JSONObject(response.body());
-      // A client's own body is cut by its own 'limit'. A rebuilt one only by the leader's ceiling (by its default limit on a
-      // leader that does not read the header), and the write may be committed: said in the log, not thrown (issue #15996)
-      if (wholeRequest == null && answer.getBoolean("truncated", false))
+      // Cut by the leader's ceiling (by its default limit on a leader that does not read the header), and the write may be
+      // committed: said in the log, not thrown (issue #15996)
+      if (noDefaultLimit && answer.getBoolean("truncated", false))
         logForwardedAnswerCut(answer.getInt("returned", -1));
 
       final ResultSet resultSet = parseResultSetFromJson(answer);
