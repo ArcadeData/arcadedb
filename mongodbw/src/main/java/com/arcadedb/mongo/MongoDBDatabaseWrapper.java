@@ -2410,6 +2410,13 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * path, so the order cannot change the result.
    */
   private void applyOperatorsToDocument(final MutableDocument record, final Document u) {
+    // Asked of the document as it is stored, before any operator: an update that sets an element past the end of an array fills the
+    // ones in between with nulls, and another path of the same update may go through one of those
+    for (final String op : new String[] { "$set", "$inc" })
+      if (u.get(op) instanceof Document operand)
+        for (final String path : operand.keySet())
+          requireNoStoredNull(record, path);
+
     for (final Map.Entry<String, Object> entry : u.entrySet()) {
       final String op = entry.getKey();
       final Document operand = (Document) entry.getValue();
@@ -2433,6 +2440,19 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       default -> throw new UnsupportedOperationException("Unsupported update operator '" + op + "'");
       }
     }
+  }
+
+  /**
+   * Refuses a path that goes through a stored {@code null}, as MongoDB does: a null is a value, and a field cannot be created in it
+   * without destroying it, where the documents on the way that are missing are created.
+   */
+  private static void requireNoStoredNull(final MutableDocument record, final String path) {
+    for (int dot = path.indexOf('.'); dot >= 0; dot = path.indexOf('.', dot + 1))
+      if (getPath(record, path.substring(0, dot)) == null) {
+        final int next = path.indexOf('.', dot + 1);
+        throw new MongoServerError(PATH_NOT_VIABLE, "PathNotViable",
+            "Cannot create field '" + path.substring(dot + 1, next < 0 ? path.length() : next) + "' in an element of type null");
+      }
   }
 
   /**
