@@ -1135,8 +1135,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
    * {@link #keysSatisfyCondition} drops the others. An index with no key order (a hash one) cannot be widened, it keeps the rounded
    * key and its entries are checked all the same. A DECIMAL key read against a DOUBLE or FLOAT bound is widened the same way (issue
    * #14700), and so is a DOUBLE key read against a FLOAT one (issue #15884): the scan calls every key that narrows to the bound equal to
-   * it, where the index converts the bound to one key. A hash index cannot be read for such a bound: {@link #missesEqualKeys} tells the steps that read this one
-   * to scan the type instead (issue #15853).
+   * it, where the index converts the bound to one key. A hash index cannot be read for such a bound: {@link #missesEqualKeys} tells the
+   * steps that read this one to scan the type instead (issue #15853).
    *
    * @return true when a bound is one the key type cannot hold, and so the entries of the seek have to be checked
    */

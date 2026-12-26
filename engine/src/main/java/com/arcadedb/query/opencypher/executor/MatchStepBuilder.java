@@ -1266,8 +1266,8 @@ final class MatchStepBuilder {
       final boolean fromWrittenMap = written.hasProperties() && written.getProperties().get(keys.get(i)) == declared;
       key[i] = fromWrittenMap ? indexKey : RidTextKeys.keyFor(indexKey, index.getKeyTypes(), i);
     }
-    // A DOUBLE or a FLOAT is equal to every decimal that narrows to it, and a FLOAT to every double, each under a key of its own even in a UNIQUE index: the key pins no
-    // single vertex, and the label walk applies the equality (issue #15849)
+    // A DOUBLE or a FLOAT is equal to every decimal that narrows to it, and a FLOAT to every double, each under a key of its own even in a
+    // UNIQUE index: the key pins no single vertex, and the label walk applies the equality (issue #15849)
     if (FloatingKeyBound.hasLossyDecimal(index.getKeyTypes(), key))
       return null;
     return new UniqueKeyAnchor(index, key);

@@ -317,12 +317,14 @@ public final class MultiTypeNodeLookup implements AutoCloseable {
    * index does not do (issue #7021).
    * <p>
    * Null when the index cannot answer and the caller has to scan: a concurrent DDL dropped or rebuilt it, or the key holds a DOUBLE or
-   * FLOAT value in a DECIMAL slot, or a FLOAT one in a DOUBLE slot, of an index with no key order (a hash index), which cannot read the keys around it (issue #15849).
+   * FLOAT value in a DECIMAL slot, or a FLOAT one in a DOUBLE slot, of an index with no key order (a hash index), which cannot read the
+   * keys around it (issue #15849).
    */
   Iterator<Identifiable> lookupByKey(final TypeIndex index, final String label, final String[] propertyNames,
       final Object[] propertyValues) {
-    // A DOUBLE or FLOAT value is equal to every decimal that narrows to it, and a FLOAT to every double, where the index holds each under a key of its own: the keys
-    // around it are read, and the properties of the pattern and the WHERE filter, evaluated on each candidate, keep the equal ones
+    // A DOUBLE or FLOAT value is equal to every decimal that narrows to it, and a FLOAT to every double, where the index holds each under a
+    // key of its own: the keys around it are read, and the properties of the pattern and the WHERE filter, evaluated on each candidate,
+    // keep the equal ones
     final boolean looseKey;
     try {
       looseKey = FloatingKeyBound.hasLossyDecimal(index.getKeyTypes(), propertyValues);

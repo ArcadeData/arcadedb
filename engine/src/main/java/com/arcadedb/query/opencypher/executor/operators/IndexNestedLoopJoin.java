@@ -349,8 +349,9 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
       // guarded readers: an index a concurrent CREATE, REBUILD or DROP INDEX is changing answers short with no error otherwise
       // (issue #14062). Null when the index cannot answer the key and the label has to be read
       private IndexCursor seek(final Object[] key) {
-        // A DOUBLE or a FLOAT equals every decimal that narrows to it, and a FLOAT every double (#15884): the keys around it are read and the comparison keeps the equal
-        // ones (#15794). An index with no key order, one created again under the name of the one planned on, cannot read them
+        // A DOUBLE or a FLOAT equals every decimal that narrows to it, and a FLOAT every double (#15884): the keys around it are read and
+        // the comparison keeps the equal ones (#15794). An index with no key order, one created again under the name of the one planned on,
+        // cannot read them
         final boolean aroundKey = FloatingKeyBound.hasLossyDecimal(keyTypes, key);
         if (aroundKey && !index.supportsOrderedIterations())
           return null;

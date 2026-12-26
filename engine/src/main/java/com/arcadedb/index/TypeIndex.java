@@ -238,7 +238,8 @@ public class TypeIndex implements RangeIndex, IndexInternal {
    * MERGE holds them all to decide whether to create). A reader that can stop early streams {@link #range} instead.
    * <p>
    * A DOUBLE or FLOAT value of a DECIMAL column, or a FLOAT one of a DOUBLE column, reads the keys around it, since it is equal to
-   * every key that narrows to it (issues #15849 and #15884): the entries are then a superset, and the caller compares the records. {@code prefix} can be a whole key for that.
+   * every key that narrows to it (issues #15849 and #15884): the entries are then a superset, and the caller compares the records.
+   * {@code prefix} can be a whole key for that.
    */
   public IndexCursor prefixForQuery(final Object[] prefix) {
     final long changesBefore = changesBeforeQuery();

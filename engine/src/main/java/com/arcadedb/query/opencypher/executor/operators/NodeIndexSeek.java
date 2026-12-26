@@ -443,8 +443,9 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
 
     final boolean wholeKey = 1 + trailing.size() == index.getPropertyNames().size();
     final boolean looseKey = hasLooseKey(keyTypes, keys);
-    // The decimals a DOUBLE or a FLOAT is equal to, or the doubles a FLOAT is, are each under a key of their own, and without a key order nothing tells which: the
-    // seek would find the one the value converts to and drop the others (issue #15849). A key cut short finds nothing there anyway
+    // The decimals a DOUBLE or a FLOAT is equal to, or the doubles a FLOAT is, are each under a key of their own, and without a key order
+    // nothing tells which: the seek would find the one the value converts to and drop the others (issue #15849). A key cut short finds
+    // nothing there anyway
     if (looseKey && wholeKey && !index.supportsOrderedIterations())
       return Seek.ofScan(index, Labels.isInheritedIndex(index, label), EQUAL_KEYS_WITHOUT_ORDER, trailing.size());
 
@@ -530,8 +531,8 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
   }
 
   /**
-   * Whether a key of the seek holds a DOUBLE or FLOAT value in a slot of a DECIMAL key, or a FLOAT in one of a DOUBLE key: an index with a key order reads the keys
-   * around it, a hash index cannot and leaves the label to be scanned (issue #15849).
+   * Whether a key of the seek holds a DOUBLE or FLOAT value in a slot of a DECIMAL key, or a FLOAT in one of a DOUBLE key: an index with a
+   * key order reads the keys around it, a hash index cannot and leaves the label to be scanned (issue #15849).
    */
   private static boolean hasLooseKey(final Type[] keyTypes, final List<Object[]> keys) {
     for (final Object[] key : keys)
