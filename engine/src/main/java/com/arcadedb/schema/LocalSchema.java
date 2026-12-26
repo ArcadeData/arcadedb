@@ -544,6 +544,8 @@ public class LocalSchema implements Schema {
   private final       Set<String>                           reportedPendingIndexRebuildProblems = new HashSet<>();
   // Concurrent: its emptiness is read on every record write, to skip the trigger walk on a database without triggers
   private final       Map<String, TriggerListenerAdapter> triggerAdapters = new ConcurrentHashMap<>();
+  // The views and aggregates with no creator the log has named already, so a schema reload does not repeat them
+  private final       Set<String>                         reportedWithoutCreator = ConcurrentHashMap.newKeySet();
   // INCREMENTAL MATERIALIZED VIEWS LISTENING ON THE POLYMORPHIC (TRIGGER) REGISTRIES OF THEIR SOURCE TYPES (issue #10205)
   private final       AtomicInteger                       polymorphicViewListeners = new AtomicInteger();
   /**
@@ -6970,6 +6972,14 @@ public class LocalSchema implements Schema {
     return failures;
   }
 
+  /** Said once for each of them, not at every reload of the schema. */
+  private void warnAboutMissingCreator(final String kind, final String name, final String creator) {
+    if (!CreatorScope.isRecorded(creator) && database.getSecurity() != null && reportedWithoutCreator.add(kind + " " + name))
+      LogManager.instance().log(this, Level.WARNING,
+          "%s '%s' of database '%s' has no creator recorded (created by an earlier version, or by the server itself), so its refreshes do not run with the "
+              + "permissions of a user. Drop it and create it again to record one", null, kind, name, database.getName());
+  }
+
   private synchronized int restoreSchemaMembersFromJSONLocked(final JSONObject root, final SchemaMemberSource source) {
     // The schema file IS the database's own state: what it names is already installed, so re-reading it replaces
     // rather than merges. An imported file is a second database's state arriving into a live one, which keeps
@@ -7104,6 +7114,10 @@ public class LocalSchema implements Schema {
         try {
           final JSONObject viewDef = mvJSON.getJSONObject(viewName);
           final MaterializedViewImpl view = MaterializedViewImpl.fromJSON(database, viewDef);
+          if (!replaceExisting)
+            // Whoever imports a file creates what is in it: the name in the file is of a user of another server
+            view.setCreator(CreatorScope.current(database));
+          warnAboutMissingCreator("Materialized view", viewName, view.getCreator());
           adoptEveryReadType(view);
 
           // Same replacement rule as the trigger above, and the same merge-path hole: a same-named view already
@@ -7182,6 +7196,9 @@ public class LocalSchema implements Schema {
         try {
           final JSONObject caDef = caJSON.getJSONObject(caName);
           final ContinuousAggregateImpl ca = ContinuousAggregateImpl.fromJSON(database, caDef);
+          if (!replaceExisting)
+            ca.setCreator(CreatorScope.current(database));
+          warnAboutMissingCreator("Continuous aggregate", caName, ca.getCreator());
           aggregateTarget.put(caName, ca);
 
           // Crash recovery: if status is BUILDING, it was interrupted

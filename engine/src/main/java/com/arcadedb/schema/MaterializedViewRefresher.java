@@ -302,12 +302,23 @@ public class MaterializedViewRefresher {
         view.markPassRunning();
         final long startNs = System.nanoTime();
 
-        if (!tracksDelta)
-          refreshOnce(database, view);
-        else if (view.isPerRecord())
-          perRecordPass(database, view, delta);
-        else
-          MaterializedViewGroupedRefresher.pass(database, view, delta);
+        try (final CreatorScope creator = CreatorScope.open(database, view.getCreator(), "materialized view '" + view.getName() + "'")) {
+          if (!tracksDelta)
+            refreshOnce(database, view);
+          else if (!creator.mayReadEveryRecordOf(view.getSourceTypeNames())) {
+            // A delta says nothing of the records it does not hold, and the one of a grouped view was captured from the records
+            // themselves, whoever wrote them: only the whole defining query tells what the creator may read now. The state of a
+            // grouped view goes, because it misses this delta
+            view.setGroupedRuntime(null);
+            if (view.isPerRecord())
+              MaterializedViewPerRecordRefresher.fullPass(database, view);
+            else
+              refreshOnce(database, view);
+          } else if (view.isPerRecord())
+            perRecordPass(database, view, delta);
+          else
+            MaterializedViewGroupedRefresher.pass(database, view, delta);
+        }
 
         view.recordRefreshSuccess((System.nanoTime() - startNs) / 1_000_000);
         view.updateLastRefreshTime();
