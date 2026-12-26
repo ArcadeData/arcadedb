@@ -23,6 +23,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
@@ -39,6 +40,7 @@ import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.BinaryComparator;
+import com.arcadedb.serializer.BinaryTypes;
 import com.arcadedb.utility.IntHashSet;
 import com.arcadedb.utility.MultiIterator;
 import com.arcadedb.utility.Pair;
@@ -497,7 +499,7 @@ public class SelectExecutor {
           // #12701: NOT WHEN THE INDEX SPANS BUCKETS OUTSIDE THE SCOPE: THE CAP WOULD COUNT THE CANDIDATES BUILT FROM THEIR RECORDS, WHICH
           // THE SCOPE FILTER DISCARDS AFTER THE CURSOR, SO THE SELECT WOULD COME BACK SHORT
           indexCandidateLimit = exactLeaf != null && answersExactly(exactLeaf.index) && isOrderBySafeForCap(exactLeaf)
-              && !spansBucketsOutsideTheScope(exactLeaf.index) ?
+              && !spansBucketsOutsideTheScope(exactLeaf.index) && !hasLossyBound(exactLeaf) ?
               computeExactCandidateLimit() :
               -1;
 
@@ -619,14 +621,18 @@ public class SelectExecutor {
   private void fallBackToScan(final List<IndexCursor> cursors, final RuntimeException cause) {
     LogManager.instance().log(this, Level.FINE, "Index dropped or rebuilt while the query was starting, scanning instead: %s",
         null, cause != null ? cause.getMessage() : "its sub-indexes changed under the lookup");
+    closeQuietly(cursors);
+    usedIndexes = null;
+    indexCandidateLimit = -1;
+  }
+
+  private static void closeQuietly(final List<IndexCursor> cursors) {
     for (final IndexCursor cursor : cursors)
       try {
         cursor.close();
       } catch (final RuntimeException ignore) {
         // KEEP CLOSING THE OTHERS
       }
-    usedIndexes = null;
-    indexCandidateLimit = -1;
   }
 
   /**
@@ -711,7 +717,7 @@ public class SelectExecutor {
     final Object[] keys = new Object[bestPrefixLength];
     for (int i = 0; i < bestPrefixLength; i++) {
       final SelectTreeNode leaf = andEqLeaves.get(indexProperties.get(i));
-      keys[i] = leaf.right instanceof SelectParameterValue value ? value.eval(null) : leaf.right;
+      keys[i] = rightValueOf(leaf);
     }
 
     final String trailingProperty = bestPrefixLength < indexProperties.size() ? indexProperties.get(bestPrefixLength) : null;
@@ -741,7 +747,12 @@ public class SelectExecutor {
       }
     }
 
-    final boolean orderByElided = select.orderBy != null && select.orderBy.size() == 1 && trailingProperty != null
+    // #15881: A DOUBLE OR FLOAT LOOKED UP IN A DECIMAL COLUMN IS EQUAL TO SEVERAL KEYS OF IT, SO THE LOOKUP READS THE KEYS AROUND IT AND
+    // evaluateWhere() DROPS THE ONES THAT ARE NOT EQUAL. THE PREFIX THEN SPANS MORE THAN ONE KEY: WHAT FOLLOWS IT IS NOT IN ORDER
+    final Type[] keyTypes = bestIndex.getKeyTypes();
+    final boolean widened = FloatingKeyBound.hasLossyDecimal(keyTypes, keys);
+
+    final boolean orderByElided = !widened && select.orderBy != null && select.orderBy.size() == 1 && trailingProperty != null
         && select.orderBy.getFirst().getFirst().equals(trailingProperty) && !SelectExecutionPlanner.keysOrderOtherThanValues(bestIndex);
 
     // A KEY SHORTER THAN THE INDEX'S FULL ARITY IS A PREFIX, NOT AN EXACT KEY: get() PERFORMS A SINGLE POSITIONAL
@@ -750,7 +761,11 @@ public class SelectExecutor {
     // COMPARISON...MATCHES BY PREFIX" (PURPOSE=2).
     final boolean ascendingOrder = orderByElided ? select.orderBy.getFirst().getSecond() : true;
     readingIndex(bestIndex);
-    final IndexCursor cursor = fullKeyMatch ? bestIndex.get(keys) : bestIndex.range(ascendingOrder, keys, true, keys, true);
+    final IndexCursor cursor;
+    if (widened)
+      cursor = rangeAroundDecimals(bestIndex, keyTypes, keys);
+    else
+      cursor = fullKeyMatch ? bestIndex.get(keys) : bestIndex.range(ascendingOrder, keys, true, keys, true);
 
     if (cursor == null)
       return false;
@@ -760,14 +775,16 @@ public class SelectExecutor {
     // fetchResultInCaseOfOrderBy()'S TRIVIAL-MATCH CHECK KEYS OFF usedIndexes.getFirst().property/order: RECORD THE
     // TRAILING PROPERTY (NOT THE LAST *MATCHED* ONE) WHEN THE ORDER BY WAS ELIDED, SO IT RECOGNIZES THE RANGE SCAN AS
     // ALREADY SATISFYING THE ORDER BY AND SKIPS THE FULL MATERIALIZE-AND-SORT FALLBACK.
-    usedIndexes.add(new IndexInfo(bestIndex, orderByElided ? trailingProperty : indexProperties.get(bestPrefixLength - 1), ascendingOrder));
+    // A WIDENED SEEK IS ORDERED BY ITS FIRST PROPERTY ONLY (#15881).
+    final String orderedProperty = orderByElided ? trailingProperty : indexProperties.get(widened ? 0 : bestPrefixLength - 1);
+    usedIndexes.add(new IndexInfo(bestIndex, orderedProperty, ascendingOrder));
     cursors.add(cursor);
 
     // THE CANDIDATE CAP (SEE #6565's computeExactCandidateLimit()) IS SAFE ONLY WHEN THIS CURSOR EXACTLY REPRODUCES
     // THE WHOLE WHERE-TREE'S RESULT SET (EVERY LEAF WAS CONSUMED BY THE MATCHED PREFIX, NOTHING LEFT FOR
     // evaluateWhere() TO DISCARD) AND THE ORDER BY, IF ANY, IS ALREADY SATISFIED BY THE CURSOR ITSELF - OTHERWISE
     // fetchResultInCaseOfOrderBy()'S FULL-DRAIN SORT NEEDS EVERY MATCH, NOT JUST skip + limit OF THEM.
-    final boolean exactMatch = bestPrefixLength == countAndLeaves(select.rootTreeElement) && answersExactly(bestIndex)
+    final boolean exactMatch = !widened && bestPrefixLength == countAndLeaves(select.rootTreeElement) && answersExactly(bestIndex)
         && !spansBucketsOutsideTheScope(bestIndex);
     indexCandidateLimit = exactMatch && (select.orderBy == null || orderByElided) ? computeExactCandidateLimit() : -1;
 
@@ -968,12 +985,7 @@ public class SelectExecutor {
     if (!isCursorSoundOnPath(node))
       return;
 
-    final Object rightValue;
-    if (node.right instanceof SelectParameterValue value)
-      rightValue = value.eval(null);
-    else
-      rightValue = node.right;
-
+    final Object rightValue = rightValueOf(node);
     final String propertyName = ((SelectPropertyValue) node.left).propertyName;
 
     // ALWAYS SCAN THE INDEX IN ASCENDING ORDER TO SELECT THE MATCHING ROWS. THE SCAN DIRECTION IS DELIBERATELY DECOUPLED FROM
@@ -984,7 +996,7 @@ public class SelectExecutor {
     readingIndex(node.index);
     final IndexCursor cursor;
     if (node.operator == SelectOperator.eq)
-      cursor = node.index.get(new Object[] { rightValue });
+      cursor = lookup(node.index, rightValue);
     else if (node.operator == SelectOperator.in_op) {
       // IN: multi-point index lookup
       if (rightValue instanceof Collection<?> collection) {
@@ -996,7 +1008,17 @@ public class SelectExecutor {
         // LOOKUP ALREADY ANSWERED (#8888)
         final Set<Object> probed = new HashSet<>();
         final List<Object> keys = new ArrayList<>(collection.size());
+        final boolean decimalKey = leadingKeyType(node.index) == BinaryTypes.TYPE_DECIMAL;
+        boolean widened = false;
         for (final Object item : collection) {
+          // #15881: A DOUBLE OR FLOAT IS EQUAL TO SEVERAL DECIMAL KEYS, SO IT IS PROBED AS IT IS, FOR THE KEYS AROUND IT, AND NOT AS THE ONE
+          // DECIMAL IT CONVERTS TO. ITS PROBE CAN OVERLAP ANOTHER ONE: THE MERGE BELOW RETURNS EACH RECORD ONCE
+          if (decimalKey && FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, item)) {
+            widened = true;
+            if (probed.add(item))
+              keys.add(item);
+            continue;
+          }
           final Object key;
           try {
             key = node.index.convertLookupKeys(new Object[] { item })[0];
@@ -1011,17 +1033,23 @@ public class SelectExecutor {
             keys.add(key);
         }
         final List<IndexCursor> inCursors = new ArrayList<>(keys.size());
-        for (final Object key : keys)
-          inCursors.add(node.index.get(new Object[] { key }));
+        try {
+          for (final Object key : keys)
+            inCursors.add(lookup(node.index, key));
+        } catch (final RuntimeException e) {
+          // NO MERGE OWNS THEM YET, AND A RANGE READS LAZILY: LEFT OPEN, IT WOULD KEEP THE FILES IT READS FROM BEING DROPPED
+          closeQuietly(inCursors);
+          throw e;
+        }
         // DELIBERATE, NOT JUST CONVENIENT REUSE: THE OUTER MultiIndexCursor NEVER PULLS MORE THAN indexCandidateLimit
         // CANDIDATES ACROSS ALL ITS CHILDREN COMBINED, SO NO SINGLE VALUE'S NESTED CURSOR CAN LEGITIMATELY NEED MORE.
         // THE MERGE ALSO RETURNS EACH RECORD ONCE WHEN equals() CANNOT VOUCH THAT THE KEYS ARE DIFFERENT (A byte[], SAY)
         cursor = inCursors.isEmpty() ?
             new TempIndexCursor(Collections.emptyList()) :
             new MultiIndexCursor(inCursors, indexCandidateLimit, ascendingOrder, true,
-                inCursors.size() > 1 && !areDistinctByEquals(keys));
+                inCursors.size() > 1 && (widened || !areDistinctByEquals(keys)));
       } else
-        cursor = node.index.get(new Object[] { rightValue });
+        cursor = lookup(node.index, rightValue);
     } else if (node.operator == SelectOperator.between) {
       // BETWEEN: range scan
       if (rightValue instanceof Object[] range && range.length == 2) {
@@ -1031,11 +1059,12 @@ public class SelectExecutor {
         if (from == NO_KEY || to == NO_KEY || ((from != range[0] || to != range[1]) && from instanceof Number lower
             && to instanceof Number upper && lower.longValue() > upper.longValue()))
           cursor = new TempIndexCursor(Collections.emptyList());
-        else if (from == ANY_KEY)
-          cursor = node.index.range(ascendingOrder, keysPastTheNullKeys(node.index), false, to == ANY_KEY ? null : new Object[] { to },
-              true);
-        else
-          cursor = node.index.range(ascendingOrder, new Object[] { from }, true, to == ANY_KEY ? null : new Object[] { to }, true);
+        else {
+          final Object[] endKeys = to == ANY_KEY ? null : new Object[] { keyAbove(node.index, to) };
+          cursor = from == ANY_KEY ?
+              node.index.range(ascendingOrder, keysPastTheNullKeys(node.index), false, endKeys, true) :
+              node.index.range(ascendingOrder, new Object[] { keyBelow(node.index, from) }, true, endKeys, true);
+        }
       } else
         return;
     } else if (node.operator == SelectOperator.gt || node.operator == SelectOperator.ge) {
@@ -1046,17 +1075,19 @@ public class SelectExecutor {
       else if (from == ANY_KEY)
         cursor = node.index.range(ascendingOrder, keysPastTheNullKeys(node.index), false, null, false);
       else
-        // a mapped bound is a key, read inclusive
-        cursor = node.index.range(ascendingOrder, new Object[] { from },
-            node.operator == SelectOperator.ge || isInexactIntegralBound(node.index, rightValue), null, false);
+        // a mapped bound is a key, read inclusive, and so is the key next to a bound the key type cannot hold (issue #15881)
+        cursor = node.index.range(ascendingOrder, new Object[] { keyBelow(node.index, from) },
+            node.operator == SelectOperator.ge || isInexactIntegralBound(node.index, rightValue) || isLossyBound(node.index, from), null,
+            false);
     } else if (node.operator == SelectOperator.lt || node.operator == SelectOperator.le) {
       // ... and the greatest key below it. The range starts past the null keys, which sort first: a candidate cap (a limit) was
       // spent on them, and the condition then dropped every one
       final Object to = decimalUpperBound(node.index, integralUpperBound(node.index, rightValue));
       cursor = to == NO_KEY ?
           new TempIndexCursor(Collections.emptyList()) :
-          node.index.range(ascendingOrder, keysPastTheNullKeys(node.index), false, to == ANY_KEY ? null : new Object[] { to },
-              node.operator == SelectOperator.le || isInexactIntegralBound(node.index, rightValue));
+          node.index.range(ascendingOrder, keysPastTheNullKeys(node.index), false,
+              to == ANY_KEY ? null : new Object[] { keyAbove(node.index, to) },
+              node.operator == SelectOperator.le || isInexactIntegralBound(node.index, rightValue) || isLossyBound(node.index, to));
     } else
       return;
 
@@ -1072,7 +1103,8 @@ public class SelectExecutor {
         // CHECK IF THERE IS ANOTHER INDEXED NODE ON THE SIBLING THAT IS UNIQUE (TO PREFER TO THIS)
         final TypeIndex rightIndex = ((SelectTreeNode) parentNode.right).index;
         if (rightIndex != null && rightIndex.isUnique()) {
-          // DO NOT USE THIS INDEX (NOT UNIQUE), NOT WORTH IT
+          // DO NOT USE THIS INDEX (NOT UNIQUE), NOT WORTH IT. NOBODY ELSE CLOSES ITS CURSOR
+          cursor.close();
           node.index = null;
           return;
         }
@@ -1164,9 +1196,14 @@ public class SelectExecutor {
         if (propertyIndex != null && RANGE_OPERATORS.contains(node.operator)
             && (!propertyIndex.supportsOrderedIterations() || SelectExecutionPlanner.keysOrderOtherThanValues(propertyIndex)))
           propertyIndex = null;
+        // A HASH index finds one DECIMAL key for a DOUBLE or FLOAT, which is equal to several, and cannot read the ones around it: the
+        // scan answers it (#15881). Decided here, on the value, for an OR sibling not to take the leaf for an indexed one
+        if (propertyIndex != null && !propertyIndex.supportsOrderedIterations() && hasLossyBound(node, propertyIndex))
+          propertyIndex = null;
 
-        if (propertyIndex != null)
-          node.index = propertyIndex;
+        // Cleared as well as set: a compiled select runs again with other parameter values, and the index of the previous run must
+        // not be read for a value it cannot answer
+        node.index = propertyIndex;
 
         return propertyIndex != null;
       }
@@ -1193,6 +1230,76 @@ public class SelectExecutor {
         return false;
     }
     return false;
+  }
+
+  /** The right operand of an indexed leaf: the value of the parameter when it is one. */
+  private static Object rightValueOf(final SelectTreeNode leaf) {
+    return leaf.right instanceof SelectParameterValue value ? value.eval(null) : leaf.right;
+  }
+
+  private static boolean hasLossyBound(final SelectTreeNode leaf) {
+    return hasLossyBound(leaf, leaf.index);
+  }
+
+  /**
+   * Whether the right operand of {@code leaf}, or one of its values for an IN or a BETWEEN, is a number the key type of
+   * {@code index} cannot hold (issue #15881): the index is then read around it, for more candidates than the records the leaf
+   * selects, so they cannot be capped, and an index with no key order may miss some of these records.
+   */
+  private static boolean hasLossyBound(final SelectTreeNode leaf, final TypeIndex index) {
+    final byte keyType = leadingKeyType(index);
+    if (!FloatingKeyBound.isWidenable(keyType))
+      return false;
+    final Object rightValue = rightValueOf(leaf);
+    if (leaf.operator == SelectOperator.in_op && rightValue instanceof Collection<?> collection) {
+      for (final Object item : collection)
+        if (FloatingKeyBound.isLossy(keyType, item))
+          return true;
+      return false;
+    }
+    if (leaf.operator == SelectOperator.between && rightValue instanceof Object[] range) {
+      for (final Object bound : range)
+        if (FloatingKeyBound.isLossy(keyType, bound))
+          return true;
+      return false;
+    }
+    return FloatingKeyBound.isLossy(keyType, rightValue);
+  }
+
+  private static boolean isLossyBound(final TypeIndex index, final Object bound) {
+    return FloatingKeyBound.isLossy(leadingKeyType(index), bound);
+  }
+
+  /** The lower bound to seek with, inclusive: the key below a bound the key type cannot hold (issue #15881), else {@code bound}. */
+  private static Object keyBelow(final TypeIndex index, final Object bound) {
+    final byte keyType = leadingKeyType(index);
+    return FloatingKeyBound.isLossy(keyType, bound) ? FloatingKeyBound.below(keyType, bound) : bound;
+  }
+
+  /** The upper-bound twin of {@link #keyBelow}. */
+  private static Object keyAbove(final TypeIndex index, final Object bound) {
+    final byte keyType = leadingKeyType(index);
+    return FloatingKeyBound.isLossy(keyType, bound) ? FloatingKeyBound.above(keyType, bound) : bound;
+  }
+
+  private static byte leadingKeyType(final TypeIndex index) {
+    final byte[] keyTypes = index.getBinaryKeyTypes();
+    return keyTypes != null && keyTypes.length > 0 ? keyTypes[0] : -1;
+  }
+
+  /**
+   * The entries of the keys {@code value} can be equal to: those of its key, or those around it for a DOUBLE or FLOAT looked up in a
+   * DECIMAL key (issue #15881). {@link #isTheNodeFullyIndexed} keeps the latter away from an index that cannot be read by range.
+   */
+  private static IndexCursor lookup(final TypeIndex index, final Object value) {
+    final Object[] key = { value };
+    final Type[] keyTypes = index.getKeyTypes();
+    return FloatingKeyBound.hasLossyDecimal(keyTypes, key) ? rangeAroundDecimals(index, keyTypes, key) : index.get(key);
+  }
+
+  private static IndexCursor rangeAroundDecimals(final TypeIndex index, final Type[] keyTypes, final Object[] key) {
+    return index.range(true, FloatingKeyBound.widenedDecimals(keyTypes, key, false), true,
+        FloatingKeyBound.widenedDecimals(keyTypes, key, true), true);
   }
 
   public static Object evaluateValue(final Document record, final Object value) {
