@@ -18,7 +18,9 @@
  */
 package com.arcadedb.graph;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -40,7 +42,35 @@ import java.util.concurrent.ConcurrentHashMap;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public final class GraphViewPins {
-  private final ConcurrentHashMap<GraphTraversalProvider, GraphTraversalProvider> pins = new ConcurrentHashMap<>(4);
+  private final ConcurrentHashMap<GraphTraversalProvider, GraphTraversalProvider> pins;
+  private final boolean                                                           nodesWithheld;
+
+  public GraphViewPins() {
+    this(new ConcurrentHashMap<>(4), false);
+  }
+
+  private GraphViewPins(final ConcurrentHashMap<GraphTraversalProvider, GraphTraversalProvider> pins, final boolean nodesWithheld) {
+    this.pins = pins;
+    this.nodesWithheld = nodesWithheld;
+  }
+
+  /**
+   * The scope of a part of this statement whose rows are read after another part has written, a branch of a UNION next to one that
+   * writes (issue #15997): the same pins, under which {@link #withholdsNodes} answers true. A node of a view loads its record only
+   * when a property the view does not hold is asked for, and would then show what the other part wrote.
+   */
+  public GraphViewPins withholdingNodes() {
+    return nodesWithheld ? this : new GraphViewPins(pins, true);
+  }
+
+  /**
+   * Whether a step run on {@code context} must take the nodes it answers from the records and not from a view, see
+   * {@link #withholdingNodes()}. A read that answers no node, such as a count, needs not ask.
+   */
+  public static boolean withholdsNodes(final CommandContext context) {
+    final GraphViewPins pins = context != null ? context.getGraphViewPins() : null;
+    return pins != null && pins.nodesWithheld;
+  }
 
   /**
    * {@code provider} as this statement reads it: pinned on first use, the same pin on every later one.
@@ -70,7 +100,20 @@ public final class GraphViewPins {
     if (provider == null)
       return null;
     final GraphViewPins pins = context != null ? context.getGraphViewPins() : null;
-    return pins != null ? pins.pin(provider) : pinAlone(provider);
+    if (pins == null)
+      return pinAlone(provider);
+    final GraphTraversalProvider pinned = pins.pins.get(provider);
+    if (pinned != null)
+      return pinned;
+    // The first read of the view by this statement: a plan may hold a view it was built with for another user, which this one
+    // may not read all of. The lookups never select such a view for this user, and the plans that hold one are not reused for
+    // this user, so this only stops a plan that slipped past both
+    final Database database = context.getDatabase();
+    if (database != null && !GraphTraversalProviderRegistry.isReadableByCurrentUser(database, provider))
+      throw new SecurityException(
+          "User '" + SecurityHelper.currentUser(database).getName() + "' is not allowed to read every record of the graph view '"
+              + provider.getName() + "'");
+    return pins.pin(provider);
   }
 
   /**

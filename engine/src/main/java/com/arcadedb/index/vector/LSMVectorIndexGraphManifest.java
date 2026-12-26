@@ -19,6 +19,7 @@
 package com.arcadedb.index.vector;
 
 import com.arcadedb.database.RID;
+import com.arcadedb.engine.FileManager;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
@@ -232,6 +233,19 @@ public class LSMVectorIndexGraphManifest {
     } catch (final IOException e) {
       LogManager.instance().log(this, Level.WARNING, "Could not remove the vector graph manifest '%s': %s", path,
           e.getMessage());
+    }
+  }
+
+  /**
+   * Deletes the manifest and the ordinal map of an index that is being dropped: in a schema change only once the schema without the
+   * index is on disk (issue #14339), since until then a crash brings the index back with the graph they vouch for.
+   */
+  void drop(final FileManager fileManager) throws IOException {
+    try {
+      fileManager.deleteSideFile(ordinalMap.getFilePath());
+    } finally {
+      // Not kept back by a map that cannot be deleted (issue #15871)
+      fileManager.deleteSideFile(path);
     }
   }
 
