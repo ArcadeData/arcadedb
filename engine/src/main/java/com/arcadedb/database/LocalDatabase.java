@@ -2903,7 +2903,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (readSlot) {
       final Binary current;
       try {
-        current = bucket.getRecordForDeleteCleanup(rid);
+        current = bucket.getRecordWithoutEvents(rid);
       } catch (final RecordNotFoundException e) {
         // THE DELETE ITSELF REPORTS IT, AS THE CONCURRENT DELETE IT IS WHEN THE RECORD WAS READ IN THIS TRANSACTION
         return document;

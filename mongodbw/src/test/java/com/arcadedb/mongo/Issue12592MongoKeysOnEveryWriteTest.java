@@ -26,10 +26,13 @@ import com.arcadedb.database.RID;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.event.BeforeRecordCreateListener;
+import com.arcadedb.event.BeforeRecordReadListener;
 import com.arcadedb.event.BeforeRecordUpdateListener;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.graph.GraphBatch;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.log.Logger;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalSchema;
@@ -47,6 +50,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -330,6 +334,112 @@ class Issue12592MongoKeysOnEveryWriteTest {
     final com.arcadedb.database.Document stored = database.iterateType("Sealed", true).next().asDocument();
     assertThat(stored.getString("secret")).isEqualTo("sealed:plain");
     assertThat(stored.<Object>get(A_KEYS)).as("the record was corrected").isEqualTo(List.of(MongoKeys.key(1)));
+  }
+
+  /** A listener that hides a record from the reads does not hide it from the correction, which happens once. */
+  @ParameterizedTest
+  @ValueSource(strings = { "beforeRead", "afterRead", "vertexBeforeRead", "vertexAfterRead" })
+  void aRecordAReadListenerHidesIsCorrectedToo(final String hiding) {
+    final boolean vertex = hiding.startsWith("vertex");
+    final DocumentType type = vertex ? database.getSchema().createVertexType("Hidden") : database.getSchema().createDocumentType("Hidden");
+    createUniqueIndex("Hidden", new Document("_id", 1));
+    asAnEarlierRelease("Hidden", () -> {
+      final MutableDocument record = vertex ? database.newVertex("Hidden") : database.newDocument("Hidden");
+      record.set("_id", 1).set("k", "hidden").save();
+    });
+    final BeforeRecordReadListener hideBefore = record -> false;
+    final AfterRecordReadListener hideAfter = record -> null;
+    if (hiding.toLowerCase().contains("before"))
+      type.getEvents().registerListener(hideBefore);
+    else
+      type.getEvents().registerListener(hideAfter);
+
+    update("Hidden", new Document("_id", 100), new Document("$set", new Document("z", 1)));
+
+    type.getEvents().unregisterListener(hideBefore);
+    type.getEvents().unregisterListener(hideAfter);
+    assertThat(type.getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+    assertThat(ks("Hidden", new Document("_id", 1))).containsExactly("hidden");
+  }
+
+  /** One key a record cannot have (parallel arrays, a value another record holds) does not cost it the others. */
+  @Test
+  void aRecordThatCannotHaveOneOfItsKeysGetsTheOthers() {
+    createUniqueIndex("Partial", new Document("a", 1).append("b", 1));
+    createUniqueIndex("Partial", new Document("c", 1));
+    insert("Partial", new Document("_id", 1).append("a", 1).append("b", 1).append("c", 1).append("k", "keyed"));
+    asAnEarlierRelease("Partial", () -> {
+      database.newDocument("Partial").set("_id", 2).set("a", List.of(1, 2)).set("b", List.of(3, 4)).set("c", 2).set("k", "parallel").save();
+      database.newDocument("Partial").set("_id", 3).set("a", 3).set("b", 3).set("c", 1).set("k", "duplicate").save();
+    });
+
+    final List<String> warnings = warningsOf(() -> insert("Partial", new Document("_id", 4).append("a", 4).append("b", 4).append("c", 4)), null);
+
+    assertThat(database.getSchema().getType("Partial").getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+    assertThat(ks("Partial", new Document("_id", 2))).containsExactly("parallel");
+    assertThat(ks("Partial", new Document("_id", 3))).containsExactly("duplicate");
+    assertThatThrownBy(() -> sql("INSERT INTO Partial SET _id = 5, a = 5, b = 5, c = 2")).isInstanceOf(DuplicatedKeyException.class);
+    // each is reported for what it is
+    assertThat(warnings).hasSize(2);
+    assertThat(warnings).anySatisfy(message -> assertThat(message).startsWith("1 record(s)").contains("another record has"));
+    assertThat(warnings).anySatisfy(message -> assertThat(message).startsWith("1 record(s)").contains("cannot have"));
+  }
+
+  /** The type the correction read is the one marked, not another one that took its name meanwhile. */
+  @Test
+  void aTypeThatReplacesTheCorrectedOneIsNotMarked() {
+    insert("Replaced", new Document("_id", 1));
+    asAnEarlierRelease("Replaced", () -> database.newDocument("Replaced").set("_id", 1).set("k", "duplicate").save());
+
+    // the duplicate is reported once the records have been read, before the type is marked
+    final List<String> warnings = warningsOf(() -> MongoDBCollectionWrapper.reconcileKeysIfNeeded(database, "Replaced"), () -> {
+      database.getSchema().dropType("Replaced");
+      database.getSchema().createDocumentType("Replaced");
+      MongoDBCollectionWrapper.createKeyIndex(database, "Replaced", MongoKeys.ID_KEY);
+      asAnEarlierRelease("Replaced", () -> database.newDocument("Replaced").set("_id", 2).set("k", "successor").save());
+    });
+
+    assertThat(warnings).hasSize(1);
+    assertThat(database.getSchema().getType("Replaced").getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isNull();
+    insert("Replaced", new Document("_id", 3));
+    assertThat(ks("Replaced", new Document("_id", 2))).containsExactly("successor");
+  }
+
+  /** Runs {@code work} and answers the warnings the plugin logged about the keys, running {@code onFirst} when the first one is. */
+  private static List<String> warningsOf(final Runnable work, final Runnable onFirst) {
+    final List<String> warnings = new ArrayList<>();
+    final Thread caller = Thread.currentThread();
+    final Logger previous = LogManager.instance().getLogger();
+    LogManager.instance().setLogger(new Logger() {
+      @Override
+      public void log(final Object requester, final Level level, final String message, final Throwable exception, final String context,
+          final Object arg1, final Object arg2, final Object arg3, final Object arg4, final Object arg5, final Object arg6,
+          final Object arg7, final Object arg8, final Object arg9, final Object arg10, final Object arg11, final Object arg12,
+          final Object arg13, final Object arg14, final Object arg15, final Object arg16, final Object arg17) {
+        log(requester, level, message, exception, context, new Object[] { arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10,
+            arg11, arg12, arg13, arg14, arg15, arg16, arg17 });
+      }
+
+      @Override
+      public void log(final Object requester, final Level level, final String message, final Throwable exception, final String context,
+          final Object... args) {
+        if (Thread.currentThread() != caller || level != Level.WARNING || requester != MongoDBCollectionWrapper.class)
+          return;
+        warnings.add(message.formatted(args));
+        if (warnings.size() == 1 && onFirst != null)
+          onFirst.run();
+      }
+
+      @Override
+      public void flush() {
+      }
+    });
+    try {
+      work.run();
+    } finally {
+      LogManager.instance().setLogger(previous);
+    }
+    return warnings;
   }
 
   @Test

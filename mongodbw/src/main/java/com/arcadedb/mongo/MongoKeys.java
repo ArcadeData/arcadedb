@@ -159,6 +159,16 @@ final class MongoKeys {
       return changed;
     }
 
+    /** These keys one by one, for a record that cannot have them all. */
+    List<TypeKeys> each() {
+      final List<TypeKeys> each = new ArrayList<>(unique.size() + 1);
+      if (id)
+        each.add(new TypeKeys(true, List.of(), Set.of()));
+      for (final UniqueKey key : unique)
+        each.add(new TypeKeys(false, List.of(key), properties));
+      return each;
+    }
+
     private static boolean removeUnless(final MutableDocument record, final String property, final Object right) {
       final Object key = record.get(property);
       return key != null && !key.equals(right) && record.remove(property) != null;

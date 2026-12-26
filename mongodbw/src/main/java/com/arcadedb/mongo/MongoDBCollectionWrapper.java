@@ -18,11 +18,13 @@
  */
 package com.arcadedb.mongo;
 
+import com.arcadedb.database.Binary;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.OwnTransaction;
 import com.arcadedb.exception.DatabaseOperationException;
@@ -61,6 +63,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -727,7 +730,8 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
   /**
    * {@link #reconcileKeys} of a collection that has not been through it: the cheap check of every write command, asked before the lock
    * of the unique indexes is taken. A read does not ask it: it would write. It is left to a later command when this one runs on an HA
-   * follower, or for a user who may not update the records or the schema.
+   * follower, or for a user who may not update the schema or read and update every record of the collection, those of the subtypes
+   * included.
    */
   static void reconcileKeysIfNeeded(final Database database, final String collectionName) {
     if (areKeysReconciled(database, collectionName) || !mayReconcileKeys(database, collectionName))
@@ -747,7 +751,10 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
       return false;
     try {
       ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
-      checkAccess(database, collectionName, SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
+      final DocumentType type = database.getSchema().getType(collectionName);
+      SecurityHelper.checkReadOnTypeAndSubTypes((DatabaseInternal) database, type);
+      for (final int bucketId : type.getBucketIds(true))
+        ((DatabaseInternal) database).checkPermissionsOnFile(bucketId, SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
       return true;
     } catch (final RuntimeException e) {
       // also a database that takes no write now: the write of the command itself is what reports it
@@ -768,42 +775,55 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
    * that is right is only read. The caller must hold the exclusive lock.
    * <p>
    * The gap let such a record take the {@code _id} (or the unique value) of another one: the one written last cannot have the key, so
-   * it stays as it is, out of the index, and is logged for somebody to resolve. Never fails the command that asked for it.
+   * it stays out of that index, and is logged for somebody to resolve. So is a record that cannot have a key at all (parallel arrays).
+   * Never fails the command that asked for it.
+   * <p>
+   * The records are read without the read listeners: one they hide is corrected too, since the collection is not scanned again. Nothing
+   * of a record is handed out.
    */
   private static void reconcileKeys(final Database database, final String collectionName) {
+    // the type the records are read of is the one marked, whatever takes its name meanwhile
+    final DocumentType type = database.getSchema().getTypeOrNull(collectionName);
+    if (type == null)
+      return;
     try {
       List<RID> refused = new ArrayList<>();
       final List<RID> batch = new ArrayList<>(BACKFILL_BATCH);
-      final Iterator<Record> scan = database.iterateType(collectionName, true);
-      while (scan.hasNext()) {
-        batch.add(scan.next().getIdentity());
-        if (batch.size() == BACKFILL_BATCH || !scan.hasNext()) {
-          reconcileKeysOf(database, batch, refused);
-          batch.clear();
-        }
+      for (final Bucket bucket : type.getBuckets(true)) {
+        final int bucketId = bucket.getFileId();
+        final List<RID> refusedOfBucket = refused;
+        ((LocalBucket) bucket).forEachRecordPosition(position -> {
+          batch.add(new RID(bucketId, position));
+          if (batch.size() == BACKFILL_BATCH) {
+            reconcileKeysOf(database, batch, MongoKeys.TypeKeys::update, refusedOfBucket);
+            batch.clear();
+          }
+        });
       }
+      reconcileKeysOf(database, batch, MongoKeys.TypeKeys::update, refused);
 
       // A key was refused because another record holds it. When it is an old key of that record (two records that exchanged their _id
       // hold the key of each other), it has to go before either can have its own: nobody keeps a wrong one
       for (int from = 0; from < refused.size(); from += BACKFILL_BATCH)
-        writeKeysOf(database, refused.subList(from, Math.min(from + BACKFILL_BATCH, refused.size())), MongoKeys.TypeKeys::removeWrong);
-      // what is still refused after a whole round is a value two records have
+        reconcileKeysOf(database, refused.subList(from, Math.min(from + BACKFILL_BATCH, refused.size())), MongoKeys.TypeKeys::removeWrong,
+            new ArrayList<>());
+      // what is still refused after a whole round is a value two records have, or a record that cannot have the keys
       for (int before = Integer.MAX_VALUE; !refused.isEmpty() && refused.size() < before; ) {
         before = refused.size();
         final List<RID> again = new ArrayList<>();
         for (final RID rid : refused)
-          reconcileKeysOf(database, List.of(rid), again);
+          reconcileKeysOf(database, List.of(rid), MongoKeys.TypeKeys::update, again);
         refused = again;
       }
       if (!refused.isEmpty())
-        LogManager.instance().log(MongoDBCollectionWrapper.class, Level.WARNING,
-            "%d record(s) of collection '%s' hold an _id or a unique value another record has: the MongoDB protocol does not find them by it until they are changed or deleted (%s)",
-            null, refused.size(), collectionName, refused.subList(0, Math.min(10, refused.size())));
+        reconcileKeyByKey(database, collectionName, refused);
 
-      final DocumentType type = database.getSchema().getType(collectionName);
-      if (type.getCustomValue(KEYS_RECONCILED) == null)
+      if (isCurrentType(database, type) && type.getCustomValue(KEYS_RECONCILED) == null)
         type.setCustomValue(KEYS_RECONCILED, true);
     } catch (final RuntimeException e) {
+      // what this user may not do another one may, and a type replaced meanwhile says nothing of the one that has its name now
+      if (ErrorCategory.of(e) == ErrorCategory.SECURITY || !isCurrentType(database, type))
+        return;
       KEYS_RECONCILE_GAVE_UP.add(idIndexKey(database, collectionName));
       LogManager.instance().log(MongoDBCollectionWrapper.class, Level.WARNING,
           "Cannot check the keys of the unique indexes of collection '%s': a record written through another protocol before this release may not be found by its _id (%s)",
@@ -811,17 +831,68 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
     }
   }
 
-  /** Corrects the keys of {@code rids} in one transaction or, when a record cannot have its own, each in one, adding those to {@code refused}. */
-  private static void reconcileKeysOf(final Database database, final List<RID> rids, final List<RID> refused) {
+  /** Whether {@code type} is still in the schema, rather than dropped, or replaced by another type of the same name. */
+  private static boolean isCurrentType(final Database database, final DocumentType type) {
+    return database.getSchema().getTypeOrNull(type.getName()) == type; // NOPMD: identity is the point
+  }
+
+  /**
+   * Gives each record that cannot have all its keys the ones it can have, each in a transaction of its own, and logs the records left
+   * without one, apart for the two reasons there are.
+   */
+  private static void reconcileKeyByKey(final Database database, final String collectionName, final List<RID> rids) {
+    final Set<RID> duplicated = new LinkedHashSet<>();
+    final Set<RID> invalid = new LinkedHashSet<>();
+    for (final RID rid : rids) {
+      final MongoKeys.TypeKeys keys = MongoKeys.keysOf(database.getSchema().getTypeByBucketId(rid.getBucketId()));
+      if (keys != null)
+        for (final MongoKeys.TypeKeys key : keys.each())
+          try {
+            writeKeysOf(database, List.of(rid), (all, record) -> key.update(record));
+          } catch (final RuntimeException e) {
+            if (!isRefusedKey(e))
+              throw e;
+            (ErrorCategory.of(e) == ErrorCategory.DUPLICATED_KEY ? duplicated : invalid).add(rid);
+          }
+    }
+    if (!duplicated.isEmpty())
+      LogManager.instance().log(MongoDBCollectionWrapper.class, Level.WARNING,
+          "%d record(s) of collection '%s' hold an _id or a unique value another record has: the MongoDB protocol does not find them by it until they are changed or deleted (%s)",
+          null, duplicated.size(), collectionName, firstOf(duplicated));
+    if (!invalid.isEmpty())
+      LogManager.instance().log(MongoDBCollectionWrapper.class, Level.WARNING,
+          "%d record(s) of collection '%s' cannot have the key of a unique index (parallel arrays, or a content the type refuses): the index does not cover them until they are changed or deleted (%s)",
+          null, invalid.size(), collectionName, firstOf(invalid));
+  }
+
+  private static List<RID> firstOf(final Set<RID> rids) {
+    return rids.stream().limit(10).toList();
+  }
+
+  /** Whether {@code e} says that a record cannot have its keys, rather than that they could not be written now. */
+  private static boolean isRefusedKey(final RuntimeException e) {
+    if (e instanceof MongoServerError)
+      return true;
+    final ErrorCategory category = ErrorCategory.of(e);
+    return category == ErrorCategory.DUPLICATED_KEY || category == ErrorCategory.VALIDATION;
+  }
+
+  /**
+   * Applies {@code change} to the keys of {@code rids} in one transaction or, when a record cannot have its own, each in one, adding those
+   * to {@code refused}.
+   */
+  private static void reconcileKeysOf(final Database database, final List<RID> rids,
+      final BiPredicate<MongoKeys.TypeKeys, MutableDocument> change, final List<RID> refused) {
     try {
-      writeKeysOf(database, rids, MongoKeys.TypeKeys::update);
-    } catch (final MongoServerError e) {
-      reconcileOneByOne(database, rids, refused);
+      writeKeysOf(database, rids, change);
     } catch (final RuntimeException e) {
-      final ErrorCategory category = ErrorCategory.of(e);
-      if (category != ErrorCategory.DUPLICATED_KEY && category != ErrorCategory.VALIDATION)
+      if (!isRefusedKey(e))
         throw e;
-      reconcileOneByOne(database, rids, refused);
+      if (rids.size() == 1)
+        refused.add(rids.getFirst());
+      else
+        for (final RID rid : rids)
+          reconcileKeysOf(database, List.of(rid), change, refused);
     }
   }
 
@@ -855,14 +926,15 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
   }
 
   /**
-   * The record as it is stored, to be modified: {@code rid.asDocument().modify()} without the after-read listeners. The caller is in a
-   * transaction of its own that has not touched the record.
+   * The record as it is stored, to be modified: {@code rid.asDocument().modify()} without the read listeners, neither those that hide it
+   * nor those that change it. The caller is in a transaction of its own that has not touched the record.
    */
   private static MutableDocument loadStored(final DatabaseInternal database, final RID rid) {
     final LocalSchema schema = database.getSchema().getEmbedded();
     final LocalBucket bucket = schema.getBucketById(rid.getBucketId(), false);
     if (bucket == null)
       throw new RecordNotFoundException("Record " + rid + " not found", rid);
+    database.checkPermissionsOnFile(rid.getBucketId(), SecurityDatabaseUser.ACCESS.READ_RECORD);
     final DocumentType type = schema.getTypeByBucketId(rid.getBucketId());
     if (type instanceof VertexType)
       // modify() pins the page of a vertex, and reads the vertex again through the listeners unless the transaction holds it already
@@ -871,17 +943,11 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
       } catch (final IOException e) {
         throw new DatabaseOperationException("Cannot read record " + rid, e);
       }
+    final Binary stored = bucket.getRecordWithoutEvents(rid);
+    if (stored == null)
+      throw new RecordNotFoundException("Record " + rid + " not found", rid);
     final DatabaseInternal instance = database.getWrappedDatabaseInstance();
-    return instance.getRecordFactory().newImmutableRecord(instance, type, rid, bucket.getRecord(rid).copyOfContent(), null).asDocument()
-        .modify();
-  }
-
-  private static void reconcileOneByOne(final Database database, final List<RID> rids, final List<RID> refused) {
-    if (rids.size() == 1)
-      refused.add(rids.getFirst());
-    else
-      for (final RID rid : rids)
-        reconcileKeysOf(database, List.of(rid), refused);
+    return instance.getRecordFactory().newImmutableRecord(instance, type, rid, stored.copyOfContent(), null).asDocument().modify();
   }
 
   /**
