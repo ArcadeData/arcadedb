@@ -189,7 +189,7 @@ function renderGraphAppearanceSection(type, rid) {
   html += "</div>";
 
   // Label position
-  var labelPosition = getOrCreateStyleTypeAttrib(type, "labelPosition") || "center center";
+  var labelPosition = getOrCreateStyleTypeAttrib(type, "labelPosition") || graphDefaultLabelPosition(isVertex ? "v" : "e");
   html += "<div class='record-editor-appearance-row'>";
   html += "<label class='form-label'>Label Position</label>";
   html += renderPositionSelect("geLabelPosition", labelPosition);
