@@ -121,6 +121,21 @@ public final class PeerCapabilities {
   public static final String DATABASE_CONFIGURATION_ENTRY = "database-configuration-entry";
 
   /**
+   * This node applies the custom value {@code arcadedb_typeModifier} (the length of a {@code varchar(n)}, the precision and scale of a
+   * {@code numeric(p,s)}) to every record it writes, before the record is serialized. The limit is applied by the node that EXECUTES the
+   * write, which is the leader (a follower forwards its writes there), and the Raft entry carries the already-limited page bytes, so
+   * every node of a cluster of this version holds the same values. A peer without this token keeps the custom value as an unknown
+   * string and applies nothing: were it the leader, it would store values the declaration forbids. Nothing on the wire changes, so the
+   * consumer REFUSES the declaration rather than degrades it, as {@link #SCHEMA_FILE_RENAMES} does, while any peer has not advertised
+   * this token. Removing a declaration is not refused.
+   * <p>
+   * The peers are asked when the declaration is made, not afterwards: a node of an older version that joins a cluster which already
+   * has a declaration is not stopped from becoming the leader, and would then store values without the limit. Upgrade a node before
+   * it joins such a cluster.
+   */
+  public static final String TYPE_MODIFIER = "type-modifier";
+
+  /**
    * This node reads the {@code tx-fulltext-corpus-deltas} extension section of {@code TX_ENTRY} and applies what it carries to
    * the BM25 corpus counters of its own full-text indexes (issue #10018).
    * <p>
@@ -184,7 +199,7 @@ public final class PeerCapabilities {
   public static final Set<String> LOCAL = Set.of(SCHEMA_DELTA, SECURITY_PRECONDITION, SECURITY_GROUPS_ENTRY,
       SECURITY_API_TOKENS_ENTRY, TX_PREPARED_AT_INDEX, SCHEMA_FILE_RENAMES, DATABASE_CONFIGURATION_ENTRY,
       TX_FULLTEXT_CORPUS_DELTAS, FIXED_WIDTH_FLOAT_ARRAYS, RESTORE_FENCE, TS_DOWNSAMPLED_GRANULARITY,
-      SECURITY_BACKUP_PERMISSION);
+      SECURITY_BACKUP_PERMISSION, TYPE_MODIFIER);
 
   private PeerCapabilities() {
     // utility class

@@ -24,9 +24,11 @@ import com.arcadedb.exception.ValidationException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
+import com.arcadedb.schema.TypeModifier;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.serializer.BinarySerializer;
 import com.arcadedb.utility.DateUtils;
@@ -338,6 +340,25 @@ public class DocumentValidator {
     long regexDeadline = 0;
     boolean regexDeadlineComputed = false;
     boolean deferred = false;
+    // the length of a varchar(n) and the scale of a numeric(p,s) that the property declares, for every language that writes; every
+    // declaration's modifier is applied before any check, because a later declaration of the same property (on another supertype)
+    // can change the value that an earlier one would have checked, and the checks below must read the value that is stored
+    // (a type with no such declaration, which is the usual one, pays a read of a cached flag and no walk of its properties)
+    if (!(document.getType() instanceof LocalDocumentType typed) || typed.mayHaveTypeModifiers()) {
+      // the declaring properties are collected by the first walk, so the second one does not look every property up again
+      List<Property> declaring = null;
+      for (final Property entry : document.getType().getPolymorphicProperties())
+        if (entry.getCustomValue(TypeModifier.CUSTOM_KEY) != null) {
+          TypeModifier.apply(document, entry);
+          if (declaring == null)
+            declaring = new ArrayList<>(2);
+          declaring.add(entry);
+        }
+      // a later declaration may have rounded the value past the limit of an earlier one: every declaration holds the final value
+      if (declaring != null && declaring.size() > 1)
+        for (final Property entry : declaring)
+          TypeModifier.check(document, entry);
+    }
     for (Property entry : document.getType().getPolymorphicProperties()) {
       if (!regexDeadlineComputed && entry.getRegexp() != null) {
         regexDeadline = TimeBoundRegex.newDeadline(GlobalConfiguration.COMMAND_REGEX_TIMEOUT.getValueAsLong(document.getDatabase()));

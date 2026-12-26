@@ -39,8 +39,11 @@ import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.schema.ContinuousAggregateRefresher;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
+import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
+import com.arcadedb.schema.TypeModifier;
 import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.io.IOException;
@@ -120,6 +123,7 @@ public class SaveElementStep extends AbstractExecutionStep {
       // resolved once per distinct type name seen rather than on every single row of a CONTENT [...] batch.
       private String          cachedTypeName;
       private List<TypeIndex> cachedUniqueIndexes;
+      private Set<String>     cachedUniqueKeyProperties;
 
       /**
        * @return the row to pass on, {@code null} when a listener vetoed the write
@@ -163,7 +167,14 @@ public class SaveElementStep extends AbstractExecutionStep {
             if (!docType.getName().equals(cachedTypeName)) {
               cachedTypeName = docType.getName();
               cachedUniqueIndexes = docType.getAllIndexes(true).stream().filter(TypeIndex::isUniqueIfPresent).toList();
+              cachedUniqueKeyProperties = keyPropertiesOf(cachedUniqueIndexes);
             }
+            // the probe compares the value that validate() will store: a modifier (varchar(n), numeric(p,s)) changes it first. Only the key
+            // properties are normalized here, a row that is skipped is not validated otherwise
+            if (!(docType instanceof LocalDocumentType typed) || typed.mayHaveTypeModifiers())
+              for (final Property property : docType.getPolymorphicProperties())
+                if (cachedUniqueKeyProperties.contains(property.getName()) && property.getCustomValue(TypeModifier.CUSTOM_KEY) != null)
+                  TypeModifier.apply(modifiableDoc, property);
             final DuplicateKeyConflict conflict = findDuplicateKeyConflict(modifiableDoc, cachedUniqueIndexes);
             if (conflict != null)
               return skippedResult(modifiableDoc, conflict);
@@ -176,6 +187,17 @@ public class SaveElementStep extends AbstractExecutionStep {
         return result;
       }
     };
+  }
+
+  /**
+   * The names of the properties that make up the key of any of {@code indexes}, computed once per type with the cached unique
+   * indexes so the per-row work of {@code ON DUPLICATE KEY SKIP} is a set lookup.
+   */
+  private static Set<String> keyPropertiesOf(final List<TypeIndex> indexes) {
+    final Set<String> names = new HashSet<>();
+    for (final TypeIndex index : indexes)
+      names.addAll(index.getPropertyNames());
+    return names;
   }
 
   /**

@@ -590,6 +590,29 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     throw new SchemaException(reason);
   }
 
+  /**
+   * Refuses a declaration of {@value TypeModifier#CUSTOM_KEY} that cannot be applied, and any on a TIMESERIES type, whose samples are
+   * stored without a modifier. Not for the load: a value a schema file already holds is kept, and refuses the writes that meet it.
+   */
+  private void checkTypeModifierAccepted(final String key, final Object value) {
+    if (value == null || !TypeModifier.CUSTOM_KEY.equals(key))
+      return;
+    if (owner.getSchema().getEmbedded().isReadingFromFile()) {
+      // A schema written before the setter refused it still opens: the value is kept, nothing applies it, and the load says how to remove it
+      if (owner instanceof LocalTimeSeriesType)
+        LogManager.instance().log(this, Level.WARNING, "The custom value '%s' stored on property '%s.%s' has no effect, because the type is a "
+            + "TIMESERIES type and its samples are stored without a modifier. Remove it with ALTER PROPERTY `%s`.`%s` CUSTOM %s = null",
+            key, owner.getName(), name, owner.getName(), name, key);
+      return;
+    }
+    if (owner instanceof LocalTimeSeriesType)
+      throw new SchemaException("Cannot set the custom value '" + key + "' on property '" + owner.getName() + "." + name
+          + "' because the type is a TIMESERIES type: the samples are stored without a modifier, so it would have no effect");
+    TypeModifier.requireUsable(owner.getName(), this, value);
+    // a cluster with a peer that cannot apply the limit refuses the declaration: that peer, as leader, would store what it forbids
+    ((DatabaseInternal) owner.getSchema().getEmbedded().getDatabase()).getWrappedDatabaseInstance().checkTypeModifierCanBeDeclared();
+  }
+
   @Override
   public Object setCustomValue(final String key, final Object value) {
     checkForSchemaMutation();
@@ -597,6 +620,8 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     // Not for the load: a value a schema file already holds is restored as it is, whatever its nesting
     if (!owner.getSchema().getEmbedded().isReadingFromFile() && SchemaValueNesting.isTooDeep(value))
       throw SchemaValueNesting.refusal("the custom value '" + key + "' of property '" + owner.getName() + "." + name + "'");
+
+    checkTypeModifierAccepted(key, value);
 
     // An unchanged value is not a schema change: answered here, without a recording session (under HA, a Raft round
     // trip) for nothing
@@ -606,7 +631,15 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
       return current;
     }
 
-    final Object previous = owner.getSchema().getEmbedded().recordFileChanges(() -> replaceCustomValue(key, value));
+    final Object previous = owner.getSchema().getEmbedded().recordFileChanges(() -> {
+      final Object replaced = replaceCustomValue(key, value);
+      // AFTER THE VALUE IS VISIBLE, UNDER THE SCHEMA LOCK AND BEFORE THE SAVE: THE ANSWER OF EVERY TYPE TO "DOES ANY OF MY PROPERTIES
+      // DECLARE A MODIFIER" IS RETIRED, THAT OF A TYPE BELOW THE OWNER INCLUDED, WHETHER OR NOT THE SAVE SUCCEEDS
+      // (see LocalDocumentType#mayHaveTypeModifiers)
+      if (TypeModifier.CUSTOM_KEY.equals(key))
+        owner.getSchema().getEmbedded().typesChanged();
+      return replaced;
+    });
     forgetUnrestoredCustomValue(key);
     return previous;
   }
@@ -641,6 +674,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
       final String key = entry.getKey();
       try {
         checkTimeSeriesRoleNotCustomised(key, entry.getValue());
+        checkTypeModifierAccepted(key, entry.getValue());
         if (checkNesting && SchemaValueNesting.isTooDeep(entry.getValue()))
           throw SchemaValueNesting.refusal("the custom value '" + key + "' of property '" + owner.getName() + "." + name + "'");
       } catch (final RuntimeException e) {
@@ -676,6 +710,8 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
       try {
         owner.getSchema().getEmbedded().recordFileChanges(() -> {
           replaceCustomValues(accepted);
+          if (accepted.containsKey(TypeModifier.CUSTOM_KEY))
+            owner.getSchema().getEmbedded().typesChanged();
           return null;
         });
       } catch (final RuntimeException e) {

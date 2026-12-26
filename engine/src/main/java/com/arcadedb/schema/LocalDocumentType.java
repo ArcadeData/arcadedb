@@ -191,6 +191,8 @@ public class LocalDocumentType implements DocumentType {
   // The declarations the records of this type are validated against, stamped with the schema's types serial: see
   // getPolymorphicProperties()
   private volatile PolymorphicProperties            polymorphicProperties;
+  // Whether a property of this type declares a type modifier, stamped with the schema's types serial: see mayHaveTypeModifiers()
+  private volatile TypeModifierPresence             typeModifierPresence;
   // changed by ALTER TYPE ... CUSTOM and read by toJSON() after the schema lock is released: copy-on-write, an unmodifiable
   // map replaced as a whole, so neither a reader nor a schema reload ever sees it half changed (#9989)
   protected volatile Map<String, Object>            custom                       = Collections.emptyMap();
@@ -314,6 +316,34 @@ public class LocalDocumentType implements DocumentType {
   }
 
   private record StoredStringConversions(long serial, boolean value) {
+  }
+
+  /**
+   * Whether this type or a super type declares a property with the custom value {@value TypeModifier#CUSTOM_KEY}: false lets the
+   * validation of a write skip looking for it, property by property. Exact like {@link #mayConvertStoredStrings}: computed from the
+   * polymorphic properties and served only under the schema's types serial it was computed at, which moves on every property and
+   * super type change and on every change of that custom value of a property (also in a super type, also to {@code null}).
+   */
+  public boolean mayHaveTypeModifiers() {
+    if (schema == null)
+      return true;
+    // THE SERIAL IS READ BEFORE THE PROPERTIES, AS IN mayConvertStoredStrings()
+    final long serial = schema.getTypesChangeSerial();
+    final TypeModifierPresence cached = typeModifierPresence;
+    if (cached != null && cached.serial() == serial)
+      return cached.value();
+
+    boolean value = false;
+    for (final Property property : getPolymorphicProperties())
+      if (property.getCustomValue(TypeModifier.CUSTOM_KEY) != null) {
+        value = true;
+        break;
+      }
+    typeModifierPresence = new TypeModifierPresence(serial, value);
+    return value;
+  }
+
+  private record TypeModifierPresence(long serial, boolean value) {
   }
 
   /**
