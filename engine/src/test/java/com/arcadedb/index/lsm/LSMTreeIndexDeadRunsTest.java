@@ -21,6 +21,7 @@ package com.arcadedb.index.lsm;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.RID;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -421,6 +422,39 @@ class LSMTreeIndexDeadRunsTest extends TestHelper {
 
   private static byte[] bytes(final int id) {
     return ByteBuffer.allocate(Integer.BYTES).putInt(id).array();
+  }
+
+  /** A closed cursor has not looked at every source up to its last dead key, so it leaves no run behind. */
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void aCursorAskedAfterItsCloseLeavesNoRunBehind(final boolean ascending) throws Exception {
+    createQueue(true, 4 * 1024);
+    database.transaction(() -> add(1, 0, 3_000));
+    database.transaction(() -> add(0, 0, 1_000));
+    assertThat(index().scheduleCompaction()).isTrue();
+    assertThat(index().compact()).isTrue();
+    // the live key at the start stays in the compacted series, whole keys removed behind it are on the mutable pages
+    final int from = ascending ? 100 : 2_800;
+    final RID[] removed = new RID[100];
+    database.transaction(() -> {
+      for (int i = 0; i < removed.length; i++) {
+        final Object[] keys = { 1, from + i };
+        removed[i] = index().get(keys).next().getIdentity();
+        index().remove(keys);
+      }
+    });
+    final int expected = ascending ? 0 : 2_999;
+
+    final IndexCursor cursor = index().range(ascending, new Object[] { 1 }, true, new Object[] { 1 }, true);
+    cursor.close();
+    assertThat(cursor.hasNext()).isFalse();
+
+    assertThat(first(1, ascending)).isEqualTo(expected);
+    // the records are still there: their keys go back for the check of the database at the end
+    database.transaction(() -> {
+      for (int i = 0; i < removed.length; i++)
+        index().put(new Object[] { 1, from + i }, new RID[] { removed[i] });
+    });
   }
 
   @Test

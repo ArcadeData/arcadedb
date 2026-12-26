@@ -890,6 +890,9 @@ public class LSMTreeIndexCursor implements IndexCursor {
     currentValueIndex = 0;
     nextValue = null;
     nextValueKeys = null;
+    // the merge may not have reached every source up to the last dead key: nothing to remember
+    deadRunPages = null;
+    lastDeadKeys = null;
     flushScanStats();
   }
 
