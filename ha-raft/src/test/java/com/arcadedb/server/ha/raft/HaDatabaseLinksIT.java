@@ -23,8 +23,8 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.ComponentFile;
-import com.arcadedb.event.AfterRecordUpdateListener;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.graph.Edge;
@@ -35,6 +35,7 @@ import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.utility.FailPoints;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -232,22 +233,28 @@ class HaDatabaseLinksIT extends BaseRaftHATest {
     final Database products = on(leaderIndex(), PRODUCTS);
     products.command("sql", "CREATE DOCUMENT TYPE Refreshed").close();
     final AtomicInteger runs = new AtomicInteger();
-    final AfterRecordUpdateListener listener = record -> ((DatabaseInternal) products).getTransaction()
-        .addAfterCommitCallbackIfAbsent("issue15819", () -> {
-          products.transaction(() -> products.newDocument("Refreshed").save());
-          runs.incrementAndGet();
-        });
+    owedAfterTheLinkedCommitOf(products, () -> {
+      products.transaction(() -> products.newDocument("Refreshed").save());
+      runs.incrementAndGet();
+    });
     products.begin();
-    products.getEvents().registerListener(listener);
     try {
       connect();
     } finally {
-      products.getEvents().unregisterListener(listener);
+      FailPoints.disarmAll();
       products.rollback();
     }
     assertThat(runs.get()).isEqualTo(1);
     assertThat(products.countType("Refreshed", false)).isEqualTo(1);
     awaitEdges(1);
+  }
+
+  /** Has the transaction a linked commit opens on {@code database} owe {@code task}: registered as it stores the list of the first edge of a vertex. */
+  private static void owedAfterTheLinkedCommitOf(final Database database, final Runnable task) {
+    FailPoints.arm(FailPoints.BUCKET_CREATE_RECORD, name -> {
+      if (((DatabaseInternal) database).getTransactionIfExists() instanceof TransactionContext tx && tx.isActive() && tx.isApplyingLinkedChanges())
+        tx.addAfterCommitCallbackIfAbsent("issue15819", task);
+    });
   }
 
   /** What the transaction of the linked database owes after its commit can commit in turn: it runs when the locks and the gates are left. */
@@ -256,22 +263,20 @@ class HaDatabaseLinksIT extends BaseRaftHATest {
     final Database products = on(leaderIndex(), PRODUCTS);
     final AtomicReference<Throwable> failure = new AtomicReference<>();
     final AtomicInteger runs = new AtomicInteger();
-    final AfterRecordUpdateListener listener = record -> ((DatabaseInternal) products).getTransaction()
-        .addAfterCommitCallbackIfAbsent("issue15819", () -> {
-          try {
-            products.command("sql", "CREATE DOCUMENT TYPE Refreshed").close();
-            products.transaction(() -> products.newDocument("Refreshed").save());
-          } catch (final Throwable e) {
-            failure.set(e);
-          } finally {
-            runs.incrementAndGet();
-          }
-        });
-    products.getEvents().registerListener(listener);
+    owedAfterTheLinkedCommitOf(products, () -> {
+      try {
+        products.command("sql", "CREATE DOCUMENT TYPE Refreshed").close();
+        products.transaction(() -> products.newDocument("Refreshed").save());
+      } catch (final Throwable e) {
+        failure.set(e);
+      } finally {
+        runs.incrementAndGet();
+      }
+    });
     try {
       connect();
     } finally {
-      products.getEvents().unregisterListener(listener);
+      FailPoints.disarmAll();
     }
     assertThat(runs.get()).isEqualTo(1);
     assertThat(failure.get()).isNull();
