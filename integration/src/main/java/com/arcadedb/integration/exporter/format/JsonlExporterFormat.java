@@ -206,6 +206,7 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
           && Files.exists(exportFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
         logger.logLine(1, "Not publishing the incomplete export over '%s': %,d record(s) were skipped", exportFile,
             context.skippedRecords.get());
+        context.previousExportKept = true;
       } else {
         commitExportFile(tempFile, exportFile);
         committed = true;

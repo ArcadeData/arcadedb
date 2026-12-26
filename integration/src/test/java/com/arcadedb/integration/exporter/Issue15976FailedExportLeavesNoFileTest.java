@@ -23,6 +23,7 @@ import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.integration.TestHelper;
+import com.arcadedb.integration.exporter.format.AbstractExporterFormat;
 import com.arcadedb.integration.exporter.format.JsonlExporterFormat;
 import com.arcadedb.integration.importer.ConsoleLogger;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -189,8 +190,8 @@ class Issue15976FailedExportLeavesNoFileTest {
    * A skipped record makes the export incomplete, and {@link Exporter} reports that only after
    * {@code exportDatabase} returns (issue #6471). Publishing first would replace the previous good export with
    * the incomplete one before that report, so an overwrite of an existing target must not commit a temp with
-   * skipped records; the temp is deleted and the previous export stays. The skipped-records error itself is
-   * still Exporter's to raise, exactly as before.
+   * skipped records; the temp is deleted and the previous export stays. The error is still Exporter's to
+   * raise, and says that the file under that name is the previous export, not an incomplete one.
    */
   @Test
   void skippedRecordOverwriteKeepsThePreviousExport() throws Exception {
@@ -199,7 +200,9 @@ class Issue15976FailedExportLeavesNoFileTest {
     final byte[] firstExport = Files.readAllBytes(exportFile.toPath());
     assertThat(firstExport).isNotEmpty();
 
-    newSkippingBobExporter().exportDatabase();
+    assertThatThrownBy(() -> newExporterSkippingBob().exportDatabase()).isInstanceOf(ExportException.class)
+        .hasMessageContaining("1 record(s) skipped").hasMessageContaining("was not published")
+        .hasMessageContaining("previous export was kept").hasMessageNotContaining("the exported file is incomplete");
 
     assertThat(Files.readAllBytes(exportFile.toPath())).as("the previous export after an overwrite with a skipped record")
         .isEqualTo(firstExport);
@@ -214,18 +217,24 @@ class Issue15976FailedExportLeavesNoFileTest {
   void skippedRecordFreshTargetStillPublishesTheBestEffortArchive() throws Exception {
     createVertexPeople("Ann", "Bob");
 
-    newSkippingBobExporter().exportDatabase();
+    assertThatThrownBy(() -> newExporterSkippingBob().exportDatabase()).isInstanceOf(ExportException.class)
+        .hasMessageContaining("1 record(s) skipped").hasMessageContaining("the exported file is incomplete");
 
     assertThat(exportFile.exists()).as("the best-effort archive of a fresh export with a skipped record").isTrue();
     assertThat(exportedContent()).contains("Ann").doesNotContain("Bob");
     assertThat(leftovers()).as("temp and lock files after publishing").isEmpty();
   }
 
-  private SkippingBobExporter newSkippingBobExporter() {
-    final ExporterSettings settings = new ExporterSettings();
-    settings.file = "exports/" + exportName;
-    settings.overwriteFile = true;
-    return new SkippingBobExporter((DatabaseInternal) database, settings, new ExporterContext(), new ConsoleLogger(0));
+  /** The whole {@link Exporter}, not the format alone: the error a user sees for a skipped record is raised there. */
+  private Exporter newExporterSkippingBob() {
+    final Exporter exporter = new Exporter(database, "exports/" + exportName) {
+      @Override
+      protected AbstractExporterFormat createFormatImplementation() {
+        return new SkippingBobExporter(database, settings, context, logger);
+      }
+    };
+    exporter.setOverwrite(true);
+    return exporter;
   }
 
   /**
