@@ -24,6 +24,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.IndexMaintenanceReads;
 import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
@@ -129,7 +130,8 @@ public class TriggerListenerAdapter implements
   @Override
   public boolean onBeforeRead(final RID rid) {
     if (trigger.getTiming() == Trigger.TriggerTiming.BEFORE &&
-        trigger.getEvent() == Trigger.TriggerEvent.READ) {
+        trigger.getEvent() == Trigger.TriggerEvent.READ &&
+        !IndexMaintenanceReads.isRunning(database)) {
       return execute(null, null, rid);
     }
     return true;
@@ -169,6 +171,7 @@ public class TriggerListenerAdapter implements
   public Record onAfterRead(final Record record) {
     if (trigger.getTiming() == Trigger.TriggerTiming.AFTER &&
         trigger.getEvent() == Trigger.TriggerEvent.READ &&
+        !IndexMaintenanceReads.isRunning(database) &&
         matchesType(record)) {
       execute(record, null);
     }

@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseRID;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.DocumentIndexer;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.IndexMaintenanceReads;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
@@ -1259,6 +1260,10 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * passes false to avoid saving the schema during a query.
    */
   private void computeCorpusCounters(final boolean persist) {
+    IndexMaintenanceReads.run(underlyingIndex.getMutableIndex().getDatabase(), () -> scanCorpusCounters(persist));
+  }
+
+  private void scanCorpusCounters(final boolean persist) {
     if (ftMetadata == null)
       return;
     final DatabaseInternal db = underlyingIndex.getMutableIndex().getDatabase();

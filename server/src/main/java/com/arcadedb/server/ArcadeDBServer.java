@@ -114,6 +114,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Locale;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
@@ -1993,15 +1994,20 @@ public class ArcadeDBServer {
    * <p>
    * Lock-free and without a look at the disk on each call, like {@link #isDatabaseOfServer}: the part not open is answered from
    * the listing of the database directory kept in memory.
+   * <p>
+   * Sorted by name in natural {@link String} order (upper case before lower case), so a listing reads the same on every call and
+   * every start instead of in the order of a hash table, which changes when another database is created or dropped (issue #15066).
+   * The order is also what picks a default when a client names no database: the Gremlin {@code g} alias with no {@code graph}
+   * database and the Bolt fallback with no {@code arcadedb.bolt.defaultDatabase} take the first name of this set.
    */
   public Set<String> getAvailableDatabaseNames() {
     final DatabaseDirectoryNames names = databaseDirectoryNames;
     final Set<String> onDisk = names != null ? names.names() : Set.of();
     final Set<String> result;
     if (onDisk.isEmpty())
-      result = new LinkedHashSet<>(getDatabaseNames());
+      result = new TreeSet<>(getDatabaseNames());
     else {
-      result = new HashSet<>(databases.keySet());
+      result = new TreeSet<>(databases.keySet());
       for (final String name : onDisk)
         if (!isDatabaseHeld(name))
           result.add(name);

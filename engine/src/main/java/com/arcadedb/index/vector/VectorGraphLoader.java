@@ -19,6 +19,7 @@
 package com.arcadedb.index.vector;
 
 import com.arcadedb.database.Document;
+import com.arcadedb.database.IndexMaintenanceReads;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.index.vector.LSMVectorIndex.DeltaVectorEntry;
@@ -121,6 +122,10 @@ final class VectorGraphLoader {
    * happens later, unlocked, in {@link LSMVectorIndex#reuseStalePrefixGraph}.
    */
   PersistedGraphCheck loadPersistedGraphOrDecidePrefix() {
+    return IndexMaintenanceReads.call(index.getDatabase(), this::checkPersistedGraph);
+  }
+
+  private PersistedGraphCheck checkPersistedGraph() {
     // Try to load persisted graph from disk
     // IMPORTANT: If PRODUCT quantization is enabled but there is no PQ data to use, we need to rebuild
     // the graph from scratch so that ordinalToVectorId is consistent between graph and PQ.
@@ -245,7 +250,7 @@ final class VectorGraphLoader {
             final RID rid = validationLocations.getRid(id);
             if (rid == null)
               return false;
-            final Record record = index.getDatabase().lookupByRID(rid, false);
+            final Record record = IndexMaintenanceReads.lookupByRID(index.getDatabase(), rid);
             if (record == null)
               return false;
             final Document doc = (Document) record;
@@ -731,6 +736,10 @@ final class VectorGraphLoader {
    * @return how many vectors of the gap were queued into the delta buffer
    */
   int reusePrefix(final ReuseCandidate candidate) {
+    return IndexMaintenanceReads.call(index.getDatabase(), () -> queueGapAndPublishPrefix(candidate));
+  }
+
+  private int queueGapAndPublishPrefix(final ReuseCandidate candidate) {
     final ImmutableGraphIndex loadedGraph = candidate.loadedGraph();
     final int[] rebuiltOrdinalToVectorId = candidate.ordinalToVectorId();
     final int graphSize = candidate.graphSize();

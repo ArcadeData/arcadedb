@@ -285,6 +285,97 @@ class GroupByProjectionTest {
   }
 
   /**
+   * An ORDER BY on a LET variable or a property that is neither projected nor a GROUP BY property was evaluated on the aggregated row when
+   * there is no aggregate. That row does not hold it, so the sort key was the same for every group: the rows came back unsorted, and a
+   * LIMIT returned the wrong ones.
+   */
+  @Nested
+  class OrderByUnprojectedKeyWithoutAggregate extends TestHelper {
+    @BeforeEach
+    void createData() {
+      database.command("sql", "CREATE DOCUMENT TYPE P");
+      database.transaction(() -> database.command("sql",
+          "INSERT INTO P CONTENT [{\"k\":1,\"g\":\"a\",\"n\":30},{\"k\":2,\"g\":\"b\",\"n\":10},{\"k\":3,\"g\":\"c\",\"n\":20}]"));
+    }
+
+    // Regression: #15988
+    @Test
+    void letKey() {
+      assertThat(k("SELECT k FROM P LET $x = g GROUP BY k, $x ORDER BY $x DESC")).containsExactly(3, 2, 1);
+      assertThat(k("SELECT k FROM P LET $x = n GROUP BY k, $x ORDER BY $x")).containsExactly(2, 3, 1);
+    }
+
+    // Regression: #15988
+    @Test
+    void letKeyWithSkipAndLimit() {
+      assertThat(k("SELECT k FROM P LET $x = g GROUP BY k, $x ORDER BY $x DESC LIMIT 1")).containsExactly(3);
+      assertThat(k("SELECT k FROM P LET $x = g GROUP BY k, $x ORDER BY $x DESC SKIP 1")).containsExactly(2, 1);
+      assertThat(k("SELECT k FROM P LET $x = g GROUP BY k, $x ORDER BY $x DESC SKIP 1 LIMIT 1")).containsExactly(2);
+    }
+
+    // Regression: #15988
+    @Test
+    void propertyThatIsNotAKey() {
+      assertThat(k("SELECT k FROM P GROUP BY k ORDER BY n")).containsExactly(2, 3, 1);
+      assertThat(k("SELECT k FROM P GROUP BY k ORDER BY n DESC LIMIT 1")).containsExactly(1);
+      assertThat(k("SELECT k FROM P GROUP BY k ORDER BY 0 - n")).containsExactly(1, 3, 2);
+    }
+
+    // Regression: #15988
+    @Test
+    void sameOrderAsWithAnAggregate() {
+      for (final String orderBy : List.of("LET $x = n GROUP BY k, $x ORDER BY $x", "GROUP BY k ORDER BY n DESC",
+          "GROUP BY k, g ORDER BY g DESC", "GROUP BY k, g ORDER BY g.toUpperCase() DESC", "GROUP BY k, 0 - n ORDER BY 0 - n"))
+        assertThat(k("SELECT k FROM P " + orderBy)).as(orderBy).isEqualTo(k("SELECT k, count(*) AS c FROM P " + orderBy));
+    }
+
+    // Regression: #15988
+    @Test
+    void theSortKeyOfAGroupIsThatOfItsFirstRecord() {
+      // ONE BUCKET, SO THE RECORDS ARE READ IN INSERT ORDER. THE LAST, THE SMALLEST OR THE LARGEST VALUE OF EACH GROUP WOULD ANSWER [1, 2]
+      database.command("sql", "CREATE DOCUMENT TYPE Q BUCKETS 1");
+      database.transaction(() -> database.command("sql",
+          "INSERT INTO Q CONTENT [{\"k\":1,\"n\":30},{\"k\":2,\"n\":10},{\"k\":1,\"n\":5},{\"k\":2,\"n\":40}]"));
+
+      assertThat(k("SELECT k FROM Q GROUP BY k ORDER BY n")).containsExactly(2, 1);
+    }
+
+    // Regression: #15988
+    @Test
+    void theSortKeyIsNotReturned() {
+      try (final ResultSet rs = database.query("sql", "SELECT k FROM P LET $x = g GROUP BY k, $x ORDER BY $x DESC")) {
+        while (rs.hasNext())
+          assertThat(rs.next().getPropertyNames()).containsExactly("k");
+      }
+    }
+
+    // Regression: #15988
+    @Test
+    void anIndexOnTheSortKeyStillGivesTheOrder() {
+      database.command("sql", "CREATE PROPERTY P.n INTEGER");
+      database.command("sql", "CREATE INDEX ON P (n) NOTUNIQUE");
+
+      for (final String sql : List.of("SELECT k FROM P GROUP BY k ORDER BY n", "SELECT k FROM P GROUP BY k, n ORDER BY n",
+          "SELECT k FROM P WHERE n > 0 GROUP BY k ORDER BY n")) {
+        assertThat(k(sql)).as(sql).containsExactly(2, 3, 1);
+        try (final ResultSet rs = database.command("sql", "EXPLAIN " + sql)) {
+          assertThat(rs.next().<String>getProperty("executionPlanAsString")).as(sql).contains("FETCH FROM INDEX")
+              .doesNotContain("ORDER BY");
+        }
+      }
+    }
+
+    private List<Object> k(final String sql) {
+      final List<Object> values = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql", sql)) {
+        while (rs.hasNext())
+          values.add(rs.next().getProperty("k"));
+      }
+      return values;
+    }
+  }
+
+  /**
    * A GROUP BY on a per-record LET variable grouped right, but the projected key answered the LET value of the last record read for
    * every group, because the projection evaluated after the aggregation resolved {@code $x} from the context variable before the column
    * of the aggregated row.
