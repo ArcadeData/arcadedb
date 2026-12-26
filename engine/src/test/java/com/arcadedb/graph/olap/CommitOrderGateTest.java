@@ -198,8 +198,12 @@ class CommitOrderGateTest {
       assertThatThrownBy(() -> gate.deliver(firstPlace, first, delta -> {
         inSink.countDown();
         // Ready and waiting behind the first place
-        while (waiter.get() == null || waiter.get().getState() != Thread.State.TIMED_WAITING)
+        while (waiter.get() == null || waiter.get().getState() != Thread.State.TIMED_WAITING) {
+          // the timeout of the test interrupts this thread
+          if (Thread.currentThread().isInterrupted())
+            throw new AssertionError("the second delivery does not wait behind the first one");
           Thread.onSpinWait();
+        }
         throw new StackOverflowError("an error, not an exception");
       })).isInstanceOf(StackOverflowError.class);
 
