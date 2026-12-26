@@ -121,6 +121,10 @@ public class ContinuousAggregateImpl implements ContinuousAggregate, TypeNameDep
   private final AtomicLong errorCount            = new AtomicLong(0);
   private final AtomicLong lastRefreshDurationMs = new AtomicLong(0);
 
+  // Who created it: its refreshes run with the permissions of this user. Null when no user was bound, or for one stored by a version
+  // that did not record it
+  private          String                         creator;
+
   public ContinuousAggregateImpl(final Database database, final String name, final String query,
       final String backingTypeName, final String sourceTypeName,
       final long bucketIntervalMs, final String bucketColumn, final String timestampColumn) {
@@ -589,6 +593,14 @@ public class ContinuousAggregateImpl implements ContinuousAggregate, TypeNameDep
     database.getSchema().dropContinuousAggregate(name);
   }
 
+  String getCreator() {
+    return creator;
+  }
+
+  void setCreator(final String creator) {
+    this.creator = creator;
+  }
+
   @Override
   public JSONObject toJSON() {
     final JSONObject json = new JSONObject();
@@ -618,6 +630,8 @@ public class ContinuousAggregateImpl implements ContinuousAggregate, TypeNameDep
     }
     json.put("lastRefreshTime", lastRefreshTime);
     json.put("status", persistedStatus.name());
+    if (creator != null)
+      json.put("creator", creator);
     return json;
   }
 
@@ -664,6 +678,7 @@ public class ContinuousAggregateImpl implements ContinuousAggregate, TypeNameDep
     ca.invalidation.set(deleted);
     ca.lateInvalidation.set(late);
     ca.lastRefreshTime = json.getLong("lastRefreshTime", 0);
+    ca.creator = json.getString("creator", null);
     ca.setStatus(MaterializedViewStatus.valueOf(json.getString("status", "VALID")));
     return ca;
   }

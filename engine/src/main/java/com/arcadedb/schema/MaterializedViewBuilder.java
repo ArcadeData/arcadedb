@@ -309,6 +309,7 @@ public class MaterializedViewBuilder {
       final MaterializedViewImpl view = new MaterializedViewImpl(
           databaseInternal, name, query, name, sourceTypeNames,
           refreshMode, simple, refreshInterval);
+      view.setCreator(CreatorScope.current(databaseInternal));
       view.setStatus(MaterializedViewStatus.BUILDING);
 
       // The source link is created with the backing type, before the first save and the initial refresh, so the schema that

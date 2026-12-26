@@ -56,6 +56,14 @@ public interface SecurityManager {
   default void checkBucketDetach(final DatabaseInternal database, final String bucketName, final String typeName) {
   }
 
+  /**
+   * The user {@code name} as {@code database} sees it, with the permissions it has now, or {@code null} when there is no such user.
+   * The name is the one {@link SecurityDatabaseUser#getName()} answers.
+   */
+  default SecurityDatabaseUser getDatabaseUser(final DatabaseInternal database, final String name) {
+    return null;
+  }
+
   default Set<String> getUsers() {
     throw new UnsupportedOperationException("User management requires server mode");
   }
