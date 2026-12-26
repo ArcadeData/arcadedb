@@ -18,21 +18,13 @@
  */
 package com.arcadedb.server.gremlin;
 
-import com.arcadedb.ContextConfiguration;
-import com.arcadedb.GlobalConfiguration;
-import org.apache.tinkerpop.gremlin.server.channel.WsAndHttpChannelizer;
+import org.apache.tinkerpop.gremlin.server.channel.WebSocketChannelizer;
 
 /**
- * {@link GremlinSessionRequestsIT} on a Gremlin Server configured with TinkerPop's {@code WsAndHttpChannelizer} (legal
- * outside production mode): the sessions are served to the server administrator only on this channelizer too.
+ * A channelizer of the user's own, as {@code gremlin.channelizer} may name one outside production mode: a WebSocket pipeline
+ * without what {@link ConcealingWebSocketChannelizer} adds to it.
  *
- * @author lvca (l.garulli@arcadedata.com)
+ * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-class GremlinSessionRequestsWsAndHttpIT extends GremlinSessionRequestsIT {
-  @Override
-  protected void onServerConfiguration(final ContextConfiguration config) {
-    super.onServerConfiguration(config);
-    config.setValue(GlobalConfiguration.SERVER_MODE, "development");
-    config.setValue("gremlin.channelizer", WsAndHttpChannelizer.class.getName());
-  }
+public class CustomWebSocketChannelizer extends WebSocketChannelizer {
 }
