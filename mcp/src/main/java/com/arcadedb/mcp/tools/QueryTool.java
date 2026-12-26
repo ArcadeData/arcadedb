@@ -28,6 +28,9 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.mcp.MCPConfiguration;
+import com.arcadedb.mcp.MCPDispatcher;
+import com.arcadedb.mcp.MCPRefusalException;
+import com.arcadedb.server.http.handler.ResponseHeap;
 import com.arcadedb.server.security.ServerSecurityUser;
 
 import java.util.Collections;
@@ -76,8 +79,19 @@ public class QueryTool {
             .put("required", new JSONArray().put("database").put("query")));
   }
 
+  /** Charges the answer only while it is built: for a caller that does not keep it accounted while it is sent. */
   public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
       final MCPConfiguration config) {
+    try (final ResponseHeap heap = new ResponseHeap(MCPDispatcher.HEAP_OPERATION)) {
+      return execute(server, user, args, config, heap);
+    }
+  }
+
+  /**
+   * @param heap what the answer is charged to while it is built, until the caller has sent it
+   */
+  public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
+      final MCPConfiguration config, final ResponseHeap heap) {
     final String databaseName = MCPToolUtils.requireString(args, "database");
     final String language = MCPToolUtils.optionalString(args, "language", "cypher");
     final String query = MCPToolUtils.requireString(args, "query");
@@ -89,11 +103,11 @@ public class QueryTool {
         server, user, databaseName, config, MCPToolUtils.RequiredAccess.READ);
     final Database database = access.database();
 
-    // Verify the query is actually read-only using semantic analysis
+    // Verify the query is actually read-only using semantic analysis: idempotent, and no operation type but a read
     final QueryEngine engine = MCPToolUtils.analyzableQueryEngine(database, language);
     final QueryEngine.AnalyzedQuery analyzed = engine.analyze(query);
-    if (!analyzed.isIdempotent())
-      throw new SecurityException(
+    if (!analyzed.writesNothing())
+      throw new MCPRefusalException(
           "Query contains write operations. Use execute_command tool instead of query tool");
 
     final JsonSerializer serializer = JsonSerializer.createJsonSerializer()
@@ -109,7 +123,7 @@ public class QueryTool {
       int count = 0;
       while (resultSet.hasNext() && count < limit) {
         final Result row = resultSet.next();
-        records.put(serializer.serializeResult(database, row));
+        records.put(serializer.serializeResult(database, row, heap.encodingBudget(database)));
         count++;
       }
     }

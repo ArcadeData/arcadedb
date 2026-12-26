@@ -37,8 +37,8 @@ public class PageSnapshotException extends ArcadeDBException {
    * <ul>
    *   <li>{@link #SUSPEND_TIMEOUT}: transient and expected under load, retryable via the suspend-and-freeze
    *   fallback every consumer already falls back to on any {@link PageSnapshotException}.</li>
-   *   <li>{@link #FLUSH_TIMEOUT}: a write that has not returned within the barrier's budget points at a
-   *   stuck disk rather than a busy one - fatal, not retryable.</li>
+   *   <li>{@link #FLUSH_TIMEOUT}: a write that has not returned within the barrier's budget, or that failed and could
+   *   not be repeated in time, points at a stuck disk rather than a busy one - fatal, not retryable.</li>
    * </ul>
    */
   public enum Reason {
@@ -46,7 +46,7 @@ public class PageSnapshotException extends ArcadeDBException {
     NOT_RUNNING,
     /** Suspending the flush thread timed out because another suspender was still resuming. Transient. */
     SUSPEND_TIMEOUT,
-    /** An in-flight page flush did not complete within the barrier's budget. Fatal. */
+    /** An in-flight page flush did not complete within the barrier's budget, or a page could not be written (#15918). Fatal. */
     FLUSH_TIMEOUT,
     /** The database is closed, or its close is waiting for the open windows to drain, so no window may open (#7458). */
     CLOSING,

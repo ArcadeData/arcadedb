@@ -46,9 +46,7 @@ public class ExistsExpression implements Expression {
   private final OneHopPattern oneHop;
 
   /**
-   * Used by the runtime paths that synthesize an existential subquery from a pattern already held as an AST
-   * ({@link PatternPredicateExpression}). Such an expression is built while the query runs, never handed to the
-   * parse-time validation, so it carries no parsed body.
+   * An existential subquery with no parsed body, which runs from its text through {@link CorrelatedSubqueryRewriter}.
    */
   public ExistsExpression(final String subquery, final String text) {
     this(subquery, text, null);
@@ -64,13 +62,14 @@ public class ExistsExpression implements Expression {
   @Override
   public Object evaluate(final Result result, final CommandContext context) {
     // A one-hop body asks whether the bound vertex has such an edge, read off its edge list without planning (#11891)
-    // The body this replaces is not refused for a relationship type the user cannot read, so no permission is asked
+    // The types the body names were asked for when the statement was planned (ReadPatternTypes), so nothing is asked here
     final long found = oneHop.count(result, context, OneHopPattern.Question.EXISTS);
     if (found != OneHopPattern.NOT_ANSWERED)
       return found > 0;
 
     if (CorrelatedSubqueryRunner.canRun(parsedSubquery)) {
-      try (final ResultSet resultSet = CorrelatedSubqueryRunner.run(parsedSubquery, result, context)) {
+      // One row decides the answer: the body is asked for one, not for a batch (issue #15425)
+      try (final ResultSet resultSet = CorrelatedSubqueryRunner.run(parsedSubquery, result, context, 1)) {
         return resultSet.hasNext();
       }
     }

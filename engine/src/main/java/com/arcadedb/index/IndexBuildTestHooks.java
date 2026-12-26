@@ -20,6 +20,8 @@ package com.arcadedb.index;
 
 import com.arcadedb.database.RID;
 
+import java.util.function.Consumer;
+
 /**
  * Test seam shared by every path that indexes the records of a bucket by scanning them: the record-at-a-time builds of the LSM,
  * hash, full-text and geospatial indexes, the sorted build of a type index and the in-place rebuild. A test sets
@@ -31,6 +33,15 @@ import com.arcadedb.database.RID;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public final class IndexBuildTestHooks {
+  /** Null outside tests. A test sets it and MUST reset it to null in a finally block. */
+  public static volatile RecordIndexedHook onRecordIndexed;
+
+  /**
+   * Called once a new bucket index is attached to its type index and before it is built or flagged awaiting fill (issue #14062):
+   * the instant a query could read it empty. Null outside tests; a test sets it and MUST reset it to null in a finally block.
+   */
+  public static volatile Consumer<IndexInternal> onBucketIndexAttached;
+
   /** Called by a build after the entries of one record were produced. */
   @FunctionalInterface
   public interface RecordIndexedHook {
@@ -41,9 +52,6 @@ public final class IndexBuildTestHooks {
     void onRecordIndexed(Index index, RID rid);
   }
 
-  /** Null outside tests. A test sets it and MUST reset it to null in a finally block. */
-  public static volatile RecordIndexedHook onRecordIndexed;
-
   private IndexBuildTestHooks() {
   }
 
@@ -52,5 +60,12 @@ public final class IndexBuildTestHooks {
     final RecordIndexedHook hook = onRecordIndexed;
     if (hook != null)
       hook.onRecordIndexed(index, rid);
+  }
+
+  /** Runs the attach hook if one is set. */
+  public static void bucketIndexAttached(final IndexInternal index) {
+    final Consumer<IndexInternal> hook = onBucketIndexAttached;
+    if (hook != null)
+      hook.accept(index);
   }
 }

@@ -143,7 +143,8 @@ public class CoreApiSpec implements OpenApiContributor {
   private static final String COMMIT_404_DESCRIPTION = """
       Database not found, or the session id header names a transaction that no longer resolves \
       ("Remote transaction session not found or expired"): it was rolled back, terminated, expired or never \
-      existed, and nothing was committed""";
+      existed, and nothing was committed. The same answer for a session id of a transaction begun on another \
+      database: nothing was committed, and that transaction is left as it was""";
   // Issues #12440, #12441: the commit is where a conflict with a concurrent commit surfaces, and the route did not list it
   private static final String COMMIT_503_DESCRIPTION = """
       The commit lost a race with a concurrent commit that changed the same records (ConcurrentModificationException \
@@ -182,6 +183,8 @@ public class CoreApiSpec implements OpenApiContributor {
       {"$rid": "#12:0"} for a link to a record rather than its text, \
       {"$decimal": "0.10"} for a DECIMAL with its scale kept rather than a double, \
       {"$datetime": 1700000000123} for a DATETIME from epoch milliseconds, \
+      {"$double": "NaN"}, {"$double": "PosInfinity"}, {"$double": "NegInfinity"} and the same under "$float" for the \
+      non-finite DOUBLE and FLOAT values JSON has no number for, \
       {"$localDateTime": "2024-02-29T13:14:15"}, {"$instant": "2023-11-14T22:13:20.123Z"} and \
       {"$zonedDateTime": "2024-01-01T10:00:00+01:00[Europe/Rome]"} for the date-time types, as ISO-8601 text. \
       A marker that does not decode, or a '$decimal' beyond the limits of a JSON number (1000 characters, an \
@@ -215,6 +218,7 @@ public class CoreApiSpec implements OpenApiContributor {
   @Override
   public void contribute(final OpenAPI openAPI) {
     openAPI.getPaths().addPathItem("/api/v1/server", createServerPath());
+    openAPI.getPaths().addPathItem("/api/v1/server/backups/{database}/{archive}", createBackupArchivePath());
     openAPI.getPaths().addPathItem("/api/v1/ready", createReadyPath());
     openAPI.getPaths().addPathItem("/api/v1/health", createHealthPath());
     openAPI.getPaths().addPathItem("/api/v1/databases", createDatabasesPath());
@@ -253,6 +257,81 @@ public class CoreApiSpec implements OpenApiContributor {
     openAPI.getComponents().addSchemas("BatchLine", createBatchLineSchema());
     openAPI.getComponents().addSchemas("BatchVertexLine", createBatchVertexLineSchema());
     openAPI.getComponents().addSchemas("BatchEdgeLine", createBatchEdgeLineSchema());
+  }
+
+  /** GET and DELETE of BackupArchiveHandler (issue #15629). */
+  private PathItem createBackupArchivePath() {
+    final String where = """
+        Root only. The node that is asked serves its own archives and never forwards the request to the leader: an \
+        archive is on the node that wrote it, which the answer of the 'trigger backup' command names in 'server'. \
+        The archive is addressed by the database name and the file name that 'trigger backup' and 'list backups' \
+        report. A name that is not a plain '.zip' file name, an archive that does not exist, and an archive that is a \
+        symbolic link are all answered 404 the same way. """;
+    final Parameter database = SpecBuilders.pathParam("database", "Database name");
+    final Parameter archive = SpecBuilders.pathParam("archive", "File name of the archive, as 'trigger backup' and 'list backups' report it");
+
+    final Operation getOp = SpecBuilders.operation("downloadBackupArchive", "Server", "Download a backup archive", where + """
+        The body is the zip file, streamed without being held in memory. Its length is announced before the first \
+        byte, so a transfer that stops early is a broken connection, never a short answer that looks complete. One \
+        byte range is supported for a client that resumes a download ('Range', optionally with 'If-Range'); several \
+        ranges, a malformed 'Range' and an 'If-Range' that is not the 'ETag' of this archive answer 200 with the whole \
+        archive. A range that selects no byte of the archive answers 416. 'ETag' is the SHA-256 of the archive in double \
+        quotes, present only when the backup recorded one (an archive written by an older server has none). Clients \
+        should verify the SHA-256 of what they downloaded against it.""");
+    getOp.addParametersItem(database);
+    getOp.addParametersItem(archive);
+    getOp.addParametersItem(SpecBuilders.headerParam("Range", """
+        One byte range of the archive: 'bytes=first-last', 'bytes=first-' or 'bytes=-suffixLength'""", false));
+    getOp.addParametersItem(SpecBuilders.headerParam("If-Range", """
+        The 'ETag' of the archive the first part of the download came from. The range is honored only if it is the \
+        'ETag' of this archive, otherwise the whole archive is answered""", false));
+
+    final ApiResponses getResponses = new ApiResponses();
+    getResponses.addApiResponse("200", zipResponse("The whole archive", false));
+    getResponses.addApiResponse("206", zipResponse("The requested byte range of the archive", true));
+    getResponses.addApiResponse("401", SpecBuilders.errorResponse("Unauthorized"));
+    getResponses.addApiResponse("403", SpecBuilders.errorResponse("Forbidden: not the root user"));
+    getResponses.addApiResponse("404", SpecBuilders.errorResponse("Backup archive not found on this node"));
+    final ApiResponse unsatisfiable = SpecBuilders.errorResponse("The range selects no byte of the archive");
+    unsatisfiable.addHeaderObject("Content-Range", SpecBuilders.stringHeader("'bytes */<size of the archive>'"));
+    getResponses.addApiResponse("416", unsatisfiable);
+    getResponses.addApiResponse("500", SpecBuilders.errorResponse("""
+        The archive cannot be read before the transfer starts. The message is 'Cannot read the backup archive'; \
+        the cause is in the log of the server"""));
+    getOp.setResponses(getResponses);
+
+    final Operation deleteOp = SpecBuilders.operation("deleteBackupArchive", "Server", "Delete a backup archive", where + """
+        Removes the archive and its SHA-256 file. The archive decides the answer: if only the SHA-256 file cannot be \
+        removed, the answer is still 200 and the log of the server says so.""");
+    deleteOp.addParametersItem(database);
+    deleteOp.addParametersItem(archive);
+    final ApiResponses deleteResponses = new ApiResponses();
+    deleteResponses.addApiResponse("200", SpecBuilders.jsonResponse("Deleted: {\"result\":\"ok\"}", "ServerCommandResponse"));
+    deleteResponses.addApiResponse("401", SpecBuilders.errorResponse("Unauthorized"));
+    deleteResponses.addApiResponse("403", SpecBuilders.errorResponse("Forbidden: not the root user"));
+    deleteResponses.addApiResponse("404", SpecBuilders.errorResponse("Backup archive not found on this node"));
+    deleteResponses.addApiResponse("500", SpecBuilders.errorResponse("""
+        The archive cannot be deleted. The message is 'Cannot delete the backup archive'; the cause is in the \
+        log of the server"""));
+    deleteOp.setResponses(deleteResponses);
+
+    final PathItem pathItem = new PathItem();
+    pathItem.setGet(getOp);
+    pathItem.setDelete(deleteOp);
+    return pathItem;
+  }
+
+  private static ApiResponse zipResponse(final String description, final boolean partial) {
+    final ApiResponse response = new ApiResponse();
+    response.setDescription(description);
+    response.setContent(new Content().addMediaType("application/zip", new MediaType().schema(new Schema<>().type("string").format("binary"))));
+    response.addHeaderObject("ETag", SpecBuilders.stringHeader("""
+        The SHA-256 of the archive in double quotes. Present only when the backup recorded one"""));
+    response.addHeaderObject("Accept-Ranges", SpecBuilders.stringHeader("Always 'bytes'"));
+    response.addHeaderObject("Content-Disposition", SpecBuilders.stringHeader("'attachment' with the file name of the archive"));
+    if (partial)
+      response.addHeaderObject("Content-Range", SpecBuilders.stringHeader("'bytes <first>-<last>/<size of the archive>'"));
+    return response;
   }
 
   private PathItem createServerPath() {
@@ -620,7 +699,7 @@ public class CoreApiSpec implements OpenApiContributor {
     post.addParametersItem(SpecBuilders.headerParam(SESSION_HEADER, BATCH_SESSION_REQUEST_DESCRIPTION, false));
     post.addParametersItem(SpecBuilders.queryTagHeaderParam());
     post.addParametersItem(SpecBuilders.queryParam("batchSize",
-        "Records buffered per GraphBatch flush. Default 100000.", false, "integer"));
+        "Records buffered per GraphBatch flush. Default 100000, at most 5000000.", false, "integer"));
     post.addParametersItem(SpecBuilders.queryParam("lightEdges",
         "Create edges without their own record. Default false.", false, "boolean"));
     post.addParametersItem(SpecBuilders.queryParam("wal",
@@ -650,7 +729,7 @@ public class CoreApiSpec implements OpenApiContributor {
     post.addParametersItem(SpecBuilders.queryParam("vertexBatchSize",
         """
             Vertices accumulated before they are created and committed in one transaction. On a \
-            replicated database that transaction becomes one Raft entry. Default 10000.""",
+            replicated database that transaction becomes one Raft entry. Default 10000, at most 1000000.""",
         false, "integer"));
     post.addParametersItem(SpecBuilders.queryParam("expectedVertexCount",
         """
@@ -796,7 +875,7 @@ public class CoreApiSpec implements OpenApiContributor {
   // GetQueryHandler.requiresTransaction() returns false, so a stale session id on GET query degrades
   // session-less (DatabaseAbstractHandler.setTransactionInThreadLocal) and answers 200, never 404. The
   // POST endpoint overrides rejectsUnresolvableSession() to true (PostQueryHandler), so its 404 does cover the
-  // stale-session case.
+  // stale-session case. A session of ANOTHER database is not a stale one: it is refused with 404 on both (issue #12810).
   private ApiResponses createQueryResponses() {
     return createQueryResponses(true);
   }
@@ -812,7 +891,7 @@ public class CoreApiSpec implements OpenApiContributor {
     responses.addApiResponse("401", SpecBuilders.errorResponse("Unauthorized"));
     responses.addApiResponse("404", SpecBuilders.errorResponse(sessionAware
         ? STALE_SESSION_404_DESCRIPTION
-        : "Database not found"));
+        : "Database not found." + SpecBuilders.SESSION_OF_ANOTHER_DATABASE_DESCRIPTION));
     if (!sessionAware)
       // The GET operation is the degrading one: it overrides requiresTransaction() to false, so a stale id runs
       // session-less and says so in this header rather than answering 404 (issue #7714).
@@ -855,7 +934,9 @@ public class CoreApiSpec implements OpenApiContributor {
 
     responses.addApiResponse("400", SpecBuilders.errorResponse("Bad request"));
     responses.addApiResponse("401", SpecBuilders.errorResponse("Unauthorized"));
-    responses.addApiResponse("404", SpecBuilders.errorResponse("Database not found"));
+    // An id that does not resolve is the degrade above, never a 404. One that resolves to another database's transaction is (#12810)
+    responses.addApiResponse("404", SpecBuilders.errorResponse(
+        "Database not found." + SpecBuilders.SESSION_OF_ANOTHER_DATABASE_DESCRIPTION));
     responses.addApiResponse("500", SpecBuilders.errorResponse("Internal server error"));
 
     return responses;
@@ -948,7 +1029,7 @@ public class CoreApiSpec implements OpenApiContributor {
         What the command answered. "ok" for the commands that only act; the names of the databases for 'list \
         databases'; RunningQuery rows for 'list queries'; TransactionSession rows for 'list transactions'; one \
         TerminationStatus for 'terminate query' and 'terminate transaction'; an array of them for 'terminate \
-        queries tag'; an object for the commands that report one, such as 'get server events'.""");
+        queries tag'; an object for the commands that report one, such as 'get server events'""");
     result.setAnyOf(List.of(//
         SpecBuilders.string("\"ok\""),//
         SpecBuilders.arrayOf(SpecBuilders.string("Database name"), "list databases"),//
@@ -958,6 +1039,17 @@ public class CoreApiSpec implements OpenApiContributor {
         SpecBuilders.arrayOf(SpecBuilders.ref("TerminationStatus"), "terminate queries tag"),//
         SpecBuilders.freeFormObject("The report of a command that answers one, such as 'get server events'")));
     schema.addProperty("result", result);
+
+    // The answer of 'trigger backup' carries these beside the result (issue #15629)
+    schema.addProperty("backupFile", SpecBuilders.string("'trigger backup' only: the path of the archive on the node that wrote it"));
+    schema.addProperty("server", SpecBuilders.string("""
+        'trigger backup' only: the name of the node that wrote the archive. The archive is downloaded from that node with \
+        GET /api/v1/server/backups/{database}/{archive}. During a rolling upgrade a leader of an older version answers \
+        none of 'server', 'fileName', 'size' and 'sha256': a client that gets no 'server' must not guess the node"""));
+    schema.addProperty("fileName", SpecBuilders.string("'trigger backup' only: the name of the archive"));
+    schema.addProperty("size", SpecBuilders.integer("'trigger backup' only: the size of the archive in bytes, when known"));
+    schema.addProperty("sha256", SpecBuilders.string("""
+        'trigger backup' only: the SHA-256 of the archive, 64 lowercase hex characters, when the backup recorded one"""));
     schema.setRequired(List.of("result"));
     return schema;
   }
@@ -1350,7 +1442,8 @@ public class CoreApiSpec implements OpenApiContributor {
       entry.getValue().addHeaderObject(SESSION_PARTIAL_COMMIT_HEADER, SpecBuilders.stringHeader("""
           Present, with the value 'true', only when this request ran inside a transaction named by \
           'arcadedb-session-id' AND that transaction published a commit while the request was executing - \
-          which is what a statement carrying an explicit 'BATCH n' boundary does. It says part of the \
+          which is what a statement carrying an explicit 'BATCH n' boundary does - or the request changed \
+          the schema, which no rollback takes back. It says part of the \
           caller's transaction is already durable and cannot be rolled back, so a client that retries its \
           transaction block on a conflict must NOT replay it: the replay would apply the durable part a \
           second time. Absent on every other response, including one from a request that ran outside a \
@@ -1504,6 +1597,11 @@ public class CoreApiSpec implements OpenApiContributor {
         NOT nested under a 'properties' object. The '@' prefix is reserved: a key starting with '@' that is not one \
         of @type, @class, @id, @from or @to is refused with a 400 naming the line, and so is a 'properties' key \
         carrying an object, because both can only ever be a misread of this encoding.
+
+        JSON has no number for NaN and the infinities, and a bare NaN or Infinity token is read as the STRING of that \
+        name. A non-finite DOUBLE or FLOAT property is sent as {"$double": "NaN"}, {"$double": "PosInfinity"}, \
+        {"$double": "NegInfinity"} or the same under "$float", alone or as an item of a list or an object, the markers \
+        the command parameters take. A marker that does not decode is refused with a 400 naming the line.
 
         The control keys and the '@type' values are matched case-sensitively: '@Type' is not '@type' and is refused \
         as an unknown control key, and 'Vertex' is not 'vertex'. Only the CSV boolean literals 'true' and 'false' \

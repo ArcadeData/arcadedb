@@ -20,86 +20,54 @@ package com.arcadedb.query.opencypher.parser;
 
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.query.opencypher.ast.*;
-import java.util.*;
 
 /**
  * The phase of the semantic validation that rejects an operand of AND, OR, XOR or NOT whose type is known when the
- * statement is parsed and is not a boolean.
+ * statement is parsed and is not a boolean, and a whole predicate whose type is known to be a list
+ * ({@link #refuseListPredicate(Expression)}).
  * <p>
  * Split out of {@link CypherSemanticValidator}, which runs the phases of the validation in order.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 final class BooleanOperandValidator {
+  /**
+   * Checks every operand of AND, OR, XOR and NOT it reaches, at any depth: in a function argument, a list or map element, a CASE, a
+   * comprehension. The walk used to descend into four shapes only, and into none but the operators in a WHERE condition, so
+   * {@code WHERE coalesce(null, NOT [10])} ran as list truthiness while the same item in a RETURN was refused (issue #14913).
+   */
+  private static final CypherExpressionWalker.Visitor OPERAND_CHECK = new CypherExpressionWalker.Visitor() {
+    @Override
+    public void visit(final Expression expression) {
+      if (expression instanceof TernaryLogicalExpression logical) {
+        checkOperandForBooleanContext(logical.getLeft());
+        if (logical.getRight() != null)
+          checkOperandForBooleanContext(logical.getRight());
+      }
+    }
+
+    @Override
+    public void visitPredicate(final BooleanExpression predicate) {
+      if (predicate instanceof LogicalExpression logical) {
+        checkBooleanExprOperandValidity(logical.getLeft());
+        if (logical.getRight() != null)
+          checkBooleanExprOperandValidity(logical.getRight());
+      }
+    }
+  };
+
   private BooleanOperandValidator() {
   }
 
+  /**
+   * Checks the operands of AND, OR, XOR and NOT in every expression of the statement, wherever it is written: a projection, a WHERE,
+   * an ORDER BY, an UNWIND, a SET, a pattern, a subquery body. The check used to start from the RETURN and WITH items and the WHERE
+   * conditions only, so {@code ORDER BY NOT [10]} and {@code UNWIND [NOT [10]]} ran as list truthiness (issue #14913).
+   */
   static void validateBooleanOperandTypes(final CypherStatement statement) {
-    // Check RETURN clause expressions
-    if (statement.getReturnClause() != null)
-      for (final ReturnClause.ReturnItem item : statement.getReturnClause().getReturnItems())
-        checkBooleanOperandInExpression(item.getExpression());
-
-    // Check WITH clause expressions
-    for (final WithClause withClause : statement.getWithClauses())
-      for (final ReturnClause.ReturnItem item : withClause.getItems())
-        checkBooleanOperandInExpression(item.getExpression());
-
-    // Check WHERE clause expressions
-    final List<ClauseEntry> clauses = statement.getClausesInOrder();
-    if (clauses != null) {
-      for (final ClauseEntry entry : clauses) {
-        if (entry.getType() == ClauseEntry.ClauseType.MATCH) {
-          final MatchClause matchClause = entry.getTypedClause();
-          if (matchClause.hasWhereClause())
-            checkBooleanOperandInBooleanExpression(matchClause.getWhereClause().getConditionExpression());
-        } else if (entry.getType() == ClauseEntry.ClauseType.WITH) {
-          final WithClause withClause = entry.getTypedClause();
-          if (withClause.getWhereClause() != null)
-            checkBooleanOperandInBooleanExpression(withClause.getWhereClause().getConditionExpression());
-        }
-      }
-    }
+    CypherExpressionWalker.walk(statement, OPERAND_CHECK);
     if (statement.getWhereClause() != null)
       checkBooleanOperandInBooleanExpression(statement.getWhereClause().getConditionExpression());
-  }
-
-  private static void checkBooleanOperandInExpression(final Expression expr) {
-    if (expr == null)
-      return;
-
-    if (expr instanceof TernaryLogicalExpression) {
-      final TernaryLogicalExpression tle = (TernaryLogicalExpression) expr;
-      // Check that operands are valid boolean types
-      checkOperandForBooleanContext(tle.getLeft());
-      if (tle.getRight() != null)
-        checkOperandForBooleanContext(tle.getRight());
-      // Recurse into operands
-      checkBooleanOperandInExpression(tle.getLeft());
-      if (tle.getRight() != null)
-        checkBooleanOperandInExpression(tle.getRight());
-    } else if (expr instanceof FunctionCallExpression) {
-      for (final Expression arg : ((FunctionCallExpression) expr).getArguments())
-        checkBooleanOperandInExpression(arg);
-    } else if (expr instanceof ArithmeticExpression) {
-      checkBooleanOperandInExpression(((ArithmeticExpression) expr).getLeft());
-      checkBooleanOperandInExpression(((ArithmeticExpression) expr).getRight());
-    } else if (expr instanceof ListExpression) {
-      for (final Expression elem : ((ListExpression) expr).getElements())
-        checkBooleanOperandInExpression(elem);
-    } else if (expr instanceof BooleanWrapperExpression) {
-      checkBooleanOperandInBooleanExpression(((BooleanWrapperExpression) expr).getBooleanExpression());
-    } else if (expr instanceof CaseExpression) {
-      final CaseExpression caseExpr = (CaseExpression) expr;
-      if (caseExpr.getCaseExpression() != null)
-        checkBooleanOperandInExpression(caseExpr.getCaseExpression());
-      for (final CaseAlternative alt : caseExpr.getAlternatives()) {
-        checkBooleanOperandInExpression(alt.getWhenExpression());
-        checkBooleanOperandInExpression(alt.getThenExpression());
-      }
-      if (caseExpr.getElseExpression() != null)
-        checkBooleanOperandInExpression(caseExpr.getElseExpression());
-    }
   }
 
   /**
@@ -113,36 +81,47 @@ final class BooleanOperandValidator {
   }
 
   private static void checkBooleanOperandInBooleanExpression(final BooleanExpression boolExpr) {
-    if (boolExpr == null)
-      return;
+    CypherExpressionWalker.walk(boolExpr, OPERAND_CHECK);
+  }
 
-    if (boolExpr instanceof LogicalExpression) {
-      final LogicalExpression logExpr = (LogicalExpression) boolExpr;
-      // Check operands
-      checkBooleanExprOperandValidity(logExpr.getLeft());
-      if (logExpr.getRight() != null)
-        checkBooleanExprOperandValidity(logExpr.getRight());
-      // Recurse
-      checkBooleanOperandInBooleanExpression(logExpr.getLeft());
-      if (logExpr.getRight() != null)
-        checkBooleanOperandInBooleanExpression(logExpr.getRight());
-    } else if (boolExpr instanceof ComparisonExpression) {
-      final ComparisonExpression comp = (ComparisonExpression) boolExpr;
-      checkBooleanOperandInExpression(comp.getLeft());
-      checkBooleanOperandInExpression(comp.getRight());
-    } else if (boolExpr instanceof InExpression) {
-      final InExpression inExpr = (InExpression) boolExpr;
-      checkBooleanOperandInExpression(inExpr.getExpression());
-      for (final Expression elem : inExpr.getList())
-        checkBooleanOperandInExpression(elem);
-    }
+  /**
+   * Refuses, when the statement is parsed, a predicate that is known to be a list: a list literal, or a {@code +} with a list
+   * literal on either side. The value in a predicate position (the condition of a WHERE or FILTER, the inline WHERE of a
+   * pattern, the WHEN of a generic CASE, the WHERE of a list predicate or of a comprehension) is taken at run time by
+   * {@link BooleanCoercionExpression#toPredicate(Object)}, which reads a list as "not empty": the coercion a list <b>read from
+   * a property</b> gets, as in Neo4j, since its type is not known before the statement runs. A list whose type IS known was
+   * taken the same way there, and refused as an operand of AND/OR/XOR/NOT by the check below: {@code WHERE [1, 2]} matched the
+   * rows and {@code WHERE [1, 2] AND true} failed (issue #12975). Neo4j refuses both ("Coercion of list to boolean is not
+   * allowed").
+   * <p>
+   * It reads {@link BooleanCoercionExpression#nonBooleanKindOf(Expression)}, the rule of the operand check, so the two cannot
+   * disagree on what a list is. The other kinds that rule knows (a number, a string, a map) are not refused here: the run
+   * refuses them with a type error in every position, so they never had two answers.
+   */
+  static void refuseListPredicate(final Expression predicate) {
+    refuseList(BooleanCoercionExpression.nonBooleanKindOf(predicate));
+  }
+
+  /** {@link #refuseListPredicate(Expression)} for a predicate parsed as a {@link BooleanExpression}: the value it adapts. */
+  static void refuseListPredicate(final BooleanExpression predicate) {
+    refuseList(BooleanCoercionExpression.nonBooleanKindOf(predicate));
+  }
+
+  private static void refuseList(final String kind) {
+    if (BooleanCoercionExpression.LIST_KIND.equals(kind))
+      throw notABoolean(kind);
+  }
+
+  /** The one refusal of a value known not to be a BOOLEAN where a predicate is expected. */
+  private static CommandParsingException notABoolean(final String kind) {
+    return new CommandParsingException("InvalidArgumentType: Expected Boolean but got " + kind);
   }
 
   /** Refuses an operand known not to be a BOOLEAN: a non-Boolean literal, a list or map literal, an arithmetic expression. */
   private static void checkOperandForBooleanContext(final Expression operand) {
     final String kind = BooleanCoercionExpression.nonBooleanKindOf(operand);
     if (kind != null)
-      throw new CommandParsingException("InvalidArgumentType: Expected Boolean but got " + kind);
+      throw notABoolean(kind);
   }
 
   /**
@@ -155,6 +134,6 @@ final class BooleanOperandValidator {
   private static void checkBooleanExprOperandValidity(final BooleanExpression operand) {
     final String kind = BooleanCoercionExpression.nonBooleanKindOf(operand);
     if (kind != null)
-      throw new CommandParsingException("InvalidArgumentType: Expected Boolean but got " + kind);
+      throw notABoolean(kind);
   }
 }

@@ -31,6 +31,9 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.mcp.MCPConfiguration;
+import com.arcadedb.mcp.MCPDispatcher;
+import com.arcadedb.mcp.MCPRefusalException;
+import com.arcadedb.server.http.handler.ResponseHeap;
 import com.arcadedb.server.security.ServerSecurityUser;
 
 import java.util.ArrayList;
@@ -76,10 +79,21 @@ public class SampleRecordsTool {
             .put("required", new JSONArray().put("database")));
   }
 
+  /** Charges the answer only while it is built: for a caller that does not keep it accounted while it is sent. */
   public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
       final MCPConfiguration config) {
+    try (final ResponseHeap heap = new ResponseHeap(MCPDispatcher.HEAP_OPERATION)) {
+      return execute(server, user, args, config, heap);
+    }
+  }
+
+  /**
+   * @param heap what the answer is charged to while it is built, until the caller has sent it
+   */
+  public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
+      final MCPConfiguration config, final ResponseHeap heap) {
     if (!config.isAllowReads())
-      throw new SecurityException("Read operations are not allowed by MCP configuration");
+      throw new MCPRefusalException("Read operations are not allowed by MCP configuration");
 
     final String databaseName = MCPToolUtils.requireString(args, "database");
     final int limit = MCPToolUtils.intArgument(args, "limit", DEFAULT_LIMIT);
@@ -99,7 +113,7 @@ public class SampleRecordsTool {
     final JSONObject samples = new JSONObject();
     int recordsReturned = 0;
     for (final String typeName : resolvedTypes.names()) {
-      final JSONArray records = sampleType(database, typeName, limit, serializer);
+      final JSONArray records = sampleType(database, typeName, limit, serializer, heap);
       samples.put(typeName, records);
       recordsReturned += records.length();
     }
@@ -145,11 +159,11 @@ public class SampleRecordsTool {
   }
 
   private static JSONArray sampleType(final Database database, final String typeName, final int limit,
-      final JsonSerializer serializer) {
+      final JsonSerializer serializer, final ResponseHeap heap) {
     final String query = "SELECT FROM " + MCPToolUtils.quoteIdentifier("type name", typeName) + " LIMIT " + limit;
     final QueryEngine.AnalyzedQuery analyzed = database.getQueryEngine("sql").analyze(query);
-    if (!analyzed.isIdempotent())
-      throw new SecurityException("Generated sample query is not read-only");
+    if (!analyzed.writesNothing())
+      throw new MCPRefusalException("Generated sample query is not read-only");
 
     // Reuse the already-parsed statement when possible (SQL). For other engines analyzed.execute()
     // returns null and the query is re-parsed by database.query().
@@ -157,7 +171,7 @@ public class SampleRecordsTool {
     final ResultSet analyzedResultSet = analyzed.execute(Collections.emptyMap());
     try (final ResultSet resultSet = analyzedResultSet != null ? analyzedResultSet : database.query("sql", query)) {
       while (resultSet.hasNext())
-        records.put(serializer.serializeResult(database, resultSet.next()));
+        records.put(serializer.serializeResult(database, resultSet.next(), heap.encodingBudget(database)));
     }
     return records;
   }

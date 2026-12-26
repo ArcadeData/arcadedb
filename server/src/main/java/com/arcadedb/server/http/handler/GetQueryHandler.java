@@ -30,8 +30,10 @@ import com.arcadedb.server.monitor.ServerQueryProfiler;
 import com.arcadedb.server.security.ServerSecurityUser;
 import io.micrometer.core.instrument.Metrics;
 import io.undertow.server.HttpServerExchange;
+import io.undertow.util.URLUtils;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 
@@ -62,16 +64,20 @@ public class GetQueryHandler extends AbstractQueryHandler {
       throws IOException {
     final QueryProfile profile = new QueryProfile();
     QueryProfile.pushCurrent(profile);
-    try {
+    // The heap the buffered answer takes, charged to the budget the queries share: given back here, or when the answer has been sent
+    try (final ResponseHeap heap = new ResponseHeap("HTTP response")) {
       // "Deserialization" for the GET endpoint is the URL query-parameter parsing (decode + lookup).
       final long deserializationStart = System.nanoTime();
-      final String text = getQueryParameter(exchange, "command");
+      final String text = commandSegment(exchange);
       if (text == null)
         return new ExecutionResponse(400, "{ \"error\" : \"Command text is null\"}");
 
       final String language = getQueryParameter(exchange, "language");
       if (language == null)
         return new ExecutionResponse(400, "{ \"error\" : \"Language is null\"}");
+
+      // As the caller sent it: the position of a syntax error is rebased onto this text (issue #15691)
+      exchange.putAttachment(COMMAND_TEXT, text);
 
       String serializer = getQueryParameter(exchange, "serializer");
       if (serializer == null)
@@ -129,7 +135,7 @@ public class GetQueryHandler extends AbstractQueryHandler {
         if (qResult instanceof ExplainResultSet) {
           final ExecutionPlan executionPlan = drainExplainResultSet(qResult);
           final SerializationOutcome outcome = serializeResultSetBounded(database, serializer, limit,
-              getMaxResultRows(), response, qResult, includeTypeHints);
+              getMaxResultRows(), response, qResult, includeTypeHints, heap);
           reportLimits(response, limit, outcome);
           reportExplainPlan(response, executionPlan);
           profile.addSerializationNanos(System.nanoTime() - serializationStart);
@@ -145,7 +151,7 @@ public class GetQueryHandler extends AbstractQueryHandler {
           // ... and above all of them the hard ceiling, which no caller can widen: a response that would exceed
           // it is refused with 413 rather than truncated (issue #5719).
           final SerializationOutcome outcome = serializeResultSetBounded(database, serializer, limit, getMaxResultRows(),
-              response, qResult, includeTypeHints);
+              response, qResult, includeTypeHints, heap);
           reportLimits(response, limit, outcome);
           logIfTruncatedByDefault(database.getName(), text, limit, requestLimit, planLimit, outcome);
           profile.addSerializationNanos(System.nanoTime() - serializationStart);
@@ -166,7 +172,7 @@ public class GetQueryHandler extends AbstractQueryHandler {
         }
       }
 
-      return streamed ? null : new ExecutionResponse(200, response.toString());
+      return streamed ? null : new ExecutionResponse(200, response.toString()).holding(heap, exchange);
     } finally {
       QueryProfile.popCurrent();
     }
@@ -189,6 +195,24 @@ public class GetQueryHandler extends AbstractQueryHandler {
       LogManager.instance().log(this, Level.FINE, "Could not extract execution plan for profiling", e);
     }
     serverProfiler.recordQuery(databaseName, language, queryText, profile, planJson);
+  }
+
+  /**
+   * The command is the last segment of the request path, decoded exactly once from the raw request URI. The template parameter
+   * cannot be used: Undertow decodes the path before matching but deliberately keeps {@code %2F} and {@code %5C} encoded, so the
+   * engine got {@code a%2Fb} for {@code a/b} (issue #12913). A {@code +} stays a plus, as in any path. The route has a single
+   * {@code {command}} segment, so an unencoded slash is still a 404 and only the encoded spelling reaches the statement.
+   */
+  private String commandSegment(final HttpServerExchange exchange) {
+    final String uri = exchange.getRequestURI();
+    final String raw = uri == null ? "" : uri.substring(uri.lastIndexOf('/') + 1);
+    if (raw.isEmpty())
+      return getQueryParameter(exchange, "command");
+    try {
+      return URLUtils.decode(raw, StandardCharsets.UTF_8.name(), true, false, new StringBuilder());
+    } catch (final IllegalArgumentException e) {
+      return getQueryParameter(exchange, "command");
+    }
   }
 
   @Override

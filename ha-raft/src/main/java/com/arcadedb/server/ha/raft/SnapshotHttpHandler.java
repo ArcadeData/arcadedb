@@ -41,8 +41,10 @@ import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.DatabaseIdleCloser.KeepOpen;
 import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.http.HttpServer;
+import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.server.security.ServerSecurityUser;
 import io.undertow.server.HttpHandler;
 import io.undertow.server.HttpServerExchange;
@@ -98,6 +100,13 @@ import java.util.zip.ZipOutputStream;
  * Endpoint: GET /api/v1/ha/snapshot/{database}
  */
 public class SnapshotHttpHandler implements HttpHandler {
+
+  /**
+   * Test seams, {@code null} in production: called right before and right after the window captures {@code schema.json}, so a test can
+   * publish a drop on either side of it (issue #14339).
+   */
+  static volatile Runnable beforeWindowOpenedForTesting;
+  static volatile Runnable afterWindowOpenedForTesting;
 
   /**
    * How many snapshots this server serves at once, and the permits enforcing it.
@@ -240,10 +249,16 @@ public class SnapshotHttpHandler implements HttpHandler {
    * detail two calls away, not of this handler. Validating first makes the guarantee local, at the cost of a
    * malformed name answering 400 instead of 404 on the checksums route.
    * <p>
-   * The name rule is deliberately stricter than the engine's own {@code checkDatabaseNameIsValid}: this reads a name
-   * straight out of a URL, so anything that could escape the databases directory or smuggle a control character is
-   * refused before a name is ever resolved. Package-private and static so the whole decision is testable without an
-   * HTTP exchange.
+   * The name rule is the server's own, {@link ArcadeDBServer#checkDatabaseNameIsWellFormed}, and no stricter one (issue
+   * #15643). It used to refuse every character outside printable ASCII, so a follower could never download the copy of a
+   * database the server had let a user create ({@code caffè}), and that copy could not be reinstalled from the leader
+   * once it diverged or fell behind the retained log. What could escape the databases directory is still refused before a
+   * name is ever resolved: a separator, a {@code ..}, a null byte. A control character other than the null byte is accepted
+   * because the server accepts it in a name, and it reaches nothing here that interprets it: the name is matched exactly
+   * against the databases this node holds before anything is opened or logged, it is echoed only in a body sent as plain
+   * text, and the one header that carries it ({@code Content-Disposition}) is written from a sanitised copy.
+   * {@link #handleRequest} then asks the server for the check of the resolved path. Package-private and static so the whole
+   * decision is testable without an HTTP exchange.
    */
   static Route resolveRoute(final String relativePath) {
     final String path = relativePath.startsWith("/") ? relativePath.substring(1) : relativePath;
@@ -254,9 +269,7 @@ public class SnapshotHttpHandler implements HttpHandler {
     if (databaseName.isEmpty())
       return new Route(null, checksums, "Missing database name in path");
 
-    if (databaseName.contains("/") || databaseName.contains("\\")
-        || databaseName.contains("..") || databaseName.contains("\0")
-        || !databaseName.chars().allMatch(c -> c >= 0x20 && c < 0x7F))
+    if (!ArcadeDBServer.isDatabaseNameWellFormed(databaseName))
       return new Route(null, checksums, "Invalid database name");
 
     return new Route(databaseName, checksums, null);
@@ -311,6 +324,7 @@ public class SnapshotHttpHandler implements HttpHandler {
       exchange.getResponseSender().send("{\"error\":\"Too many concurrent snapshots\"}");
       return;
     }
+    KeepOpen keepOpen = null;
     try {
       final Route route = resolveRoute(exchange.getRelativePath());
       if (route.error() != null) {
@@ -320,15 +334,24 @@ public class SnapshotHttpHandler implements HttpHandler {
       }
 
       final String databaseName = route.databaseName();
+      // The rest of the server's rule, which needs its configuration: the name resolves inside the databases directory
+      if (!PostVerifyDatabaseHandler.isServedDatabaseName(httpServer.getServer(), databaseName)) {
+        exchange.setStatusCode(400);
+        exchange.getResponseSender().send("Invalid database name");
+        return;
+      }
+      // Streaming or hashing the files can last longer than the idle timeout and moves no activity count (issue #15621)
+      keepOpen = httpServer.getServer().getDatabaseIdleCloser().keepOpen(databaseName);
       if (route.checksums()) {
         handleChecksums(exchange, databaseName);
         return;
       }
 
       final var server = httpServer.getServer();
-      if (!server.existsDatabase(databaseName)) {
-        exchange.setStatusCode(404);
-        exchange.getResponseSender().send("Database '" + databaseName + "' not found");
+      // One closed because nobody used it is held, and opened again below (issue #15621): a 404 tells the follower that the
+      // cluster's leader lost it
+      if (!server.isDatabaseOpenOrIdle(databaseName)) {
+        sendNotFound(exchange, databaseName);
         return;
       }
 
@@ -433,6 +456,8 @@ public class SnapshotHttpHandler implements HttpHandler {
           configuredFallbackLock.unlock();
       }
     } finally {
+      if (keepOpen != null)
+        keepOpen.close();
       concurrencySemaphore.release();
     }
   }
@@ -595,9 +620,16 @@ public class SnapshotHttpHandler implements HttpHandler {
         // would mean hoisting the fallback's listing out of serveSnapshotZip and handing it to the streamer, and
         // the streamer is handed a null image on that branch precisely so a caller can tell the paths apart
         image = db.executeInReadLock(() -> {
+          // ON BOTH SIDES OF THE WINDOW (issue #14339): a save can publish a drop just before or just after it takes schema.json, and
+          // only the checksum of the schema it took tells which side the publication is on, see LocalSchema.droppedFilesNotNamedBy
+          final LocalSchema schema = db.getSchema().getEmbedded();
+          final Map<Path, List<String>> dropsBefore = schema.getPublishedDrops();
+          runHook(beforeWindowOpenedForTesting);
           final PageSnapshot window = db.getPageManager().openSnapshot(db);
           try {
-            return new SnapshotImage(window, listSealedStoresOrFail(new File(db.getDatabasePath()), databaseName));
+            runHook(afterWindowOpenedForTesting);
+            final Set<Path> leftOut = LocalSchema.droppedFilesNotNamedBy(schemaJsonOf(window), dropsBefore, schema.getPublishedDrops());
+            return new SnapshotImage(window, listSealedStoresOrFail(new File(db.getDatabasePath()), leftOut, databaseName));
           } catch (final RuntimeException | Error e) {
             // A WINDOW THAT NEVER REACHES A STREAMER IS NEVER CLOSED BY ONE: the finally below only covers the
             // image this block returns. SUPPRESSED RATHER THAN REPLACED - a close that fails on the way out must
@@ -645,11 +677,20 @@ public class SnapshotHttpHandler implements HttpHandler {
     }
   }
 
+  /**
+   * Answers 404 for a name this node holds no database under. The name is the caller's own text, so the body is declared
+   * plain text: nothing that reads the answer takes it for markup.
+   */
+  private static void sendNotFound(final HttpServerExchange exchange, final String databaseName) {
+    exchange.setStatusCode(404);
+    exchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "text/plain; charset=UTF-8");
+    exchange.getResponseSender().send("Database '" + databaseName + "' not found", StandardCharsets.UTF_8);
+  }
+
   private void handleChecksums(final HttpServerExchange exchange, final String databaseName) throws Exception {
     final var server = httpServer.getServer();
-    if (!server.existsDatabase(databaseName)) {
-      exchange.setStatusCode(404);
-      exchange.getResponseSender().send("Database '" + databaseName + "' not found");
+    if (!server.isDatabaseOpenOrIdle(databaseName)) {
+      sendNotFound(exchange, databaseName);
       return;
     }
 
@@ -821,9 +862,12 @@ public class SnapshotHttpHandler implements HttpHandler {
       return null;
 
     final String auth = authHeader.getFirst();
-    if (auth.startsWith("Basic ")) {
+    // The scheme in any case, as the HTTP API reads it (RFC 9110 11.1, issue #14600): an operator's "basic <credentials>" was
+    // refused here although the endpoint challenges with Basic
+    if (AbstractServerHttpHandler.hasAuthorizationScheme(auth, AbstractServerHttpHandler.AUTHORIZATION_BASIC)) {
       try {
-        final String decoded = new String(Base64.getDecoder().decode(auth.substring(6)));
+        final String decoded = new String(
+            Base64.getDecoder().decode(auth.substring(AbstractServerHttpHandler.AUTHORIZATION_BASIC.length()).trim()));
         final int colonPos = decoded.indexOf(':');
         if (colonPos > 0) {
           final String userName = decoded.substring(0, colonPos);
@@ -844,9 +888,8 @@ public class SnapshotHttpHandler implements HttpHandler {
     // lock for this whole callback, so a listing taken here is already paired with the configuration files read
     // under that same lock; the window path has no such lock left, which is why its set was captured with the
     // window (see streamThroughPointInTimeImage)
-    final List<ListedSealedStore> sealedFiles = image != null ?
-        image.sealedFiles() :
-        listSealedStoresOrFail(new File(db.getDatabasePath()), databaseName);
+    final LiveCapture live = image != null ? null : captureLive(db, databaseName);
+    final List<ListedSealedStore> sealedFiles = image != null ? image.sealedFiles() : live.sealedFiles();
     final long writeTimeoutMs = httpServer.getServer().getConfiguration().getValueAsLong(GlobalConfiguration.HA_SNAPSHOT_WRITE_TIMEOUT);
     final AtomicBoolean completed = new AtomicBoolean(false);
 
@@ -881,7 +924,7 @@ public class SnapshotHttpHandler implements HttpHandler {
       // final ZIP entry so the follower can detect a truncated download (issue #4831).
       final List<SnapshotManager.ManifestEntry> manifest = new ArrayList<>();
 
-      addConfigurationToZip(zipOut, db, snapshot, manifest);
+      addConfigurationToZip(zipOut, db, snapshot, live != null ? live.schemaJson() : null, manifest);
 
       // STREAMED BEFORE THE PAGE FILES, which is what lets the compaction pause be released early on the window
       // path (issue #7337): the page image is already fixed at the window's t0 no matter when its bytes go out,
@@ -1036,6 +1079,45 @@ public class SnapshotHttpHandler implements HttpHandler {
   }
 
   /**
+   * What the fallback of {@link #serveSnapshotZip} ships of the live files: {@code schema.json} read once, {@code null} when it is
+   * missing or a symbolic link (see {@link #addFileToZip}), and the sealed stores beside it, without the sealed file of a dropped type
+   * that is still on disk and that those bytes do not name (issue #14339).
+   */
+  record LiveCapture(byte[] schemaJson, List<ListedSealedStore> sealedFiles) {
+  }
+
+  static LiveCapture captureLive(final DatabaseInternal db, final String databaseName) {
+    final LocalSchema schema = db.getSchema().getEmbedded();
+    final Map<Path, List<String>> dropsBefore = schema.getPublishedDrops();
+    final byte[] schemaJson = readLiveSchemaJson(schema, databaseName);
+    final Set<Path> leftOut = LocalSchema.droppedFilesNotNamedBy(schemaJson, dropsBefore, schema.getPublishedDrops());
+    return new LiveCapture(schemaJson, listSealedStoresOrFail(new File(db.getDatabasePath()), leftOut, databaseName));
+  }
+
+  /** The live {@code schema.json}, {@code null} when it is missing or a symbolic link (see {@link #addFileToZip}). */
+  private static byte[] readLiveSchemaJson(final LocalSchema schema, final String databaseName) {
+    final Path schemaFile = schema.getConfigurationFile().toPath();
+    try {
+      return Files.exists(schemaFile) && !Files.isSymbolicLink(schemaFile) ? Files.readAllBytes(schemaFile) : null;
+    } catch (final IOException e) {
+      throw new DatabaseOperationException("Cannot read the schema of database '" + databaseName + "' to ship it", e);
+    }
+  }
+
+  private static void runHook(final Runnable hook) {
+    if (hook != null)
+      hook.run();
+  }
+
+  /** The {@code schema.json} the window took, {@code null} when it took none. */
+  private static byte[] schemaJsonOf(final PageSnapshot window) {
+    for (final PageSnapshot.SnapshotConfigFile config : window.getConfigurationFiles())
+      if (LocalSchema.SCHEMA_FILE_NAME.equals(config.fileName()))
+        return config.content();
+    return null;
+  }
+
+  /**
    * The sealed-store listing this handler uses, which refuses to answer "this database has none" for a directory
    * it could not read (code review on PR #7708).
    * <p>
@@ -1056,8 +1138,9 @@ public class SnapshotHttpHandler implements HttpHandler {
    * <p>
    * Package-private and static so the refusal can be driven from a test without an HTTP exchange.
    */
-  static List<ListedSealedStore> listSealedStoresOrFail(final File databaseDirectory, final String databaseName) {
-    final List<ListedSealedStore> sealedFiles = ListedSealedStore.listOrNull(databaseDirectory);
+  static List<ListedSealedStore> listSealedStoresOrFail(final File databaseDirectory, final Set<Path> leftOut,
+      final String databaseName) {
+    final List<ListedSealedStore> sealedFiles = ListedSealedStore.listOrNull(databaseDirectory, leftOut);
     if (sealedFiles == null)
       throw new DatabaseOperationException("Cannot list the directory of database '" + databaseName
           + "' to archive its TimeSeries sealed stores: a snapshot taken on the assumption that there are none "
@@ -1236,6 +1319,15 @@ public class SnapshotHttpHandler implements HttpHandler {
    */
   static void addConfigurationToZip(final ZipOutputStream zipOut, final DatabaseInternal db,
       final PageSnapshot snapshot, final List<SnapshotManager.ManifestEntry> manifest) throws Exception {
+    addConfigurationToZip(zipOut, db, snapshot, snapshot != null ? null : readLiveSchemaJson(db.getSchema().getEmbedded(), db.getName()),
+        manifest);
+  }
+
+  /**
+   * @param liveSchemaJson on the fallback path, the {@code schema.json} {@link #captureLive} read, whose sealed stores the ship carries
+   */
+  static void addConfigurationToZip(final ZipOutputStream zipOut, final DatabaseInternal db, final PageSnapshot snapshot,
+      final byte[] liveSchemaJson, final List<SnapshotManager.ManifestEntry> manifest) throws Exception {
     if (snapshot != null) {
       for (final PageSnapshot.SnapshotConfigFile config : snapshot.getConfigurationFiles())
         addBytesToZip(zipOut, config.fileName(), config.content(), manifest);
@@ -1246,9 +1338,8 @@ public class SnapshotHttpHandler implements HttpHandler {
     if (configFile.exists())
       addFileToZip(zipOut, configFile, manifest);
 
-    final File schemaFile = ((LocalSchema) db.getSchema()).getConfigurationFile();
-    if (schemaFile.exists())
-      addFileToZip(zipOut, schemaFile, manifest);
+    if (liveSchemaJson != null)
+      addBytesToZip(zipOut, LocalSchema.SCHEMA_FILE_NAME, liveSchemaJson, manifest);
   }
 
   /**
