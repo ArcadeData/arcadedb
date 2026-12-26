@@ -46,6 +46,9 @@ import static org.assertj.core.api.Assertions.catchThrowable;
  * A Gremlin session (the remote {@code g.tx()} of the TinkerPop drivers) is served to the server administrator, and every
  * other user keeps sessionless traversals, which run under the type access of their group. A subclass running another
  * channelizer overrides the expected messages.
+ * <p>
+ * No test sends a request on a session after one that failed: TinkerPop's {@code UnifiedHandler} can drop it without an answer,
+ * and the driver then waits forever (issue #15911).
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
@@ -90,11 +93,11 @@ class GremlinSessionRequestsIT extends AbstractGremlinServerIT {
           .as("A sessionless traversal must honour the type access of the group").isNotNull();
 
       // ... and to the one that runs in a session
-      final Transaction tx = g.tx();
-      final GraphTraversalSource gtx = tx.begin();
-      assertThat(catchThrowable(() -> gtx.V().hasLabel("Probe").values("name").toList()))
+      final GraphTraversalSource readSession = g.tx().begin();
+      assertThat(catchThrowable(() -> readSession.V().hasLabel("Probe").values("name").toList()))
           .as("A session traversal must honour the type access of the group").hasStackTraceContaining(sessionReadError());
-      assertThat(catchThrowable(() -> gtx.addV("Probe").property("name", "added").iterate()))
+      final GraphTraversalSource writeSession = g.tx().begin();
+      assertThat(catchThrowable(() -> writeSession.addV("Probe").property("name", "added").iterate()))
           .as("A session traversal must not write a type the group has no access to").hasStackTraceContaining(sessionWriteError());
     } finally {
       cluster.close();
@@ -114,12 +117,9 @@ class GremlinSessionRequestsIT extends AbstractGremlinServerIT {
 
       assertThat(g.V().hasLabel("Probe").count().next()).as("a sessionless read keeps working").isEqualTo(1L);
 
-      final Transaction tx = g.tx();
-      final GraphTraversalSource gtx = tx.begin();
+      final GraphTraversalSource gtx = g.tx().begin();
       assertThat(catchThrowable(() -> gtx.addV("Probe").property("name", "added").iterate()))
           .as("A read-only user must not write from a session").hasStackTraceContaining(sessionWriteError());
-      // whatever the commit answers, the count checked below shows that nothing was written
-      catchThrowable(tx::commit);
     } finally {
       cluster.close();
     }
