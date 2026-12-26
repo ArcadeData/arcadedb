@@ -63,6 +63,8 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZonedDateTime;
+import java.time.temporal.ChronoField;
+import java.time.temporal.Temporal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -313,7 +315,7 @@ public class HashIndex implements IndexInternal {
   @Override
   public void put(final Object[] keys, final RID[] rids) {
     checkIsValid();
-    putConverted(keys, convertKeys(keys), rids);
+    putConverted(keys, convertWrittenKeys(keys), rids);
   }
 
   private void putConverted(final Object[] keys, final Object[] convertedKeys, final RID[] rids) {
@@ -340,7 +342,7 @@ public class HashIndex implements IndexInternal {
   @Override
   public void remove(final Object[] keys) {
     checkIsValid();
-    final Object[] convertedKeys = convertKeys(keys);
+    final Object[] convertedKeys = convertWrittenKeys(keys);
 
     if (getDatabase().getTransaction().getStatus() == TransactionContext.STATUS.BEGUN)
       getDatabase().getTransaction()
@@ -367,7 +369,7 @@ public class HashIndex implements IndexInternal {
       return;
     }
 
-    final Object[] convertedKeys = convertKeys(keys);
+    final Object[] convertedKeys = convertWrittenKeys(keys);
 
     if (getDatabase().getTransaction().getStatus() == TransactionContext.STATUS.BEGUN)
       getDatabase().getTransaction()
@@ -1016,6 +1018,22 @@ public class HashIndex implements IndexInternal {
     return null;
   }
 
+  /**
+   * The keys of a put or a remove, date-times cut to what the key type stores. A manual index is given them uncut, and the commit
+   * looks them up to check uniqueness, where a finer value equals no key.
+   */
+  private Object[] convertWrittenKeys(final Object[] keys) {
+    final Object[] convertedKeys = convertKeys(keys);
+    final byte[] keyTypes = bucket.declaredKeyTypes;
+    if (convertedKeys != null)
+      for (int i = 0; i < convertedKeys.length && i < keyTypes.length; ++i)
+        if (isFinerThanKey(convertedKeys[i], keyTypes[i])) {
+          final int nanos = DateUtils.getNanos(convertedKeys[i]);
+          convertedKeys[i] = ((Temporal) convertedKeys[i]).with(ChronoField.NANO_OF_SECOND, nanos - nanos % unitInNanos(keyTypes[i]));
+        }
+    return convertedKeys;
+  }
+
   /** The keys of the stored record {@code rid} as a build writes them: a value the key type cannot read is refused naming the record. */
   private Object[] convertStoredKeys(final Object[] keys, final boolean canonical, final RID rid) {
     try {
@@ -1077,13 +1095,16 @@ public class HashIndex implements IndexInternal {
   private static boolean isFinerThanKey(final Object key, final byte keyType) {
     if (!(key instanceof LocalDateTime || key instanceof ZonedDateTime || key instanceof Instant))
       return false;
-    final int unitInNanos = switch (keyType) {
+    return DateUtils.getNanos(key) % unitInNanos(keyType) != 0;
+  }
+
+  private static int unitInNanos(final byte keyType) {
+    return switch (keyType) {
       case BinaryTypes.TYPE_DATETIME_SECOND -> 1_000_000_000;
       case BinaryTypes.TYPE_DATETIME -> 1_000_000;
       case BinaryTypes.TYPE_DATETIME_MICROS -> 1_000;
       default -> 1;
     };
-    return DateUtils.getNanos(key) % unitInNanos != 0;
   }
 
   private void checkIsValid() {

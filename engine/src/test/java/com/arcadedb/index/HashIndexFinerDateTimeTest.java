@@ -19,8 +19,11 @@
 package com.arcadedb.index;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.RID;
+import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -109,6 +112,50 @@ class HashIndexFinerDateTimeTest extends TestHelper {
     assertThat(index.getType()).isEqualTo(Schema.INDEX_TYPE.HASH);
     assertThat(index.get(new Object[] { LocalDateTime.parse("2026-01-01T10:00:00.123") }).hasNext()).isTrue();
     assertThat(index.get(new Object[] { Instant.parse("2026-01-01T10:00:00.123456Z") }).hasNext()).isFalse();
+  }
+
+  /** A manual index is given the values as they are, and checks its uniqueness with them. */
+  @ParameterizedTest(name = "{0} {2}")
+  @CsvSource({ "DATETIME_SECOND, 2026-01-01T10:00:00, 2026-01-01T10:00:00.5", "DATETIME, 2026-01-01T10:00:00.123, 2026-01-01T10:00:00.123456",
+      "DATETIME, 1969-12-31T23:59:59.999, 1969-12-31T23:59:59.999000001",
+      "DATETIME_MICROS, 2026-01-01T10:00:00.123456, 2026-01-01T10:00:00.123456789" })
+  void aUniqueManualIndexRefusesAFinerValueOfAStoredKey(final Type keyType, final LocalDateTime stored, final LocalDateTime finer) {
+    final Index index = database.getSchema().buildManualIndex("manual", new Type[] { keyType }).withType(Schema.INDEX_TYPE.HASH)
+        .withUnique(true).create();
+    final RID first = newRecord();
+    final RID second = newRecord();
+    database.transaction(() -> index.put(new Object[] { stored }, new RID[] { first }));
+    assertThat(catchThrowable(() -> database.transaction(() -> index.put(new Object[] { finer }, new RID[] { second }))))
+        .isInstanceOf(DuplicatedKeyException.class);
+  }
+
+  /** What a transaction puts into a manual index under a finer value is the stored key, for itself too. */
+  @Test
+  void aManualIndexCutsTheValuesItIsGiven() {
+    final Index index = database.getSchema().buildManualIndex("manual", new Type[] { Type.DATETIME }).withType(Schema.INDEX_TYPE.HASH)
+        .withUnique(true).create();
+    final Object[] stored = { LocalDateTime.parse("2026-01-01T10:00:00.123") };
+    final Object[] finer = { LocalDateTime.parse("2026-01-01T10:00:00.123456") };
+    final RID rid = newRecord();
+    database.transaction(() -> {
+      index.put(finer, new RID[] { rid });
+      assertThat(index.get(stored).hasNext()).isTrue();
+      assertThat(index.get(finer).hasNext()).isFalse();
+      index.remove(finer, rid);
+      assertThat(index.get(stored).hasNext()).isFalse();
+      index.put(finer, new RID[] { rid });
+    });
+    assertThat(index.get(stored).hasNext()).isTrue();
+    database.transaction(() -> index.remove(finer));
+    assertThat(index.get(stored).hasNext()).isFalse();
+  }
+
+  /** A record that lives, so the uniqueness check takes its entry for a real one. */
+  private RID newRecord() {
+    database.getSchema().getOrCreateDocumentType("Held");
+    final RID[] rid = new RID[1];
+    database.transaction(() -> rid[0] = database.newDocument("Held").save().getIdentity());
+    return rid[0];
   }
 
   private static Object inNewYork(final LocalDateTime time) {
