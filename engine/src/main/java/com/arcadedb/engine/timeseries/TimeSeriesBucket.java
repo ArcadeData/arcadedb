@@ -1807,7 +1807,7 @@ public class TimeSeriesBucket extends PaginatedComponent implements PageApplyLis
     final List<String> problems = new ArrayList<>();
     final List<String> repairs = new ArrayList<>();
 
-    final long fileSize = file.getSize();
+    final long fileSize = file.getSizeBetweenAppends();
     if (fileSize % pageSize != 0)
       problems.add("the file is " + fileSize + " bytes, which is not a whole number of " + pageSize
           + "-byte pages: it was written at a different page size, or its tail was truncated");

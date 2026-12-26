@@ -574,6 +574,20 @@ public class PaginatedComponentFile extends ComponentFile {
   }
 
   /**
+   * The length of the file while no page is being appended to it: waits for the append in progress, if any. {@link #getSize()} can be
+   * asked in the middle of one, when the file ends with a part of the page that the flush thread is writing, so a caller that takes a
+   * partial last page for damage has to ask here.
+   */
+  public long getSizeBetweenAppends() throws IOException {
+    extendLock.lock();
+    try {
+      return getSize();
+    } finally {
+      extendLock.unlock();
+    }
+  }
+
+  /**
    * Whole pages this file holds. A field read, not a syscall - see {@link #totalPages} for why the two are the same
    * number and why the difference matters (#6132).
    */

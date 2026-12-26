@@ -20,6 +20,8 @@ package com.arcadedb.engine.timeseries;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.engine.BasePage;
+import com.arcadedb.engine.PageManager;
+import com.arcadedb.engine.PaginatedComponentFile;
 import com.arcadedb.engine.codec.DeltaOfDeltaCodec;
 import com.arcadedb.engine.codec.DictionaryCodec;
 import com.arcadedb.engine.codec.GorillaXORCodec;
@@ -28,16 +30,26 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.FileUtils;
+import com.arcadedb.utility.ShortTransferFileChannel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.util.Collection;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -451,6 +463,70 @@ class TimeSeriesCheckDatabaseTest {
       assertThat(corruptedTypesOf(row)).containsExactly("Cpu");
       assertThat(warningsOf(row)).anyMatch(w -> w.contains("timeseries 'Cpu'")
           && w.contains("not a whole number of"));
+    }
+
+    /**
+     * A page that is being appended to the file in this moment is no damage. The flush thread is held in the middle of that write,
+     * where the file ends with a part of the page: the check waits for the write, and does not report the length it has until then.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void aPageThatIsBeingAppendedIsNoDamage(final boolean ofTheDictionary) throws Exception {
+      final TimeSeriesEngine engine = createType("Cpu");
+      final PaginatedComponentFile file = ofTheDictionary ?
+          engine.getTagDictionary().getComponentFile() :
+          engine.getShard(0).getMutableBucket().getComponentFile();
+      assertThat(PageManager.INSTANCE.waitAllPagesOfDatabaseAreFlushed(database)).isTrue();
+
+      final Field field = PaginatedComponentFile.class.getDeclaredField("channel");
+      field.setAccessible(true);
+      final FileChannel channel = (FileChannel) field.get(file);
+      final Field lock = PaginatedComponentFile.class.getDeclaredField("extendLock");
+      lock.setAccessible(true);
+      final ReentrantLock appending = (ReentrantLock) lock.get(file);
+      final CountDownLatch halfWritten = new CountDownLatch(1);
+      final CountDownLatch goOn = new CountDownLatch(1);
+      field.set(file, new ShortTransferFileChannel(channel, 4096) {
+        @Override
+        public int write(final ByteBuffer src, final long position) throws IOException {
+          final int written = super.write(src, position);
+          if (src.hasRemaining() && size() % file.getPageSize() != 0) {
+            halfWritten.countDown();
+            try {
+              goOn.await();
+            } catch (final InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          }
+          return written;
+        }
+      });
+
+      final AtomicReference<Result> report = new AtomicReference<>();
+      final Thread check = new Thread(() -> report.set(runCheck()));
+      try {
+        appendRows(engine, 200);
+        assertThat(halfWritten.await(30, TimeUnit.SECONDS)).as("a page is being appended").isTrue();
+        assertThat(file.getSize() % file.getPageSize()).isNotZero();
+
+        check.start();
+        // it has its answer, or it waits for the write (the deadline is for a check that waits for anything else)
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (check.isAlive() && !appending.hasQueuedThread(check) && System.nanoTime() < deadline)
+          Thread.onSpinWait();
+      } finally {
+        goOn.countDown();
+        check.join(30_000);
+        PageManager.INSTANCE.waitAllPagesOfDatabaseAreFlushed(database);
+        field.set(file, channel);
+      }
+
+      assertThat(report.get()).isNotNull();
+      assertThat(warningsOf(report.get())).isEmpty();
+      assertThat(corruptedTypesOf(report.get())).isEmpty();
+      assertThat(report.get().<Long>getProperty("totalTimeSeriesSamples")).isEqualTo(200L);
+      assertThat(file.getSize() % file.getPageSize()).isZero();
+      assertThat(warningsOf(runCheck())).isEmpty();
     }
 
     /**
