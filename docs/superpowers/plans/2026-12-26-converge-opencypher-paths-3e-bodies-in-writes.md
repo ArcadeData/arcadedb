@@ -18,7 +18,7 @@
 ## Design
 1. **The plan is kept, the chain is not.** The physical plan of a body holds no rows, so it is planned once and kept in the plan cache. The step chain and its context stay new for every outer row, as today, so nothing read for one row reaches the next.
 2. **The body knows that its statement writes, when it runs.** Kept tables and rows live in the context of the body, which is new for every outer row here, so nothing outlives a row and the plan is the same as in a statement that only reads: no flag in the planner or in the cache key. Within one run of a body that only reads nothing writes, so the `isReadOnly()` checks of the optimizer may ask about the body. The one exception is a hop between two bound nodes, which must load the relationship it hands out: it asks its context.
-3. **Views.** A body may run after a write of the same statement, and a view would not show that write. The body reads no view once the transaction holds changes. It may read one before that. Each batch of `IN TRANSACTIONS` reads the views as the batches before left them, and a kept plan is made again when the schema changed, or a view it reads can no longer be used.
+3. **Views.** A body may run after a write of the same statement, and a view would not show that write. The body reads no view once the transaction holds changes. It may read one before that. A body that starts after a batch of `IN TRANSACTIONS` committed reads the views as that commit left them, and a kept plan is made again when the schema changed, or a view it reads can no longer be used.
 4. **Part B uses the segment rules of step 3c** (`segmentRoute`, `readRangesFirstWhereWritten`), with the seed row as input. The eager barriers come from the clauses, so they do not change.
 
 ## Main risks

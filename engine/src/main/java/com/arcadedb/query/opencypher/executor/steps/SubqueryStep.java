@@ -56,7 +56,6 @@ import com.arcadedb.query.opencypher.executor.WrittenCopy;
 import com.arcadedb.query.opencypher.parser.ReturnScope;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
-import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.QueryStatistics;
@@ -617,6 +616,7 @@ public class SubqueryStep extends AbstractExecutionStep {
         final List<List<Result>> innerResultsPerRow = new ArrayList<>(batch.size());
         final String transactionId = String.valueOf(++batchNumber);
         committedWrites = commitStatementWrites(committedWrites);
+        statementCommitted(context);
         final boolean callerTransaction = database.isTransactionActive();
         final int nesting = database.getNestedTransactions();
         // A label the batch writes replaces the node by a new record, noted for the outer rows to follow: a batch that does not
@@ -632,10 +632,6 @@ public class SubqueryStep extends AbstractExecutionStep {
         final boolean outermostBatch = context.getCachedValue(INSIDE_BATCH_KEY) == null;
         if (outermostBatch)
           context.setCachedValue(INSIDE_BATCH_KEY, Boolean.TRUE);
-        // The bodies of this batch read the graph views as the batches before left them, and the outer rows go on with their own pins
-        final GraphViewPins outerPins = context.getGraphViewPins();
-        if (outerPins != null && context instanceof BasicCommandContext basicContext)
-          basicContext.setGraphViewPins(outerPins.renewed());
         try {
           for (final Result outerRow : batch) {
             final long begin = context.isProfiling() ? System.nanoTime() : 0;
@@ -669,6 +665,7 @@ public class SubqueryStep extends AbstractExecutionStep {
           // and the record can no longer be taken back (issue #13221)
           DeferredExistenceChecks.checkBeforeCommit(database);
           commitBatch();
+          statementCommitted(context);
         } catch (final TimeoutException | HeapLimitExceededException | QueryHeapBudgetExceededException e) {
           // The statement's deadline and the limits of the heap it may hold end it whatever ON ERROR says: it is not a failure of
           // the batch's own work
@@ -707,8 +704,6 @@ public class SubqueryStep extends AbstractExecutionStep {
         } finally {
           if (outermostBatch)
             context.setCachedValue(INSIDE_BATCH_KEY, null);
-          if (outerPins != null && context instanceof BasicCommandContext basicContext)
-            basicContext.setGraphViewPins(outerPins);
           // The batch either committed or was taken back: its notes can no longer be restored
           if (labelReplacements != null)
             LabelReplacements.of(context).release(labelReplacements);
@@ -786,6 +781,13 @@ public class SubqueryStep extends AbstractExecutionStep {
   public static void inheritInsideBatch(final CommandContext inner, final CommandContext outer) {
     if (outer != null && outer.getCachedValue(INSIDE_BATCH_KEY) != null)
       inner.setCachedValue(INSIDE_BATCH_KEY, Boolean.TRUE);
+  }
+
+  /** The bodies that start from here on read the graph views as this commit left them (issue #15593). */
+  private static void statementCommitted(final CommandContext context) {
+    final GraphViewPins pins = context.getGraphViewPins();
+    if (pins != null)
+      pins.statementCommitted();
   }
 
   /**

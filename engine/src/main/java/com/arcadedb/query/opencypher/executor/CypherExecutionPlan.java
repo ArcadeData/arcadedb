@@ -824,12 +824,12 @@ public class CypherExecutionPlan {
   /**
    * Makes a nested plan read the graph views through the pins of the statement it is part of, and a top-level plan open that
    * statement's scope (issue #10415): every operator of the statement, the nested plans' included, then reads one snapshot of
-   * each view however many times it is rebuilt meanwhile. A plan that takes no node from a view narrows the scope for itself and
+   * each view however many times it is rebuilt meanwhile, until the statement itself commits (issue #15593). A plan that takes no node from a view narrows the scope for itself and
    * the plans nested in it (issue #15997).
    */
   private void inheritGraphViewPins(final BasicCommandContext context, final CommandContext outerContext) {
     final GraphViewPins outerPins = outerContext != null ? outerContext.getGraphViewPins() : null;
-    final GraphViewPins pins = outerPins != null ? outerPins : new GraphViewPins();
+    final GraphViewPins pins = outerPins != null ? outerPins.forBody() : new GraphViewPins();
     context.setGraphViewPins(viewNodes ? pins : pins.withholdingNodes());
   }
 

@@ -364,7 +364,8 @@ class CypherMatchInWritingBodyTest extends TestHelper {
    * committed, the runs that follow read what was written.
    */
   @ParameterizedTest
-  @CsvSource({ "SYNCHRONOUS,''", "SYNCHRONOUS,' IN TRANSACTIONS OF 1 ROW'", "OFF,''", "OFF,' IN TRANSACTIONS OF 1 ROW'" })
+  @CsvSource({ "SYNCHRONOUS,''", "SYNCHRONOUS,' IN TRANSACTIONS OF 1 ROW'", "ASYNCHRONOUS,''",
+      "ASYNCHRONOUS,' IN TRANSACTIONS OF 1 ROW'", "OFF,''", "OFF,' IN TRANSACTIONS OF 1 ROW'" })
   void aBodyDoesNotReadAViewPastWhatTheStatementWrote(final String updateMode, final String inTransactions) {
     view(database, updateMode);
     final String query = "UNWIND [1, 2, 3] AS k CALL (k) { MATCH (a:A {id: 1})-[:R]->(b)-[:R]->(c) WITH a, count(c) AS n "
@@ -380,6 +381,36 @@ class CypherMatchInWritingBodyTest extends TestHelper {
     view(database);
     assertThat(rows("UNWIND [1, 2, 3] AS k CALL (k) { MATCH (a:A {id: 1}) WITH a, COLLECT { MATCH (a)-[:R]->(b) RETURN b.id } AS l "
         + "CREATE (a)-[:R]->(a) RETURN size(l) AS n } IN TRANSACTIONS OF 1 ROW RETURN k, n")).containsExactlyInAnyOrder("1-2", "2-3", "3-4");
+  }
+
+  /** Nor does a body of a clause after the batches, which runs between two of them. */
+  @ParameterizedTest
+  @ValueSource(strings = { "SYNCHRONOUS", "ASYNCHRONOUS", "OFF" })
+  void aBodyAfterTheBatchesReadsWhatTheyCommitted(final String updateMode) {
+    view(database, updateMode);
+    final String loops = "UNWIND [1, 2, 3] AS k CALL (k) { MATCH (a:A {id: 1}) CREATE (a)-[:R]->(a) } IN TRANSACTIONS OF 1 ROW ";
+    final String[] bodies = { "CALL (k) { MATCH (a:A {id: 1})-[:R]->(b)-[:R]->(c) RETURN count(c) AS n } RETURN k, n",
+        "RETURN k, COUNT { MATCH (a:A {id: 1})-[:R]->(b)-[:R]->(c) RETURN c } AS n",
+        "RETURN k, size(COLLECT { MATCH (a:A {id: 1})-[:R]->(b) RETURN b.id }) AS n",
+        // the batches run in a body that writes, whose outer rows are all read first
+        "RETURN k, n" };
+    final String[][] expected = { { "1-5", "2-9", "3-15" }, { "1-5", "2-9", "3-15" }, { "1-3", "2-4", "3-5" }, { "1-5", "2-5", "3-5" } };
+    for (int i = 0; i < bodies.length; i++) {
+      final String query = i < 3 ? loops + bodies[i] : "UNWIND [1, 2, 3] AS k CALL (k) { CALL (k) { MATCH (a:A {id: 1}) "
+          + "CREATE (a)-[:R]->(a) } IN TRANSACTIONS OF 1 ROW } CALL (k) { MATCH (a:A {id: 1})-[:R]->(b) RETURN count(b.id) AS n } " + bodies[i];
+      assertThat(rows(query)).as(query).containsExactlyInAnyOrder(expected[i]);
+      database.transaction(() -> rows("MATCH (a:A {id: 1})-[r:R]->(a) DELETE r"));
+    }
+  }
+
+  /** What such a body writes is written on what the batch before it created. */
+  @Test
+  void aBodyAfterTheBatchesWritesOnWhatTheyCreated() {
+    view(database);
+    assertThat(rows("UNWIND [1, 2, 3] AS k CALL (k) { MATCH (a:A {id: 1}) CREATE (a)-[:R]->(:A {id: 100 + k})-[:R]->(:T {code: 100 + k}) } "
+        + "IN TRANSACTIONS OF 1 ROW CALL (k) { MATCH (a:A {id: 1})-[:R]->(b)-[:R]->(c) WHERE c.code = 100 + k SET c.x = 1 "
+        + "RETURN count(c) AS c } RETURN k, c")).containsExactlyInAnyOrder("1-1", "2-1", "3-1");
+    assertThat(rows("MATCH (t:T) WHERE t.code > 100 AND t.x = 1 RETURN t.code")).containsExactlyInAnyOrder("101", "102", "103");
   }
 
   /** In a branch of a UNION next to one that writes no body reads a view, nor holds a node of one that shows what the other wrote. */
