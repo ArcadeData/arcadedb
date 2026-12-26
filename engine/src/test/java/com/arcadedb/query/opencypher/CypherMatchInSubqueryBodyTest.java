@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
@@ -492,6 +493,33 @@ class CypherMatchInSubqueryBodyTest extends TestHelper {
     final String stops = "MATCH (o:Outer1) CALL (o) { MATCH (n:Item) WHERE n.id >= 0 RETURN n.id AS x LIMIT 3 } RETURN o.id, count(x) AS c";
     assertThat(rows(stops)).hasSize(100);
     BothPaths.assertBothPathsAgree(database, "MATCH (o:Outer1) WHERE EXISTS { MATCH (n:Item) WHERE n.g > o.g } RETURN o.id", Map.of());
+  }
+
+  /** What a body keeps for the next outer rows counts against the heap budget of the queries: past it nothing is kept, and the rows stay. */
+  @Test
+  void whatABodyKeepsIsChargedToTheHeapBudget() {
+    database.command("sql", "CREATE VERTEX TYPE Heavy");
+    final String text = "x".repeat(2_000);
+    database.transaction(() -> {
+      for (int i = 0; i < 1_500; i++)
+        database.newVertex("Heavy").set("id", i).set("key", text + i).save();
+    });
+    final long previous = GlobalConfiguration.QUERY_MAX_HEAP_RAM.getValueAsLong();
+    for (final String query : new String[] {
+        "MATCH (a:Heavy) WHERE a.id < 20 CALL (a) { MATCH (n:Heavy) WHERE n.key = a.key RETURN n.id AS x } RETURN x",
+        "MATCH (a:Heavy) WHERE a.id < 20 CALL (a) { MATCH (n:Heavy) WHERE n.id >= 0 RETURN n.key AS k } RETURN count(k) AS x" })
+      try {
+        long before = readRecords();
+        final List<String> rows = rows(query);
+        assertThat(readRecords() - before).as("kept: %s", query).isLessThan(8_000);
+
+        GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1L);
+        before = readRecords();
+        assertThat(rows(query)).as(query).containsExactlyInAnyOrderElementsOf(rows);
+        assertThat(readRecords() - before).as("not kept: %s", query).isGreaterThan(25_000);
+      } finally {
+        GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(previous);
+      }
   }
 
   /** A body that returns only the distinct ends of a walk of any length visits each node once, and not once per path between the two. */

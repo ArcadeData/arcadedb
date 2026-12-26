@@ -130,8 +130,9 @@ public class CartesianProduct extends AbstractPhysicalOperator {
 
   /**
    * Keeps the rows of the right input for the next runs on the same context, those of the body of a subquery for the next outer rows
-   * (#15593): the second run records them, the later ones read nothing. The steps keep the candidates of a scan in the same way. Only
-   * for a statement that writes nothing.
+   * (#15593): the second run records them, the later ones read nothing. The steps keep the candidates of a scan in the same way. The
+   * rows are charged to the query, which holds them until it ends, and are not kept past its budget. Only for a statement that writes
+   * nothing.
    */
   public void setKeepRight(final boolean keepRight) {
     this.keepRight = keepRight;
@@ -165,8 +166,8 @@ public class CartesianProduct extends AbstractPhysicalOperator {
       kept.ranBefore = true;
       return right.execute(context, nRecords);
     }
-    return record(right.execute(context, nRecords), kept, new RowBuffer(null, OperationHeapLimit.of(context.getDatabase(),
-        "Cartesian product"), 0));
+    return record(right.execute(context, nRecords), kept, new RowBuffer(null, OperationHeapLimit.of(context, "Cartesian product"),
+        0));
   }
 
   private static ResultSet replay(final RowBuffer rows) {

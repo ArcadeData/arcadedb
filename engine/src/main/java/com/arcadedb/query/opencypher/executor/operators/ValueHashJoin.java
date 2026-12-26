@@ -325,8 +325,9 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
       private boolean buildKept(final KeptTable kept) {
         if (right.getEstimatedCardinality() > MAX_KEPT_ROWS)
           return false;
-        // No bytes are charged to the query, which has no end this operator hears of: the rows are record ids, and capped
-        joinLimit = OperationHeapLimit.of(context.getDatabase(), "hash join");
+        // Charged to the query, which holds the table until it ends: the bytes go back with the query's tracker, as those of the scans
+        // of IncomingEdgeLookup do. Past the budget the table is not kept
+        joinLimit = OperationHeapLimit.of(context, "hash join");
         buildRows = new RowBuffer(context.getDatabase(), joinLimit, 1);
         rowsByKey = new HashMap<>();
         unhashableRows = new IntList();
@@ -342,7 +343,7 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
           if (buildRows.size() >= MIN_ROWS_TO_JUDGE && rowsByKey.size() < MIN_KEPT_KEYS)
             return false;
           complete = true;
-        } catch (final HeapLimitExceededException e) {
+        } catch (final HeapLimitExceededException | QueryHeapBudgetExceededException e) {
           return false;
         } finally {
           if (!complete)
