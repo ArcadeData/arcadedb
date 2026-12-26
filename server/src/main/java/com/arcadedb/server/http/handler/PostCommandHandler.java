@@ -359,7 +359,7 @@ public class PostCommandHandler extends AbstractQueryHandler {
     // materializeResultSet before any cap could look at it. With the ceiling in the cap the engine stops one row past it (issue #5719).
     // Only the caller's own value needs clamping here: getDefaultRowLimit() is already bounded by the ceiling.
     final int maxResultRows = getMaxResultRows();
-    // A peer's forward for a caller that is no HTTP client: the ceiling takes the place of the default (issue #15996), so a longer
+    // A peer's forward in a body the peer built itself: the ceiling takes the place of the default (issue #15996), so a longer
     // answer is cut there, while a LIMIT of the command above the ceiling is refused as for any caller
     final boolean noDefaultLimit = exchange.getAttachment(FORWARDED_NO_DEFAULT_LIMIT) != null;
     final int defaultLimit = !noDefaultLimit ? getDefaultRowLimit() : maxResultRows > 0 ? maxResultRows : -1;

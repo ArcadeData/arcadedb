@@ -25,9 +25,16 @@ import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.ProtocolContext;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ForwardedRequestIdContext;
 
 import org.junit.jupiter.api.Test;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.util.Base64;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -129,8 +136,42 @@ class RaftForwardedResultLimitIT extends BaseRaftHATest {
         .<Long>getProperty("c")).isZero();
   }
 
+  /** Issue #16079: without an X-Request-Id the follower dropped the request's limit, and said that nothing was cut. */
   @Test
-  void aForwardForAnHttpClientKeepsTheDefaultLimit() {
+  void anHttpClientGetsTheSameAnswerFromAFollowerAsFromTheLeader() throws Exception {
+    final int leader = findLeaderIndex();
+    createRows(leader, "Http", ROWS);
+    final String update = "UPDATE Http SET n = n + 1 RETURN AFTER";
+
+    for (final int node : new int[] { leader, leader == 0 ? 1 : 0 })
+      for (final String requestId : new String[] { null, "limit-16079-" + node }) {
+        final String as = (node == leader ? "leader" : "follower") + ", X-Request-Id " + requestId;
+        assertAnswer(as, postCommand(node, update, 50, requestId), ROWS, false);
+        assertAnswer(as, postCommand(node, update, -1, requestId), ROWS, false);
+        assertAnswer(as, postCommand(node, update, 5, requestId), 5, true);
+        assertAnswer(as, postCommand(node, update, null, requestId), DEFAULT_LIMIT, true);
+      }
+  }
+
+  @Test
+  void anHttpClientOfAFollowerIsRefusedAnAnswerOverTheCeilingAndNothingIsWritten() throws Exception {
+    final int leader = findLeaderIndex();
+    createRows(leader, "HttpOver", CEILING + 1);
+
+    for (final int node : new int[] { leader, leader == 0 ? 1 : 0 })
+      for (final String requestId : new String[] { null, "ceiling-16079-" + node }) {
+        final HttpResponse<String> response = postCommand(node, "UPDATE HttpOver SET n = 1000 RETURN AFTER", -1, requestId);
+        assertThat(response.statusCode()).isEqualTo(413);
+        assertThat(new JSONObject(response.body()).getString("exceptionArgs")).isEqualTo(String.valueOf(CEILING));
+      }
+
+    assertThat(getServerDatabase(leader, getDatabaseName()).query("sql", "SELECT count(*) AS c FROM HttpOver WHERE n = 1000").next()
+        .<Long>getProperty("c")).isZero();
+  }
+
+  /** A forward that is not the client's whole request, as in a session: the node serving the client applies the limit itself. */
+  @Test
+  void aRebuiltForwardForAnHttpClientAnswersAllItsRows() {
     final int leader = findLeaderIndex();
     final int node = leader == 0 ? 1 : 0;
     final Database follower = createRows(leader, "Web", ROWS);
@@ -140,10 +181,35 @@ class RaftForwardedResultLimitIT extends BaseRaftHATest {
     final String protocol = ProtocolContext.get();
     ProtocolContext.set("http");
     try {
-      assertThat(count(follower, "sql", "UPDATE Web SET n = n + 1 RETURN AFTER")).isEqualTo(DEFAULT_LIMIT);
+      assertThat(count(follower, "sql", "UPDATE Web SET n = n + 1 RETURN AFTER")).isEqualTo(ROWS);
     } finally {
       ProtocolContext.set(protocol);
       context.setCurrentUser(null);
+    }
+  }
+
+  private static void assertAnswer(final String as, final HttpResponse<String> response, final int rows, final boolean truncated) {
+    assertThat(response.statusCode()).as(as).isEqualTo(200);
+    final JSONObject answer = new JSONObject(response.body());
+    assertThat(answer.getJSONArray("result").length()).as(as).isEqualTo(rows);
+    assertThat(answer.getBoolean("truncated")).as(as).isEqualTo(truncated);
+  }
+
+  private HttpResponse<String> postCommand(final int node, final String command, final Integer limit, final String requestId)
+      throws Exception {
+    final JSONObject body = new JSONObject().put("language", "sql").put("command", command);
+    if (limit != null)
+      body.put("limit", limit);
+    final HttpRequest.Builder request = HttpRequest.newBuilder(
+            URI.create(getServerHttpUrl(node, "/api/v1/command/" + getDatabaseName())))//
+        .header("Content-Type", "application/json")//
+        .header("Authorization",
+            "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes()));
+    if (requestId != null)
+      request.header("X-Request-Id", requestId);
+    try (final HttpClient client = HttpClient.newHttpClient()) {
+      return client.send(request.POST(HttpRequest.BodyPublishers.ofString(body.toString())).build(),
+          HttpResponse.BodyHandlers.ofString());
     }
   }
 
