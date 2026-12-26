@@ -22,6 +22,8 @@ import com.arcadedb.database.Database;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -30,6 +32,10 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -51,6 +57,7 @@ import static com.arcadedb.postgres.PostgresWireMessages.sendSimpleQuery;
 import static com.arcadedb.postgres.PostgresWireMessages.sendSync;
 import static com.arcadedb.postgres.PostgresWireMessages.sqlStateOf;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 /**
@@ -997,7 +1004,7 @@ class PostgresAbortedTransactionIT extends PostgresWireProtocolTestBase {
    * {@code Describe('P')} would answer {@code NoData} (issue #7905) - but never set
    * {@code portal.transactionControl}, which the healthy Parse branch sets for the same three keywords.
    * <p>
-   * The recovery itself worked, because that branch rolls the engine transaction back on the spot. The
+   * The recovery itself worked, because that branch rolled the engine transaction back on the spot (now Execute does). The
    * PREPARED STATEMENT it left behind did not: every later Bind of it produced a portal carrying no
    * transaction-control marker, so {@code applyTransactionControl()} returned false, {@code executeCommand()}'s
    * {@code ignoreExecution} arm answered {@code CommandComplete ROLLBACK} anyway, and the open transaction was
@@ -1021,6 +1028,8 @@ class PostgresAbortedTransactionIT extends PostgresWireProtocolTestBase {
   private static final String REBIND_TYPE = "Issue8030Rebind";
   private static final String RECOVERY_COMMIT_TYPE = "Issue8030Commit";
   private static final String RECOVERY_REPLAY_TYPE = "Issue8030Replay";
+  private static final String ONLY_PREPARED_TYPE = "OnlyPreparedCommit";
+  private static final String PGJDBC_TYPE = "PgjdbcCommit";
 
   // Regression: #8030
   @Test
@@ -1038,8 +1047,7 @@ class PostgresAbortedTransactionIT extends PostgresWireProtocolTestBase {
 
         abortAnExplicitTransaction(out, in);
 
-        // The recovery round trip, exactly as the #6548 tests drive it but through a NAMED statement: the
-        // Parse recovers the block on the spot and registers "rb" for the Bind pipelined behind it.
+        // The recovery round trip, exactly as the #6548 tests drive it but through a NAMED statement.
         sendParse(out, "rb", "ROLLBACK");
         sendBind(out, "rbp", "rb");
         sendExecute(out, "rbp");
@@ -1117,57 +1125,106 @@ class PostgresAbortedTransactionIT extends PostgresWireProtocolTestBase {
         .as("the write the second portal rolled back must not be committed").isZero();
   }
 
-  // Regression: #8030
+  /**
+   * What a Parse registers does not depend on the state of the transaction it arrives in: a COMMIT parsed in an aborted
+   * block ends that block as a rollback, and every later use of the statement commits, as in PostgreSQL. It used to be
+   * registered as a ROLLBACK, so each later commit of the client discarded its transaction. The Describe of the statement
+   * and of its portal changes nothing about it.
+   */
   @Test
-  @DisplayName("[#8030] a COMMIT or END that recovered an aborted block rolls back on reuse, matching the ROLLBACK tag it answers")
-  void recoveryViaCommitOrEndAlsoRollsBackOnReuse() throws Exception {
-    try (final Socket socket = new Socket()) {
-      socket.connect(new InetSocketAddress("localhost", getServerPostgresPort()), 2000);
+  @DisplayName("a COMMIT or END prepared in an aborted block commits when it is used again")
+  void commitPreparedInAnAbortedBlockCommitsOnReuse() throws Exception {
+    final String[] statements = { "COMMIT", "END", "COMMIT;", "commit work", "COMMIT -- done" };
+    try (final Socket socket = connect()) {
       final DataOutputStream out = new DataOutputStream(socket.getOutputStream());
       final DataInputStream in = new DataInputStream(socket.getInputStream());
       authenticate(out, in);
 
       assertTimeoutPreemptively(Duration.ofSeconds(60), () -> {
-        sendSimpleQuery(out, "CREATE DOCUMENT TYPE " + RECOVERY_COMMIT_TYPE + " IF NOT EXISTS");
-        assertThat(messageTypesOf(readUntilReadyForQuery(in))).doesNotContain('E');
-
+        createType(out, in, RECOVERY_COMMIT_TYPE);
         int id = 300;
-        // Both end keywords, and a trailing ';' on one of them: the recovery branch rewrites portal.query to
-        // "ROLLBACK" for all of them, so the marker they carry has to be ROLLBACK too - a reuse that committed
-        // instead would contradict the very tag the client is handed.
-        for (final String recoveryStatement : new String[] { "COMMIT", "END", "COMMIT;" }) {
-          final String statementName = "rec" + id;
-          abortAnExplicitTransaction(out, in);
+        for (final String statement : statements) {
+          final String name = "rec" + id;
+          abortAnExplicitTransactionWithAWrite(out, in, RECOVERY_COMMIT_TYPE, id);
 
-          sendParse(out, statementName, recoveryStatement);
-          sendBind(out, statementName + "p", statementName);
-          sendExecute(out, statementName + "p");
-          sendSync(out);
-          final List<WireMessage> recovery = readUntilReadyForQuery(in);
-          assertThat(messageTypesOf(recovery)).as(recoveryStatement + " must not error").doesNotContain('E');
-          assertThat(readyForQueryStatusOf(recovery)).isEqualTo('I');
+          sendParse(out, name, statement);
+          sendDescribe(out, 'S', name);
+          final List<WireMessage> ended = bindExecuteSync(out, in, name);
+          assertThat(messageTypesOf(ended)).as(statement).doesNotContain('E');
+          assertThat(commandCompleteTagOf(ended)).as(statement + " of an aborted block").isEqualTo("ROLLBACK");
+          assertThat(readyForQueryStatusOf(ended)).isEqualTo('I');
 
-          runAndRead(out, in, "b" + id, "BEGIN");
-          runAndRead(out, in, "w" + id, "INSERT INTO " + RECOVERY_COMMIT_TYPE + " SET id = " + id);
-
-          sendBind(out, statementName + "p", statementName);
-          sendExecute(out, statementName + "p");
-          sendSync(out);
-          final List<WireMessage> reuse = readUntilReadyForQuery(in);
-          assertThat(messageTypesOf(reuse)).as(recoveryStatement + " reused must not error").doesNotContain('E');
-          assertThat(commandCompleteTagOf(reuse))
-              .as(recoveryStatement + " recovered while aborted always answers the ROLLBACK tag").isEqualTo("ROLLBACK");
-          assertThat(readyForQueryStatusOf(reuse))
-              .as(recoveryStatement + " reused must end the block it says it ended").isEqualTo('I');
-
-          assertThat(readyForQueryStatusOf(runAndRead(out, in, "c" + id, "COMMIT"))).isEqualTo('I');
+          for (int use = 1; use <= 2; use++) {
+            runAndRead(out, in, "b" + id + use, "BEGIN");
+            runAndRead(out, in, "w" + id + use, "INSERT INTO " + RECOVERY_COMMIT_TYPE + " SET id = " + (id * 10 + use));
+            final List<WireMessage> reuse = bindExecuteSync(out, in, name);
+            assertThat(commandCompleteTagOf(reuse)).as(statement + ", use " + use + " after the aborted block").isEqualTo("COMMIT");
+            assertThat(readyForQueryStatusOf(reuse)).isEqualTo('I');
+          }
           ++id;
         }
       });
     }
 
     assertThat(getServerDatabase(0, getDatabaseName()).countType(RECOVERY_COMMIT_TYPE, true))
-        .as("none of the three reuses may leave its write behind to be committed").isZero();
+        .as("the writes of the healthy blocks, and none of the aborted ones").isEqualTo(statements.length * 2L);
+  }
+
+  @Test
+  @DisplayName("a COMMIT that is only prepared in an aborted block does not end the block")
+  void commitOnlyPreparedInAnAbortedBlockDoesNotEndIt() throws Exception {
+    try (final Socket socket = connect()) {
+      final DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+      final DataInputStream in = new DataInputStream(socket.getInputStream());
+      authenticate(out, in);
+
+      assertTimeoutPreemptively(Duration.ofSeconds(30), () -> {
+        createType(out, in, ONLY_PREPARED_TYPE);
+        abortAnExplicitTransactionWithAWrite(out, in, ONLY_PREPARED_TYPE, 1);
+
+        sendParse(out, "c", "COMMIT");
+        sendSync(out);
+        final List<WireMessage> parsed = readUntilReadyForQuery(in);
+        assertThat(messageTypesOf(parsed)).containsExactly('1', 'Z');
+        assertThat(readyForQueryStatusOf(parsed)).as("nothing was executed, so the block is still aborted").isEqualTo('E');
+
+        final List<WireMessage> refused = runAndRead(out, in, "w", "INSERT INTO " + ONLY_PREPARED_TYPE + " SET id = 2");
+        assertThat(sqlStateOf(refused)).isEqualTo("25P02");
+
+        final List<WireMessage> ended = bindExecuteSync(out, in, "c");
+        assertThat(commandCompleteTagOf(ended)).isEqualTo("ROLLBACK");
+        assertThat(readyForQueryStatusOf(ended)).isEqualTo('I');
+      });
+    }
+
+    assertThat(getServerDatabase(0, getDatabaseName()).countType(ONLY_PREPARED_TYPE, true)).isZero();
+  }
+
+  /** pgjdbc prepares its COMMIT once, on the first commit() of the connection, and that may be the one of a failed block. */
+  @ParameterizedTest
+  @ValueSource(strings = { "", "&prepareThreshold=1", "&prepareThreshold=0", "&preferQueryMode=simple" })
+  @DisplayName("every commit() of a pgjdbc connection is kept when its first one ended a failed block")
+  void pgjdbcCommitsAfterAFailedBlockAreKept(final String option) throws Exception {
+    final Database database = getServerDatabase(0, getDatabaseName());
+    database.getSchema().getOrCreateDocumentType(PGJDBC_TYPE);
+    final long before = database.countType(PGJDBC_TYPE, true);
+    try (final Connection connection = DriverManager.getConnection(
+        getServerPostgresJdbcUrl() + "?sslmode=disable" + option, "root", DEFAULT_PASSWORD_FOR_TESTS);
+        final Statement statement = connection.createStatement()) {
+      connection.setAutoCommit(false);
+      assertThatThrownBy(() -> statement.execute("SELEC 1")).isInstanceOf(SQLException.class);
+      connection.commit();
+
+      for (int i = 1; i <= 6; i++) {
+        statement.execute("INSERT INTO " + PGJDBC_TYPE + " SET id = " + i);
+        connection.commit();
+        assertThat(database.countType(PGJDBC_TYPE, true) - before).as("documents after commit() number " + i).isEqualTo(i);
+      }
+
+      statement.execute("INSERT INTO " + PGJDBC_TYPE + " SET id = 7");
+      connection.rollback();
+      assertThat(database.countType(PGJDBC_TYPE, true) - before).as("rollback() still discards").isEqualTo(6);
+    }
   }
 
   // Regression: #8030
