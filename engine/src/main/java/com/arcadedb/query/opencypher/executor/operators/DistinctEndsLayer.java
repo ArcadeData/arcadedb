@@ -210,6 +210,8 @@ final class DistinctEndsLayer {
 
     guard.checkPeriodically(++testSteps);
     if (testSteps > MAX_TEST_STEPS)
+      // Giving up answers "they can be met", which keeps the path and never calls the vertex free: more is kept than needed, and
+      // nothing a later hop asks is answered differently
       return true;
 
     // One of the relationships of that path has to be taken

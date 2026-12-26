@@ -69,25 +69,6 @@ final class DistinctEndsGraph {
   private static final int VERTEX_BYTES     = 160;
   private static final int LIGHT_EDGE_BYTES = 160;
 
-  /** The relationships of a vertex on a hop: the vertex each one leads to and, when asked for, its identity. */
-  static final class Adjacency {
-    private static final Adjacency NONE = new Adjacency(new int[0], null, null);
-
-    final int[]  targets;
-    final long[] buckets;
-    final long[] positions;
-
-    private Adjacency(final int[] targets, final long[] buckets, final long[] positions) {
-      this.targets = targets;
-      this.buckets = buckets;
-      this.positions = positions;
-    }
-
-    private long bytes() {
-      return 48 + (long) targets.length * (buckets == null ? Integer.BYTES : Integer.BYTES + 2 * Long.BYTES);
-    }
-  }
-
   private final ExpandToDistinctEnds.Hop[] hops;
   // Hops that read the same relationships share what was read: the first one that did
   private final int[]                      sharedWith;
@@ -402,5 +383,24 @@ final class DistinctEndsGraph {
       weigh(id);
     }
     return known[id] == 1;
+  }
+
+  /** The relationships of a vertex on a hop: the vertex each one leads to and, when asked for, its identity. */
+  static final class Adjacency {
+    private static final Adjacency NONE = new Adjacency(new int[0], null, null);
+
+    final int[]  targets;
+    final long[] buckets;
+    final long[] positions;
+
+    private Adjacency(final int[] targets, final long[] buckets, final long[] positions) {
+      this.targets = targets;
+      this.buckets = buckets;
+      this.positions = positions;
+    }
+
+    private long bytes() {
+      return 48 + (long) targets.length * (buckets == null ? Integer.BYTES : Integer.BYTES + 2 * Long.BYTES);
+    }
   }
 }
