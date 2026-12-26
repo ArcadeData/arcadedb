@@ -54,6 +54,8 @@ import java.io.File;
 import java.io.IOException;
 import java.io.OutputStreamWriter;
 import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -112,84 +114,108 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
       exportFile = new File(settings.file);
 
     final File lock = claimExportFile(exportFile);
-    try (final OutputStreamWriter fileWriter = new OutputStreamWriter(openCompressedOutput(exportFile),
-        DatabaseFactory.getDefaultCharset())) {
-      writer = fileWriter;
+    File     tempFile  = null;
+    boolean  committed = false;
+    try {
+      // Written to a temp file beside the target and renamed onto it only once complete, so a failure half way
+      // leaves no archive under the requested name and never truncates a previous export (issue #15976)
+      tempFile = createTempExportFile(exportFile);
 
-      writeJsonLine("info", new JSONObject().put("description", EXPORT_DESCRIPTION).put("exporterVersion", VERSION)//
-          .put("dbVersion", Constants.getRawVersion()).put("dbBranch", Constants.getBranch())
-          .put("dbBuild", Constants.getBuildNumber()).put("dbTimestamp", Constants.getTimestamp()));
+      try (final OutputStreamWriter fileWriter = new OutputStreamWriter(openCompressedOutput(tempFile),
+          DatabaseFactory.getDefaultCharset())) {
+        writer = fileWriter;
 
-      final long now = System.currentTimeMillis();
-      writeJsonLine("db",
-          new JSONObject().put("name", database.getName()).put("executedOn", dateFormat.format(Instant.ofEpochMilli(now)))
-              .put("executedOnTimestamp", now));
+        writeJsonLine("info", new JSONObject().put("description", EXPORT_DESCRIPTION).put("exporterVersion", VERSION)//
+            .put("dbVersion", Constants.getRawVersion()).put("dbBranch", Constants.getBranch())
+            .put("dbBuild", Constants.getBuildNumber()).put("dbTimestamp", Constants.getTimestamp()));
 
-      writeJsonLine("schema", exportedSchema((LocalSchema) database.getSchema()));
+        final long now = System.currentTimeMillis();
+        writeJsonLine("db",
+            new JSONObject().put("name", database.getName()).put("executedOn", dateFormat.format(Instant.ofEpochMilli(now)))
+                .put("executedOnTimestamp", now));
 
-      final List<String> vertexTypes = new ArrayList<>();
-      final List<String> edgeTypes = new ArrayList<>();
-      final List<String> documentTypes = new ArrayList<>();
-      final List<String> timeSeriesTypes = new ArrayList<>();
-      // EVERY VERTEX TYPE, FILTERED OR NOT: A LIGHTWEIGHT EDGE LIVES IN ITS SOURCE VERTEX, AND IS SELECTED BY ITS OWN TYPE
-      // LIKE A REGULAR EDGE IS. WALKING ONLY THE SELECTED VERTEX TYPES DROPPED EVERY LIGHTWEIGHT EDGE OF AN INCLUDED EDGE
-      // TYPE WHOSE SOURCE VERTEX TYPE WAS NOT LISTED, WITHOUT A WORD (issue #11523)
-      final List<String> allVertexTypes = new ArrayList<>();
+        writeJsonLine("schema", exportedSchema((LocalSchema) database.getSchema()));
 
-      for (final DocumentType type : database.getSchema().getTypes()) {
-        final String typeName = type.getName();
+        final List<String> vertexTypes = new ArrayList<>();
+        final List<String> edgeTypes = new ArrayList<>();
+        final List<String> documentTypes = new ArrayList<>();
+        final List<String> timeSeriesTypes = new ArrayList<>();
+        // EVERY VERTEX TYPE, FILTERED OR NOT: A LIGHTWEIGHT EDGE LIVES IN ITS SOURCE VERTEX, AND IS SELECTED BY ITS OWN TYPE
+        // LIKE A REGULAR EDGE IS. WALKING ONLY THE SELECTED VERTEX TYPES DROPPED EVERY LIGHTWEIGHT EDGE OF AN INCLUDED EDGE
+        // TYPE WHOSE SOURCE VERTEX TYPE WAS NOT LISTED, WITHOUT A WORD (issue #11523)
+        final List<String> allVertexTypes = new ArrayList<>();
 
-        if (type instanceof LocalVertexType)
-          allVertexTypes.add(typeName);
+        for (final DocumentType type : database.getSchema().getTypes()) {
+          final String typeName = type.getName();
 
-        if (settings.includeTypes != null && !settings.includeTypes.contains(typeName))
-          continue;
-        if (settings.excludeTypes != null && settings.excludeTypes.contains(typeName))
-          continue;
+          if (type instanceof LocalVertexType)
+            allVertexTypes.add(typeName);
 
-        // Checked before LocalVertexType/LocalEdgeType only for symmetry with them; a TimeSeries type is a
-        // LocalDocumentType and would otherwise fall through to documentTypes, where iterateType() finds nothing
-        // because the type owns no record bucket - its samples live in its own engine (issue #7032).
-        if (type instanceof LocalTimeSeriesType)
-          timeSeriesTypes.add(typeName);
-        else if (type instanceof LocalVertexType)
-          vertexTypes.add(typeName);
-        else if (type instanceof LocalEdgeType)
-          edgeTypes.add(typeName);
-        else
-          documentTypes.add(typeName);
+          if (settings.includeTypes != null && !settings.includeTypes.contains(typeName))
+            continue;
+          if (settings.excludeTypes != null && settings.excludeTypes.contains(typeName))
+            continue;
+
+          // Checked before LocalVertexType/LocalEdgeType only for symmetry with them; a TimeSeries type is a
+          // LocalDocumentType and would otherwise fall through to documentTypes, where iterateType() finds nothing
+          // because the type owns no record bucket - its samples live in its own engine (issue #7032).
+          if (type instanceof LocalTimeSeriesType)
+            timeSeriesTypes.add(typeName);
+          else if (type instanceof LocalVertexType)
+            vertexTypes.add(typeName);
+          else if (type instanceof LocalEdgeType)
+            edgeTypes.add(typeName);
+          else
+            documentTypes.add(typeName);
+        }
+
+        final JSONObject recordJson = new JSONObject();
+
+        // Issue #6455: the importer feeds the exported JSON straight back through MutableDocument.fromMap(), so
+        // DATE/DATETIME_MICROS/DATETIME_NANOS must be encoded the way that schema-typed write-back path decodes
+        // them, not as the epoch-millis number the default (HTTP graph-mode) encoding uses.
+        // Issue #7032: a vertex line used to carry the RID of every one of its edges, in both directions, and no
+        // import path has ever read them - edges are rebuilt from the "e" lines. On a graph of average degree d that
+        // was 2d RIDs per vertex of pure overhead, in the one thing an export cannot promise to honour on the way
+        // back in. Edges keep their endpoints; only the vertex-side duplicate goes.
+        final JsonGraphSerializer graphSerializer = JsonGraphSerializer.createJsonGraphSerializer()
+            .setSharedJson(recordJson)
+            .setIncludeMetadata(false)
+            .setIncludeVertexEdgeMetadata(false)
+            .setPrecisionAwareTemporals(true);
+
+        // The vertices come first and an edge is written only when both of its vertices are in the file: a commit between the two
+        // walks adds edges whose vertices the first walk did not see, and the importer refuses such a line (issue #14636). The same
+        // holds for an edge includeRecords names without one of its vertices (issue #15117)
+        exportedVertices = !vertexTypes.isEmpty() && (settings.includeRecords == null || namesAVertex(settings.includeRecords)) ?
+            new RidSet() :
+            null;
+
+        exportVertices(vertexTypes, graphSerializer);
+        exportDocuments(documentTypes, graphSerializer);
+        exportEdges(edgeTypes, graphSerializer);
+        // NO EDGE TYPE SELECTED, NO EDGE TO FIND: THE WALK READS EVERY VERTEX, SO IT IS SKIPPED RATHER THAN RUN TO FILTER OUT ALL
+        if (!edgeTypes.isEmpty())
+          exportLightweightEdges(allVertexTypes, new HashSet<>(edgeTypes), graphSerializer);
+        exportTimeSeries(timeSeriesTypes);
       }
-
-      final JSONObject recordJson = new JSONObject();
-
-      // Issue #6455: the importer feeds the exported JSON straight back through MutableDocument.fromMap(), so
-      // DATE/DATETIME_MICROS/DATETIME_NANOS must be encoded the way that schema-typed write-back path decodes
-      // them, not as the epoch-millis number the default (HTTP graph-mode) encoding uses.
-      // Issue #7032: a vertex line used to carry the RID of every one of its edges, in both directions, and no
-      // import path has ever read them - edges are rebuilt from the "e" lines. On a graph of average degree d that
-      // was 2d RIDs per vertex of pure overhead, in the one thing an export cannot promise to honour on the way
-      // back in. Edges keep their endpoints; only the vertex-side duplicate goes.
-      final JsonGraphSerializer graphSerializer = JsonGraphSerializer.createJsonGraphSerializer()
-          .setSharedJson(recordJson)
-          .setIncludeMetadata(false)
-          .setIncludeVertexEdgeMetadata(false)
-          .setPrecisionAwareTemporals(true);
-
-      // The vertices come first and an edge is written only when both of its vertices are in the file: a commit between the two
-      // walks adds edges whose vertices the first walk did not see, and the importer refuses such a line (issue #14636). The same
-      // holds for an edge includeRecords names without one of its vertices (issue #15117)
-      exportedVertices = !vertexTypes.isEmpty() && (settings.includeRecords == null || namesAVertex(settings.includeRecords)) ?
-          new RidSet() :
-          null;
-
-      exportVertices(vertexTypes, graphSerializer);
-      exportDocuments(documentTypes, graphSerializer);
-      exportEdges(edgeTypes, graphSerializer);
-      // NO EDGE TYPE SELECTED, NO EDGE TO FIND: THE WALK READS EVERY VERTEX, SO IT IS SKIPPED RATHER THAN RUN TO FILTER OUT ALL
-      if (!edgeTypes.isEmpty())
-        exportLightweightEdges(allVertexTypes, new HashSet<>(edgeTypes), graphSerializer);
-      exportTimeSeries(timeSeriesTypes);
+      // AN INCOMPLETE TEMP MUST NOT REPLACE THE PREVIOUS GOOD EXPORT: Exporter reports the skipped records
+      // (issue #6471) only after this method returns, so committing here published the gap over the old archive.
+      // With no existing target there is nothing to protect, and the best-effort archive still publishes.
+      if (settings.overwriteFile && context.skippedRecords.get() > 0
+          && Files.exists(exportFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+        logger.logLine(1, "Not publishing the incomplete export over '%s': %,d record(s) were skipped", exportFile,
+            context.skippedRecords.get());
+        context.previousExportKept = true;
+      } else {
+        commitExportFile(tempFile, exportFile);
+        committed = true;
+      }
     } finally {
+      // FINALLY, NOT CATCH: an Error is not an Exception, and catch (Exception) cleanup missed it, leaving the
+      // lock and temp behind. Runs for both; the commit ran only after the writer was closed.
+      if (!committed)
+        deleteTempExportFile(tempFile);
       exportedVertices = null;
       releaseExportFile(lock);
     }
