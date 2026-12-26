@@ -2875,6 +2875,18 @@ public enum GlobalConfiguration {
       for throwaway/test clusters that intentionally want ephemeral storage.""",
       Boolean.class, true),
 
+  HA_RAFT_LOG_METADATA("arcadedb.ha.raftLogMetadata", SCOPE.SERVER,
+      """
+      If true (the default), the leader follows each advance of the commit position with one more Raft log entry \
+      that records it, replicated and forced to disk on every node like any other. A node restarted without a \
+      majority can then replay its own log up to the last recorded commit. If false, that entry is not written: \
+      commits are faster and the log is smaller, and acknowledged commits are just as safe on a majority, but a \
+      restarted node replays nothing past its last snapshot marker until a leader is elected. If a power loss or an \
+      OS crash also costs the cluster its majority for good, rebuilding from one surviving node can then lose the \
+      commits made after that marker (see HA_SNAPSHOT_INTERVAL). Only the leader writes these entries, so set the \
+      same value on every node. Read when the server starts; it can be changed with a rolling restart.""",
+      Boolean.class, true),
+
   HA_RAFT_STORAGE_DIRECTORY("arcadedb.ha.raftStorageDirectory", SCOPE.SERVER,
       """
       Parent directory where Raft storage sub-folders (raft-storage-<nodeName>) are created. \

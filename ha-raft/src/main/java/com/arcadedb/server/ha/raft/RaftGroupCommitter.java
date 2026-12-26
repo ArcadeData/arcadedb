@@ -38,6 +38,7 @@ import org.apache.ratis.protocol.exceptions.LeaderSteppingDownException;
 import org.apache.ratis.protocol.exceptions.NotLeaderException;
 import org.apache.ratis.retry.RetryPolicy;
 import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
+import org.apache.ratis.thirdparty.com.google.protobuf.UnsafeByteOperations;
 import org.apache.ratis.util.StringUtils;
 
 import java.util.ArrayList;
@@ -186,18 +187,23 @@ class RaftGroupCommitter {
    * machine) wait for this index; see {@code RaftReplicatedDatabase} and issue #5503.
    */
   long submitAndWait(final byte[] entry) {
+    return submitAndWait(UnsafeByteOperations.unsafeWrap(entry));
+  }
+
+  /** As {@link #submitAndWait(byte[])}. The entry goes to the Raft client as it is, without a copy. */
+  long submitAndWait(final ByteString entry) {
     return submitAndWaitForEntry(entry).logIndex;
   }
 
   /**
-   * {@link #submitAndWait(byte[])}, returning what the LEADER's state machine answered for the entry instead of
+   * {@link #submitAndWait(ByteString)}, returning what the LEADER's state machine answered for the entry instead of
    * the log index (issue #7509). Null when the reply carried no message.
    */
-  String submitAndWaitForReply(final byte[] entry) {
+  String submitAndWaitForReply(final ByteString entry) {
     return submitAndWaitForEntry(entry).applyReply;
   }
 
-  private CancellablePendingEntry submitAndWaitForEntry(final byte[] entry) {
+  private CancellablePendingEntry submitAndWaitForEntry(final ByteString entry) {
     // Pre-check the entry against the maximum size the cluster can actually replicate - the SMALLER
     // of arcadedb.ha.grpcMessageSizeMax and arcadedb.ha.appendBufferSize, less the framing Ratis wraps
     // around the payload (see RaftPropertiesBuilder.maxReplicatedEntrySize): the log measures the
@@ -210,7 +216,7 @@ class RaftGroupCommitter {
     //     oversized entry against the next leader and topples it too: unbounded election churn while
     //     the write never lands (issue #4743).
     // So fail fast, non-retryably, naming the knob that actually binds.
-    final int entrySize = entry.length;
+    final int entrySize = entry.size();
     if (entrySize > messageSizeMax) {
       throw new ReplicatedEntryTooLargeException(String.format(
           """
@@ -281,7 +287,7 @@ class RaftGroupCommitter {
     // entry stays on the queue (PENDING), so the flusher still dispatches and commits it for real;
     // we just abandon the wait here with the same exception the production grace-expiry path uses.
     final Predicate<byte[]> forceTimeout = TEST_FORCE_DISPATCHED_TIMEOUT;
-    if (forceTimeout != null && forceTimeout.test(entry))
+    if (forceTimeout != null && forceTimeout.test(entry.toByteArray()))
       throw new ReplicationDispatchedTimeoutException(
           "TEST: forced dispatched-timeout simulation (entry was dispatched to Raft)");
 
@@ -368,7 +374,7 @@ class RaftGroupCommitter {
   private void releaseQueuedBytes(final List<CancellablePendingEntry> entries) {
     long total = 0;
     for (final CancellablePendingEntry e : entries)
-      total += e.entry.length;
+      total += e.entry.size();
     if (total > 0)
       queuedBytes.addAndGet(-total);
   }
@@ -378,7 +384,7 @@ class RaftGroupCommitter {
     flusher.interrupt();
     CancellablePendingEntry pending;
     while ((pending = queue.poll()) != null) {
-      queuedBytes.addAndGet(-pending.entry.length); // released: entry left the queue
+      queuedBytes.addAndGet(-pending.entry.size()); // released: entry left the queue
       pending.future.complete(new QuorumNotReachedException("Group committer shutting down"));
     }
   }
@@ -411,7 +417,7 @@ class RaftGroupCommitter {
     while ((pending = queue.poll()) != null) {
       // Entry left this committer's queue: release its byte reservation here. Transferred entries are
       // re-reserved on the target below so the byte budget stays accurate across the handoff.
-      queuedBytes.addAndGet(-pending.entry.length);
+      queuedBytes.addAndGet(-pending.entry.size());
       // Only PENDING entries can be safely re-sent. DISPATCHED ones are already tied to the
       // old RaftClient's SlidingWindow; CANCELLED ones already had their futures completed.
       if (pending.state.get() != CancellablePendingEntry.PENDING) {
@@ -430,7 +436,7 @@ class RaftGroupCommitter {
         dropped++;
         continue;
       }
-      target.queuedBytes.addAndGet(pending.entry.length); // account the transferred entry on the target
+      target.queuedBytes.addAndGet(pending.entry.size()); // account the transferred entry on the target
       transferred++;
     }
     if (transferred > 0 || dropped > 0)
@@ -494,7 +500,7 @@ class RaftGroupCommitter {
         futures[i] = null;
         continue;
       }
-      final EntryMessage msg = new EntryMessage(ByteString.copyFrom(p.entry));
+      final EntryMessage msg = new EntryMessage(p.entry);
       messages[i] = msg;
       try {
         futures[i] = raftClient.async().send(msg);
@@ -808,7 +814,7 @@ class RaftGroupCommitter {
     static final int DISPATCHED = 1;
     static final int CANCELLED  = 2;
 
-    final byte[]                       entry;
+    final ByteString                   entry;
     final CompletableFuture<Exception> future = new CompletableFuture<>();
     final AtomicInteger                state  = new AtomicInteger(PENDING);
 
@@ -821,7 +827,7 @@ class RaftGroupCommitter {
     // every failure path and on any Ratis reply that carried no message.
     volatile String applyReply = null;
 
-    CancellablePendingEntry(final byte[] entry) {
+    CancellablePendingEntry(final ByteString entry) {
       this.entry = entry;
     }
 

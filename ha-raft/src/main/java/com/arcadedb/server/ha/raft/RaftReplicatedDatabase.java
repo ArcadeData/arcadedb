@@ -880,6 +880,14 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   }
 
   /**
+   * The WAL record of a commit as an array nobody writes any more. The record is built in a buffer of its exact size, whose array is
+   * handed over as it is; one that does not fill its array is copied.
+   */
+  private static byte[] walBytes(final TransactionContext.TransactionPhase1 phase1) {
+    return phase1.result.getNotReusable().getContent();
+  }
+
+  /**
    * Whether the transaction this thread would commit is the empty one that closes a write this node forwarded to the leader (issue
    * #12889): the leader answered it ({@link TransactionContext#getWritesCommittedByAnotherNode()}, set on every transaction of the
    * thread by {@link #forwardCommandToLeaderViaRaft}) and the transaction has changed nothing
@@ -1005,7 +1013,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
             // adopt them (see FullTextIndexMetadata.adoptPersistedCounters). The session serializes the schema after this
             if (corpusDeltas != null)
               corpusDeltas.advanceEpochs();
-            final byte[] wal = phase1.result.toByteArray();
+            final byte[] wal = walBytes(phase1);
             schemaWalBuffer.get().add(wal);
             schemaBucketDeltaBuffer.get().add(new HashMap<>(tx.getBucketRecordDelta()));
             final SchemaInstalmentState state = schemaInstalments.get();
@@ -1077,7 +1085,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           // inside one) is served. Asked after the recording-session gate, which a failed session leaves only once it has
           // quarantined, so a commit that waited for it finds the quarantine
           refuseWriteWhileASchemaChangeIsUnpublished();
-          final byte[] walData = phase1.result.toByteArray();
+          final byte[] walData = walBytes(phase1);
           final Map<Integer, Integer> bucketDeltas = new HashMap<>(tx.getBucketRecordDelta());
           // Read before the commit concludes: the accumulator is released with the transaction
           final FullTextCorpusDeltas corpusDeltas = FullTextCorpusDeltas.peek(tx);
