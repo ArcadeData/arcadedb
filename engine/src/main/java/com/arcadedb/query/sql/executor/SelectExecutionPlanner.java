@@ -1685,8 +1685,8 @@ public class SelectExecutionPlanner {
           info.aggregateProjection.getItems().add(projectionFromAlias(item.getAlias()));
           info.projection.getItems().add(projectionFromAlias(item.getAlias()));
         } else if (info.groupBy != null && info.aggregateProjection != null) {
-          // THE UNSPLIT GROUP BY: ITS AGGREGATED ROW HOLDS ONLY THE KEYS, SO WHAT THE UNWIND READS IS TAKEN FROM A RECORD OF THE GROUP BY
-          // THE AGGREGATION, AS IT IS WITH AN AGGREGATE IN THE PROJECTION, OR THE UNWIND WOULD READ NULL
+          // the unsplit GROUP BY: its aggregated row holds only the keys, so the aggregation takes what the UNWIND reads from a record
+          // of the group, as it does with an aggregate in the projection, or the UNWIND would read null (#15992)
           info.aggregateProjection.getItems().add(item);
           info.projection.getItems().add(projectionFromAlias(item.getAlias()));
         } else {

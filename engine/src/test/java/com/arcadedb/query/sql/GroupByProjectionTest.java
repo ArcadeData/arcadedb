@@ -30,6 +30,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -179,16 +180,57 @@ class GroupByProjectionTest {
    * An UNWIND of a property that is neither projected nor a GROUP BY key read null when there is no aggregate, so each group answered one
    * row. The property is a value of a record of the group, as it is when it is projected or when there is an aggregate.
    */
-    // Regression: #15992
   @Nested
   class UnwindOfANonKeyWithoutAggregate extends TestHelper {
     @BeforeEach
     void createData() {
-      database.command("sql", "CREATE DOCUMENT TYPE P");
-      database.transaction(() -> database.command("sql",
-          "INSERT INTO P CONTENT [{\"k\":1,\"tags\":[\"a\",\"b\"]},{\"k\":2,\"tags\":[\"c\"]}]"));
+      // one bucket: the groups, and the record of a group that is read first, follow the insertion order
+      for (final String type : List.of("P", "M"))
+        database.command("sql", "CREATE DOCUMENT TYPE " + type + " BUCKETS 1");
+      database.transaction(() -> {
+        database.command("sql", "INSERT INTO P CONTENT [{\"k\":1,\"tags\":[\"a\",\"b\"]},{\"k\":2,\"tags\":[\"c\"]}]");
+        database.command("sql", "INSERT INTO M CONTENT [{\"k\":1,\"tags\":[\"a\",\"b\"]},{\"k\":2,\"tags\":[\"c\"]},"
+            + "{\"k\":1,\"tags\":[\"d\",\"e\",\"f\"]},{\"k\":2,\"tags\":[\"g\"]}]");
+      });
     }
 
+    // Regression: #15992
+    @Test
+    void groupOfSeveralRecordsUnwindsTheValueOfOneRecord() {
+      assertThat(rows("SELECT k FROM M GROUP BY k UNWIND tags AS t", "t")).containsExactly("1:a", "1:b", "2:c");
+      assertThat(rows("SELECT k, k AS z FROM M GROUP BY k UNWIND [z, tags[0]] AS t", "t"))
+          .containsExactly("1:1", "1:a", "2:2", "2:c");
+    }
+
+    // Regression: #15992
+    @Test
+    void noGeneratedColumnIsReturned() {
+      assertThat(columns("SELECT k FROM M GROUP BY k UNWIND tags AS t")).containsExactlyInAnyOrder("k", "t");
+      assertThat(columns("SELECT k, k AS z FROM M GROUP BY k UNWIND [z, tags[0]] AS t")).containsExactlyInAnyOrder("k", "z", "t");
+      assertThat(columns("SELECT k FROM M GROUP BY k UNWIND tags")).containsExactly("k");
+    }
+
+    // Regression: #15992
+    @Test
+    void recordAttributeOperand() {
+      final List<String> firstOfEachGroup = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql", "SELECT k, @rid AS r FROM M LIMIT 2")) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          firstOfEachGroup.add(row.getProperty("k") + ":" + row.getProperty("r"));
+        }
+      }
+      assertThat(firstOfEachGroup).hasSize(2).noneMatch(r -> r.endsWith(":null"));
+      assertThat(rows("SELECT k FROM M GROUP BY k UNWIND @rid AS t", "t")).isEqualTo(firstOfEachGroup);
+    }
+
+    // Regression: #15992
+    @Test
+    void perRecordLetOperand() {
+      assertThat(rows("SELECT k FROM M LET $x = tags GROUP BY k UNWIND $x AS t", "t")).containsExactly("1:a", "1:b", "2:c");
+    }
+
+    // Regression: #15992
     @Test
     void aliasedOperand() {
       assertThat(rows("SELECT k FROM P GROUP BY k UNWIND tags AS t", "t")).containsExactly("1:a", "1:b", "2:c");
@@ -196,11 +238,13 @@ class GroupByProjectionTest {
       assertThat(rows("SELECT k FROM P GROUP BY k UNWIND [k, tags.size()] AS t", "t")).containsExactly("1:1", "1:2", "2:2", "2:1");
     }
 
+    // Regression: #15992
     @Test
     void bareField() {
       assertThat(rows("SELECT k FROM P GROUP BY k UNWIND tags", "k")).containsExactly("1:1", "1:1", "2:2");
     }
 
+    // Regression: #15992
     @Test
     void operandThatReadsAProjectionAliasAndANonKey() {
       assertThat(rows("SELECT k, k AS z FROM P GROUP BY k UNWIND [z, tags[0]] AS t", "t"))
@@ -209,12 +253,19 @@ class GroupByProjectionTest {
           .containsExactly("1:a", "1:1", "1:b", "1:1", "2:c", "2:2");
     }
 
+    // Regression: #15992
     @Test
     void sameRowsAsWithAnAggregate() {
       for (final String clause : List.of("GROUP BY k UNWIND tags AS t", "GROUP BY k, tags UNWIND tags AS t", "GROUP BY k UNWIND k AS t",
           "GROUP BY k ORDER BY k DESC UNWIND tags AS t"))
         assertThat(rows("SELECT k FROM P " + clause, "t")).as(clause)
             .isEqualTo(rows("SELECT k, count(*) AS c FROM P " + clause, "t"));
+    }
+
+    private Set<String> columns(final String sql) {
+      try (final ResultSet rs = database.query("sql", sql)) {
+        return rs.next().getPropertyNames();
+      }
     }
 
     private List<String> rows(final String sql, final String name) {
