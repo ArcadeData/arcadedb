@@ -6562,12 +6562,12 @@ function renderDatabaseLinks(database, links) {
   if (links.length === 0)
     return "<p>The database has no links.</p>";
 
-  let html = "<table class='table table-striped table-sm'><thead><tr><th scope='col'>Number</th><th scope='col'>Name</th>" +
+  let html = "<table class='table table-striped table-sm'><thead><tr><th scope='col'>Number</th>" +
     "<th scope='col'>Database</th><th scope='col'>Status</th><th scope='col'><span class='visually-hidden'>Actions</span></th></tr></thead><tbody>";
   for (const link of links)
-    html += "<tr><td>" + escapeHtml(String(link.id)) + "</td><td>" + escapeHtml(link.name) + "</td><td>" + escapeHtml(link.database) + "</td><td>" +
+    html += "<tr><td>" + escapeHtml(String(link.id)) + "</td><td>" + escapeHtml(link.database) + "</td><td>" +
       (link.available ? "Available" : "Not available") + "</td><td class='text-end'><button class='btn btn-sm db-action-btn'" +
-      studioAction("dropDatabaseLink", [database, link.name]) + " aria-label='Drop the link " + escapeHtml(link.name) + "'>" +
+      studioAction("dropDatabaseLink", [database, link.database]) + " aria-label='Drop the link to " + escapeHtml(link.database) + "'>" +
       "<i class='fa fa-trash'></i> Drop</button></td></tr>";
   return html + "</tbody></table>";
 }
@@ -6584,40 +6584,35 @@ function createDatabaseLink() {
     if (name !== database)
       options += "<option value='" + escapeHtml(name) + "'></option>";
 
-  let html = "<label for='inputLinkName'>Name of the link:</label>" +
-    "<input class='form-control mt-1 mb-2' id='inputLinkName' autocomplete='off'>" +
-    "<label for='inputLinkDatabase'>Database to link:</label>" +
-    "<input class='form-control mt-1 mb-2' id='inputLinkDatabase' list='linkDatabases' autocomplete='off'>" +
+  let html = "<label for='inputLinkDatabase'>Database to link:</label>" +
+    "<input class='form-control mt-1 mb-2' id='inputLinkDatabase' list='linkDatabases' autocomplete='off' data-enter-click='globalModalConfirmBtn'>" +
     "<datalist id='linkDatabases'>" + options + "</datalist>" +
-    "<label for='inputLinkBack'>Name of the link back to <b>" + escapeHtml(database) + "</b> (optional):</label>" +
-    "<input class='form-control mt-1' id='inputLinkBack' autocomplete='off' data-enter-click='globalModalConfirmBtn'>" +
-    "<div class='form-text'>Created in the other database. Edges of a bidirectional type need it.</div>";
+    "<label for='inputLinkDirection'>Direction:</label>" +
+    "<select class='form-select mt-1' id='inputLinkDirection'><option value='both' selected>Both directions</option>" +
+    "<option value='one'>Only from " + escapeHtml(database) + "</option></select>" +
+    "<div class='form-text'>Edges of a bidirectional type need both directions.</div>";
 
   globalPrompt("Create a database link", html, "Create", function (values) {
-    let name = (values["inputLinkName"] || "").trim();
     let target = (values["inputLinkDatabase"] || "").trim();
-    let back = (values["inputLinkBack"] || "").trim();
-    if (name === "" || target === "") {
-      globalNotify("Error", "The name of the link and the database are required", "danger");
+    if (target === "") {
+      globalNotify("Error", "The database to link is required", "danger");
       return;
     }
 
-    databaseLinkCommand(database, "CREATE DATABASE LINK " + quoteSqlName(name) + " TO " + quoteSqlName(target)).done(function () {
-      loadDatabaseLinks();
-      if (back !== "")
-        databaseLinkCommand(target, "CREATE DATABASE LINK " + quoteSqlName(back) + " TO " + quoteSqlName(database));
-    });
+    let oneWay = values["inputLinkDirection"] === "one";
+    databaseLinkCommand(database, "CREATE DATABASE LINK TO " + quoteSqlName(target) + (oneWay ? " UNIDIRECTIONAL" : "")).done(loadDatabaseLinks);
   });
 }
 
-function dropDatabaseLink(database, name) {
+function dropDatabaseLink(database, target) {
   globalConfirm(
     "Drop database link",
-    "Are you sure you want to drop the link <b>" + escapeHtml(name) + "</b> of the database <b>" + escapeHtml(database) + "</b>?<br>" +
+    "Are you sure you want to drop the link of the database <b>" + escapeHtml(database) + "</b> to <b>" + escapeHtml(target) + "</b>?<br>" +
+      "The link in the opposite direction, if there is one, stays.<br>" +
       "The edges that cross it stay stored, and cannot be followed until a link to the same database is created again.",
     "warning",
     function () {
-      databaseLinkCommand(database, "DROP DATABASE LINK " + quoteSqlName(name)).done(loadDatabaseLinks);
+      databaseLinkCommand(database, "DROP DATABASE LINK TO " + quoteSqlName(target)).done(loadDatabaseLinks);
     },
   );
 }

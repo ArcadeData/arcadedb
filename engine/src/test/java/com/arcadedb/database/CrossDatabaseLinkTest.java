@@ -70,10 +70,10 @@ class CrossDatabaseLinkTest {
 
     orders.getSchema().createVertexType("Order");
     orders.getSchema().buildEdgeType().withName("Contains").withBidirectional(false).create();
-    DatabaseLinks.create(orders, "catalog", "products");
+    DatabaseLinks.createUnidirectional(orders, "products");
     orders.transaction(() -> {
       final MutableVertex o = orders.newVertex("Order").save();
-      o.newEdge("Contains", DatabaseLinks.newRID(orders, "catalog", bike));
+      o.newEdge("Contains", DatabaseLinks.newRID(orders, "products", bike));
       order = o.getIdentity();
     });
   }
@@ -132,14 +132,14 @@ class CrossDatabaseLinkTest {
 
   @Test
   void aTakenOrUnknownLinkNameIsASchemaError() {
-    assertThatThrownBy(() -> DatabaseLinks.create(orders, "catalog", "products")).isInstanceOf(AlreadyExistsException.class);
+    assertThatThrownBy(() -> DatabaseLinks.createUnidirectional(orders, "products")).isInstanceOf(AlreadyExistsException.class);
     assertThatThrownBy(() -> DatabaseLinks.newRID(orders, "nope", bike)).isInstanceOf(SchemaException.class).hasMessageContaining("nope");
   }
 
   @Test
   void missingTargetIsRefusedOnCreate() {
     orders.transaction(() -> assertThatThrownBy(
-        () -> order.asVertex().modify().newEdge("Contains", DatabaseLinks.newRID(orders, "catalog", new RID(bike.getBucketId(), 999))))
+        () -> order.asVertex().modify().newEdge("Contains", DatabaseLinks.newRID(orders, "products", new RID(bike.getBucketId(), 999))))
         .isInstanceOf(RuntimeException.class));
   }
 
@@ -204,7 +204,7 @@ class CrossDatabaseLinkTest {
 
     orders.transaction(() -> {
       final Vertex product = linkedBike();
-      final RID expected = DatabaseLinks.newRID(orders, "catalog", wheel);
+      final RID expected = DatabaseLinks.newRID(orders, "products", wheel);
 
       assertThat(product.get("link")).isEqualTo(expected);
       assertThat(((Identifiable) product.get("link")).asVertex().getString("name")).isEqualTo("wheel");
@@ -234,7 +234,7 @@ class CrossDatabaseLinkTest {
     products.transaction(() -> bike.asVertex().modify().set("external", List.of(wheel)).save());
 
     orders.transaction(() -> assertThat(linkedBike().getList("external"))
-        .containsExactly(DatabaseLinks.newRID(orders, "catalog", wheel)));
+        .containsExactly(DatabaseLinks.newRID(orders, "products", wheel)));
   }
 
   @Test
@@ -245,12 +245,12 @@ class CrossDatabaseLinkTest {
     final RID[] sealed = new RID[1];
     products.transaction(() -> sealed[0] = products.newVertex("Product").set("list", List.of(wheel)).save().getIdentity());
     orders.transaction(
-        () -> order.asVertex().modify().newEdge("Contains", DatabaseLinks.newRID(orders, "catalog", sealed[0])));
+        () -> order.asVertex().modify().newEdge("Contains", DatabaseLinks.newRID(orders, "products", sealed[0])));
 
     orders.transaction(() -> {
       for (final Vertex product : order.asVertex().getVertices(Vertex.DIRECTION.OUT, "Contains"))
-        if (product.getIdentity().equals(DatabaseLinks.newRID(orders, "catalog", sealed[0]))) {
-          assertThat(product.getList("list")).containsExactly(DatabaseLinks.newRID(orders, "catalog", wheel));
+        if (product.getIdentity().equals(DatabaseLinks.newRID(orders, "products", sealed[0]))) {
+          assertThat(product.getList("list")).containsExactly(DatabaseLinks.newRID(orders, "products", wheel));
           return;
         }
       fail("the encrypted vertex was not reached");
@@ -259,11 +259,11 @@ class CrossDatabaseLinkTest {
 
   @Test
   void linkBackToTheSourceIsTheLocalRecord() {
-    DatabaseLinks.create(products, "sales", "orders");
+    DatabaseLinks.createUnidirectional(products, "orders");
     products.getSchema().buildEdgeType().withName("SoldIn").withBidirectional(false).create();
     products.transaction(() -> {
-      final MutableVertex b = bike.asVertex().modify().set("soldIn", DatabaseLinks.newRID(products, "sales", order)).save();
-      b.newEdge("SoldIn", DatabaseLinks.newRID(products, "sales", order));
+      final MutableVertex b = bike.asVertex().modify().set("soldIn", DatabaseLinks.newRID(products, "orders", order)).save();
+      b.newEdge("SoldIn", DatabaseLinks.newRID(products, "orders", order));
     });
 
     orders.transaction(() -> {
@@ -280,9 +280,9 @@ class CrossDatabaseLinkTest {
       suppliers.getSchema().createVertexType("Supplier");
       final RID[] supplier = new RID[1];
       suppliers.transaction(() -> supplier[0] = suppliers.newVertex("Supplier").save().getIdentity());
-      DatabaseLinks.create(products, "supply", "suppliers");
+      DatabaseLinks.createUnidirectional(products, "suppliers");
       products.transaction(
-          () -> bike.asVertex().modify().set("supplier", DatabaseLinks.newRID(products, "supply", supplier[0])).save());
+          () -> bike.asVertex().modify().set("supplier", DatabaseLinks.newRID(products, "suppliers", supplier[0])).save());
 
       orders.transaction(() -> {
         final Vertex product = linkedBike();
@@ -298,7 +298,7 @@ class CrossDatabaseLinkTest {
   @Test
   void linkedDocumentIsReachedThroughALinkProperty() {
     final RID[] ids = manualOfTheBike();
-    final RID manual = DatabaseLinks.newRID(orders, "catalog", ids[0]);
+    final RID manual = DatabaseLinks.newRID(orders, "products", ids[0]);
 
     orders.transaction(() -> {
       final Document document = ((Identifiable) linkedBike().get("manual")).asDocument();
@@ -307,7 +307,7 @@ class CrossDatabaseLinkTest {
       assertThat(document.getTypeName()).isEqualTo("Manual");
       assertThat(document.getString("title")).isEqualTo("how to ride");
       // its own links are translated too, and lead on
-      assertThat(document.get("next")).isEqualTo(DatabaseLinks.newRID(orders, "catalog", ids[1]));
+      assertThat(document.get("next")).isEqualTo(DatabaseLinks.newRID(orders, "products", ids[1]));
       assertThat(((Identifiable) document.get("next")).asDocument().getString("title")).isEqualTo("how to fall");
       assertThat(document.toJSON().getString("@rid")).isEqualTo(manual.toString());
 
@@ -319,7 +319,7 @@ class CrossDatabaseLinkTest {
   @Test
   void linkedDocumentIsReadOnly() {
     final RID[] ids = manualOfTheBike();
-    final RID manual = DatabaseLinks.newRID(orders, "catalog", ids[0]);
+    final RID manual = DatabaseLinks.newRID(orders, "products", ids[0]);
     orders.transaction(() -> {
       final Document document = manual.asDocument();
       assertThatThrownBy(document::modify).isInstanceOf(UnsupportedOperationException.class);
@@ -335,7 +335,7 @@ class CrossDatabaseLinkTest {
 
   @Test
   void edgeToALinkedDocumentIsRefused() {
-    final RID manual = DatabaseLinks.newRID(orders, "catalog", manualOfTheBike()[0]);
+    final RID manual = DatabaseLinks.newRID(orders, "products", manualOfTheBike()[0]);
     assertThatThrownBy(() -> orders.transaction(() -> order.asVertex().modify().newEdge("Contains", manual)))
         .hasMessageContaining("not a vertex");
     orders.transaction(() -> assertThat(names(order.asVertex())).containsExactly("bike"));
@@ -353,7 +353,7 @@ class CrossDatabaseLinkTest {
 
   @Test
   void linkPropertyIsFollowedWithTheGrantsOfTheCaller() {
-    final RID manual = DatabaseLinks.newRID(orders, "catalog", manualOfTheBike()[0]);
+    final RID manual = DatabaseLinks.newRID(orders, "products", manualOfTheBike()[0]);
     orders.transaction(() -> {
       context(orders).setCurrentUser(user(null));
       try {
@@ -375,15 +375,15 @@ class CrossDatabaseLinkTest {
       orders.transaction(() -> {
         assertThat(linkedBike().getString("name")).isEqualTo("e-bike");
         assertThat(linkedBike().getVertices(Vertex.DIRECTION.OUT, "Has").iterator().next().getString("name")).isEqualTo("wheel");
-        assertThat(DatabaseLinks.newRID(orders, "catalog", ids[0]).asDocument().getString("title")).isEqualTo("second edition");
-        assertThat(DatabaseLinks.newRID(orders, "catalog", created).asVertex().getString("name")).isEqualTo("new");
+        assertThat(DatabaseLinks.newRID(orders, "products", ids[0]).asDocument().getString("title")).isEqualTo("second edition");
+        assertThat(DatabaseLinks.newRID(orders, "products", created).asVertex().getString("name")).isEqualTo("new");
       });
     });
   }
 
   @Test
   void linkedRidIsASqlLiteral() {
-    final RID linked = DatabaseLinks.newRID(orders, "catalog", bike);
+    final RID linked = DatabaseLinks.newRID(orders, "products", bike);
     orders.transaction(() -> {
       assertThat((String) orders.query("sql", "SELECT FROM " + linked).next().getProperty("name")).isEqualTo("bike");
       assertThat((String) orders.query("sql", "SELECT FROM [" + linked + "]").next().getProperty("name")).isEqualTo("bike");
@@ -398,8 +398,8 @@ class CrossDatabaseLinkTest {
   @Test
   void existsRecordFollowsTheLink() {
     orders.transaction(() -> {
-      assertThat(orders.existsRecord(DatabaseLinks.newRID(orders, "catalog", bike))).isTrue();
-      assertThat(orders.existsRecord(DatabaseLinks.newRID(orders, "catalog", new RID(bike.getBucketId(), 999)))).isFalse();
+      assertThat(orders.existsRecord(DatabaseLinks.newRID(orders, "products", bike))).isTrue();
+      assertThat(orders.existsRecord(DatabaseLinks.newRID(orders, "products", new RID(bike.getBucketId(), 999)))).isFalse();
     });
     products.close();
     orders.transaction(() -> assertThatThrownBy(() -> orders.existsRecord(new RID(RID.linkedBucketId(1, bike.getBucketId()), 0)))
@@ -418,7 +418,7 @@ class CrossDatabaseLinkTest {
 
   @Test
   void cypherIdOfALinkedRecordIsANegativeNumberThatNamesIt() {
-    final RID linked = DatabaseLinks.newRID(orders, "catalog", bike);
+    final RID linked = DatabaseLinks.newRID(orders, "products", bike);
     orders.transaction(() -> {
       final long id = cypher("MATCH (o:Order)-[:Contains]->(p) RETURN id(p) AS v").getFirst().<Long>getProperty("v");
       assertThat(id).isNegative().isEqualTo(IdFunction.encodeRidAsLong(linked));
@@ -430,7 +430,7 @@ class CrossDatabaseLinkTest {
 
   @Test
   void cypherMatchByIdReachesALinkedNode() {
-    final RID linked = DatabaseLinks.newRID(orders, "catalog", bike);
+    final RID linked = DatabaseLinks.newRID(orders, "products", bike);
     final long id = IdFunction.encodeRidAsLong(linked);
     final Map<String, Object> params = Map.of("id", id, "rid", linked.toString(), "ids", List.of(id));
     orders.transaction(() -> {
@@ -449,7 +449,7 @@ class CrossDatabaseLinkTest {
 
   @Test
   void cypherConnectsALocalNodeToALinkedOne() {
-    final Map<String, Object> params = Map.of("id", IdFunction.encodeRidAsLong(DatabaseLinks.newRID(orders, "catalog", wheel)));
+    final Map<String, Object> params = Map.of("id", IdFunction.encodeRidAsLong(DatabaseLinks.newRID(orders, "products", wheel)));
     orders.transaction(() -> orders.command("opencypher",
         "MATCH (o:Order) MATCH (p) WHERE id(p) = $id CREATE (o)-[:Contains]->(p)", params).close());
     orders.transaction(() -> assertThat(names(order.asVertex())).containsExactlyInAnyOrder("bike", "wheel"));
@@ -473,7 +473,7 @@ class CrossDatabaseLinkTest {
 
   @Test
   void cypherMatchByIdFailsWhenTheTargetIsNotAvailable() {
-    final long id = IdFunction.encodeRidAsLong(DatabaseLinks.newRID(orders, "catalog", bike));
+    final long id = IdFunction.encodeRidAsLong(DatabaseLinks.newRID(orders, "products", bike));
     products.close();
     orders.transaction(() -> {
       assertThatThrownBy(() -> cypher("MATCH (p) WHERE id(p) = $id RETURN p", Map.of("id", id))).hasMessageContaining("products");
@@ -484,7 +484,7 @@ class CrossDatabaseLinkTest {
 
   @Test
   void graphBatchRefusesALinkedSource() {
-    final RID linked = DatabaseLinks.newRID(orders, "catalog", bike);
+    final RID linked = DatabaseLinks.newRID(orders, "products", bike);
     try (final GraphBatch batch = orders.batch().withBidirectional(false).build()) {
       assertThatThrownBy(() -> batch.newEdge(linked, "Contains", order)).isInstanceOf(IllegalArgumentException.class)
           .hasMessageContaining(linked.toString());
@@ -570,7 +570,7 @@ class CrossDatabaseLinkTest {
 
   @Test
   void bellmanFordOverNoVerticesTellsAboutTheLinkedOne() {
-    final String linked = DatabaseLinks.newRID(orders, "catalog", bike).toString();
+    final String linked = DatabaseLinks.newRID(orders, "products", bike).toString();
     orders.transaction(() -> orders.command("sql", "DELETE FROM Order").close());
     orders.transaction(() -> assertThatThrownBy(
         () -> orders.query("sql", "SELECT bellmanFord(" + linked + ", " + linked + ", 'weight') AS p").stream().toList())

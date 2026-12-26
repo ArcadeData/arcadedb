@@ -68,7 +68,7 @@ import java.util.function.Supplier;
  * <li>graph algorithms refuse a vertex of a linked database;</li>
  * <li>a database with links uses neither its analytical views nor most of the count shortcuts;</li>
  * <li>an edge of a bidirectional type is written in both databases by one commit ({@link LinkedCommit}), which needs a link in each
- * direction. One of a unidirectional type writes nothing in the target, and the commit does not check that its target is still there;</li>
+ * direction, as they are created by default. One of a unidirectional type writes nothing in the target, and the commit does not check that its target is still there;</li>
  * <li>the two databases of a commit are published one after the other, so a reader can see the edge from one side only for a moment.</li>
  * </ul>
  * <p>
@@ -79,80 +79,112 @@ public final class DatabaseLinks {
   private DatabaseLinks() {
   }
 
-  /** A link of a database: its name, the number its RIDs carry, and the database it points to. */
-  public record DatabaseLink(String name, int id, String database) {
+  /** A link of a database: the number its RIDs carry, and the database it points to. A database has one link at most to another one. */
+  public record DatabaseLink(int id, String database) {
   }
 
   /**
-   * Adds a link to {@code source}. Nothing is written in the target: the number is private to the source, and following references the other
-   * way takes a link in the target.
+   * Links the two databases, in both directions. Each one keeps its own link, with a number that is private to it: an edge known from both
+   * its ends takes the two of them.
    *
-   * @return the link, with the number its RIDs carry
+   * @return the link of {@code source}, with the number its RIDs carry
    */
-  public static DatabaseLink create(final Database source, final String name, final String targetDatabaseName) {
-    return create(source, name, targetDatabaseName, false).link();
+  public static DatabaseLink create(final Database source, final String targetDatabaseName) {
+    return create(source, targetDatabaseName, false, false).link();
   }
 
-  /** @param created false when the link was there already */
+  /** Adds a link to {@code source} only. Nothing is written in the target, and the references are followed one way. */
+  public static DatabaseLink createUnidirectional(final Database source, final String targetDatabaseName) {
+    return create(source, targetDatabaseName, true, false).link();
+  }
+
+  /** @param created false when all that was asked for was there already */
   public record Creation(DatabaseLink link, boolean created) {
   }
 
-  /** @param ifNotExists answers with the link {@code name}, instead of refusing, when it is there already and is to the same database */
-  public static Creation create(final Database source, final String name, final String targetDatabaseName, final boolean ifNotExists) {
+  /**
+   * @param unidirectional leaves the target as it is. Otherwise it gets a link to {@code source}, unless it has one: the caller needs the
+   *                       permission to change the schema of both
+   * @param ifNotExists    creates what is missing, if anything, instead of refusing when {@code source} has the link already
+   */
+  public static Creation create(final Database source, final String targetDatabaseName, final boolean unidirectional, final boolean ifNotExists) {
     final DatabaseInternal database = (DatabaseInternal) source;
     // ASKED FIRST: WITHOUT IT THE REFUSALS BELOW TELL WHICH DATABASES EXIST
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
 
-    if (ifNotExists) {
-      final DatabaseLink existing = existing(database, name, targetDatabaseName);
-      if (existing != null)
-        return new Creation(existing, false);
-    }
-
-    final DatabaseInternal served = database.getEmbedded().getWrappedDatabaseInstance();
-    if (source.getSchema().getEmbedded().isReplicatedNode() && !served.isReplicated())
-      throw new DatabaseLinkException("Database '" + source.getName() + "' is not part of the cluster yet. Please retry");
-    served.checkDatabaseLinksCanBeCreated();
-    if (name.isBlank())
-      throw new IllegalArgumentException("The name of a database link cannot be empty");
     if (targetDatabaseName.isBlank() || targetDatabaseName.contains("/") || targetDatabaseName.contains("\\") || targetDatabaseName.contains(".."))
       throw new IllegalArgumentException("Invalid database name '" + targetDatabaseName + "'");
     if (targetDatabaseName.equals(source.getName()))
       throw new IllegalArgumentException("Database '" + targetDatabaseName + "' cannot have a link to itself");
 
-    // ONE SCHEMA CHANGE: ANOTHER ONE OF THIS DATABASE CANNOT COME BETWEEN THE CHECKS AND THE WRITE
-    return database.getSchema().getEmbedded().changeDatabaseLinks(() -> {
-      if (ifNotExists) {
-        final DatabaseLink existing = existing(database, name, targetDatabaseName);
-        if (existing != null)
-          return new Creation(existing, false);
-      }
-      return new Creation(addLink(database, name, targetDatabaseName), true);
-    });
-  }
-
-  /**
-   * The link {@code name} when it is to {@code targetDatabaseName}, null when there is no link of that name. Refused when it is to another
-   * database, but not before the caller is told, in the words of {@link #create}, that it may not access the one it names.
-   */
-  private static DatabaseLink existing(final DatabaseInternal source, final String name, final String targetDatabaseName) {
-    final DatabaseLinkTable links = tableOf(source);
-    final DatabaseLink link = links != null ? links.byName(name) : null;
-    if (link == null)
-      return null;
-    final boolean same = link.database().equals(targetDatabaseName);
-    final Database target = targetOrNull(source, targetDatabaseName);
-    if (target == null ? !same : !canCurrentUserAccess(source, target))
+    final DatabaseLink existing = linkToOrNull(source, targetDatabaseName);
+    final DatabaseInternal target = openDatabase(source, targetDatabaseName);
+    if (target == null) {
+      // A LINK TO A DATABASE THAT IS NOT OPEN IS THERE ALL THE SAME, WHEN IT IS ALL THAT WAS ASKED FOR
+      if (existing != null && unidirectional && ifNotExists)
+        return new Creation(existing, false);
       throw notAvailableToLink(targetDatabaseName);
-    if (!same)
-      // SAYING NOTHING WOULD LEAVE THE CALLER WITH A LINK TO ANOTHER DATABASE THAN THE ONE IT NAMED. OF A LINK THAT IS HIDDEN FROM IT, IT
-      // IS TOLD ONLY WHAT ANY CREATE SAYS: THE NAME IS TAKEN
-      throw nameTaken(name, isVisible(source, link) ? ", and links to another database" : "");
-    return link;
+    }
+    if (!canCurrentUserAccess(database, target))
+      throw notAvailableToLink(targetDatabaseName);
+    if (existing != null && !ifNotExists)
+      throw alreadyLinked(database, targetDatabaseName);
+
+    // ALL THAT CAN BE REFUSED IS, IN BOTH DATABASES, BEFORE ANYTHING IS WRITTEN IN ONE
+    final boolean linkBack = !unidirectional && linkTo(target, source.getName()) == 0;
+    if (existing == null)
+      checkCanBeLinked(database, targetDatabaseName);
+    if (linkBack)
+      readAsCaller(database, target, () -> {
+        checkCanGetTheLinkBack(target, source.getName());
+        return null;
+      });
+
+    // THE LINK BACK FIRST: LEFT ALONE BY A CRASH IT CHANGES NOTHING FOR WHO USES THE SOURCE, AND THE SAME COMMAND ADDS THE OTHER ONE. ONE
+    // SCHEMA CHANGE AFTER THE OTHER, NEVER INSIDE IT: TWO THAT LINK THE SAME DATABASES FROM THE TWO ENDS WOULD WAIT FOR EACH OTHER
+    final boolean linkedBack = linkBack && readAsCaller(database, target, () -> addLink(target, source.getName(), true)).created();
+    if (existing != null)
+      return new Creation(existing, linkedBack);
+    final Creation creation = addLink(database, targetDatabaseName, ifNotExists);
+    return new Creation(creation.link(), creation.created() || linkedBack);
   }
 
-  private static AlreadyExistsException nameTaken(final String name, final String detail) {
-    return new AlreadyExistsException(AlreadyExistsException.Kind.DATABASE_LINK, "Database link '" + name + "' already exists" + detail);
+  /** Refuses when {@code database} cannot have a link to {@code targetDatabaseName} now. */
+  private static void checkCanBeLinked(final DatabaseInternal database, final String targetDatabaseName) {
+    final DatabaseInternal served = database.getEmbedded().getWrappedDatabaseInstance();
+    if (database.getSchema().getEmbedded().isReplicatedNode() && !served.isReplicated())
+      throw new DatabaseLinkException("Database '" + database.getName() + "' is not part of the cluster yet. Please retry");
+    served.checkDatabaseLinksCanBeCreated();
+    numberFor(database, targetDatabaseName);
+  }
+
+  /** The number a link of {@code source} to {@code targetDatabaseName} gets. */
+  private static int numberFor(final Database source, final String targetDatabaseName) {
+    final DatabaseLinkTable links = tableOf(source);
+    if (links == null)
+      return 1;
+    // THE NUMBER OF A DROPPED LINK IS THE ONE OF ITS DATABASE FOR EVER: THE EDGES LEFT BEHIND, ON BOTH SIDES, ARE FOUND AGAIN
+    final int previous = links.droppedLinkTo(targetDatabaseName);
+    final int id = previous > 0 ? previous : links.lastId() + 1;
+    if (id > RID.MAX_LINK)
+      throw new IllegalStateException("Database '" + source.getName() + "' used all its " + RID.MAX_LINK
+          + " link numbers: the number of a dropped link is not given to another database");
+    return id;
+  }
+
+  private static void checkCanGetTheLinkBack(final DatabaseInternal target, final String sourceName) {
+    try {
+      target.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    } catch (final SecurityException e) {
+      throw new SecurityException("The link back cannot be created in database '" + target.getName() + "': " + e.getMessage()
+          + ". Nothing was created. To link it in one direction only, use UNIDIRECTIONAL", e);
+    }
+    checkCanBeLinked(target, sourceName);
+  }
+
+  private static AlreadyExistsException alreadyLinked(final Database source, final String targetDatabaseName) {
+    return new AlreadyExistsException(AlreadyExistsException.Kind.DATABASE_LINK,
+        "Database '" + source.getName() + "' already has a link to '" + targetDatabaseName + "'");
   }
 
   /** One answer for a database that is not there and for one the caller may not access. */
@@ -160,61 +192,50 @@ public final class DatabaseLinks {
     return new SchemaException("Database '" + database + "' does not exist, or is not open");
   }
 
-  private static DatabaseLink addLink(final DatabaseInternal source, final String name, final String targetDatabaseName) {
-    final DatabaseLinkTable current = tableOf(source);
-    if (current != null && current.byName(name) != null)
-      throw nameTaken(name, "");
+  private static Creation addLink(final DatabaseInternal source, final String targetDatabaseName, final boolean ifNotExists) {
+    // ONE SCHEMA CHANGE: ANOTHER ONE OF THIS DATABASE CANNOT COME BETWEEN THE CHECKS AND THE WRITE
+    return source.getSchema().getEmbedded().changeDatabaseLinks(() -> {
+      final DatabaseLinkTable current = tableOf(source);
+      final DatabaseLink existing = current != null ? current.toDatabase(targetDatabaseName) : null;
+      if (existing != null) {
+        if (ifNotExists)
+          return new Creation(existing, false);
+        throw alreadyLinked(source, targetDatabaseName);
+      }
 
-    final Database target = targetOrNull(source, targetDatabaseName);
-    if (target == null || !canCurrentUserAccess(source, target))
-      throw notAvailableToLink(targetDatabaseName);
-
-    // A SECOND LINK WOULD GIVE EVERY RECORD OF THAT DATABASE A SECOND RID, AND A QUERY WOULD TAKE IT FOR TWO RECORDS
-    final DatabaseLink existing = current != null ? current.toDatabase(targetDatabaseName) : null;
-    if (existing != null)
-      throw new AlreadyExistsException(AlreadyExistsException.Kind.DATABASE_LINK,
-          "Database '" + targetDatabaseName + "' is already linked, by the database link '" + existing.name() + "'");
-
-    // THE NUMBER OF A DROPPED LINK IS THE ONE OF ITS DATABASE FOR EVER: THE EDGES LEFT BEHIND, ON BOTH SIDES, ARE FOUND AGAIN
-    final int previous = current != null ? current.droppedLinkTo(targetDatabaseName) : 0;
-    final int lastId = current != null ? current.lastId() : 0;
-    final int id = previous > 0 ? previous : lastId + 1;
-    if (id > RID.MAX_LINK)
-      throw new IllegalStateException("Database '" + source.getName() + "' used all its " + RID.MAX_LINK
-          + " link numbers: the number of a dropped link is not given to another database");
-
-    // THE COMMITS OVER THE TWO DATABASES WRITE IT
-    LinkedCommit.createPendingType(source);
-    final JSONObject extension = current != null ?
-        source.getSchema().getExtension(DatabaseLinkTable.EXTENSION) :
-        new JSONObject().put(DatabaseLinkTable.LINKS, new JSONObject()).put(DatabaseLinkTable.DROPPED, new JSONObject());
-    extension.put(DatabaseLinkTable.LAST_ID, Math.max(lastId, id));
-    extension.getJSONObject(DatabaseLinkTable.LINKS)
-        .put(name, new JSONObject().put(DatabaseLinkTable.ID, id).put(DatabaseLinkTable.DATABASE, targetDatabaseName));
-    extension.getJSONObject(DatabaseLinkTable.DROPPED, new JSONObject()).remove(String.valueOf(id));
-    source.getSchema().setExtension(DatabaseLinkTable.EXTENSION, extension);
-    return new DatabaseLink(name, id, targetDatabaseName);
+      final int id = numberFor(source, targetDatabaseName);
+      // THE COMMITS OVER THE TWO DATABASES WRITE IT
+      LinkedCommit.createPendingType(source);
+      final JSONObject extension = current != null ?
+          source.getSchema().getExtension(DatabaseLinkTable.EXTENSION) :
+          new JSONObject().put(DatabaseLinkTable.LINKS, new JSONObject()).put(DatabaseLinkTable.DROPPED, new JSONObject());
+      extension.put(DatabaseLinkTable.LAST_ID, current != null ? Math.max(current.lastId(), id) : id);
+      extension.getJSONObject(DatabaseLinkTable.LINKS).put(targetDatabaseName, id);
+      extension.getJSONObject(DatabaseLinkTable.DROPPED).remove(targetDatabaseName);
+      source.getSchema().setExtension(DatabaseLinkTable.EXTENSION, extension);
+      return new Creation(new DatabaseLink(id, targetDatabaseName), true);
+    });
   }
 
   /**
-   * Removes a link. The edges and the link properties that use it stay, and fail when they are followed: its number is never given to a link
-   * to another database, which would make them point to its records. A new link to the same database gets it back. The edges can be deleted.
+   * Removes the link of {@code source} to a database. The one that database may have to {@code source} stays: its own edges can use it. The
+   * edges and the link properties that use the link stay too, and fail when they are followed: its number is never given to a link to another
+   * database, which would make them point to its records. A new link to the same database gets it back. The edges can be deleted.
    *
    * @return false when there is no such link
    */
-  public static boolean drop(final Database source, final String name) {
+  public static boolean drop(final Database source, final String targetDatabaseName) {
     final DatabaseInternal database = (DatabaseInternal) source;
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
-    if (linkNamed(source, name) == null)
+    if (linkToOrNull(source, targetDatabaseName) == null)
       return false;
     return database.getSchema().getEmbedded().changeDatabaseLinks(() -> {
-      final DatabaseLink link = linkNamed(source, name);
+      final DatabaseLink link = linkToOrNull(source, targetDatabaseName);
       if (link == null)
         return false;
       final JSONObject extension = source.getSchema().getExtension(DatabaseLinkTable.EXTENSION);
-      extension.getJSONObject(DatabaseLinkTable.LINKS).remove(name);
-      extension.put(DatabaseLinkTable.DROPPED,
-          extension.getJSONObject(DatabaseLinkTable.DROPPED, new JSONObject()).put(String.valueOf(link.id()), link.database()));
+      extension.getJSONObject(DatabaseLinkTable.LINKS).remove(targetDatabaseName);
+      extension.getJSONObject(DatabaseLinkTable.DROPPED).put(targetDatabaseName, link.id());
       source.getSchema().setExtension(DatabaseLinkTable.EXTENSION, extension);
       return true;
     });
@@ -226,7 +247,7 @@ public final class DatabaseLinks {
     return links != null ? links.links() : List.of();
   }
 
-  /** The links of {@code source} and the dropped ones, which have no name: the edges that go through those are still there. */
+  /** The links of {@code source} and the dropped ones: the edges that go through those are still there. */
   public static List<DatabaseLink> listEver(final Database source) {
     final DatabaseLinkTable links = tableOf(source);
     return links != null ? links.linksEver() : List.of();
@@ -258,9 +279,9 @@ public final class DatabaseLinks {
     return "the link does not exist";
   }
 
-  private static DatabaseLink linkNamed(final Database source, final String name) {
+  private static DatabaseLink linkToOrNull(final Database source, final String targetDatabaseName) {
     final DatabaseLinkTable links = tableOf(source);
-    return links != null ? links.byName(name) : null;
+    return links != null ? links.toDatabase(targetDatabaseName) : null;
   }
 
   /** Whether the database a link points to is open, so the link can be followed. */
@@ -447,12 +468,12 @@ public final class DatabaseLinks {
     }
   }
 
-  /** The RID, seen from {@code source}, of a record of the database behind the link. */
-  public static RID newRID(final Database source, final String name, final RID targetRID) {
-    final DatabaseLink link = linkNamed(source, name);
-    if (link == null)
-      throw new SchemaException("Database link '" + name + "' does not exist");
-    return new DatabaseRID((DatabaseInternal) source, RID.linkedBucketId(link.id(), targetRID.getBucketId()), targetRID.getPosition());
+  /** The RID, seen from {@code source}, of a record of the linked database {@code targetDatabaseName}. */
+  public static RID newRID(final Database source, final String targetDatabaseName, final RID targetRID) {
+    final int link = linkTo(source, targetDatabaseName);
+    if (link == 0)
+      throw new SchemaException("Database '" + source.getName() + "' has no link to '" + targetDatabaseName + "'");
+    return new DatabaseRID((DatabaseInternal) source, RID.linkedBucketId(link, targetRID.getBucketId()), targetRID.getPosition());
   }
 
   /**
@@ -582,8 +603,7 @@ public final class DatabaseLinks {
 
   /** The number of the link of {@code database} to the database {@code name}, 0 when there is none. */
   static int linkTo(final Database database, final String name) {
-    final DatabaseLinkTable links = tableOf(database);
-    final DatabaseLink link = links != null ? links.toDatabase(name) : null;
+    final DatabaseLink link = linkToOrNull(database, name);
     return link != null ? link.id() : 0;
   }
 
@@ -678,7 +698,7 @@ public final class DatabaseLinks {
 
   static DatabaseLinkException noLinkBack(final Database source, final Database target) {
     return new DatabaseLinkException("Database '" + target.getName() + "' has no link to '" + source.getName()
-        + "', so its vertices cannot hold the other end of an edge: create the link, or use an edge type that is UNIDIRECTIONAL");
+        + "', so its vertices cannot hold the other end of an edge: create it there, or use an edge type that is UNIDIRECTIONAL");
   }
 
   /**
@@ -747,7 +767,7 @@ public final class DatabaseLinks {
   }
 
   /**
-   * Reads from the target database with the grants the user bound on the source holds there. The user the thread had on the target is
+   * Runs {@code read} on the target database with the grants the user bound on the source holds there. The user the thread had on the target is
    * put back when the read ends. With no user bound on the source (embedded use) the target is left as it is.
    */
   public static <T> T readAsCaller(final DatabaseInternal source, final DatabaseInternal target, final Supplier<T> read) {

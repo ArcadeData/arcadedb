@@ -296,7 +296,7 @@ class CrossDatabaseLinkEquivalenceTest {
     productsSchema(one);
     ordersSchema(orders);
     productsSchema(products);
-    DatabaseLinks.create(orders, "catalog", "products");
+    DatabaseLinks.createUnidirectional(orders, "products");
 
     one.transaction(() -> {
       final RID[] p = products(one);
@@ -304,7 +304,7 @@ class CrossDatabaseLinkEquivalenceTest {
     });
     final RID[][] p = new RID[1][];
     products.transaction(() -> p[0] = products(products));
-    orders.transaction(() -> orders(orders, DatabaseLinks.newRID(orders, "catalog", p[0][0]), DatabaseLinks.newRID(orders, "catalog", p[0][1])));
+    orders.transaction(() -> orders(orders, DatabaseLinks.newRID(orders, "products", p[0][0]), DatabaseLinks.newRID(orders, "products", p[0][1])));
   }
 
   @AfterEach
@@ -352,11 +352,11 @@ class CrossDatabaseLinkEquivalenceTest {
   @Test
   void anEdgeStoredInTheLinkedDatabaseIsNotSeenFromTheLocalVertex() {
     products.getSchema().buildEdgeType().withName("SoldBy").withBidirectional(false).create();
-    DatabaseLinks.create(products, "back", "orders");
+    DatabaseLinks.createUnidirectional(products, "orders");
     final RID[] o1 = new RID[1];
     orders.transaction(() -> o1[0] = orders.query("sql", "SELECT FROM Order WHERE name = 'o1'").next().getIdentity().get());
     products.transaction(() -> products.query("sql", "SELECT FROM Product WHERE name = 'bike'").next().getVertex().get().modify()
-        .newEdge("SoldBy", DatabaseLinks.newRID(products, "back", o1[0])));
+        .newEdge("SoldBy", DatabaseLinks.newRID(products, "orders", o1[0])));
 
     assertThat(answer(orders, "opencypher", "MATCH (o:Order)-[:Contains]->(p)-[:SoldBy]->(x) RETURN p.name, x.name")).containsExactly("bike | o1 | ");
     assertThat(answer(orders, "opencypher", "MATCH (o:Order)<-[:SoldBy]-(p) RETURN p.name")).isEmpty();
@@ -367,7 +367,7 @@ class CrossDatabaseLinkEquivalenceTest {
   void edgesAcrossTheLinkAreCreatedWithSql() {
     final RID[] wheel = new RID[1];
     products.transaction(() -> wheel[0] = products.query("sql", "SELECT FROM Product WHERE name = 'wheel'").next().getIdentity().get());
-    final RID linked = DatabaseLinks.newRID(orders, "catalog", wheel[0]);
+    final RID linked = DatabaseLinks.newRID(orders, "products", wheel[0]);
     orders.command("sql", "CREATE EDGE TYPE Likes UNIDIRECTIONAL");
     orders.transaction(() -> orders.command("sql", "CREATE EDGE Likes FROM (SELECT FROM Order WHERE name = 'o2') TO " + linked));
     assertThat(answer(orders, "opencypher", "MATCH (o:Order)-[:Likes]->(p) RETURN o.name, p.name")).containsExactly("o2 | wheel | ");
@@ -422,9 +422,9 @@ class CrossDatabaseLinkEquivalenceTest {
       database.getSchema().dropType("Contains");
       database.getSchema().createEdgeType("Contains");
     }
-    DatabaseLinks.create(products, "sales", "orders");
+    DatabaseLinks.createUnidirectional(products, "orders");
     connect(one, name -> vertex(one, name));
-    connect(orders, name -> DatabaseLinks.newRID(orders, "catalog", vertex(products, name)));
+    connect(orders, name -> DatabaseLinks.newRID(orders, "products", vertex(products, name)));
 
     assertSameAnswers("opencypher", CYPHER);
     assertSameAnswers("sql", SQL);

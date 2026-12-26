@@ -31,12 +31,12 @@ import java.util.Objects;
 
 /**
  * SQL Statement for DROP DATABASE LINK command (issue #15819).
- * Syntax: DROP DATABASE LINK [IF EXISTS] name
+ * Syntax: DROP DATABASE LINK [IF EXISTS] TO database
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class DropDatabaseLinkStatement extends DDLStatement {
-  public Identifier name;
+  public Identifier target;
   public boolean    ifExists = false;
 
   @Override
@@ -46,14 +46,14 @@ public class DropDatabaseLinkStatement extends DDLStatement {
 
   @Override
   public ResultSet executeDDL(final CommandContext context) {
-    final String linkName = name.getStringValue();
-    final boolean dropped = DatabaseLinks.drop(context.getDatabase(), linkName);
+    final String database = target.getStringValue();
+    final boolean dropped = DatabaseLinks.drop(context.getDatabase(), database);
     if (!dropped && !ifExists)
-      throw new SchemaException("Database link '" + linkName + "' does not exist");
+      throw new SchemaException("Database '" + context.getDatabase().getName() + "' has no link to '" + database + "'");
 
     final ResultInternal result = new ResultInternal(context.getDatabase());
     result.setProperty("operation", "drop database link");
-    result.setProperty("name", linkName);
+    result.setProperty("database", database);
     result.setProperty("dropped", dropped);
     final InternalResultSet rs = new InternalResultSet();
     rs.add(result);
@@ -65,13 +65,14 @@ public class DropDatabaseLinkStatement extends DDLStatement {
     builder.append("DROP DATABASE LINK ");
     if (ifExists)
       builder.append("IF EXISTS ");
-    name.toString(params, builder);
+    builder.append("TO ");
+    target.toString(params, builder);
   }
 
   @Override
   public DropDatabaseLinkStatement copy() {
     final DropDatabaseLinkStatement result = new DropDatabaseLinkStatement();
-    result.name = name == null ? null : name.copy();
+    result.target = target == null ? null : target.copy();
     result.ifExists = ifExists;
     return result;
   }
@@ -83,11 +84,11 @@ public class DropDatabaseLinkStatement extends DDLStatement {
     if (o == null || getClass() != o.getClass())
       return false;
     final DropDatabaseLinkStatement that = (DropDatabaseLinkStatement) o;
-    return ifExists == that.ifExists && Objects.equals(name, that.name);
+    return ifExists == that.ifExists && Objects.equals(target, that.target);
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(name, ifExists);
+    return Objects.hash(target, ifExists);
   }
 }

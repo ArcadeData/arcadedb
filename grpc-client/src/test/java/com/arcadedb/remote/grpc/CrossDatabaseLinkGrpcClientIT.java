@@ -60,12 +60,12 @@ public class CrossDatabaseLinkGrpcClientIT extends BaseGrpcClientServerTest {
       target.getSchema().createVertexType("Bike").createProperty("built", Type.DATE);
       source.getSchema().createVertexType("Order");
       source.getSchema().buildEdgeType().withName("Contains").withBidirectional(false).create();
-      DatabaseLinks.create(source, "catalog", TARGET);
+      DatabaseLinks.createUnidirectional(source, TARGET);
       target.getSchema().createEdgeType("Has");
       target.transaction(() -> {
         final MutableVertex bike = target.newVertex("Bike").set("name", "bike", "serial", 7L, "built", LocalDate.of(2026, 1, 2)).save();
         bike.newEdge("Has", target.newVertex("Bike").set("name", "wheel").save(), "since", 2020);
-        linked[0] = DatabaseLinks.newRID(source, "catalog", bike.getIdentity());
+        linked[0] = DatabaseLinks.newRID(source, TARGET, bike.getIdentity());
       });
       source.transaction(() -> source.newVertex("Order").save().newEdge("Contains", linked[0]));
 

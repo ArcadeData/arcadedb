@@ -99,7 +99,7 @@ function globalPrompt(title, bodyHtml, confirmText, callback) {
   function onConfirm() {
     confirmed = true;
     // Capture input values before hiding the modal
-    var inputs = body.querySelectorAll('input, textarea');
+    var inputs = body.querySelectorAll('input, textarea, select');
     for (var i = 0; i < inputs.length; i++)
       if (inputs[i].id) inputValues[inputs[i].id] = inputs[i].value;
     modal.hide();

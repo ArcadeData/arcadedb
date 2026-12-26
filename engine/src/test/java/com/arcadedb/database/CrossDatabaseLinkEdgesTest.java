@@ -76,7 +76,7 @@ class CrossDatabaseLinkEdgesTest {
 
     orders.getSchema().createVertexType("Order");
     orders.getSchema().buildEdgeType().withName("Contains").withBidirectional(false).create();
-    DatabaseLinks.create(orders, "catalog", "products");
+    DatabaseLinks.createUnidirectional(orders, "products");
     orders.transaction(() -> {
       final MutableVertex o = orders.newVertex("Order").set("name", "order").save();
       o.newEdge("Contains", linked(bike));
@@ -270,9 +270,9 @@ class CrossDatabaseLinkEdgesTest {
 
   @Test
   void edgeOfTheTargetBackIntoTheSourceEndsInTheLocalVertex() {
-    DatabaseLinks.create(products, "sales", "orders");
+    DatabaseLinks.createUnidirectional(products, "orders");
     products.getSchema().buildEdgeType().withName("SoldIn").withBidirectional(false).create();
-    products.transaction(() -> bike.asVertex().modify().newEdge("SoldIn", DatabaseLinks.newRID(products, "sales", order)));
+    products.transaction(() -> bike.asVertex().modify().newEdge("SoldIn", DatabaseLinks.newRID(products, "orders", order)));
     orders.transaction(() -> {
       assertThat(linked(bike).asVertex().getEdges(Vertex.DIRECTION.OUT, "SoldIn").iterator().next().getIn()).isEqualTo(order);
       assertThat(values("MATCH (o:Order)-[:Contains]->(p)-[:SoldIn]->(x) RETURN x = o AS v")).containsExactly(true);
@@ -402,7 +402,7 @@ class CrossDatabaseLinkEdgesTest {
   }
 
   private RID linked(final RID rid) {
-    return DatabaseLinks.newRID(orders, "catalog", rid);
+    return DatabaseLinks.newRID(orders, "products", rid);
   }
 
   private List<Object> values(final String cypher) {

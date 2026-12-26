@@ -37,9 +37,7 @@ public final class DatabaseLinkTable {
 
   static final String LINKS    = "links";
   static final String LAST_ID  = "lastId";
-  static final String ID       = "id";
-  static final String DATABASE = "database";
-  /** The numbers of the dropped links, with the database each one was of. */
+  /** The numbers of the dropped links, by the database each one was to, as {@link #LINKS} holds the others. */
   static final String DROPPED  = "dropped";
 
   private final List<DatabaseLink>   links;
@@ -59,17 +57,15 @@ public final class DatabaseLinkTable {
   public static DatabaseLinkTable of(final JSONObject extension) {
     final JSONObject linksJson = extension.getJSONObject(LINKS);
     final List<DatabaseLink> links = new ArrayList<>(linksJson.length());
-    for (final String name : linksJson.keySet()) {
-      final JSONObject link = linksJson.getJSONObject(name);
-      links.add(new DatabaseLink(name, link.getInt(ID), link.getString(DATABASE)));
-    }
+    for (final String database : linksJson.keySet())
+      links.add(new DatabaseLink(linksJson.getInt(database), database));
     links.sort(Comparator.comparingInt(DatabaseLink::id));
 
     final Map<Integer, String> dropped = new TreeMap<>();
     final JSONObject droppedJson = extension.getJSONObject(DROPPED, null);
     if (droppedJson != null)
-      for (final String id : droppedJson.keySet())
-        dropped.put(Integer.parseInt(id), droppedJson.getString(id));
+      for (final String database : droppedJson.keySet())
+        dropped.put(droppedJson.getInt(database), database);
     return new DatabaseLinkTable(links, dropped, extension.getInt(LAST_ID));
   }
 
@@ -78,24 +74,17 @@ public final class DatabaseLinkTable {
     return links;
   }
 
-  /** The links and the dropped ones, which have no name. */
+  /** The links and the dropped ones. */
   List<DatabaseLink> linksEver() {
     final List<DatabaseLink> result = new ArrayList<>(links);
     for (final Map.Entry<Integer, String> entry : dropped.entrySet())
-      result.add(new DatabaseLink("", entry.getKey(), entry.getValue()));
+      result.add(new DatabaseLink(entry.getKey(), entry.getValue()));
     return result;
   }
 
   /** The link number {@code id}, null when there is none. */
   DatabaseLink byId(final int id) {
     return id > 0 && id < byId.length ? byId[id] : null;
-  }
-
-  DatabaseLink byName(final String name) {
-    for (final DatabaseLink link : links)
-      if (link.name().equals(name))
-        return link;
-    return null;
   }
 
   DatabaseLink toDatabase(final String database) {

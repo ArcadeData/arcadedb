@@ -31,30 +31,30 @@ import java.util.Objects;
 
 /**
  * SQL Statement for CREATE DATABASE LINK command (issue #15819).
- * Syntax: CREATE DATABASE LINK [IF NOT EXISTS] name TO database
+ * Syntax: CREATE DATABASE LINK [IF NOT EXISTS] TO database [UNIDIRECTIONAL]
  * <p>
  * The answer carries the number of the link, the first of the three numbers of the RIDs that go through it.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class CreateDatabaseLinkStatement extends DDLStatement {
-  public Identifier name;
   public Identifier target;
-  public boolean    ifNotExists = false;
+  public boolean    unidirectional = false;
+  public boolean    ifNotExists    = false;
 
   @Override
   public boolean isBulkSchemaScopeSafe(final DatabaseInternal database) {
-    return true;
+    // THE LINK BACK CHANGES THE SCHEMA OF THE OTHER DATABASE, WHICH MUST NOT WAIT WHILE THE ONE OF THIS IS HELD BY THE SCRIPT
+    return unidirectional;
   }
 
   @Override
   public ResultSet executeDDL(final CommandContext context) {
-    final DatabaseLinks.Creation creation = DatabaseLinks.create(context.getDatabase(), name.getStringValue(), target.getStringValue(), ifNotExists);
+    final DatabaseLinks.Creation creation = DatabaseLinks.create(context.getDatabase(), target.getStringValue(), unidirectional, ifNotExists);
     final DatabaseLink link = creation.link();
 
     final ResultInternal result = new ResultInternal(context.getDatabase());
     result.setProperty("operation", "create database link");
-    result.setProperty("name", link.name());
     result.setProperty("id", link.id());
     result.setProperty("database", link.database());
     result.setProperty("created", creation.created());
@@ -68,16 +68,17 @@ public class CreateDatabaseLinkStatement extends DDLStatement {
     builder.append("CREATE DATABASE LINK ");
     if (ifNotExists)
       builder.append("IF NOT EXISTS ");
-    name.toString(params, builder);
-    builder.append(" TO ");
+    builder.append("TO ");
     target.toString(params, builder);
+    if (unidirectional)
+      builder.append(" UNIDIRECTIONAL");
   }
 
   @Override
   public CreateDatabaseLinkStatement copy() {
     final CreateDatabaseLinkStatement result = new CreateDatabaseLinkStatement();
-    result.name = name == null ? null : name.copy();
     result.target = target == null ? null : target.copy();
+    result.unidirectional = unidirectional;
     result.ifNotExists = ifNotExists;
     return result;
   }
@@ -89,11 +90,11 @@ public class CreateDatabaseLinkStatement extends DDLStatement {
     if (o == null || getClass() != o.getClass())
       return false;
     final CreateDatabaseLinkStatement that = (CreateDatabaseLinkStatement) o;
-    return ifNotExists == that.ifNotExists && Objects.equals(name, that.name) && Objects.equals(target, that.target);
+    return ifNotExists == that.ifNotExists && unidirectional == that.unidirectional && Objects.equals(target, that.target);
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(name, target, ifNotExists);
+    return Objects.hash(target, unidirectional, ifNotExists);
   }
 }

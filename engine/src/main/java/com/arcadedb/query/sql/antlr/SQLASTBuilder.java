@@ -7360,8 +7360,8 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
   public CreateDatabaseLinkStatement visitCreateDatabaseLinkStmt(final SQLParser.CreateDatabaseLinkStmtContext ctx) {
     final SQLParser.CreateDatabaseLinkBodyContext body = ctx.createDatabaseLinkBody();
     final CreateDatabaseLinkStatement stmt = new CreateDatabaseLinkStatement();
-    stmt.name = (Identifier) visit(body.name);
-    stmt.target = (Identifier) visit(body.target);
+    stmt.target = (Identifier) visit(body.identifier());
+    stmt.unidirectional = body.UNIDIRECTIONAL() != null;
     stmt.ifNotExists = body.IF() != null;
     return stmt;
   }
@@ -7370,7 +7370,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
   public DropDatabaseLinkStatement visitDropDatabaseLinkStmt(final SQLParser.DropDatabaseLinkStmtContext ctx) {
     final SQLParser.DropDatabaseLinkBodyContext body = ctx.dropDatabaseLinkBody();
     final DropDatabaseLinkStatement stmt = new DropDatabaseLinkStatement();
-    stmt.name = (Identifier) visit(body.identifier());
+    stmt.target = (Identifier) visit(body.identifier());
     stmt.ifExists = body.IF() != null;
     return stmt;
   }

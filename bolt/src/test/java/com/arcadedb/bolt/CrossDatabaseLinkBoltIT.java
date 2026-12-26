@@ -67,11 +67,11 @@ public class CrossDatabaseLinkBoltIT extends BaseBoltServerTest {
     target.getSchema().createEdgeType("Has");
     source.getSchema().createVertexType("Order");
     source.getSchema().buildEdgeType().withName("Contains").withBidirectional(false).create();
-    DatabaseLinks.create(source, "catalog", TARGET);
+    DatabaseLinks.createUnidirectional(source, TARGET);
     target.transaction(() -> {
       final MutableVertex bike = target.newVertex("Bike").set("name", "bike").save();
       bike.newEdge("Has", target.newVertex("Bike").set("name", "wheel").save(), "since", 2020);
-      linked = DatabaseLinks.newRID(source, "catalog", bike.getIdentity());
+      linked = DatabaseLinks.newRID(source, TARGET, bike.getIdentity());
     });
     source.transaction(() -> source.newVertex("Order").save().newEdge("Contains", linked));
     driver = GraphDatabase.driver(getServerBoltUrl(), AuthTokens.basic("root", DEFAULT_PASSWORD_FOR_TESTS),

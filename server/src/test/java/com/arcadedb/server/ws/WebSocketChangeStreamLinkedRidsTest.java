@@ -53,8 +53,8 @@ class WebSocketChangeStreamLinkedRidsTest extends BaseGraphServerTest {
     final RID[] bike = new RID[1];
     target.transaction(() -> bike[0] = target.newVertex("Bike").set("name", "bike").save().getIdentity());
     source.getSchema().createDocumentType("Note");
-    DatabaseLinks.create(source, "catalog", TARGET);
-    linked = DatabaseLinks.newRID(source, "catalog", bike[0]);
+    DatabaseLinks.createUnidirectional(source, TARGET);
+    linked = DatabaseLinks.newRID(source, TARGET, bike[0]);
   }
 
   @AfterEach

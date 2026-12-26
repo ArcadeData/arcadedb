@@ -83,8 +83,7 @@ class CrossDatabaseTwoSidedEdgesTest {
     products.getSchema().createEdgeType("Has");
     orders.getSchema().createVertexType("Order");
     orders.getSchema().createEdgeType("Contains");
-    DatabaseLinks.create(orders, "catalog", "products");
-    DatabaseLinks.create(products, "sales", "orders");
+    DatabaseLinks.create(orders, "products");
     products.transaction(() -> bike = products.newVertex("Product").set("name", "bike").save().getIdentity());
     orders.transaction(() -> order = orders.newVertex("Order").set("name", "order").save().getIdentity());
   }
@@ -116,7 +115,7 @@ class CrossDatabaseTwoSidedEdgesTest {
       assertThat(in.getTypeName()).isEqualTo("Contains");
       assertThat(in.getInteger("quantity")).isEqualTo(3);
       assertThat(in.getIn()).isEqualTo(bike);
-      assertThat(in.getOut()).isEqualTo(DatabaseLinks.newRID(products, "sales", order));
+      assertThat(in.getOut()).isEqualTo(DatabaseLinks.newRID(products, "orders", order));
       assertThat(in.getOutVertex().getString("name")).isEqualTo("order");
       assertThat(p.getEdges(Vertex.DIRECTION.IN, "Contains")).hasSize(1);
       assertThat(p.getEdges(Vertex.DIRECTION.IN, "Has")).isEmpty();
@@ -226,8 +225,8 @@ class CrossDatabaseTwoSidedEdgesTest {
     final Database makers = new DatabaseFactory(ROOT + "/live/makers").create();
     try {
       makers.getSchema().createVertexType("Maker");
-      DatabaseLinks.create(orders, "makers", "makers");
-      DatabaseLinks.create(makers, "sales", "orders");
+      DatabaseLinks.createUnidirectional(orders, "makers");
+      DatabaseLinks.createUnidirectional(makers, "orders");
       final RID[] maker = new RID[1];
       makers.transaction(() -> maker[0] = makers.newVertex("Maker").set("name", "maker").save().getIdentity());
       final RID linkedMaker = DatabaseLinks.newRID(orders, "makers", maker[0]);
@@ -347,7 +346,7 @@ class CrossDatabaseTwoSidedEdgesTest {
     final int perThread = 40;
     final List<Throwable> errors = new ArrayList<>();
     final List<Thread> threads = new ArrayList<>();
-    final RID linkedOrder = DatabaseLinks.newRID(products, "sales", order);
+    final RID linkedOrder = DatabaseLinks.newRID(products, "orders", order);
     for (int t = 0; t < 4; t++) {
       final boolean fromOrders = t % 2 == 0;
       final Thread thread = new Thread(() -> {
@@ -416,7 +415,7 @@ class CrossDatabaseTwoSidedEdgesTest {
     orders.transaction(() -> order = order.asVertex().moveToType("Archived"));
     products.transaction(() -> {
       final Edge in = bike.asVertex().getEdges(Vertex.DIRECTION.IN).iterator().next();
-      assertThat(in.getOut()).isEqualTo(DatabaseLinks.newRID(products, "sales", order));
+      assertThat(in.getOut()).isEqualTo(DatabaseLinks.newRID(products, "orders", order));
       assertThat(in.getInteger("quantity")).isEqualTo(5);
     });
     assertThat(pointers(products)).hasSize(1);
@@ -439,7 +438,7 @@ class CrossDatabaseTwoSidedEdgesTest {
 
   @Test
   void aLinkBackIsNeeded() {
-    DatabaseLinks.drop(products, "sales");
+    DatabaseLinks.drop(products, "orders");
     orders.begin();
     assertThatThrownBy(() -> order.asVertex().newEdge("Contains", linkedBike())).isInstanceOf(DatabaseLinkException.class)
         .hasMessageContaining("'products' has no link to 'orders'").hasMessageContaining("UNIDIRECTIONAL");
@@ -456,14 +455,14 @@ class CrossDatabaseTwoSidedEdgesTest {
         final String as = delete[1] + (linkBack ? " without the link back" : " without the link");
         final RID[] y = new RID[1];
         products.transaction(() -> y[0] = products.newVertex("Product").set("name", "y").save().getIdentity());
-        orders.transaction(() -> orders.newVertex("Order").set("name", "x").save().newEdge("Contains", DatabaseLinks.newRID(orders, "catalog", y[0])));
-        DatabaseLinks.drop(linkBack ? products : orders, linkBack ? "sales" : "catalog");
+        orders.transaction(() -> orders.newVertex("Order").set("name", "x").save().newEdge("Contains", DatabaseLinks.newRID(orders, "products", y[0])));
+        DatabaseLinks.drop(linkBack ? products : orders, linkBack ? "orders" : "products");
 
         final Database db = delete[0].equals("orders") ? orders : products;
         db.transaction(() -> db.command("sql", delete[1]).close());
         assertThat(orders.countType("Contains", true)).as(as).isZero();
 
-        DatabaseLinks.create(linkBack ? products : orders, linkBack ? "sales" : "catalog", linkBack ? "orders" : "products");
+        DatabaseLinks.createUnidirectional(linkBack ? products : orders, linkBack ? "orders" : "products");
         if (db == orders)
           products.transaction(() -> assertThat(y[0].asVertex().countEdges(Vertex.DIRECTION.IN)).as(as).isZero());
         else
@@ -477,13 +476,13 @@ class CrossDatabaseTwoSidedEdgesTest {
   @Test
   void theLocalSideIsDeletedWhenTheOtherDatabaseIsGone() {
     final RID edge = connect();
-    products.transaction(() -> products.newVertex("Product").save().newEdge("Has", DatabaseLinks.newRID(products, "sales", order)));
+    products.transaction(() -> products.newVertex("Product").save().newEdge("Has", DatabaseLinks.newRID(products, "orders", order)));
     products.drop();
     orders.begin();
     assertThatThrownBy(() -> orders.lookupByRID(edge, true).delete()).isInstanceOf(DatabaseLinkException.class).hasMessageContaining("not available");
     orders.rollback();
 
-    DatabaseLinks.drop(orders, "catalog");
+    DatabaseLinks.drop(orders, "products");
     orders.transaction(() -> orders.lookupByRID(edge, true).delete());
     orders.transaction(() -> orders.lookupByRID(order, true).delete());
     assertThat(orders.countType("Order", true) + orders.countType("Contains", true)).isZero();
@@ -508,7 +507,7 @@ class CrossDatabaseTwoSidedEdgesTest {
   /** With the probe on, and in a one-hop count, the bucket of the edge is asked whether it holds the edge: it is one of the other database. */
   @Test
   void anEdgeOfTheOtherDatabaseIsNotTakenForAGhost() {
-    final RID pointer = DatabaseLinks.newRID(products, "sales", connect());
+    final RID pointer = DatabaseLinks.newRID(products, "orders", connect());
     products.transaction(() -> {
       assertThat(GhostEdgeReporter.edgeRecordExists(products, pointer)).isTrue();
       assertThat(GhostEdgeReporter.edgeRecordExists(products, new RID(pointer.getBucketId(), pointer.getPosition() + 1))).isFalse();
@@ -554,7 +553,7 @@ class CrossDatabaseTwoSidedEdgesTest {
 
   @Test
   void aMissingDestinationIsRefusedAtOnce() {
-    final RID missing = DatabaseLinks.newRID(orders, "catalog", new RID(bike.getBucketId(), 999_999));
+    final RID missing = DatabaseLinks.newRID(orders, "products", new RID(bike.getBucketId(), 999_999));
     orders.begin();
     assertThatThrownBy(() -> order.asVertex().newEdge("Contains", missing)).isInstanceOf(RuntimeException.class);
     orders.commit();
@@ -651,7 +650,7 @@ class CrossDatabaseTwoSidedEdgesTest {
           workers[i] = new Thread(() -> {
             try {
               start.await();
-              DatabaseLinks.create(source, "link" + index, "target" + index);
+              DatabaseLinks.create(source, "target" + index);
             } catch (final Throwable e) {
               failures.add(e);
             }
@@ -839,7 +838,7 @@ class CrossDatabaseTwoSidedEdgesTest {
     products.transaction(() -> bike.asVertex().delete(), false, 1);
     FailPoints.disarmAll();
     assertThat(orders.countType("Contains", true)).as("not completed yet").isEqualTo(1);
-    products.transaction(() -> assertThat(DatabaseLinks.newRID(products, "sales", order).asVertex()).isNotNull());
+    products.transaction(() -> assertThat(DatabaseLinks.newRID(products, "orders", order).asVertex()).isNotNull());
     assertThat(orders.countType("Contains", true)).isZero();
     assertThat(orders.countType("Fired", false)).isEqualTo(1);
   }
@@ -943,8 +942,8 @@ class CrossDatabaseTwoSidedEdgesTest {
       final Database parts = new DatabaseFactory(ROOT + "/live/aparts").create();
       try {
         parts.getSchema().createVertexType("Part");
-        DatabaseLinks.create(orders, "aparts", "aparts");
-        DatabaseLinks.create(parts, "sales", "orders");
+        DatabaseLinks.createUnidirectional(orders, "aparts");
+        DatabaseLinks.createUnidirectional(parts, "orders");
         final RID[] part = new RID[1];
         parts.transaction(() -> part[0] = parts.newVertex("Part").save().getIdentity());
 
@@ -1000,8 +999,8 @@ class CrossDatabaseTwoSidedEdgesTest {
     final Database makers = new DatabaseFactory(ROOT + "/live/makers").create();
     try {
       makers.getSchema().createVertexType("Maker");
-      DatabaseLinks.create(orders, "makers", "makers");
-      DatabaseLinks.create(makers, "sales", "orders");
+      DatabaseLinks.createUnidirectional(orders, "makers");
+      DatabaseLinks.createUnidirectional(makers, "orders");
       final RID[] maker = new RID[1];
       makers.transaction(() -> maker[0] = makers.newVertex("Maker").set("name", "maker").save().getIdentity());
       test.run(makers, maker[0]);
@@ -1159,7 +1158,7 @@ class CrossDatabaseTwoSidedEdgesTest {
     try (final ResultSet result = products.command("sql", "CHECK DATABASE FIX")) {
       assertThat(result.next().toJSON().toString()).contains("linked databases");
     }
-    assertThat(pointers(products)).contains(DatabaseLinks.newRID(products, "sales", edge)).hasSize(501);
+    assertThat(pointers(products)).contains(DatabaseLinks.newRID(products, "orders", edge)).hasSize(501);
     products.transaction(() -> assertThat(values(products, "cypher", "MATCH (p:Product {name: 'bike'})<-[:Contains]-(o) RETURN o.name AS v"))
         .containsExactly("order"));
   }
@@ -1205,7 +1204,7 @@ class CrossDatabaseTwoSidedEdgesTest {
     products.transaction(() -> assertThat(((VertexInternal) bike.asVertex()).getInEdgesHeadChunk()).as("the head is back").isNotNull());
 
     products.command("sql", "CHECK DATABASE FIX").close();
-    assertThat(pointers(products)).contains(DatabaseLinks.newRID(products, "sales", edge)).hasSize(501);
+    assertThat(pointers(products)).contains(DatabaseLinks.newRID(products, "orders", edge)).hasSize(501);
   }
 
   // ------------------------------------------------------------------------------------------------------------------------------
@@ -1322,7 +1321,7 @@ class CrossDatabaseTwoSidedEdgesTest {
   }
 
   private RID linkedBike() {
-    return DatabaseLinks.newRID(orders, "catalog", bike);
+    return DatabaseLinks.newRID(orders, "products", bike);
   }
 
   /** The edges the stored incoming list of the bike names, read without any lookup. */
@@ -1339,7 +1338,7 @@ class CrossDatabaseTwoSidedEdgesTest {
   }
 
   private void assertConnected(final Database orders, final Database products, final RID edge) {
-    assertThat(pointers(products)).containsExactly(DatabaseLinks.newRID(products, "sales", edge));
+    assertThat(pointers(products)).containsExactly(DatabaseLinks.newRID(products, "orders", edge));
     orders.transaction(() -> assertThat(orders.lookupByRID(edge, true).asEdge().getIn()).isEqualTo(linkedBike()));
   }
 

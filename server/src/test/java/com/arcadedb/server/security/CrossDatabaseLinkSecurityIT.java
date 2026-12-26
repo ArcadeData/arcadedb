@@ -66,12 +66,12 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
       source.getSchema().createVertexType("PublicOrder");
       source.getSchema().createVertexType("SecretOrder");
       source.getSchema().buildEdgeType().withName("Contains").withBidirectional(false).create();
-      DatabaseLinks.create(source, "catalog", TARGET);
+      DatabaseLinks.createUnidirectional(source, TARGET);
       source.transaction(() -> {
         final MutableVertex open = source.newVertex("PublicOrder").save();
-        open.newEdge("Contains", DatabaseLinks.newRID(source, "catalog", records[0]));
+        open.newEdge("Contains", DatabaseLinks.newRID(source, TARGET, records[0]));
         final MutableVertex secret = source.newVertex("SecretOrder").save();
-        secret.newEdge("Contains", DatabaseLinks.newRID(source, "catalog", records[1]));
+        secret.newEdge("Contains", DatabaseLinks.newRID(source, TARGET, records[1]));
       });
 
       security.saveGroup(TARGET, GROUP, new JSONObject().put("access", new JSONArray()).put("types", new JSONObject()
@@ -119,8 +119,7 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
       source.getSchema().createVertexType("LinkedOrder");
       source.getSchema().createVertexType("LinkedShop");
       source.getSchema().createEdgeType("Holds");
-      DatabaseLinks.create(source, "catalog", TARGET);
-      DatabaseLinks.create(target, "orders", getDatabaseName());
+      DatabaseLinks.create(source, TARGET);
 
       final RID[] records = new RID[2];
       target.transaction(() -> records[0] = target.newVertex("Bike").set("name", "bike").save().getIdentity());
@@ -129,9 +128,9 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
         records[1] = source.newVertex("LinkedShop").set("name", "shop").save().getIdentity();
       });
       target.transaction(() -> target.lookupByRID(records[0], true).asVertex().modify()
-          .newEdge("SoldBy", DatabaseLinks.newRID(target, "orders", records[1])));
+          .newEdge("SoldBy", DatabaseLinks.newRID(target, getDatabaseName(), records[1])));
 
-      final String create = "CREATE EDGE Holds FROM (SELECT FROM LinkedOrder) TO " + DatabaseLinks.newRID(source, "catalog", records[0]);
+      final String create = "CREATE EDGE Holds FROM (SELECT FROM LinkedOrder) TO " + DatabaseLinks.newRID(source, TARGET, records[0]);
       final String delete = "DELETE FROM LinkedShop";
       final String holders = "SELECT count(*) AS c FROM Holds";
       final String shops = "SELECT count(*) AS c FROM LinkedShop";
@@ -216,8 +215,7 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
       final var holds = source.getSchema().createEdgeType("Holds");
       holds.createProperty("code", Type.INTEGER);
       holds.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "code");
-      DatabaseLinks.create(source, "catalog", TARGET);
-      DatabaseLinks.create(target, "orders", getDatabaseName());
+      DatabaseLinks.create(source, TARGET);
 
       final RID[] records = new RID[2];
       target.transaction(() -> records[0] = target.newVertex("Bike").set("name", "bike").save().getIdentity());
@@ -225,10 +223,10 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
         final MutableVertex order = source.newVertex("LinkedOrder").set("name", "order").save();
         records[1] = order.getIdentity();
         for (int i = 0; i < 200; i++)
-          order.newEdge("Holds", DatabaseLinks.newRID(source, "catalog", records[0]), "code", i);
+          order.newEdge("Holds", DatabaseLinks.newRID(source, TARGET, records[0]), "code", i);
       });
       target.transaction(() -> target.lookupByRID(records[0], true).asVertex().modify()
-          .newEdge("SoldBy", DatabaseLinks.newRID(target, "orders", records[1])));
+          .newEdge("SoldBy", DatabaseLinks.newRID(target, getDatabaseName(), records[1])));
 
       security.saveGroup(getDatabaseName(), sourceGroup, new JSONObject().put("access", new JSONArray()).put("types", new JSONObject()
           .put("*", new JSONObject().put("access", new JSONArray().put("readRecord")))
@@ -268,29 +266,34 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
 
       // no schema grant: the same refusal whether the database exists or not
       for (final String name : new String[] { TARGET, "nope" })
-        assertThat(query("linkboth", PASSWORD, "CREATE DATABASE LINK catalog TO " + name)).startsWith("403");
+        assertThat(query("linkboth", PASSWORD, "CREATE DATABASE LINK TO " + name)).startsWith("403");
 
       // the schema grant, and no access to the target
-      final String hidden = query("linksource", PASSWORD, "CREATE DATABASE LINK catalog TO " + TARGET);
-      final String missing = query("linksource", PASSWORD, "CREATE DATABASE LINK catalog TO nope");
+      final String hidden = query("linksource", PASSWORD, "CREATE DATABASE LINK TO " + TARGET);
+      final String missing = query("linksource", PASSWORD, "CREATE DATABASE LINK TO nope");
       assertThat(withoutRequestId(hidden)).startsWith("4").isEqualTo(withoutRequestId(missing).replace("nope", TARGET));
 
-      assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, "CREATE DATABASE LINK catalog TO " + TARGET)).startsWith("200");
+      assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, "CREATE DATABASE LINK TO " + TARGET)).startsWith("200");
       // a link the caller may not see is not told by the refusal of a second one either
-      assertThat(withoutRequestId(query("linksource", PASSWORD, "CREATE DATABASE LINK other TO " + TARGET))).isEqualTo(
+      assertThat(withoutRequestId(query("linksource", PASSWORD, "CREATE DATABASE LINK TO " + TARGET))).isEqualTo(
           withoutRequestId(missing).replace("nope", TARGET));
-      assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, "CREATE DATABASE LINK other TO " + TARGET)).startsWith("4").contains("catalog");
-      final String list = "SELECT name, database FROM schema:databaseLinks";
+      assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, "CREATE DATABASE LINK TO " + TARGET)).startsWith("4").contains("already has a link");
+      final String list = "SELECT id, database FROM schema:databaseLinks";
       assertThat(query("linkboth", PASSWORD, list)).startsWith("200").contains(TARGET);
-      assertThat(query("linksource", PASSWORD, list)).startsWith("200").doesNotContain(TARGET).doesNotContain("catalog");
-      assertThat(withoutRequestId(query("linksource", PASSWORD, "CREATE DATABASE LINK IF NOT EXISTS catalog TO " + TARGET))).as(
+      assertThat(query("linksource", PASSWORD, list)).startsWith("200").doesNotContain(TARGET);
+      assertThat(withoutRequestId(query("linksource", PASSWORD, "CREATE DATABASE LINK IF NOT EXISTS TO " + TARGET))).as(
           "nor by the answer for the one that exists").isEqualTo(withoutRequestId(missing).replace("nope", TARGET));
-      // nor by the refusal of the same name for a database the caller may access
-      final String another = "CREATE DATABASE LINK IF NOT EXISTS catalog TO " + THIRD;
-      assertThat(query("linksource", PASSWORD, another)).startsWith("4").contains("already exists").doesNotContain("another database")
-          .doesNotContain(TARGET);
-      assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, another)).startsWith("4").contains("another database");
-      assertThat(query("linkboth", PASSWORD, "DROP DATABASE LINK catalog")).startsWith("403");
+      // the link back asks for the schema grant of the other database, and without it nothing is created in either
+      createUser("linkreader", new JSONObject().put(getDatabaseName(), new JSONArray().put("admin")).put(THIRD, new JSONArray().put(GROUP)));
+      assertThat(query("linkreader", PASSWORD, "CREATE DATABASE LINK TO " + THIRD)).startsWith("403").contains("UNIDIRECTIONAL");
+      assertThat(DatabaseLinks.list(getServerDatabase(0, getDatabaseName()))).hasSize(1);
+      assertThat(DatabaseLinks.list(third)).isEmpty();
+      assertThat(query("linkreader", PASSWORD, "CREATE DATABASE LINK TO " + THIRD + " UNIDIRECTIONAL")).startsWith("200");
+      assertThat(DatabaseLinks.list(third)).isEmpty();
+      // and with it both are
+      assertThat(query("linksource", PASSWORD, "CREATE DATABASE LINK IF NOT EXISTS TO " + THIRD)).startsWith("200");
+      assertThat(DatabaseLinks.list(third)).hasSize(1);
+      assertThat(query("linkboth", PASSWORD, "DROP DATABASE LINK TO " + TARGET)).startsWith("403");
 
       // the notes the engine completes the commits with are written by the engine only, whatever the grants
       final RID[] note = new RID[1];
@@ -305,11 +308,9 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
       assertThat(source.countType("DatabaseLinkPending", true)).isEqualTo(1);
       // nor whether the link exists, or where it points
       for (final String name : new String[] { TARGET, "nope" })
-        for (final String link : new String[] { "catalog", "nope" })
-          assertThat(query("linkboth", PASSWORD, "CREATE DATABASE LINK IF NOT EXISTS " + link + " TO " + name)).startsWith("403")
-              .doesNotContain("already exists");
+        assertThat(query("linkboth", PASSWORD, "CREATE DATABASE LINK IF NOT EXISTS TO " + name)).startsWith("403").doesNotContain("already has");
     } finally {
-      for (final String user : new String[] { "linkboth", "linksource" })
+      for (final String user : new String[] { "linkboth", "linksource", "linkreader" })
         if (security.existsUser(user))
           security.dropUser(user);
       for (final Database database : new Database[] { target, third })

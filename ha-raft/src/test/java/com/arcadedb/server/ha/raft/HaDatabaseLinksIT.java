@@ -95,8 +95,7 @@ class HaDatabaseLinksIT extends BaseRaftHATest {
     products.command("sql", "CREATE VERTEX TYPE Product").close();
     orders.command("sql", "CREATE VERTEX TYPE Order").close();
     orders.command("sql", "CREATE EDGE TYPE Contains").close();
-    orders.command("sql", "CREATE DATABASE LINK catalog TO " + PRODUCTS).close();
-    products.command("sql", "CREATE DATABASE LINK sales TO " + ORDERS).close();
+    orders.command("sql", "CREATE DATABASE LINK TO " + PRODUCTS).close();
     products.transaction(() -> bike = products.newVertex("Product").set("name", "bike").save().getIdentity());
     orders.transaction(() -> order = orders.newVertex("Order").set("name", "order").save().getIdentity());
     waitForAllServers();
@@ -358,7 +357,7 @@ class HaDatabaseLinksIT extends BaseRaftHATest {
               orders.transaction(() -> orders.newVertex("Order").save().newEdge("Contains", linkedBike(leader)), false, 100);
             else
               products.transaction(
-                  () -> products.newVertex("Product").save().newEdge("SoldIn", DatabaseLinks.newRID(products, "sales", order)), false, 100);
+                  () -> products.newVertex("Product").save().newEdge("SoldIn", DatabaseLinks.newRID(products, ORDERS, order)), false, 100);
         }));
       }
       futures.add(pool.submit(() -> {
@@ -392,9 +391,10 @@ class HaDatabaseLinksIT extends BaseRaftHATest {
     raft(replica).setAdvertisedCapabilities(older);
     try {
       awaitLeaderSees(leader, replica, false);
-      assertThatThrownBy(() -> graph.command("sql", "CREATE DATABASE LINK catalog TO " + PRODUCTS)).hasStackTraceContaining(
+      assertThatThrownBy(() -> graph.command("sql", "CREATE DATABASE LINK TO " + PRODUCTS)).hasStackTraceContaining(
           PeerCapabilities.DATABASE_LINKS);
       assertThat(DatabaseLinks.list(graph)).isEmpty();
+      assertThat(DatabaseLinks.list(on(leader, PRODUCTS))).hasSize(1);
       assertThat(graph.getSchema().existsType(LinkedCommit.PENDING_TYPE)).isFalse();
       // WHAT DOES NOT NEED IT GOES ON
       orders.transaction(() -> orders.newVertex("Order").save());
@@ -403,10 +403,13 @@ class HaDatabaseLinksIT extends BaseRaftHATest {
       raft(replica).setAdvertisedCapabilities(PeerCapabilities.LOCAL);
     }
     awaitLeaderSees(leader, replica, true);
-    graph.command("sql", "CREATE DATABASE LINK catalog TO " + PRODUCTS).close();
+    graph.command("sql", "CREATE DATABASE LINK TO " + PRODUCTS).close();
     waitForAllServers();
     for (int i = 0; i < getServerCount(); i++)
       assertThat(DatabaseLinks.list(on(i, getDatabaseName()))).as("server %d", i).hasSize(1);
+    for (int i = 0; i < getServerCount(); i++)
+      assertThat(DatabaseLinks.list(on(i, PRODUCTS))).as("the link back on server %d", i).extracting(DatabaseLinks.DatabaseLink::database)
+          .containsExactly(ORDERS, getDatabaseName());
   }
 
   // ------------------------------------------------------------------------------------------------------------------------------
@@ -515,7 +518,7 @@ class HaDatabaseLinksIT extends BaseRaftHATest {
   }
 
   private RID linkedBike(final int server) {
-    return DatabaseLinks.newRID(on(server, ORDERS), "catalog", bike);
+    return DatabaseLinks.newRID(on(server, ORDERS), PRODUCTS, bike);
   }
 
   private DatabaseInternal on(final int server, final String database) {

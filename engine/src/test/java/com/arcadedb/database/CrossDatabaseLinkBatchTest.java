@@ -55,8 +55,7 @@ class CrossDatabaseLinkBatchTest {
     orders.getSchema().createEdgeType("Contains");
     orders.getSchema().createEdgeType("Follows");
     orders.getSchema().buildEdgeType().withName("Likes").withBidirectional(false).create();
-    DatabaseLinks.create(orders, "catalog", "products");
-    DatabaseLinks.create(products, "sales", "orders");
+    DatabaseLinks.create(orders, "products");
     product = new RID[PRODUCTS];
     products.transaction(() -> {
       for (int i = 0; i < PRODUCTS; i++)
@@ -134,7 +133,7 @@ class CrossDatabaseLinkBatchTest {
       assertThatThrownBy(() -> batch.newEdge(order, "Met", linked(0))).hasMessageContaining("UNIDIRECTIONAL");
       assertThatThrownBy(() -> batch.requireVertex(new RID("#1:" + product[0].getBucketId() + ":999"))).hasMessageContaining("does not exist");
       batch.requireVertex(linked(0));
-      DatabaseLinks.drop(products, "sales");
+      DatabaseLinks.drop(products, "orders");
       assertThatThrownBy(() -> batch.newEdge(order, "Contains", linked(0))).hasMessageContaining("has no link to 'orders'");
     }
     assertThat(orders.countType("Contains", false)).isZero();
@@ -180,6 +179,6 @@ class CrossDatabaseLinkBatchTest {
   }
 
   private RID linked(final int i) {
-    return DatabaseLinks.newRID(orders, "catalog", product[i % PRODUCTS]);
+    return DatabaseLinks.newRID(orders, "products", product[i % PRODUCTS]);
   }
 }

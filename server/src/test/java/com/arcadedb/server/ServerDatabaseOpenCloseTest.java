@@ -425,7 +425,7 @@ class ServerDatabaseOpenCloseTest {
     void linkedDatabasesStayOpen() throws Exception {
       final ArcadeDBServer server = getServer(0);
       server.createDatabase(SECOND, ComponentFile.MODE.READ_WRITE);
-      command("CREATE DATABASE LINK other TO " + SECOND);
+      command("CREATE DATABASE LINK TO " + SECOND);
       idleTimeout(1);
 
       assertThat(closeIdle()).isZero();

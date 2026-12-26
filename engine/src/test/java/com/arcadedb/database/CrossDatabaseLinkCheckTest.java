@@ -57,8 +57,7 @@ class CrossDatabaseLinkCheckTest {
     orders.getSchema().createEdgeType("Contains");
     orders.getSchema().buildEdgeType().withName("Likes").withBidirectional(false).create();
     orders.command("sql", "CREATE EDGE TYPE Saw UNIDIRECTIONAL LIGHTWEIGHT").close();
-    DatabaseLinks.create(orders, "catalog", "products");
-    DatabaseLinks.create(products, "sales", "orders");
+    DatabaseLinks.create(orders, "products");
     products.transaction(() -> bike = products.newVertex("Product").set("name", "bike").save().getIdentity());
     orders.transaction(() -> order = orders.newVertex("Order").set("name", "order").save().getIdentity());
   }
@@ -180,10 +179,10 @@ class CrossDatabaseLinkCheckTest {
   @Test
   void theEdgesOfADroppedLinkAreCheckedToo() {
     connect("Contains");
-    DatabaseLinks.drop(products, "sales");
+    DatabaseLinks.drop(products, "orders");
     assertCheck(orders, true, 1, 0, 0, 0);
     assertCheck(products, true, 1, 0, 0, 0);
-    DatabaseLinks.drop(orders, "catalog");
+    DatabaseLinks.drop(orders, "products");
     assertCheck(orders, true, 1, 0, 0, 0);
     assertThat(incoming()).isEqualTo(1);
   }
@@ -294,7 +293,7 @@ class CrossDatabaseLinkCheckTest {
 
   private RID connect(final String type) {
     final RID[] edge = new RID[1];
-    orders.transaction(() -> edge[0] = order.asVertex().newEdge(type, DatabaseLinks.newRID(orders, "catalog", bike)).getIdentity());
+    orders.transaction(() -> edge[0] = order.asVertex().newEdge(type, DatabaseLinks.newRID(orders, "products", bike)).getIdentity());
     return edge[0];
   }
 

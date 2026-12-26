@@ -124,12 +124,11 @@ class CrossDatabaseLinkThreeDatabasesTest {
       database.getSchema().createEdgeType("Owns");
     }
     // The numbers differ on purpose: products is 2 in orders and 1 in makers, makers is 1 in orders and 2 in products
-    DatabaseLinks.create(orders, "m", "makers");
-    DatabaseLinks.create(orders, "p", "products");
-    DatabaseLinks.create(products, "o", "orders");
-    DatabaseLinks.create(products, "m", "makers");
-    DatabaseLinks.create(makers, "p", "products");
-    DatabaseLinks.create(makers, "o", "orders");
+    DatabaseLinks.createUnidirectional(orders, "makers");
+    DatabaseLinks.create(orders, "products");
+    DatabaseLinks.createUnidirectional(products, "makers");
+    DatabaseLinks.createUnidirectional(makers, "products");
+    DatabaseLinks.createUnidirectional(makers, "orders");
 
     final RID[] single = vertices(one, one, one);
     edges(one, one, one, single, single, single);
@@ -182,13 +181,13 @@ class CrossDatabaseLinkThreeDatabasesTest {
 
   @Test
   void aSecondLinkToTheSameDatabaseIsRefused() {
-    assertThatThrownBy(() -> DatabaseLinks.create(orders, "again", "products")).isInstanceOf(AlreadyExistsException.class)
-        .hasMessageContaining("'p'");
+    assertThatThrownBy(() -> DatabaseLinks.createUnidirectional(orders, "products")).isInstanceOf(AlreadyExistsException.class)
+        .hasMessageContaining("'products'");
   }
 
   @Test
   void aThirdDatabaseWithNoLinkOfItsOwnIsAnError() {
-    DatabaseLinks.drop(orders, "m");
+    DatabaseLinks.drop(orders, "makers");
     assertThatThrownBy(() -> orders.transaction(
         () -> orders.query("opencypher", "MATCH (o:Order)-[:Contains]->(p)-[:MadeBy]->(m) RETURN m.name").stream().toList())).isInstanceOf(
         DatabaseLinkException.class).hasMessageContaining("makers").hasMessageContaining("create one");
@@ -261,7 +260,7 @@ class CrossDatabaseLinkThreeDatabasesTest {
     final RID[] result = new RID[vertices.length];
     for (int i = 0; i < result.length; i++) {
       final Database owner = i < 2 ? orders : i < 5 ? products : makers;
-      result[i] = owner == database ? vertices[i] : DatabaseLinks.newRID(database, i < 2 ? "o" : i < 5 ? "p" : "m", vertices[i]);
+      result[i] = owner == database ? vertices[i] : DatabaseLinks.newRID(database, i < 2 ? "orders" : i < 5 ? "products" : "makers", vertices[i]);
     }
     return result;
   }

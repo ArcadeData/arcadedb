@@ -19,21 +19,26 @@
 package com.arcadedb.database;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.DatabaseLinkException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.parser.Statement;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -74,10 +79,10 @@ class CrossDatabaseLinkSqlTest {
 
   @Test
   void aLinkIsCreatedListedFollowedAndDroppedWithSql() {
-    final Result created = one("CREATE DATABASE LINK catalog TO products");
+    final Result created = one("CREATE DATABASE LINK TO products");
     assertThat(created.<Integer>getProperty("id")).isEqualTo(1);
     assertThat(created.<Boolean>getProperty("created")).isTrue();
-    assertThat(one("CREATE DATABASE LINK `spare parts` TO parts").<Integer>getProperty("id")).isEqualTo(2);
+    assertThat(one("CREATE DATABASE LINK TO parts").<Integer>getProperty("id")).isEqualTo(2);
 
     // The number of the answer is what a linked RID starts with
     orders.transaction(() -> {
@@ -86,55 +91,161 @@ class CrossDatabaseLinkSqlTest {
     });
     assertThat(one("SELECT out('Contains').name[0] AS name FROM Order").<String>getProperty("name")).isEqualTo("bike");
 
-    assertThat(links()).isEqualTo("catalog:1:products:true spare parts:2:parts:true ");
+    assertThat(links()).isEqualTo("1:products:true 2:parts:true ");
     parts.close();
-    assertThat(links()).isEqualTo("catalog:1:products:true spare parts:2:parts:false ");
+    assertThat(links()).isEqualTo("1:products:true 2:parts:false ");
 
-    assertThat(one("DROP DATABASE LINK `spare parts`").<Boolean>getProperty("dropped")).isTrue();
-    assertThat(links()).isEqualTo("catalog:1:products:true ");
+    assertThat(one("DROP DATABASE LINK TO parts").<Boolean>getProperty("dropped")).isTrue();
+    assertThat(links()).isEqualTo("1:products:true ");
   }
 
   @Test
-  void theTargetIsNotChanged() {
+  void aUnidirectionalLinkDoesNotChangeTheTarget() {
     final String before = products.getSchema().getEmbedded().toJSON().toString();
-    one("CREATE DATABASE LINK catalog TO products");
+    one("CREATE DATABASE LINK TO products UNIDIRECTIONAL");
     assertThat(products.getSchema().getEmbedded().toJSON().toString()).isEqualTo(before);
+    assertThat(links()).isEqualTo("1:products:true ");
+  }
+
+  /** Each database has its own link, with a number of its own, and an ordinary edge needs no other command. */
+  @Test
+  void bothDatabasesAreLinked() {
+    one("CREATE DATABASE LINK TO parts");
+    one("CREATE DATABASE LINK TO products");
+    assertThat(links()).isEqualTo("1:parts:true 2:products:true ");
+    assertThat(DatabaseLinks.list(products)).containsExactly(new DatabaseLinks.DatabaseLink(1, "orders"));
+    assertThat(DatabaseLinks.list(parts)).containsExactly(new DatabaseLinks.DatabaseLink(1, "orders"));
+
+    orders.command("sql", "CREATE EDGE TYPE Holds");
+    orders.transaction(() -> orders.newVertex("Order").set("name", "first").save().newEdge("Holds", DatabaseLinks.newRID(orders, "products", bike)));
+    try (final ResultSet rs = products.command("sql", "SELECT in('Holds').name[0] AS name FROM Product")) {
+      assertThat(rs.next().<String>getProperty("name")).isEqualTo("first");
+    }
+  }
+
+  @Test
+  void theLinkTheTargetHasAlreadyIsKept() {
+    products.command("sql", "CREATE DATABASE LINK TO parts");
+    products.command("sql", "CREATE DATABASE LINK TO orders UNIDIRECTIONAL");
+    assertThat(one("CREATE DATABASE LINK TO products").<Boolean>getProperty("created")).isTrue();
+    assertThat(DatabaseLinks.list(products)).extracting(DatabaseLinks.DatabaseLink::id).containsExactly(1, 2);
+    assertThat(links()).isEqualTo("1:products:true ");
+  }
+
+  /** What a crash between the two leaves, or a link that was created in one direction, is completed. */
+  @Test
+  void theMissingLinkOfThePairIsAdded() {
+    one("CREATE DATABASE LINK TO products UNIDIRECTIONAL");
+    assertThatThrownBy(() -> one("CREATE DATABASE LINK TO products")).isInstanceOf(AlreadyExistsException.class);
+    assertThat(DatabaseLinks.list(products)).isEmpty();
+    assertThat(one("CREATE DATABASE LINK IF NOT EXISTS TO products UNIDIRECTIONAL").<Boolean>getProperty("created")).isFalse();
+    assertThat(DatabaseLinks.list(products)).isEmpty();
+
+    assertThat(one("CREATE DATABASE LINK IF NOT EXISTS TO products").<Boolean>getProperty("created")).isTrue();
+    assertThat(DatabaseLinks.list(products)).hasSize(1);
+    assertThat(one("CREATE DATABASE LINK IF NOT EXISTS TO products").<Boolean>getProperty("created")).isFalse();
+  }
+
+  @Test
+  void nothingIsCreatedInOneDatabaseWhenTheOtherRefuses() {
+    products.close();
+    products = new DatabaseFactory(ROOT + "/products").open(ComponentFile.MODE.READ_ONLY);
+    assertThatThrownBy(() -> one("CREATE DATABASE LINK TO products")).isInstanceOf(RuntimeException.class);
+    assertThat(links()).isEmpty();
+    one("CREATE DATABASE LINK TO products UNIDIRECTIONAL");
+    assertThat(links()).isEqualTo("1:products:true ");
+    products.close();
+    products = new DatabaseFactory(ROOT + "/products").open();
+
+    parts.getConfiguration().setValue(GlobalConfiguration.HA_ENABLED, true);
+    assertThatThrownBy(() -> one("CREATE DATABASE LINK TO parts")).isInstanceOf(DatabaseLinkException.class).hasMessageContaining("parts");
+    assertThat(links()).isEqualTo("1:products:true ");
+  }
+
+  @Test
+  void droppingALinkKeepsTheOneOfTheOtherDatabase() {
+    one("CREATE DATABASE LINK TO products");
+    one("DROP DATABASE LINK TO products");
+    assertThat(links()).isEmpty();
+    assertThat(DatabaseLinks.list(products)).hasSize(1);
+    assertThat(one("CREATE DATABASE LINK TO products").<Integer>getProperty("id")).isEqualTo(1);
+    assertThat(DatabaseLinks.list(products)).extracting(DatabaseLinks.DatabaseLink::id).containsExactly(1);
+  }
+
+  /** Two that link the same databases from the two ends, in a script too, do not wait for each other. */
+  @Test
+  @Timeout(value = 2, unit = TimeUnit.MINUTES) // a hang detector
+  void theSameDatabasesAreLinkedFromBothEndsAtTheSameTime() throws Exception {
+    final List<Throwable> errors = Collections.synchronizedList(new ArrayList<>());
+    for (int round = 0; round < 20; round++) {
+      final CyclicBarrier start = new CyclicBarrier(2);
+      final List<Thread> threads = new ArrayList<>();
+      for (final Database database : new Database[] { orders, products }) {
+        final String other = database == orders ? "products" : "orders";
+        final String type = "Round" + round;
+        threads.add(new Thread(() -> {
+          try {
+            start.await();
+            database.command("sqlscript",
+                "CREATE DOCUMENT TYPE " + type + "; CREATE DATABASE LINK IF NOT EXISTS TO " + other + "; DROP DATABASE LINK IF EXISTS TO " + other + ";");
+          } catch (final Throwable e) {
+            errors.add(e);
+          }
+        }));
+      }
+      threads.forEach(Thread::start);
+      for (final Thread thread : threads)
+        thread.join();
+    }
+    assertThat(errors).isEmpty();
+  }
+
+  @Test
+  void theStatementsAreWrittenAsTheyAreRead() {
+    for (final String sql : new String[] { "CREATE DATABASE LINK TO products", "CREATE DATABASE LINK IF NOT EXISTS TO products UNIDIRECTIONAL",
+        "DROP DATABASE LINK IF EXISTS TO products" }) {
+      final Statement statement = ((DatabaseInternal) orders).getStatementCache().get(sql);
+      assertThat(statement).hasToString(sql);
+      assertThat(statement.copy()).isEqualTo(statement).hasToString(sql);
+    }
+    assertThat(((DatabaseInternal) orders).getStatementCache().get("CREATE DATABASE LINK TO products")).isNotEqualTo(
+        ((DatabaseInternal) orders).getStatementCache().get("CREATE DATABASE LINK TO products UNIDIRECTIONAL"));
   }
 
   @Test
   void aLinkSurvivesAReopen() {
-    one("CREATE DATABASE LINK catalog TO products");
+    one("CREATE DATABASE LINK TO products");
     orders.close();
     orders = new DatabaseFactory(ROOT + "/orders").open();
-    assertThat(links()).isEqualTo("catalog:1:products:true ");
+    assertThat(links()).isEqualTo("1:products:true ");
   }
 
   /** The edges left behind are the ones of that database: they work again. */
   @Test
   void aLinkToTheSameDatabaseGetsItsNumberBack() {
-    one("CREATE DATABASE LINK catalog TO products");
-    orders.transaction(() -> orders.newVertex("Order").save().newEdge("Contains", DatabaseLinks.newRID(orders, "catalog", bike)));
-    one("DROP DATABASE LINK catalog");
-    assertThat(one("CREATE DATABASE LINK parts TO parts").<Integer>getProperty("id")).isEqualTo(2);
+    one("CREATE DATABASE LINK TO products");
+    orders.transaction(() -> orders.newVertex("Order").save().newEdge("Contains", DatabaseLinks.newRID(orders, "products", bike)));
+    one("DROP DATABASE LINK TO products");
+    assertThat(one("CREATE DATABASE LINK TO parts").<Integer>getProperty("id")).isEqualTo(2);
     orders.close();
     orders = new DatabaseFactory(ROOT + "/orders").open();
 
-    assertThat(one("CREATE DATABASE LINK shop TO products").<Integer>getProperty("id")).isEqualTo(1);
+    assertThat(one("CREATE DATABASE LINK TO products").<Integer>getProperty("id")).isEqualTo(1);
     assertThat(one("SELECT out('Contains').size() AS n, out('Contains')[0].name AS name FROM Order").<String>getProperty("name")).isEqualTo("bike");
-    one("DROP DATABASE LINK parts");
-    assertThat(one("CREATE DATABASE LINK parts TO parts").<Integer>getProperty("id")).isEqualTo(2);
+    one("DROP DATABASE LINK TO parts");
+    assertThat(one("CREATE DATABASE LINK TO parts").<Integer>getProperty("id")).isEqualTo(2);
   }
 
   @Test
   void theNumberOfADroppedLinkIsNeverGivenToAnotherDatabase() {
-    one("CREATE DATABASE LINK catalog TO products");
-    orders.transaction(() -> orders.newVertex("Order").save().newEdge("Contains", DatabaseLinks.newRID(orders, "catalog", bike)));
-    one("DROP DATABASE LINK catalog");
+    one("CREATE DATABASE LINK TO products");
+    orders.transaction(() -> orders.newVertex("Order").save().newEdge("Contains", DatabaseLinks.newRID(orders, "products", bike)));
+    one("DROP DATABASE LINK TO products");
     orders.close();
     orders = new DatabaseFactory(ROOT + "/orders").open();
 
     // With number 1 given to it, the edge would point to a record of "parts"
-    assertThat(one("CREATE DATABASE LINK catalog TO parts").<Integer>getProperty("id")).isEqualTo(2);
+    assertThat(one("CREATE DATABASE LINK TO parts").<Integer>getProperty("id")).isEqualTo(2);
     assertThatThrownBy(() -> one("SELECT expand(out('Contains')) FROM Order")).isInstanceOf(DatabaseLinkException.class);
 
     // The edges left behind can be removed
@@ -144,16 +255,18 @@ class CrossDatabaseLinkSqlTest {
 
   @Test
   void ifExistsAndIfNotExists() {
-    assertThat(one("DROP DATABASE LINK IF EXISTS catalog").<Boolean>getProperty("dropped")).isFalse();
-    assertThatThrownBy(() -> one("DROP DATABASE LINK catalog")).isInstanceOf(SchemaException.class);
+    assertThat(one("DROP DATABASE LINK IF EXISTS TO products").<Boolean>getProperty("dropped")).isFalse();
+    assertThatThrownBy(() -> one("DROP DATABASE LINK TO products")).isInstanceOf(SchemaException.class);
 
-    one("CREATE DATABASE LINK IF NOT EXISTS catalog TO products");
-    final Result again = one("CREATE DATABASE LINK IF NOT EXISTS catalog TO products");
+    one("CREATE DATABASE LINK IF NOT EXISTS TO products");
+    final Result again = one("CREATE DATABASE LINK IF NOT EXISTS TO products");
     assertThat(again.<Boolean>getProperty("created")).isFalse();
     assertThat(again.<Integer>getProperty("id")).isEqualTo(1);
-    assertThatThrownBy(() -> one("CREATE DATABASE LINK catalog TO products")).isInstanceOf(AlreadyExistsException.class);
-    // The name is taken by a link to another database: not what the caller asked for
-    assertThatThrownBy(() -> one("CREATE DATABASE LINK IF NOT EXISTS catalog TO parts")).isInstanceOf(AlreadyExistsException.class);
+    assertThatThrownBy(() -> one("CREATE DATABASE LINK TO products")).isInstanceOf(AlreadyExistsException.class);
+    products.close();
+    assertThat(one("CREATE DATABASE LINK IF NOT EXISTS TO products UNIDIRECTIONAL").<Boolean>getProperty("created")).isFalse();
+    // Whether the link back is there cannot be told
+    assertThatThrownBy(() -> one("CREATE DATABASE LINK IF NOT EXISTS TO products")).isInstanceOf(SchemaException.class);
   }
 
   @Test
@@ -165,7 +278,7 @@ class CrossDatabaseLinkSqlTest {
       final String target = i % 2 == 0 ? "products" : "parts";
       final Thread thread = new Thread(() -> {
         try {
-          if (one("CREATE DATABASE LINK IF NOT EXISTS to_" + target + " TO " + target).<Boolean>getProperty("created"))
+          if (one("CREATE DATABASE LINK IF NOT EXISTS TO " + target).<Boolean>getProperty("created"))
             created.incrementAndGet();
         } catch (final Throwable e) {
           errors.add(e);
@@ -177,14 +290,17 @@ class CrossDatabaseLinkSqlTest {
     for (final Thread thread : threads)
       thread.join();
     assertThat(errors).isEmpty();
-    assertThat(created.get()).isEqualTo(2);
-    assertThat(links()).contains("to_products").contains("to_parts");
+    // Two commands can share the work, one link of the pair each
+    assertThat(created.get()).isBetween(2, 4);
+    for (final Database target : new Database[] { products, parts })
+      assertThat(DatabaseLinks.list(target)).containsExactly(new DatabaseLinks.DatabaseLink(1, "orders"));
+    assertThat(links()).contains("products").contains("parts");
     assertThat(DatabaseLinks.list(orders)).extracting(DatabaseLinks.DatabaseLink::id).containsExactly(1, 2);
   }
 
   @Test
   void ridLiteralsAreReadAsTheirText() {
-    one("CREATE DATABASE LINK catalog TO products");
+    one("CREATE DATABASE LINK TO products");
     assertThat(one("SELECT #1:2:-1 AS r").<Object>getProperty("r")).hasToString("#1:2:-1");
     for (final String literal : new String[] { "#4294967297:5:7", "#1:4294967301:7", "#256:1:1" })
       assertThatThrownBy(() -> one("SELECT " + literal + " AS r")).as(literal).isInstanceOf(RuntimeException.class);
@@ -192,16 +308,16 @@ class CrossDatabaseLinkSqlTest {
 
   @Test
   void aTargetThatCannotBeLinkedIsRefused() {
-    assertThatThrownBy(() -> one("CREATE DATABASE LINK x TO nope")).isInstanceOf(SchemaException.class).hasMessageContaining("nope");
+    assertThatThrownBy(() -> one("CREATE DATABASE LINK TO nope")).isInstanceOf(SchemaException.class).hasMessageContaining("nope");
     for (final String name : new String[] { "orders", "../products", "a/b" })
-      assertThatThrownBy(() -> one("CREATE DATABASE LINK x TO `" + name + "`")).as(name).isInstanceOf(IllegalArgumentException.class);
+      assertThatThrownBy(() -> one("CREATE DATABASE LINK TO `" + name + "`")).as(name).isInstanceOf(IllegalArgumentException.class);
     assertThat(links()).isEmpty();
   }
 
   @Test
   void aDatabaseOfAClusterIsRefused() {
     orders.getConfiguration().setValue(GlobalConfiguration.HA_ENABLED, true);
-    assertThatThrownBy(() -> one("CREATE DATABASE LINK catalog TO products")).isInstanceOf(DatabaseLinkException.class)
+    assertThatThrownBy(() -> one("CREATE DATABASE LINK TO products")).isInstanceOf(DatabaseLinkException.class)
         .hasMessageContaining("cluster");
     assertThat(links()).isEmpty();
   }
@@ -217,7 +333,7 @@ class CrossDatabaseLinkSqlTest {
     try (final ResultSet rs = orders.query("sql", "SELECT FROM schema:databaseLinks")) {
       while (rs.hasNext()) {
         final Result r = rs.next();
-        text.append(r.<String>getProperty("name")).append(':').append(r.<Integer>getProperty("id")).append(':')
+        text.append(r.<Integer>getProperty("id")).append(':')
             .append(r.<String>getProperty("database")).append(':').append(r.<Boolean>getProperty("available")).append(' ');
       }
     }

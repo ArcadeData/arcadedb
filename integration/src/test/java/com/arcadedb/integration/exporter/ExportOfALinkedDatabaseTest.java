@@ -59,7 +59,7 @@ class ExportOfALinkedDatabaseTest extends TestHelper {
       orders.command("sql", "CREATE VERTEX TYPE Order");
       orders.command("sql", "CREATE EDGE TYPE Contains UNIDIRECTIONAL");
       orders.command("sql", "CREATE EDGE TYPE Likes UNIDIRECTIONAL LIGHTWEIGHT");
-      orders.command("sql", "CREATE DATABASE LINK catalog TO products");
+      orders.command("sql", "CREATE DATABASE LINK TO products");
       orders.transaction(() -> orders.newDocument("DatabaseLinkPending").set("database", "products", "time", 0L, "changes", "").save());
       orders.command("sql", "CREATE DOCUMENT TYPE Notes EXTENDS `DatabaseLinkPending`");
       orders.command("sql", "CREATE PROPERTY Notes.pending LIST OF `DatabaseLinkPending`");
@@ -67,7 +67,7 @@ class ExportOfALinkedDatabaseTest extends TestHelper {
       final RID[] rids = new RID[2];
       products.transaction(() -> rids[0] = products.newVertex("Product").set("name", "bike").save().getIdentity());
       orders.transaction(() -> {
-        final RID bike = DatabaseLinks.newRID(orders, "catalog", rids[0]);
+        final RID bike = DatabaseLinks.newRID(orders, "products", rids[0]);
         final MutableVertex order = orders.newVertex("Order").set("name", "o1").save();
         rids[1] = order.getIdentity();
         order.newEdge("Contains", bike);

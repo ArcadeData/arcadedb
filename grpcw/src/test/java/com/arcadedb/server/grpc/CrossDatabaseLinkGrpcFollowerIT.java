@@ -94,10 +94,10 @@ class CrossDatabaseLinkGrpcFollowerIT extends BaseRaftHATest {
     final Database source = getServerDatabase(leader, getDatabaseName());
     target.command("sql", "CREATE VERTEX TYPE Bike").close();
     source.command("sql", "CREATE DOCUMENT TYPE Audit").close();
-    source.command("sql", "CREATE DATABASE LINK catalog TO " + TARGET).close();
+    source.command("sql", "CREATE DATABASE LINK TO " + TARGET).close();
     final RID[] bike = new RID[1];
     target.transaction(() -> bike[0] = target.newVertex("Bike").set("name", "bike").save().getIdentity());
-    final RID linked = DatabaseLinks.newRID(source, "catalog", bike[0]);
+    final RID linked = DatabaseLinks.newRID(source, TARGET, bike[0]);
     waitForAllServers();
 
     channel = ManagedChannelBuilder.forAddress("localhost", grpcPorts[(leader + 1) % getServerCount()]).usePlaintext().build();

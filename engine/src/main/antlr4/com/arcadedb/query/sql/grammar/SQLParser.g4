@@ -829,18 +829,18 @@ dropTriggerBody
 
 /**
  * CREATE DATABASE LINK statement
- * Syntax: CREATE DATABASE LINK [IF NOT EXISTS] name TO database
+ * Syntax: CREATE DATABASE LINK [IF NOT EXISTS] TO database [UNIDIRECTIONAL]
  */
 createDatabaseLinkBody
-    : (IF NOT EXISTS)? name=identifier TO target=identifier
+    : (IF NOT EXISTS)? TO identifier UNIDIRECTIONAL?
     ;
 
 /**
  * DROP DATABASE LINK statement
- * Syntax: DROP DATABASE LINK [IF EXISTS] name
+ * Syntax: DROP DATABASE LINK [IF EXISTS] TO database
  */
 dropDatabaseLinkBody
-    : (IF EXISTS)? identifier
+    : (IF EXISTS)? TO identifier
     ;
 
 // ============================================================================

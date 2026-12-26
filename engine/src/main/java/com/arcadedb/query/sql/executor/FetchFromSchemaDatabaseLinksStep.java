@@ -41,7 +41,6 @@ public class FetchFromSchemaDatabaseLinksStep extends AbstractFetchFromSchemaLis
         continue;
       final ResultInternal r = new ResultInternal(database);
       result.add(r);
-      r.setProperty("name", link.name());
       r.setProperty("id", link.id());
       r.setProperty("database", link.database());
       r.setProperty("available", DatabaseLinks.isAvailable(database, link));

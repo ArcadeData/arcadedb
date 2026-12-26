@@ -78,8 +78,8 @@ public class CrossDatabaseLinkGrpcIT extends BaseGrpcServerTest {
     source.getSchema().createVertexType("Order");
     source.getSchema().createVertexType("Audit");
     source.getSchema().buildEdgeType().withName("Contains").withBidirectional(false).create();
-    DatabaseLinks.create(source, "catalog", TARGET);
-    linked = DatabaseLinks.newRID(source, "catalog", bike);
+    DatabaseLinks.createUnidirectional(source, TARGET);
+    linked = DatabaseLinks.newRID(source, TARGET, bike);
     source.transaction(() -> source.newVertex("Order").set("note", "local").save().newEdge("Contains", linked));
     channel = ManagedChannelBuilder.forAddress("localhost", getServerGrpcPort()).usePlaintext().build();
     final Metadata headers = new Metadata();
@@ -140,7 +140,7 @@ public class CrossDatabaseLinkGrpcIT extends BaseGrpcServerTest {
   @Test
   void aBatchLoadsEdgesIntoTheLinkedDatabase() throws Exception {
     source.getSchema().createEdgeType("Holds");
-    DatabaseLinks.create(target, "orders", getDatabaseName());
+    DatabaseLinks.createUnidirectional(target, getDatabaseName());
     final CompletableFuture<GraphBatchResult> loaded = new CompletableFuture<>();
     final StreamObserver<GraphBatchChunk> stream = ArcadeDbServiceGrpc.newStub(channel).withInterceptors(headersOfTheUser)
         .graphBatchLoad(new StreamObserver<>() {

@@ -73,8 +73,8 @@ class CrossDatabaseLinkClientIT extends BaseGraphServerTest {
     source.getSchema().createVertexType("Order");
     source.getSchema().createVertexType("Audit");
     source.getSchema().buildEdgeType().withName("Contains").withBidirectional(false).create();
-    DatabaseLinks.create(source, "catalog", TARGET);
-    linked = DatabaseLinks.newRID(source, "catalog", bike);
+    DatabaseLinks.createUnidirectional(source, TARGET);
+    linked = DatabaseLinks.newRID(source, TARGET, bike);
     source.transaction(() -> source.newVertex("Order").set("note", "local").save().newEdge("Contains", linked));
   }
 
@@ -118,7 +118,7 @@ class CrossDatabaseLinkClientIT extends BaseGraphServerTest {
   /** The database has its first link only once the command runs: the answer is checked against what it has then. */
   @Test
   void theFirstLinkIsCreatedByTheCommandThatAnswersIt() throws Exception {
-    final String script = "CREATE DATABASE LINK back TO " + getDatabaseName() + "; SELECT @rid AS local, #1:" + bike.getBucketId() + ":0 AS item FROM Bike;";
+    final String script = "CREATE DATABASE LINK TO " + getDatabaseName() + "; SELECT @rid AS local, #1:" + bike.getBucketId() + ":0 AS item FROM Bike;";
     final HttpResponse<String> refused = HttpClient.newHttpClient().send(
         request(TARGET, new JSONObject().put("language", "sqlscript").put("command", script), null).build(), HttpResponse.BodyHandlers.ofString());
     assertThat(refused.statusCode()).as(refused.body()).isEqualTo(400);
@@ -265,17 +265,17 @@ class CrossDatabaseLinkClientIT extends BaseGraphServerTest {
   /** The Links tab quotes the names. */
   @Test
   void aQuotedLinkIsCreatedAndDropped() throws Exception {
-    assertThat(command("DROP DATABASE LINK `catalog`", false, null).statusCode()).isEqualTo(200);
-    final HttpResponse<String> created = command("CREATE DATABASE LINK `my link` TO `" + TARGET + "`", false, null);
+    assertThat(command("DROP DATABASE LINK TO `" + TARGET + "`", false, null).statusCode()).isEqualTo(200);
+    final HttpResponse<String> created = command("CREATE DATABASE LINK TO `" + TARGET + "`", false, null);
     assertThat(created.statusCode()).as(created.body()).isEqualTo(200);
-    assertThat(command("SELECT FROM schema:databaseLinks", false, null).body()).contains("\"my link\"").contains("\"available\":true");
-    assertThat(command("DROP DATABASE LINK `my link`", false, null).statusCode()).isEqualTo(200);
+    assertThat(command("SELECT FROM schema:databaseLinks", false, null).body()).contains("\"" + TARGET + "\"").contains("\"available\":true");
+    assertThat(command("DROP DATABASE LINK TO `" + TARGET + "`", false, null).statusCode()).isEqualTo(200);
   }
 
   @Test
   void aBatchLoadsEdgesIntoTheLinkedDatabase() throws Exception {
     source.getSchema().createEdgeType("Holds");
-    DatabaseLinks.create(target, "orders", getDatabaseName());
+    DatabaseLinks.createUnidirectional(target, getDatabaseName());
     final HttpResponse<String> loaded = batch("""
         {"@type":"vertex","@class":"Order","@id":"o1","note":"first"}
         {"@type":"vertex","@class":"Order","@id":"o2","note":"second"}
@@ -307,15 +307,15 @@ class CrossDatabaseLinkClientIT extends BaseGraphServerTest {
 
   @Test
   void linksAreManagedOverHttp() throws Exception {
-    assertThat(command("DROP DATABASE LINK catalog", false, null).statusCode()).isEqualTo(200);
-    final HttpResponse<String> created = command("CREATE DATABASE LINK again TO " + TARGET, false, null);
+    assertThat(command("DROP DATABASE LINK TO " + TARGET, false, null).statusCode()).isEqualTo(200);
+    final HttpResponse<String> created = command("CREATE DATABASE LINK TO " + TARGET, false, null);
     assertThat(created.statusCode()).as(created.body()).isEqualTo(200);
     assertThat(created.body()).as("the number of the dropped link to the same database").contains("\"id\":1");
-    assertThat(command("SELECT FROM schema:databaseLinks", false, null).body()).contains("\"again\"").contains(TARGET);
+    assertThat(command("SELECT FROM schema:databaseLinks", false, null).body()).contains(TARGET);
     // the caller's mistakes, not server errors
-    assertThat(command("CREATE DATABASE LINK again TO " + TARGET, false, null).statusCode()).isBetween(400, 499);
-    assertThat(command("CREATE DATABASE LINK other TO nope", false, null).statusCode()).isBetween(400, 499);
-    assertThat(command("DROP DATABASE LINK nope", false, null).statusCode()).isBetween(400, 499);
+    assertThat(command("CREATE DATABASE LINK TO " + TARGET, false, null).statusCode()).isBetween(400, 499);
+    assertThat(command("CREATE DATABASE LINK TO nope", false, null).statusCode()).isBetween(400, 499);
+    assertThat(command("DROP DATABASE LINK TO nope", false, null).statusCode()).isBetween(400, 499);
   }
 
   private HttpResponse<String> command(final String sql, final boolean declares, final String accept) throws Exception {
