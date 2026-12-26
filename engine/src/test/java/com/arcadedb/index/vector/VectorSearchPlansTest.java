@@ -34,8 +34,11 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Path;
+import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -91,6 +94,7 @@ class VectorSearchPlansTest {
   // distance of a row
   private boolean         scattered;
   private int             dimensions;
+  private int             scatteredDimensions = 32;
 
   @BeforeEach
   void freezeTheGraph() {
@@ -227,6 +231,7 @@ class VectorSearchPlansTest {
     assertThat(index().findNeighborsFromVectorGrouped(query(), 2, 1, BEAM, null, rid -> "all")).hasSize(1);
     assertThat(stat("groupedSearchesGroupsUnavailable")).isEqualTo(1L);
     assertThat(stat("groupedSearchesShortOfLimit")).isZero();
+    assertThat(stat("bruteForceScans")).as("the walk met every row, so none is left to score").isZero();
   }
 
   @Test
@@ -239,6 +244,7 @@ class VectorSearchPlansTest {
     assertThat(stat("preFilterSearches")).isZero();
     assertThat(stat("groupedSearchesGroupsUnavailable")).isEqualTo(1L);
     assertThat(stat("groupedSearchesShortOfLimit")).isZero();
+    assertThat(stat("bruteForceScans")).as("the walk met every row, so none is left to score").isZero();
   }
 
   @Test
@@ -249,6 +255,85 @@ class VectorSearchPlansTest {
     for (final int efSearch : new int[] { BEAM, -1 })
       assertThat(index().findNeighborsFromVectorGrouped(query(), 2, 1, efSearch, null, rid -> rid.getPosition() % 3)).hasSize(2);
     assertThat(stat("groupedSearchesGroupsUnavailable") + stat("groupedSearchesShortOfLimit")).isZero();
+  }
+
+  // Regression: #15910
+  /**
+   * With 8 dimensions the 3,000 rows share about 70 one-bit codes: the walk leaves hundreds of them out, whatever its beam, and a
+   * grouped search that asks for every row was answered without them. With 32 it leaves out a few.
+   */
+  @ParameterizedTest
+  @ValueSource(ints = { 8, 32 })
+  void aGroupedSearchOfEveryRowAnswersTheRowsTheWalkDidNotReach(final int dims) {
+    scatteredDimensions = dims;
+    create("BINARY", "", ROWS);
+    final Set<Object> all = Set.of("all");
+
+    for (final int row : new int[] { 7, 1_234, 2_900 }) {
+      final float[] query = vector(row);
+      query[0] += 0.0002f;
+      final List<Pair<RID, Float>> answer = index().findNeighborsFromVectorForGroups(query, all, ROWS, ROWS, null, rid -> "all",
+          Float.POSITIVE_INFINITY);
+      assertThat(answer).extracting(Pair::getFirst).containsExactlyInAnyOrderElementsOf(rids);
+      assertThat(answer.getFirst().getFirst()).as("the nearest row comes first").isEqualTo(rids.get(row));
+      assertThat(index().findNeighborsFromVectorGrouped(query, 1, ROWS, ROWS, null, rid -> "all")).hasSize(ROWS);
+    }
+
+    // Too many for the pre-filter plan, listed and as a predicate
+    final Set<RID> allowed = new HashSet<>(rids.subList(0, ROWS / 2));
+    for (final Set<RID> members : List.of(allowed, new Predicated(allowed)))
+      assertThat(index().findNeighborsFromVectorForGroups(query(), all, ROWS, ROWS, members, rid -> "all",
+          Float.POSITIVE_INFINITY)).extracting(Pair::getFirst).containsExactlyInAnyOrderElementsOf(allowed);
+    assertThat(stat("preFilterSearches")).isZero();
+
+    // The rows the transaction removed stay out, the one it added is in
+    db.begin();
+    try {
+      rids.subList(0, 100).forEach(rid -> db.deleteRecord(db.lookupByRID(rid, true)));
+      final Set<RID> expected = new HashSet<>(rids.subList(100, ROWS));
+      expected.add(db.newDocument("Doc").set("vector", vector(ROWS)).save().getIdentity());
+      assertThat(index().findNeighborsFromVectorForGroups(query(), all, 2 * ROWS, ROWS, null, rid -> "all",
+          Float.POSITIVE_INFINITY)).extracting(Pair::getFirst).containsExactlyInAnyOrderElementsOf(expected);
+    } finally {
+      db.rollback();
+    }
+  }
+
+  // Regression: #15910
+  @Test
+  void theRowsAGroupedWalkDidNotReachTakeTheSlotsTheirDistanceEarns() {
+    // Many copies of a few rows: the walk does not reach every node, whatever its beam
+    create("NONE", "", 0, "EUCLIDEAN", false);
+    final int copies = 200;
+    insert(3 * copies, i -> (float) (i % 3));
+    index().buildVectorGraphNow();
+    final int[] unreachable = index().graphUnreachableOrdinalsForTest();
+    assertThat(unreachable).isNotEmpty();
+    for (final int ordinal : unreachable)
+      index().takeDeltaEntryForTest(index().getOrdinalToVectorIdForTest()[ordinal]);
+
+    // The second group does not exist, so the caps never fill and the walk runs dry with the first group already full of what it met
+    final Set<Object> groups = Set.of("all", "none");
+    final long scans = stat("bruteForceScans");
+    for (int position = 0; position < 3; position++) {
+      final float at = position;
+      final float[] query = vector(at);
+      assertThat(positions(index().findNeighborsFromVectorForGroups(query, groups, copies, 3 * copies, null, rid -> "all",
+          Float.POSITIVE_INFINITY))).as("position " + position).hasSize(copies).containsOnly(at);
+      assertThat(positions(index().findNeighborsFromVectorForGroups(query, groups, 3 * copies, 3 * copies, null, rid -> "all",
+          0.5f))).as("bounded, position " + position).hasSize(copies).containsOnly(at);
+    }
+    assertThat(stat("bruteForceScans")).as("the walk came up short").isGreaterThan(scans);
+  }
+
+  // Regression: #15910
+  @Test
+  void aGroupedWalkKeepsTheRowsOnTheFarSideOfTheQuery() {
+    create("INT8", "", 300, "DOT_PRODUCT");
+
+    // Many rows score below zero, where a floor of zero would leave them to the scan that completes a short answer
+    assertThat(index().findNeighborsFromVectorGrouped(query(), 1, 300, 300, null, rid -> "all")).hasSize(300);
+    assertThat(stat("bruteForceScans")).isZero();
   }
 
   @Test
@@ -618,6 +703,30 @@ class VectorSearchPlansTest {
 
   // ------------------------------------------------------------------------------------------------- helpers
 
+  /** {@code members} as a set that only tells whether a record is one, the {@code where} option of a search. */
+  private static final class Predicated extends AbstractSet<RID> implements PredicateRidSet {
+    private final Set<RID> members;
+
+    private Predicated(final Set<RID> members) {
+      this.members = members;
+    }
+
+    @Override
+    public boolean contains(final Object rid) {
+      return members.contains(rid);
+    }
+
+    @Override
+    public Iterator<RID> iterator() {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public int size() {
+      return Integer.MAX_VALUE;
+    }
+  }
+
   private interface TerminableSearch {
     Object run(WorkGuard guard, Runnable terminate);
   }
@@ -707,7 +816,7 @@ class VectorSearchPlansTest {
   /** One row at each position {@code 0..rows-1}, and the graph of them when {@code build}. */
   private void create(final String quantization, final String metadata, final int rows, final String similarity, final boolean build) {
     scattered = !quantization.equals("NONE");
-    dimensions = scattered ? 32 : 8;
+    dimensions = scattered ? scatteredDimensions : 8;
     db = factory.create();
     db.transaction(() -> {
       db.getSchema().createDocumentType("Doc", 1).createProperty("vector", Type.ARRAY_OF_FLOATS);
