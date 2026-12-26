@@ -544,7 +544,7 @@ public class LocalSchema implements Schema {
   private final       Set<String>                           reportedPendingIndexRebuildProblems = new HashSet<>();
   // Concurrent: its emptiness is read on every record write, to skip the trigger walk on a database without triggers
   private final       Map<String, TriggerListenerAdapter> triggerAdapters = new ConcurrentHashMap<>();
-  // The views and aggregates with no creator the log has named already, so a schema reload does not repeat them
+  // The views, aggregates and SQL triggers with no creator the log has named already, so a schema reload does not repeat them
   private final       Set<String>                         reportedWithoutCreator = ConcurrentHashMap.newKeySet();
   // INCREMENTAL MATERIALIZED VIEWS LISTENING ON THE POLYMORPHIC (TRIGGER) REGISTRIES OF THEIR SOURCE TYPES (issue #10205)
   private final       AtomicInteger                       polymorphicViewListeners = new AtomicInteger();
@@ -3688,17 +3688,17 @@ public class LocalSchema implements Schema {
    * an unrelated type takes it. A trigger that stored the alias was missed by the cleanup of the drop, which compares the type's
    * own name, and bound itself to that later type at the next open; it was also missing from the listing of its own type, and
    * orphaned by an {@code ALTER TYPE ... ALIASES} that removed the alias. Resolved once, where the trigger enters the schema, so
-   * no comparison downstream can be alias-blind. Answers the trigger unchanged when its type does not exist.
+   * no comparison downstream can be alias-blind. The name is left as it is when the type does not exist.
    */
-  private Trigger bindToTypeName(final Trigger trigger) {
+  private TriggerImpl bindToTypeName(final Trigger trigger) {
     final LocalDocumentType type = getTypeOrNull(trigger.getTypeName());
-    if (type == null || type.getName().equals(trigger.getTypeName()))
-      return trigger;
+    final String typeName = type != null ? type.getName() : trigger.getTypeName();
     if (trigger instanceof TriggerImpl impl) {
-      impl.retargetType(type.getName());
+      if (!typeName.equals(impl.getTypeName()))
+        impl.retargetType(typeName);
       return impl;
     }
-    return new TriggerImpl(trigger.getName(), trigger.getTiming(), trigger.getEvent(), type.getName(), trigger.getActionType(),
+    return new TriggerImpl(trigger.getName(), trigger.getTiming(), trigger.getEvent(), typeName, trigger.getActionType(),
         trigger.getActionCode());
   }
 
@@ -3710,7 +3710,7 @@ public class LocalSchema implements Schema {
     // loads and runs an arbitrary class. Creating one therefore requires security-admin (UPDATE_SECURITY), not
     // merely UPDATE_SCHEMA - mirroring the DEFINE FUNCTION ... LANGUAGE js gate (GHSA-vwjc-v7x7-cm6g) and closing
     // the UPDATE_SCHEMA -> server-admin escalation (GHSA-38pf-6hp2-pxww). A declarative SQL trigger is not host
-    // code and keeps the standard schema-level protection.
+    // code and keeps the standard schema-level protection: its body runs with the permissions of its creator (see CreatorScope).
     // The trigger is a schema object too, so the schema permission is asked of the one that creates host code as well: the security
     // permission is asked on top of it, never instead of it.
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
@@ -3736,7 +3736,9 @@ public class LocalSchema implements Schema {
         throw new SchemaException("Type '" + definition.getTypeName() + "' does not exist");
       }
 
-      final Trigger trigger = bindToTypeName(definition);
+      final TriggerImpl trigger = bindToTypeName(definition);
+      // Whatever the definition says: the body runs with the permissions of the user recorded here
+      trigger.setCreator(CreatorScope.current(database));
 
       // The listener is built BEFORE the trigger is stored (issue #14333): building it is what refuses a JAVA trigger whose class
       // cannot be loaded or initialized, which can be an Error (ExceptionInInitializerError, NoClassDefFoundError) as well as a
@@ -6973,11 +6975,12 @@ public class LocalSchema implements Schema {
   }
 
   /** Said once for each of them, not at every reload of the schema. */
-  private void warnAboutMissingCreator(final String kind, final String name, final String creator) {
+  private void warnAboutMissingCreator(final String kind, final String name, final String creator, final String whatRuns) {
     if (!CreatorScope.isRecorded(creator) && database.getSecurity() != null && reportedWithoutCreator.add(kind + " " + name))
       LogManager.instance().log(this, Level.WARNING,
-          "%s '%s' of database '%s' has no creator recorded (created by an earlier version, or by the server itself), so its refreshes do not run with the "
-              + "permissions of a user. Drop it and create it again to record one", null, kind, name, database.getName());
+          "%s '%s' of database '%s' has no creator recorded (created by an earlier version, or by the server itself), so %s as "
+              + "whoever causes it and not with the permissions of a user of its own. Drop it and create it again to record one", null, kind,
+          name, database.getName(), whatRuns);
   }
 
   private synchronized int restoreSchemaMembersFromJSONLocked(final JSONObject root, final SchemaMemberSource source) {
@@ -7020,7 +7023,10 @@ public class LocalSchema implements Schema {
       for (final String triggerName : triggersJSON.keySet()) {
         final JSONObject triggerJSON = triggersJSON.getJSONObject(triggerName);
         try {
-          Trigger trigger = TriggerImpl.fromJSON(triggerJSON);
+          TriggerImpl trigger = TriggerImpl.fromJSON(triggerJSON);
+          if (!replaceExisting)
+            // As for a view below: whoever imports a file creates what is in it
+            trigger.setCreator(CreatorScope.current(database));
 
           // ARBITRARY HOST CODE ARRIVING IN A FILE EARNS THE PERMISSION IT WOULD HAVE EARNED AT THE KEYBOARD.
           // createTrigger() gates a JAVASCRIPT or JAVA trigger on UPDATE_SECURITY and not UPDATE_SCHEMA for the
@@ -7065,6 +7071,8 @@ public class LocalSchema implements Schema {
           // A schema written before #10750 can name the type by an alias: the trigger registered and saved below is the one bound
           // to the type's own name, so the next save repairs the file
           trigger = bindToTypeName(trigger);
+          if (trigger.getActionType() == Trigger.ActionType.SQL)
+            warnAboutMissingCreator("SQL trigger", triggerName, trigger.getCreator(), "its body runs");
 
           // A trigger of this name already installed is being REPLACED by this one, not joined by it - the map
           // holds one entry per name either way. The sweep above covers that on the replace path; on the MERGE
@@ -7117,7 +7125,7 @@ public class LocalSchema implements Schema {
           if (!replaceExisting)
             // Whoever imports a file creates what is in it: the name in the file is of a user of another server
             view.setCreator(CreatorScope.current(database));
-          warnAboutMissingCreator("Materialized view", viewName, view.getCreator());
+          warnAboutMissingCreator("Materialized view", viewName, view.getCreator(), "its refreshes run");
           adoptEveryReadType(view);
 
           // Same replacement rule as the trigger above, and the same merge-path hole: a same-named view already
@@ -7198,7 +7206,7 @@ public class LocalSchema implements Schema {
           final ContinuousAggregateImpl ca = ContinuousAggregateImpl.fromJSON(database, caDef);
           if (!replaceExisting)
             ca.setCreator(CreatorScope.current(database));
-          warnAboutMissingCreator("Continuous aggregate", caName, ca.getCreator());
+          warnAboutMissingCreator("Continuous aggregate", caName, ca.getCreator(), "its refreshes run");
           aggregateTarget.put(caName, ca);
 
           // Crash recovery: if status is BUILDING, it was interrupted

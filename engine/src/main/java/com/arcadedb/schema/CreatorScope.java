@@ -21,6 +21,8 @@ package com.arcadedb.schema;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Document;
+import com.arcadedb.database.Record;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityManager;
@@ -28,19 +30,20 @@ import com.arcadedb.security.SecurityManager;
 import java.util.List;
 
 /**
- * The span of a refresh of a materialized view or of a continuous aggregate, which runs with the permissions its creator has now,
- * whatever thread makes it: the scheduler, a commit of another user, a REFRESH statement. The user bound to the thread before is put
- * back at the end.
+ * The span of a refresh of a materialized view or of a continuous aggregate, or of the body of a SQL trigger, which runs with the
+ * permissions its creator has now, whatever thread makes it: the scheduler, a commit of another user, a REFRESH statement, the write
+ * that fires the trigger. The user bound to the thread before is put back at the end.
  * <p>
  * The limits of the creator's profile on the rows and the time of a query do not apply: they bound what a client is answered, and a
- * view that lacked rows because of them would not be the result of its query.
+ * view that lacked rows because of them would not be the result of its query. The body of a trigger is a part of the statement that
+ * fires it, so the time limit of who fires it still bounds it.
  * <p>
- * Nothing is bound without a security manager (embedded use), nor for a view with no creator recorded (see {@link #isRecorded}):
- * the refresh then runs as whoever the thread runs as.
+ * Nothing is bound without a security manager (embedded use), nor for a view or a trigger with no creator recorded (see
+ * {@link #isRecorded}): it then runs as whoever the thread runs as, outside any other scope.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-final class CreatorScope implements AutoCloseable {
+public final class CreatorScope implements AutoCloseable {
   private final Database                          database;
   private final DatabaseContext.DatabaseContextTL context;
   private final SecurityDatabaseUser              previous;
@@ -52,11 +55,28 @@ final class CreatorScope implements AutoCloseable {
   }
 
   /**
+   * The scope of a refresh.
+   *
    * @throws SecurityException when the creator does not exist any more
    */
   static CreatorScope open(final Database database, final String creator, final String what) {
+    return open(database, creator, "refresh", what, null, false);
+  }
+
+  /**
+   * The scope of one run of the body of the SQL trigger {@code triggerName}. Opened at every event, so it only looks up what the
+   * security manager holds in memory.
+   *
+   * @throws SecurityException when the creator does not exist any more
+   */
+  public static CreatorScope openForTrigger(final Database database, final String creator, final String triggerName) {
+    return open(database, creator, "run", "trigger", triggerName, true);
+  }
+
+  private static CreatorScope open(final Database database, final String creator, final String action, final String what, final String name,
+      final boolean trigger) {
     if (!isRecorded(creator)) {
-      // Refreshed by the commit of the refresh of another view, whose creator is bound: this one has nothing to do with that user
+      // Run by the refresh of a view or by the body of a trigger, whose creator is bound: this one has nothing to do with that user
       final DatabaseContext.DatabaseContextTL outer = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
       if (outer == null || !(outer.getCurrentUser() instanceof Creator other))
         return new CreatorScope(database, null, null);
@@ -71,7 +91,7 @@ final class CreatorScope implements AutoCloseable {
 
     final SecurityDatabaseUser user = security.getDatabaseUser(internal, creator);
     if (user == null)
-      throw new SecurityException("Cannot refresh " + what + ": its creator '" + creator
+      throw new SecurityException("Cannot " + action + " " + what + (name != null ? " '" + name + "'" : "") + ": its creator '" + creator
           + "' does not exist any more. Drop it and create it again as another user");
 
     DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(internal.getDatabasePath());
@@ -80,8 +100,35 @@ final class CreatorScope implements AutoCloseable {
 
     final SecurityDatabaseUser previous = context.getCurrentUser();
     final CreatorScope scope = new CreatorScope(database, context, previous);
-    context.setCurrentUser(new Creator(user, previous instanceof Creator other ? other.caller() : previous));
+    context.setCurrentUser(new Creator(user, previous instanceof Creator other ? other.caller() : previous, trigger,
+        trigger && previous != null ? previous.getReadTimeout() : -1L));
     return scope;
+  }
+
+  /**
+   * Whether {@code user} is the creator of a trigger, bound while its body runs. What the body updates is written by the commit of the
+   * transaction, once the scope is over: see {@code TransactionContext.noteWhoQueuesTheUpdate()}.
+   */
+  public static boolean isOfTrigger(final SecurityDatabaseUser user) {
+    return user instanceof Creator creator && creator.trigger();
+  }
+
+  /**
+   * Checks that the creator of the trigger may read {@code record}, which its body receives: a body has the records a query of its
+   * creator would have. Nothing is checked for a trigger with no creator recorded.
+   */
+  public void checkMayReceive(final Record record) {
+    if (record == null || context == null || !isOfTrigger(context.getCurrentUser()))
+      return;
+    // A record not stored yet has no bucket: the permissions are given by type, so any bucket of its type answers
+    final int bucketId;
+    if (record.getIdentity() != null)
+      bucketId = record.getIdentity().getBucketId();
+    else if (record instanceof Document document)
+      bucketId = document.getType().getBuckets(false).getFirst().getFileId();
+    else
+      return;
+    ((DatabaseInternal) database).checkPermissionsOnFile(bucketId, SecurityDatabaseUser.ACCESS.READ_RECORD);
   }
 
   /** The name to record as the creator of what the calling thread creates, null when no user is bound to it. */
@@ -130,8 +177,14 @@ final class CreatorScope implements AutoCloseable {
       context.setCurrentUser(previous);
   }
 
-  /** The creator, without the limits of its profile, and the user the thread ran as before any refresh, null when none. */
-  private record Creator(SecurityDatabaseUser user, SecurityDatabaseUser caller) implements SecurityDatabaseUser {
+  /**
+   * The creator, without the limits of its profile, and the user the thread ran as before any scope, null when none.
+   *
+   * @param trigger     whether it is the creator of a trigger, not of a view
+   * @param readTimeout the limit on the time of a query that applies in the scope, negative for none
+   */
+  private record Creator(SecurityDatabaseUser user, SecurityDatabaseUser caller, boolean trigger, long readTimeout)
+      implements SecurityDatabaseUser {
     @Override
     public boolean requestAccessOnDatabase(final DATABASE_ACCESS access) {
       return user.requestAccessOnDatabase(access);
@@ -169,7 +222,7 @@ final class CreatorScope implements AutoCloseable {
 
     @Override
     public long getReadTimeout() {
-      return -1L;
+      return readTimeout;
     }
   }
 }

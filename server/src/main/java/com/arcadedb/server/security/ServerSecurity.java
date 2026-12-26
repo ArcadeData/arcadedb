@@ -151,6 +151,8 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
   private static final int                                MAX_TOKEN_FAILURES   = 5;
   private static final long                               TOKEN_LOCKOUT_MS     = 30_000;
   private final        ConcurrentHashMap<String, long[]>  tokenFailures        = new ConcurrentHashMap<>();
+  // The users of the API tokens that views and triggers name as their creator, by user name, see userOfApiTokenNamed()
+  private final        Map<String, TokenUser>             tokenUsers           = new ConcurrentHashMap<>();
   private              Timer                               tokenFailureCleanupTimer;
   private static final int                                MAX_PASSWORD_FAILURES = 5;
   private static final long                               PASSWORD_LOCKOUT_MS   = 30_000;
@@ -1287,6 +1289,8 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
 
       for (final ServerSecurityUser user : users.values())
         user.refreshDatabaseConfiguration(database, groupConfiguration);
+      for (final TokenUser tokenUser : tokenUsers.values())
+        tokenUser.user().refreshDatabaseConfiguration(database, groupConfiguration);
     }
   }
 
@@ -2897,12 +2901,33 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
   @Override
   public SecurityDatabaseUser getDatabaseUser(final DatabaseInternal database, final String name) {
     ServerSecurityUser user = getUser(name);
-    if (user == null && name.startsWith(UserNameCheck.RESERVED_NAME_PREFIX)) {
-      final JSONObject tokenJson = apiTokenConfig.getTokenByName(name.substring(UserNameCheck.RESERVED_NAME_PREFIX.length()));
-      if (tokenJson != null)
-        user = userOfApiToken(tokenJson);
-    }
+    if (user == null && name.startsWith(UserNameCheck.RESERVED_NAME_PREFIX))
+      user = userOfApiTokenNamed(name);
     return user != null ? user.getDatabaseUser(database) : null;
+  }
+
+  /**
+   * The user of the token in force under {@code name}, built once per token: a SQL trigger created through a token asks at every event.
+   * {@link #updateSchema} keeps its permissions up to date, as it does for {@link #users}.
+   */
+  private ServerSecurityUser userOfApiTokenNamed(final String name) {
+    final TokenUser known = tokenUsers.get(name);
+    if (known != null && apiTokenConfig.isInForce(known.token()))
+      return known.user();
+
+    final JSONObject tokenJson = apiTokenConfig.getTokenByName(name.substring(UserNameCheck.RESERVED_NAME_PREFIX.length()));
+    if (tokenJson == null) {
+      tokenUsers.remove(name);
+      return null;
+    }
+    final TokenUser built = new TokenUser(tokenJson, userOfApiToken(tokenJson));
+    // Reachable by updateSchema() before its permissions on a database are computed
+    tokenUsers.put(name, built);
+    return built.user();
+  }
+
+  /** A token, as the configuration holds it, and the user built from it. */
+  private record TokenUser(JSONObject token, ServerSecurityUser user) {
   }
 
   private ServerSecurityUser userOfApiToken(final JSONObject tokenJson) {
