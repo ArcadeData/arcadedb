@@ -144,6 +144,8 @@ class TieKeepingGraphSearcherTest {
       addNodes(result, returned);
 
       assertThat(returned).doesNotHaveDuplicates();
+      assertThat(new TreeSet<>(returned)).as("a reused searcher must return every node level 0 leads to")
+          .containsAll(reachableAtLevelZero());
       for (final SearchResult.NodeScore node : result.getNodes())
         assertThat(node.score).as("node %d carries the score of another walk", node.node)
             .isEqualTo(distinct.similarityTo(node.node));
