@@ -490,8 +490,9 @@ class CypherMatchInSubqueryBodyTest extends TestHelper {
       BothPaths.assertBothPathsAgree(database, query, Map.of());
     }
     // a run that stops before the end keeps nothing, and the next one that does not gets every row
-    final String stops = "MATCH (o:Outer1) CALL (o) { MATCH (n:Item) WHERE n.id >= 0 RETURN n.id AS x LIMIT 3 } RETURN o.id, count(x) AS c";
-    assertThat(rows(stops)).hasSize(100);
+    final String stops = "MATCH (o:Outer1) CALL (o) { MATCH (n:Item) WHERE n.id >= 0 RETURN n.id AS x LIMIT 3 } "
+        + "WITH o, count(x) AS c WHERE c = 3 RETURN count(o) AS n";
+    assertThat(rows(stops)).containsExactly("100");
     BothPaths.assertBothPathsAgree(database, "MATCH (o:Outer1) WHERE EXISTS { MATCH (n:Item) WHERE n.g > o.g } RETURN o.id", Map.of());
   }
 

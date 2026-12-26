@@ -340,7 +340,8 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
             if (buildRows.size() > MAX_KEPT_ROWS)
               return false;
           }
-          if (buildRows.size() >= MIN_ROWS_TO_JUDGE && rowsByKey.size() < MIN_KEPT_KEYS)
+          // A scan that fills the table itself hands on no row when it ends one past the cap
+          if (buildRows.size() > MAX_KEPT_ROWS || buildRows.size() >= MIN_ROWS_TO_JUDGE && rowsByKey.size() < MIN_KEPT_KEYS)
             return false;
           complete = true;
         } catch (final HeapLimitExceededException | QueryHeapBudgetExceededException e) {
@@ -352,6 +353,8 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
         kept.rows = buildRows;
         kept.rowsByKey = rowsByKey;
         kept.unhashableRows = unhashableRows;
+        // The end of this run gives nothing back: the table outlives it
+        joinLimit = null;
         return true;
       }
 
