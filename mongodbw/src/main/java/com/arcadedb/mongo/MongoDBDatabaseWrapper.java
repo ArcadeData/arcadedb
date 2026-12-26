@@ -1178,7 +1178,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     final Document queryObject = documentField(document, "query");
     // read first: an invalid option is an error whether or not the collection exists
     final long limit = getOptionalLong(document, "limit", -1L);
-    final long skip = getOptionalLong(document, "skip", 0L);
+    final long skip = nonNegative("skip", getOptionalLong(document, "skip", 0L));
 
     final Document response = responseOk();
     if (getCollection(collectionName) instanceof MongoDBCollectionWrapper collection)
@@ -1201,7 +1201,9 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     final Document sort = documentField(document, "sort");
     // A missing/0 limit means "no limit" (a -1 sentinel here would be interpreted as a legacy single-batch limit of 1)
     final int limit = this.getOptionalNumber(document, "limit", 0);
-    final int skip = this.getOptionalNumber(document, "skip", 0);
+    // read as the int64 it is on the wire and checked before it is narrowed: narrowed first, -4294967296 is 0 and gets through, and
+    // 2147483648 is negative and is refused with a value the client never sent. A skip past the int range skips every document
+    final int skip = (int) Math.min(nonNegative("skip", getOptionalLong(document, "skip", 0L)), Integer.MAX_VALUE);
     final String collectionName = (String) document.get("find");
     final long batchSize = cursorBatchSize("find", document);
     // a negative limit is the legacy way to ask for one batch and no cursor
@@ -1274,6 +1276,13 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       throw new MongoServerError(ErrorCode.BadValue.getValue(), ErrorCode.BadValue.name(),
           "BSON field '" + command + ".batchSize' value must be >= 0, actual value '" + size + "'");
     return size;
+  }
+
+  /** A skip below zero is refused as mongod refuses it (it was ignored: every document came back). */
+  private static long nonNegative(final String field, final long value) {
+    if (value < 0L)
+      throw new MongoServerError(51024, "Location51024", "BSON field '" + field + "' value must be >= 0, actual value '" + value + "'");
+    return value;
   }
 
   // ---- the cursors a find leaves open between its batches
@@ -2410,6 +2419,13 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * path, so the order cannot change the result.
    */
   private void applyOperatorsToDocument(final MutableDocument record, final Document u) {
+    // Asked of the document as it is stored, before any operator: an update that sets an element past the end of an array fills the
+    // ones in between with nulls, and another path of the same update may go through one of those
+    for (final String op : new String[] { "$set", "$inc" })
+      if (u.get(op) instanceof Document operand)
+        for (final String path : operand.keySet())
+          requireNoStoredNull(record, path);
+
     for (final Map.Entry<String, Object> entry : u.entrySet()) {
       final String op = entry.getKey();
       final Document operand = (Document) entry.getValue();
@@ -2433,6 +2449,19 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       default -> throw new UnsupportedOperationException("Unsupported update operator '" + op + "'");
       }
     }
+  }
+
+  /**
+   * Refuses a path that goes through a stored {@code null}, as MongoDB does: a null is a value, and a field cannot be created in it
+   * without destroying it, where the documents on the way that are missing are created.
+   */
+  private static void requireNoStoredNull(final MutableDocument record, final String path) {
+    for (int dot = path.indexOf('.'); dot >= 0; dot = path.indexOf('.', dot + 1))
+      if (getPath(record, path.substring(0, dot)) == null) {
+        final int next = path.indexOf('.', dot + 1);
+        throw new MongoServerError(PATH_NOT_VIABLE, "PathNotViable",
+            "Cannot create field '" + path.substring(dot + 1, next < 0 ? path.length() : next) + "' in an element of type null");
+      }
   }
 
   /**
