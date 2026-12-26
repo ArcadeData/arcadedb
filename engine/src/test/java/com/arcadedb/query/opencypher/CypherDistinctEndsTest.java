@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
@@ -26,9 +27,11 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -183,9 +186,12 @@ class CypherDistinctEndsTest extends TestHelper {
     assertThat(plan("MATCH (p:P)-[:K*3]->(x) WHERE p.id = 1 RETURN count(DISTINCT x) AS n")).contains("ExpandToDistinctEnds");
     assertThat(plan("MATCH (p:P)-[*2]-(x) WHERE p.id = 1 RETURN count(DISTINCT x) AS n")).contains("ExpandToDistinctEnds");
 
-    // A range, a single hop, a relationship list, a property map and a length past the cap keep the walk
+    assertThat(plan("MATCH (p:P)-[:K*16]-(x) WHERE p.id = 1 RETURN count(DISTINCT x) AS n")).contains("ExpandToDistinctEnds");
+
+    // A range, a single hop, a relationship list, a property map, an inline WHERE and a length past the cap keep the walk
     for (final String pattern : List.of("(p:P)-[:K*1..3]-(x)", "(p:P)-[:K*1]-(x)", "(p:P)-[r:K*2]-(x)",
-        "(p:P)-[:K*2 {since: 2020}]-(x)", "(p:P)-[:K*17]-(x)"))
+        "(p:P)-[:K*2 {since: 2020}]-(x)", "(p:P)-[:K*2 {since: $id}]-(x)", "(p:P)-[e:K*2 WHERE e.since > 1]-(x)", "(p:P)-[:K*17]-(x)",
+        "(p:P)-[:K*0..0]-(x)", "(p:P)-[:K*2..3]-(x)"))
       assertThat(plan("MATCH " + pattern + " WHERE p.id = 1 RETURN count(DISTINCT x) AS n")).as(pattern)
           .doesNotContain("ExpandToDistinctEnds");
     assertThat(plan("MATCH path = (p:P)-[:K*2]-(x) WHERE p.id = 1 RETURN count(DISTINCT x) AS n"))
@@ -286,6 +292,171 @@ class CypherDistinctEndsTest extends TestHelper {
     assertThat(single("MATCH (p:P)-[:K]-()-[:K]-()-[:K]-()-[:K]-(x)" + where, Map.of()))
         .isEqualTo(single("MATCH (p:P)-[:K]-(a)-[:K]-(b)-[:K]-(c)-[:K]-(x)" + where, Map.of()));
     assertThat(single("MATCH (p:P)-[:K*4]-(x)" + where, Map.of())).isEqualTo(2);
+  }
+
+  /** A node named in the middle of the chain is bound one row per vertex, and the hops after it do not repeat what led there. */
+  @Test
+  void namedNodesBetweenAnonymousOnesAnswerWhatTheWalkAnswers() {
+    // The walk is the same pattern with every relationship named and read, which nothing replaces
+    final String[][] shapes = {
+        { "(p:P)-[:K]-(a)-[:K]-()-[:K]-(x)", "(p:P)-[r:K]-(a)-[s:K]-(b)-[t:K]-(x)" },
+        { "(p:P)-[:K]-()-[:K]-(a)-[:K]-(x)", "(p:P)-[r:K]-(b)-[s:K]-(a)-[t:K]-(x)" },
+        { "(p:P)-[:K]-(a)-[:K*2]-(x)", "(p:P)-[r:K]-(a)-[s:K]-(b)-[t:K]-(x)" },
+        { "(p:P)-[:K*2]-(a)-[:K]-(x)", "(p:P)-[r:K]-(b)-[s:K]-(a)-[t:K]-(x)" },
+        { "(p:P)-[:K|L*2]->(a:P)<-[:L|K]-(x)", "(p:P)-[r:K|L]->(b)-[s:K|L]->(a:P)<-[t:L|K]-(x)" },
+        // The hops of one pattern leave from a node bound before the last one
+        { "(a:P)-[:K]-(p:P)-[:K]-()-[:K]-(x)", "(a:P)-[r:K]-(p:P)-[s:K]-(b)-[t:K]-(x)" } };
+    for (final String[] shape : shapes) {
+      assertThat(plan("MATCH " + shape[0] + " WHERE p.id = 1 RETURN DISTINCT a, x")).as(shape[0]).contains("ExpandToDistinctEnds");
+      for (int start = 0; start < NODES; start++)
+        for (final String condition : List.of("", " AND a.age < x.age", " AND a.age > 30 AND x.team <> 't1'")) {
+          final String tail = " WHERE p.id = " + start + condition + " RETURN DISTINCT a.id AS a, x.id AS x";
+          final String walkTail = tail + ", type(r) + type(s) + type(t) AS types";
+          assertThat(plan("MATCH " + shape[1] + walkTail)).doesNotContain("ExpandToDistinctEnds");
+          assertThat(pairs("MATCH " + shape[0] + tail)).as(shape[0] + tail)
+              .isEqualTo(pairs("MATCH " + shape[1] + walkTail));
+        }
+    }
+  }
+
+  /**
+   * Sparse graphs, where whether a trail exists hangs on single relationships: cycles, bridges, parallel pairs, self-loops. Long
+   * chains, each start, against the walk of every path.
+   */
+  @Test
+  void relationshipUniquenessHoldsOnSparseGraphs() {
+    final Random random = new Random(15970);
+    final int graphs = 25;
+    final int size = 7;
+    database.transaction(() -> {
+      for (int g = 0; g < graphs; g++) {
+        final MutableVertex[] nodes = new MutableVertex[size];
+        for (int i = 0; i < size; i++)
+          nodes[i] = database.newVertex("P").set("id", 10_000 + g * size + i, "age", 30, "team", "s").save();
+        final int edges = 5 + random.nextInt(6);
+        for (int e = 0; e < edges; e++)
+          nodes[random.nextInt(size)].newEdge(random.nextInt(4) == 0 ? "L" : "K", nodes[random.nextInt(size)]);
+      }
+    });
+
+    for (int length = 2; length <= 6; length++) {
+      final StringBuilder walk = new StringBuilder("(p:P)");
+      final StringBuilder types = new StringBuilder();
+      for (int i = 1; i <= length; i++) {
+        walk.append("-[r").append(i).append(":K|L]-").append(i == length ? "(x)" : i == 2 ? "(a)" : "()");
+        types.append(i == 1 ? "type(r1)" : " + type(r" + i + ")");
+      }
+      final String fixed = length == 2 ? "(p:P)-[:K|L*2]-(x)" : "(p:P)-[:K|L*2]-(a)-[:K|L*" + (length - 2) + "]-(x)";
+      final String middle = length == 2 ? "p.id" : "a.id";
+      for (int start = 10_000; start < 10_000 + graphs * size; start++) {
+        final String where = " WHERE p.id = " + start;
+        final Set<List<Object>> walked = pairs("MATCH " + walk.toString().replace("(a)", length == 2 ? "(x)" : "(a)") + where
+            + " RETURN DISTINCT " + middle + " AS a, x.id AS x, " + types + " AS types");
+        assertThat(pairs("MATCH " + fixed + where + " RETURN DISTINCT " + middle + " AS a, x.id AS x")).as(fixed + where)
+            .isEqualTo(walked);
+        final Set<Object> ends = new HashSet<>();
+        for (final List<Object> pair : walked)
+          ends.add(pair.get(1));
+        assertThat(single("MATCH (p:P)-[:K|L*" + length + "]-(x)" + where + " RETURN count(DISTINCT x) AS n", Map.of())).as(
+            length + " hops from " + start).isEqualTo(ends.size());
+      }
+    }
+  }
+
+  /** The incoming side of a unidirectional type is stored by no vertex: the hops ask the query's lookup for it, as the walk does. */
+  @Test
+  void theIncomingSideOfAUnidirectionalTypeIsFollowed() {
+    database.command("sql", "CREATE EDGE TYPE U UNIDIRECTIONAL");
+    final Random random = new Random(3);
+    database.transaction(() -> {
+      final MutableVertex[] nodes = new MutableVertex[12];
+      for (int i = 0; i < nodes.length; i++)
+        nodes[i] = database.newVertex("P").set("id", 500 + i, "age", 30, "team", "u").save();
+      for (int i = 0; i < 20; i++)
+        nodes[random.nextInt(nodes.length)].newEdge("U", nodes[random.nextInt(nodes.length)]);
+    });
+    long found = 0;
+    for (int start = 500; start < 512; start++)
+      for (final String[] arrows : new String[][] { { "-", "-" }, { "<-", "-" }, { "-", "->" } }) {
+        final String where = " WHERE p.id = " + start;
+        final long walked = single(
+            "MATCH (p:P)" + arrows[0] + "[r:U]" + arrows[1] + "(a)" + arrows[0] + "[s:U]" + arrows[1] + "(x)" + where
+                + " WITH x, type(r) + type(s) AS types RETURN count(DISTINCT x) AS n", Map.of());
+        final String pattern = "MATCH (p:P)" + arrows[0] + "[:U*2]" + arrows[1];
+        assertThat(plan(pattern + "(x)" + where + " RETURN count(DISTINCT x) AS n")).contains("ExpandToDistinctEnds");
+        assertThat(single(pattern + "(x)" + where + " RETURN count(DISTINCT x) AS n", Map.of())).as(pattern + where).isEqualTo(walked);
+        assertThat(single(pattern + "(p)" + where + " RETURN count(DISTINCT p) AS n", Map.of())).as("closed " + pattern + where)
+            .isEqualTo(single("MATCH (p:P)" + arrows[0] + "[r:U]" + arrows[1] + "(a)" + arrows[0] + "[s:U]" + arrows[1] + "(p)" + where
+                + " WITH p, type(r) + type(s) AS types RETURN count(DISTINCT p) AS n", Map.of()));
+        found += walked;
+      }
+    assertThat(found).isPositive();
+  }
+
+  /** The caller of an embedded query may write between two rows it pulls: what was read for the row before is not reused. */
+  @Test
+  void aWriteBetweenTwoRowsIsSeenByTheNextOne() {
+    database.transaction(() -> {
+      final MutableVertex hub = database.newVertex("Q").set("id", 700).save();
+      // More rows than the clauses above the operator pull at once
+      for (int i = 701; i < 900; i++)
+        database.newVertex("P").set("id", i, "age", 1, "team", "w").save().newEdge("W", hub);
+    });
+    database.begin();
+    try (final ResultSet rs = database.query("opencypher",
+        "MATCH (p:P)-[:W*2]-(x:P) WHERE p.team = 'w' RETURN DISTINCT p.id AS p, x.id AS x")) {
+      final Object first = rs.next().getProperty("p");
+      final Vertex hub = database.query("sql", "SELECT FROM Q WHERE id = 700").next().getVertex().get();
+      database.newVertex("P").set("id", 5_000, "age", 1, "team", "late").save().newEdge("W", hub);
+      final Set<Object> seenByOthers = new HashSet<>();
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        if (!row.getProperty("p").equals(first))
+          seenByOthers.add(row.getProperty("x"));
+      }
+      assertThat(seenByOthers).contains(5_000);
+    } finally {
+      database.rollback();
+    }
+  }
+
+  /** With little memory for what is only kept to go faster, the edge lists are read again and the answers do not change. */
+  @Test
+  void theAnswersDoNotDependOnWhatIsKeptBetweenRows() {
+    final int size = 2_000;
+    database.transaction(() -> {
+      final Random random = new Random(11);
+      final MutableVertex[] nodes = new MutableVertex[size];
+      for (int i = 0; i < size; i++)
+        nodes[i] = database.newVertex("P").set("id", 20_000 + i, "age", i % 100, "team", i < 20 ? "start" : "m").save();
+      for (int i = 0; i < size * 3; i++)
+        nodes[random.nextInt(size)].newEdge("K", nodes[random.nextInt(size)]);
+    });
+
+    final String query = "MATCH (p:P)-[:K*3]-(x:P) WHERE p.team = 'start' AND x.age < 5 RETURN count(DISTINCT x) AS n, sum(DISTINCT p.id) AS s";
+    assertThat(plan(query)).contains("ExpandToDistinctEnds");
+    final List<Map<String, Object>> expected = rows(query);
+    final Object budget = GlobalConfiguration.QUERY_MAX_HEAP_RAM.getValue();
+    try {
+      // An eighth of it is less than what the vertices reached take
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1L);
+      assertThat(rows(query)).isEqualTo(expected);
+    } finally {
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(budget);
+    }
+    assertThat(rows("MATCH (p:P)-[r:K]-(a)-[s:K]-(b)-[t:K]-(x:P) WHERE p.team = 'start' AND x.age < 5 "
+        + "WITH p, x, type(r) + type(s) + type(t) AS types RETURN count(DISTINCT x) AS n, sum(DISTINCT p.id) AS s")).isEqualTo(expected);
+  }
+
+  private Set<List<Object>> pairs(final String query) {
+    final Set<List<Object>> result = new HashSet<>();
+    try (final ResultSet rs = database.query("opencypher", query)) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        result.add(List.of(row.<Object>getProperty("a"), row.<Object>getProperty("x")));
+      }
+    }
+    return result;
   }
 
   private String plan(final String query) {
