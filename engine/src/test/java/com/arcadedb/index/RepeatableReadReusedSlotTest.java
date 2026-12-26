@@ -31,7 +31,6 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
@@ -432,37 +431,6 @@ class RepeatableReadReusedSlotTest extends TestHelper {
     try (final ResultSet rs = database.query("sql", sql)) {
       return rs.stream().count();
     }
-  }
-
-  @ParameterizedTest
-  @EnumSource(Database.TRANSACTION_ISOLATION_LEVEL.class)
-  void aFullTextSearchOverlappedByACommitChecksItsRows(final Database.TRANSACTION_ISOLATION_LEVEL level) throws Exception {
-    database.command("sql", "CREATE DOCUMENT TYPE Note BUCKETS 1");
-    database.command("sql", "CREATE PROPERTY Note.body STRING");
-    database.command("sql", "CREATE INDEX ON Note (body) FULL_TEXT");
-    database.transaction(() -> {
-      for (int i = 0; i < 6_000; i++)
-        database.newDocument("Note").set("body", "java n" + i).save();
-    });
-
-    final List<String> wrong = new ArrayList<>();
-    database.begin(level);
-    try (final ResultSet rows = database.query("sql", "SELECT body FROM Note WHERE body CONTAINSTEXT 'java'")) {
-      rows.next();
-      // while the search is read, three notes with the word are deleted, and notes without it take their slots
-      for (final int n : new int[] { 100, 3_000, 5_900 }) {
-        inAnotherThread(() -> database.command("sql", "DELETE FROM Note WHERE body = ?", "java n" + n));
-        inAnotherThread(() -> database.newDocument("Note").set("body", "cobol n" + n).save());
-      }
-      while (rows.hasNext()) {
-        final String body = rows.next().getProperty("body");
-        if (!body.startsWith("java"))
-          wrong.add(body);
-      }
-    } finally {
-      database.rollback();
-    }
-    assertThat(wrong).isEmpty();
   }
 
   private void inAnotherThread(final Runnable work) throws InterruptedException {

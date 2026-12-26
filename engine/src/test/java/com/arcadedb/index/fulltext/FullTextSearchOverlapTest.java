@@ -1,0 +1,275 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.index.fulltext;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database.TRANSACTION_ISOLATION_LEVEL;
+import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.RID;
+import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntPredicate;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * Issue #16049: another transaction commits while the answer of a CONTAINSTEXT search is read. The records that still match, as the
+ * full-text index matches, stay in the answer, and a record that does not match is not answered.
+ */
+class FullTextSearchOverlapTest extends TestHelper {
+  private static final int    NOTES    = 1_000;
+  // on the last page of the bucket, which the search did not read yet when the commits come
+  private static final int    REPLACED = 998;
+  private static final String PADDING  = "x".repeat(200);
+  private static final String ENGLISH  = " METADATA {\"analyzer\": \"org.apache.lucene.analysis.en.EnglishAnalyzer\"}";
+  private static final String BM25     = " METADATA {\"similarity\": \"BM25\"}";
+  private static final String CLASSIC  = " METADATA {\"similarity\": \"CLASSIC\"}";
+
+  /** A search, the values of the notes that match it, and the values of a note that does not. */
+  private record Search(String name, String index, String where, Map<String, Object> match, Map<String, Object> other) {
+    @Override
+    public String toString() {
+      return name;
+    }
+  }
+
+  private static final List<Search> SEARCHES = List.of(
+      new Search("same case", "(body) FULL_TEXT", "body CONTAINSTEXT 'java'", body("java"), body("cobol")),
+      new Search("other case", "(body) FULL_TEXT", "body CONTAINSTEXT 'java'", body("Java"), body("cobol")),
+      new Search("whole words", "(body) FULL_TEXT", "body CONTAINSTEXT 'java'", body("java"), body("javascript")),
+      new Search("BM25", "(body) FULL_TEXT" + BM25, "body CONTAINSTEXT 'java'", body("Java"), body("cobol")),
+      new Search("CLASSIC", "(body) FULL_TEXT" + CLASSIC, "body CONTAINSTEXT 'java'", body("Java"), body("cobol")),
+      new Search("qualifier", "(body) FULL_TEXT", "body CONTAINSTEXT 'body:java'", body("java"), body("cobol")),
+      new Search("stemming", "(body) FULL_TEXT" + ENGLISH, "body CONTAINSTEXT 'runs'", body("running"), body("cobol")),
+      // the analyzer keeps the case, and the index folds it
+      new Search("COLLATE CI", "(body COLLATE CI) FULL_TEXT METADATA {\"analyzer\": \"org.apache.lucene.analysis.core.WhitespaceAnalyzer\"}",
+          "body CONTAINSTEXT 'java'", body("Java"), body("cobol")),
+      new Search("one of several words", "(body) FULL_TEXT", "body CONTAINSTEXT 'python java'", body("java"), body("cobol")),
+      // CONTAINSTEXT has no query syntax: these are the two words java and sql, and one of them is enough
+      new Search("plus and minus", "(body) FULL_TEXT", "body CONTAINSTEXT '+java -sql'", body("java"), body("cobol")),
+      new Search("two conditions", "(body) FULL_TEXT", "body CONTAINSTEXT 'java' AND body CONTAINSTEXT 'sql'", body("Java and SQL"),
+          body("Java")),
+      new Search("one of two properties", "(title, body) FULL_TEXT", "title CONTAINSTEXT 'java'",
+          Map.of("title", "Java", "body", "cobol"), Map.of("title", "cobol", "body", "java")),
+      new Search("both properties", "(title, body) FULL_TEXT" + BM25, "title CONTAINSTEXT 'java' AND body CONTAINSTEXT 'sql'",
+          Map.of("title", "Java", "body", "SQL"), Map.of("title", "java", "body", "cobol")),
+      new Search("items of a list", "(tags BY ITEM) FULL_TEXT", "tags CONTAINSTEXT 'java'", Map.of("tags", List.of("db", "Java")),
+          Map.of("tags", List.of("db", "cobol"))));
+
+  private static Map<String, Object> body(final String text) {
+    return Map.of("body", text);
+  }
+
+  static Stream<Arguments> searchesAndLevels() {
+    return SEARCHES.stream().flatMap(search -> Stream.of(TRANSACTION_ISOLATION_LEVEL.values()).map(level -> Arguments.of(search, level)));
+  }
+
+  @ParameterizedTest(name = "{0}, {1}")
+  @MethodSource("searchesAndLevels")
+  void aReplacedNoteGoesAndTheOthersStay(final Search search, final TRANSACTION_ISOLATION_LEVEL level) throws Exception {
+    createNotes(search.index(), search.match());
+
+    final List<Integer> answer = searchOverlappedBy(level, "SELECT n FROM Note WHERE " + search.where(),
+        () -> replace(REPLACED, search.other()));
+
+    assertThat(answer).containsExactlyElementsOf(notes(n -> n != REPLACED));
+  }
+
+  @ParameterizedTest
+  @EnumSource(TRANSACTION_ISOLATION_LEVEL.class)
+  void aNoteThatLostTheWordGoes(final TRANSACTION_ISOLATION_LEVEL level) throws Exception {
+    createNotes("(body) FULL_TEXT", body("Java"));
+
+    final List<Integer> answer = searchOverlappedBy(level, "SELECT n FROM Note WHERE body CONTAINSTEXT 'java'", () -> {
+      inAnotherThread(() -> database.command("sql", "UPDATE Note SET body = 'cobol' WHERE n = 800"));
+      inAnotherThread(() -> database.command("sql", "UPDATE Note SET body = 'still JAVA' WHERE n = 850"));
+      inAnotherThread(() -> database.command("sql", "DELETE FROM Note WHERE n = 950"));
+    });
+
+    assertThat(answer).containsExactlyElementsOf(notes(n -> n != 800 && n != 950));
+  }
+
+  @ParameterizedTest
+  @EnumSource(TRANSACTION_ISOLATION_LEVEL.class)
+  void theBucketsOfTheTypeAndItsSubtypeAreChecked(final TRANSACTION_ISOLATION_LEVEL level) throws Exception {
+    database.command("sql", "CREATE DOCUMENT TYPE Note BUCKETS 3");
+    database.command("sql", "CREATE PROPERTY Note.body STRING");
+    database.command("sql", "CREATE DOCUMENT TYPE Memo EXTENDS Note BUCKETS 2");
+    database.command("sql", "CREATE INDEX ON Note (body) FULL_TEXT");
+    database.transaction(() -> {
+      for (int n = 0; n < 2 * NOTES; n++)
+        database.newDocument(n % 2 == 0 ? "Note" : "Memo").set("n", n, "body", "Java", "padding", PADDING).save();
+    });
+
+    final List<Integer> answer = searchOverlappedBy(level, "SELECT n FROM Note WHERE body CONTAINSTEXT 'java'",
+        () -> inAnotherThread(() -> database.command("sql", "UPDATE Note SET body = 'cobol' WHERE n >= 1990")));
+
+    assertThat(answer).containsExactlyInAnyOrderElementsOf(IntStream.range(0, 1_990).boxed().toList());
+  }
+
+  /** The order by score is the one of the search, and LIMIT counts the rows that stay. */
+  @ParameterizedTest
+  @EnumSource(TRANSACTION_ISOLATION_LEVEL.class)
+  void theOrderByScoreAndTheLimitAreKept(final TRANSACTION_ISOLATION_LEVEL level) throws Exception {
+    createNotes("(body) FULL_TEXT" + CLASSIC, body("Java"));
+    database.transaction(() -> database.command("sql", "UPDATE Note SET body = 'Java SQL' WHERE n = 5"));
+
+    final List<Integer> answer = new ArrayList<>();
+    database.begin(level);
+    try (final ResultSet rows = database.query("sql",
+        "SELECT n FROM Note WHERE body CONTAINSTEXT 'java sql' LIMIT 999")) {
+      answer.add(rows.next().getProperty("n"));
+      replace(REPLACED, body("cobol"));
+      while (rows.hasNext())
+        answer.add(rows.next().getProperty("n"));
+    } finally {
+      database.rollback();
+    }
+    // the note with both words is the first, and all the others but the replaced one follow
+    assertThat(answer).containsExactlyElementsOf(
+        IntStream.concat(IntStream.of(5), IntStream.range(0, NOTES).filter(n -> n != 5 && n != REPLACED)).boxed().toList());
+  }
+
+  /** No commit overlaps the second search, but its index pages are older than the page of the replaced note (issue #15998). */
+  @Test
+  void aSearchOnOlderIndexPagesChecksItsRows() throws Exception {
+    createNotes("(body) FULL_TEXT", body("Java"));
+
+    database.begin(TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    try {
+      assertThat(search("SELECT n FROM Note WHERE body CONTAINSTEXT 'java' LIMIT 1")).containsExactly(0);
+      replace(REPLACED, body("cobol"));
+
+      assertThat(search("SELECT n FROM Note WHERE body CONTAINSTEXT 'java' SKIP 900 LIMIT 99")).containsExactlyElementsOf(
+          IntStream.range(900, NOTES).filter(n -> n != REPLACED).boxed().toList());
+      assertThat(search("SELECT n FROM Note WHERE body CONTAINSTEXT 'java'")).containsExactlyElementsOf(notes(n -> n != REPLACED));
+    } finally {
+      database.rollback();
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(TRANSACTION_ISOLATION_LEVEL.class)
+  void theChangesOfTheTransactionItselfCount(final TRANSACTION_ISOLATION_LEVEL level) throws Exception {
+    createNotes("(body) FULL_TEXT", body("Java"));
+
+    final List<Integer> answer = new ArrayList<>();
+    database.begin(level);
+    try {
+      database.command("sql", "UPDATE Note SET body = 'cobol' WHERE n = 5");
+      database.command("sql", "UPDATE Note SET body = 'JAVA again' WHERE n = 6");
+      newNote(NOTES, body("Java")).save();
+      try (final ResultSet rows = database.query("sql", "SELECT n FROM Note WHERE body CONTAINSTEXT 'java'")) {
+        answer.add(rows.next().getProperty("n"));
+        inAnotherThread(() -> database.newDocument("Note").set("n", -1, "body", "cobol").save());
+        while (rows.hasNext())
+          answer.add(rows.next().getProperty("n"));
+      }
+    } finally {
+      database.rollback();
+    }
+    assertThat(answer).containsExactlyInAnyOrderElementsOf(IntStream.rangeClosed(0, NOTES).filter(n -> n != 5).boxed().toList());
+  }
+
+  private void createNotes(final String index, final Map<String, Object> values) {
+    database.command("sql", "CREATE DOCUMENT TYPE Note BUCKETS 1");
+    database.command("sql", "CREATE PROPERTY Note.title STRING");
+    database.command("sql", "CREATE PROPERTY Note.body STRING");
+    database.command("sql", "CREATE PROPERTY Note.tags LIST");
+    database.command("sql", "CREATE INDEX ON Note " + index);
+    database.transaction(() -> {
+      for (int n = 0; n < NOTES; n++)
+        newNote(n, values).save();
+    });
+  }
+
+  private MutableDocument newNote(final int n, final Map<String, Object> values) {
+    return database.newDocument("Note").set("n", n, "padding", PADDING).set(values);
+  }
+
+  private static List<Integer> notes(final IntPredicate kept) {
+    return IntStream.range(0, NOTES).filter(kept).boxed().toList();
+  }
+
+  /** Deletes the note n, and gives its place to a note with other values, in two transactions of another thread. */
+  private void replace(final int n, final Map<String, Object> values) throws Exception {
+    final AtomicReference<RID> deleted = new AtomicReference<>();
+    inAnotherThread(() -> {
+      try (final ResultSet rows = database.query("sql", "SELECT FROM Note WHERE n = " + n)) {
+        deleted.set(rows.next().getIdentity().orElseThrow());
+      }
+      database.deleteRecord(database.lookupByRID(deleted.get(), true));
+    });
+    final AtomicReference<RID> created = new AtomicReference<>();
+    inAnotherThread(() -> created.set(newNote(n, values).save().getIdentity()));
+    assertThat(created.get()).as("the new note takes the place of the deleted one").isEqualTo(deleted.get());
+  }
+
+  private List<Integer> search(final String sql) {
+    try (final ResultSet rows = database.query("sql", sql)) {
+      return rows.stream().map(row -> row.<Integer>getProperty("n")).toList();
+    }
+  }
+
+  private List<Integer> searchOverlappedBy(final TRANSACTION_ISOLATION_LEVEL level, final String sql, final Changes changes)
+      throws Exception {
+    final List<Integer> answer = new ArrayList<>();
+    database.begin(level);
+    try (final ResultSet rows = database.query("sql", sql)) {
+      answer.add(rows.next().getProperty("n"));
+      changes.run();
+      while (rows.hasNext())
+        answer.add(rows.next().getProperty("n"));
+    } finally {
+      database.rollback();
+    }
+    return answer;
+  }
+
+  @FunctionalInterface
+  private interface Changes {
+    void run() throws Exception;
+  }
+
+  private void inAnotherThread(final Runnable work) throws InterruptedException {
+    final AtomicReference<Throwable> error = new AtomicReference<>();
+    final Thread thread = new Thread(() -> {
+      try {
+        database.transaction(work::run);
+      } catch (final Throwable t) {
+        error.set(t);
+      }
+    });
+    thread.start();
+    thread.join(30_000);
+    assertThat(thread.isAlive()).isFalse();
+    assertThat(error.get()).isNull();
+  }
+}
