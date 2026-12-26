@@ -2382,7 +2382,8 @@ public enum GlobalConfiguration {
       (the Origin and Sec-Fetch-Site headers), and a request from a page of another origin is refused with HTTP 403 \
       unless that origin is listed here. Studio needs no entry, and neither do the clients that are not a browser, \
       which send no such header. List the address the browser uses when a reverse proxy in front of the server changes \
-      the Host header or its port and requests are refused. '*' accepts every origin. The server sends no CORS \
+      the Host header or its port and requests are refused; a proxy that passes the Host header of the browser unchanged \
+      needs no entry and is the recommended setup, because the address in that header is accepted as the server's own. '*' accepts every origin. The server sends no CORS \
       header: a page of a listed origin that reads the answers still needs a proxy that adds them. The MCP endpoint \
       has its own list, 'allowedOrigins' in its configuration. Applied to the next request when changed at runtime. \
       Empty by default""",

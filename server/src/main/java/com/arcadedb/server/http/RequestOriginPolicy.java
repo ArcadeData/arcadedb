@@ -105,28 +105,30 @@ public final class RequestOriginPolicy {
       return false;
 
     final String trimmed = origin.trim();
-    final int schemeEnd = trimmed.indexOf("://");
-    if (schemeEnd < 0)
+    final String defaultPort = defaultPort(trimmed);
+    if (defaultPort == null)
       return false;
 
-    final String scheme = trimmed.substring(0, schemeEnd);
-    final String defaultPort;
-    if ("https".equalsIgnoreCase(scheme))
-      defaultPort = ":443";
-    else if ("http".equalsIgnoreCase(scheme))
-      defaultPort = ":80";
-    else
-      return false;
-
-    final String originHost = withoutSuffix(trimmed.substring(schemeEnd + 3), defaultPort);
+    final String originHost = withoutSuffix(trimmed.substring(trimmed.indexOf("://") + 3), defaultPort);
     return !originHost.isEmpty() && originHost.equalsIgnoreCase(withoutSuffix(host.trim(), defaultPort));
   }
 
-  private static List<String> parse(final String csv) {
+  /** The port an origin means when it names none, as {@code :443}, or null when it is neither HTTP nor HTTPS. */
+  private static String defaultPort(final String origin) {
+    if (origin.regionMatches(true, 0, "https://", 0, 8))
+      return ":443";
+    return origin.regionMatches(true, 0, "http://", 0, 7) ? ":80" : null;
+  }
+
+  /** The entries of the setting, written as a browser writes an origin: without a final slash and without the default port. */
+  static List<String> parse(final String csv) {
     final List<String> origins = new ArrayList<>();
     if (csv != null)
       for (final String entry : csv.split(",")) {
-        final String origin = withoutSuffix(entry.trim(), "/");
+        String origin = withoutSuffix(entry.trim(), "/");
+        final String defaultPort = defaultPort(origin);
+        if (defaultPort != null)
+          origin = withoutSuffix(origin, defaultPort);
         if (!origin.isEmpty() && !OPAQUE_ORIGIN.equalsIgnoreCase(origin))
           origins.add(origin);
       }

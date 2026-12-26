@@ -76,4 +76,12 @@ class RequestOriginPolicyTest {
     assertThat(RequestOriginPolicy.isListed(List.of("*"), null)).isTrue();
     assertThat(RequestOriginPolicy.isListed(List.of(), "https://app.example.com")).isFalse();
   }
+
+  @Test
+  void theSettingIsReadAsABrowserWritesAnOrigin() {
+    assertThat(RequestOriginPolicy.parse(
+        " https://a.example.com:443 , HTTP://b.example.com:80/,https://c.example.com:80, http://d.example.com:8443,null,,*")).containsExactly(
+        "https://a.example.com", "HTTP://b.example.com", "https://c.example.com:80", "http://d.example.com:8443", "*");
+    assertThat(RequestOriginPolicy.parse(null)).isEmpty();
+  }
 }

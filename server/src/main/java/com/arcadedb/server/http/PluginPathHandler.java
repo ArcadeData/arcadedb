@@ -50,6 +50,8 @@ import java.util.Set;
  * a method-restricted handler (issues #10157, #10296, #10310).
  */
 final class PluginPathHandler extends PathHandler {
+  private final RequestOriginPolicy originPolicy;
+
   private static final String SERVER = "the server";
 
   /**
@@ -71,8 +73,6 @@ final class PluginPathHandler extends PathHandler {
     super();
     this.originPolicy = null;
   }
-
-  private final RequestOriginPolicy       originPolicy;
 
   private final PluginRoutes.RouteTable   routeTable   = new PluginRoutes.RouteTable();
   // Normalized path -> who registered it as an exact path and as a prefix ("the server" or "plugin 'name'"). One table for both
