@@ -1435,6 +1435,12 @@ class CypherForeachTest {
       }
     }
 
+    /** A quoted name can start with a space, so the name the outer variable travels under cannot be built with one. */
+    @Test
+    void aQuotedNameOfTheBodyIsNotTakenForTheOuterVariable() {
+      assertThat(run("MATCH (n:A) FOREACH (n IN [1] | CREATE (` n`:C {id: 3})) RETURN n.id AS id")).containsExactly(Map.of("id", 1L));
+    }
+
     @Test
     void anOuterListIsKeptAsWell() {
       assertThat(run("WITH [[1, 2], [3]] AS n FOREACH (n IN n | CREATE (:C {size: size(n)})) RETURN n AS n")).containsExactly(

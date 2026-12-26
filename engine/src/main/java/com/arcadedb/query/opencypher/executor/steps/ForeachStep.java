@@ -73,6 +73,7 @@ public class ForeachStep extends AbstractExecutionStep {
    * hold. Nested FOREACH loops share the outermost one's DeletedSoFar instead (issue #12548).
    */
   public static final String FOREACH_DELETED_SO_FAR_VAR = "__cypherForeachDeletedSoFar__";
+  private static final String HIDDEN_OUTER_PREFIX = "\0";
   private final ForeachClause foreachClause;
   // WHAT THE DELETES OF EVERY ITERATION HAVE DELETED SO FAR: AN ELEMENT A LATER ITERATION BINDS AGAIN, OR A RELATIONSHIP
   // AN EARLIER ONE'S DETACH TOOK AWAY, IS NOT DELETED AND COUNTED AGAIN (#10008)
@@ -449,15 +450,15 @@ public class ForeachStep extends AbstractExecutionStep {
    * The name an iteration carries the outer variable under when the loop variable hides it (issue #16032), or {@code null} when there is
    * none, or none that can hold a record. The two are different variables, but the outer one is still an alias of its record: carried
    * in the row, every step of the body refreshes it with the others when it writes, replaces or deletes that record through another name.
-   * No name of a query starts with a space unless it is quoted, and a loop nested in the body that hides the variable again takes the
-   * next free one.
+   * The name starts with a NUL character, which no name of a query does: a quoted name can hold any printable one, and a body that
+   * declared the same name would write the outer variable. A loop nested in the body that hides the variable again takes the next free one.
    */
   private static String nameOfHiddenOuterVariable(final Result inputRow, final String variable) {
     if (!holdsRecords(inputRow.getProperty(variable)))
       return null;
-    String name = " " + variable;
+    String name = HIDDEN_OUTER_PREFIX + variable;
     while (inputRow.hasProperty(name))
-      name = " " + name;
+      name = HIDDEN_OUTER_PREFIX + name;
     return name;
   }
 

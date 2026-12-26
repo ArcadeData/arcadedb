@@ -620,8 +620,13 @@ public class GraphEngine {
       db.commit();
       return result;
     } catch (final RuntimeException | Error e) {
-      if (db.isTransactionActive())
-        db.rollback();
+      try {
+        if (db.isTransactionActive())
+          db.rollback();
+      } catch (final RuntimeException rollbackFailure) {
+        // the caller is told why the operation failed, not that its rollback did too
+        e.addSuppressed(rollbackFailure);
+      }
       throw e;
     }
   }

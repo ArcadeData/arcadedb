@@ -319,10 +319,11 @@ class HalfAppliedGraphWriteTest extends TestHelper {
   /** The vertices, and the edges as records and in the lists of both sides, and a check of the database without a warning. */
   private void counts(final int vertices, final int edges) {
     database.transaction(() -> {
-      assertThat(database.countType("V", true)).isEqualTo(vertices);
-      assertThat(database.countType("Named", true)).isZero();
-      assertThat(database.countType("Other", true)).isZero();
-      assertThat(database.countType("E", true)).isEqualTo(edges);
+      // read, not counted: countType() answers from a cached counter
+      assertThat(database.iterateType("V", true)).toIterable().hasSize(vertices);
+      assertThat(database.iterateType("Named", true)).toIterable().isEmpty();
+      assertThat(database.iterateType("Other", true)).toIterable().isEmpty();
+      assertThat(database.iterateType("E", true)).toIterable().hasSize(edges);
       final long[] listed = new long[2];
       database.iterateType("V", true).forEachRemaining(one -> {
         listed[0] += one.asVertex().countEdges(Vertex.DIRECTION.OUT);
