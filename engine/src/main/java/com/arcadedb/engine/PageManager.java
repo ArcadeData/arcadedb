@@ -2362,6 +2362,7 @@ public class PageManager extends LockContext {
   }
 
   public void overwritePage(final MutablePage page) throws IOException {
+    page.clearWrittenSynchronously();
     final int stripe = beginVersionPublication(page.pageId);
     try {
       readCache.remove(page.pageId);

@@ -537,11 +537,17 @@ class SyncCommitSupersedesPendingFlushTest {
         pageManager.writePages(List.of(page), false);
         assertThat(markerInTheFile(file, pageId, markerOffset)).as("second synchronous write").isEqualTo(3);
 
+        // Marked by hand from here on: the writes above found no pending copy, so they left no mark to clear
         page.markWrittenSynchronously();
         page.writeInt(markerOffset, 4);
         pageManager.writePages(List.of(page), true);
         assertThat(pageManager.waitAllPagesOfDatabaseAreFlushed(db)).isTrue();
         assertThat(markerInTheFile(file, pageId, markerOffset)).as("asynchronous write after it").isEqualTo(4);
+
+        page.markWrittenSynchronously();
+        page.writeInt(markerOffset, 5);
+        pageManager.overwritePage(page);
+        assertThat(markerInTheFile(file, pageId, markerOffset)).as("overwrite after it").isEqualTo(5);
       } finally {
         // Before the close, which waits for the held flush thread
         release.countDown();

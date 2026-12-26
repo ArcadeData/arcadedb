@@ -101,7 +101,8 @@ public class MutablePage extends BasePage implements TrackableContent {
   // #16081: set when a synchronous write put THIS image on its file while it was still in the asynchronous flush pipeline (a
   // compaction queues a data page when it fills, then writes the same instance again with its series). The flush thread, which
   // can hold it in the batch it is writing, skips it: written again it would leave the file modified after its fsync. Set and
-  // read under the page's I/O lock, and cleared by the next publication, since a compaction may still write to the page.
+  // read under the page's I/O lock, and cleared by the next publication, since a compaction may still write to the page. An
+  // instance written synchronously twice while the flush thread still holds it can be written once more: a redundant write only.
   private volatile     boolean writtenSynchronously       = false;
   // #15919: set on the indexed copy of a page when a copy of it, this one or an older one, could be neither written nor registered
   // as a failed flush: until this one reaches the file, the file misses a committed image whose transaction is otherwise on disk.
