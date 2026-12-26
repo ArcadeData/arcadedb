@@ -68,9 +68,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiPredicate;
@@ -311,13 +313,13 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
     try {
       if (!idIndexReady(database, collectionName)) {
         lock.readLock().unlock();
-        lock.writeLock().lock();
+        final List<Lock> build = lockToBuild(database, collectionName);
         try {
           ensureIdIndex(database, collectionName);
         } finally {
           // downgrade: take the read lock before releasing the write one
           lock.readLock().lock();
-          lock.writeLock().unlock();
+          unlock(build);
         }
       }
       // a duplicated key of an insert is the client's: it is reported, never run again
@@ -426,6 +428,32 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
   }
 
   /**
+   * Takes the exclusive locks to build a unique index of a collection: its own and the ones of its subtypes, whose records the index is
+   * on too, so no write of theirs relies on it before the keys are corrected. Always in the order of the names, and the caller holds no
+   * lock of a collection: two builds do not wait for each other. Released with {@link #unlock}.
+   */
+  static List<Lock> lockToBuild(final Database database, final String collectionName) {
+    final Set<String> names = new TreeSet<>();
+    names.add(collectionName);
+    final DocumentType type = database.getSchema().getTypeOrNull(collectionName);
+    if (type != null)
+      for (final DocumentType covered : withSubTypes(type))
+        names.add(covered.getName());
+    final List<Lock> locks = new ArrayList<>(names.size());
+    for (final String name : names) {
+      final Lock lock = idIndexLock(database, name).writeLock();
+      lock.lock();
+      locks.add(lock);
+    }
+    return locks;
+  }
+
+  static void unlock(final List<Lock> locks) {
+    for (final Lock lock : locks)
+      lock.unlock();
+  }
+
+  /**
    * Whether a lock is kept for the collection: a read of what the registry holds, for the tests.
    */
   static boolean hasIdIndexLock(final Database database, final String collectionName) {
@@ -446,12 +474,11 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
    * its own transaction afterwards).
    */
   static void ensureIdIndexLocked(final Database database, final String collectionName) {
-    final ReadWriteLock lock = idIndexLock(database, collectionName);
-    lock.writeLock().lock();
+    final List<Lock> build = lockToBuild(database, collectionName);
     try {
       ensureIdIndex(database, collectionName);
     } finally {
-      lock.writeLock().unlock();
+      unlock(build);
     }
   }
 

@@ -32,6 +32,8 @@ import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.graph.GraphBatch;
+import com.arcadedb.index.StaleIndexException;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.log.Logger;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -46,6 +48,7 @@ import de.bwaldvogel.mongo.bson.Document;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -53,7 +56,11 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -472,6 +479,71 @@ class Issue12592MongoKeysOnEveryWriteTest {
     insert("Below", new Document("_id", 3).append("a", 3));
     assertThat(MongoDBCollectionWrapper.areKeysMarked(database.getSchema().getType("Below"))).isTrue();
     assertThatThrownBy(() -> insert("Below", new Document("_id", 4).append("a", 2))).isInstanceOf(DuplicatedKeyException.class);
+  }
+
+  /** The index of the parent is on the records of a subtype: no write of the subtype goes on while it is built and corrected. */
+  @Test
+  @Timeout(60)
+  void anIndexIsNotBuiltDuringAWriteOfASubtype() throws Exception {
+    insert("Base", new Document("_id", 1).append("a", 1));
+    database.command("sql", "CREATE DOCUMENT TYPE Derived EXTENDS Base");
+    insert("Derived", new Document("_id", 2).append("a", 2));
+    final String property = MongoKeys.multikeyIndexPropertyOf(new String[] { "a" });
+    final ExecutorService other = Executors.newSingleThreadExecutor();
+    try {
+      final ReentrantReadWriteLock lock = (ReentrantReadWriteLock) MongoDBCollectionWrapper.idIndexLock(database, "Derived");
+      final Future<?> build;
+      // what a write of the subtype holds
+      lock.readLock().lock();
+      try {
+        build = other.submit(() -> createUniqueIndex("Base", new Document("a", 1)));
+        while (!build.isDone() && !lock.hasQueuedThreads())
+          Thread.onSpinWait();
+        assertThat(MongoKeys.keyIndexProperties(database.getSchema().getType("Derived"))).doesNotContain(property);
+      } finally {
+        lock.readLock().unlock();
+      }
+      build.get();
+    } finally {
+      other.shutdown();
+    }
+    assertThat(MongoKeys.keyIndexProperties(database.getSchema().getType("Derived"))).contains(property);
+    assertThatThrownBy(() -> insert("Derived", new Document("_id", 3).append("a", 1))).isInstanceOf(DuplicatedKeyException.class);
+  }
+
+  /** An index somebody makes on a key property, and not by item as the plugin does, is not one the correction covers, or waits for. */
+  @Test
+  void aPlainIndexOnAListOfKeysDoesNotRepeatTheCorrection() {
+    createUniqueIndex("Plain", new Document("a", 1));
+    final TypeIndexBuilder builder = database.getSchema()
+        .buildTypeIndex("Plain", new String[] { MongoKeys.multikeyPropertyOf(new String[] { "a" }) });
+    builder.withType(Schema.INDEX_TYPE.LSM_TREE);
+    builder.withUnique(true);
+    builder.withDefaultKeyTypesForUndeclaredProperties(new Type[] { Type.STRING });
+    builder.create();
+
+    insert("Plain", new Document("_id", 1).append("a", 1));
+
+    assertThat(MongoDBCollectionWrapper.areKeysMarked(database.getSchema().getType("Plain"))).isTrue();
+  }
+
+  /** The indexes are looked at outside the lock of the schema: one dropped in the middle is none, and not the failure of the write. */
+  @Test
+  void anIndexDroppedWhileItIsLookedAtIsNone() {
+    insert("Dropping", new Document("_id", 1));
+    final TypeIndex dropped = new TypeIndex("dropped", database.getSchema().getType("Dropping")) {
+      @Override
+      public boolean isUniqueIfPresent() {
+        return true;
+      }
+
+      @Override
+      public List<String> getPropertyNames() {
+        throw new StaleIndexException("dropped");
+      }
+    };
+
+    assertThat(MongoKeys.uniqueKeyOf(dropped)).isNull();
   }
 
   /** The mark is read back from the schema: the records are not read again after a restart. */

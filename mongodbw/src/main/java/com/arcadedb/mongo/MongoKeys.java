@@ -21,6 +21,7 @@ package com.arcadedb.mongo;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.DerivedProperties;
 import com.arcadedb.schema.DocumentType;
@@ -356,39 +357,54 @@ final class MongoKeys {
    * The unique key a {@code createIndexes} index is on, {@code null} for any other index (the {@code _id} one included).
    */
   static UniqueKey uniqueKeyOf(final TypeIndex index) {
-    // asked by the write of any protocol, which a concurrent DDL can run next to
-    if (!index.isUniqueIfPresent() || index.getPropertyNames().size() != 1)
-      return null;
-    final String indexed = index.getPropertyNames().getFirst();
-    if (!isKeyProperty(indexed) || ID_KEY.equals(indexed))
+    final String indexed = keyIndexPropertyOf(index);
+    if (indexed == null || ID_KEY.equals(indexed))
       return null;
     if (isMultikeyProperty(indexed)) {
-      // a list key property is only ever indexed by item: a plain index on one is not the plugin's
-      if (!indexed.endsWith(BY_ITEM))
-        return null;
       final String property = indexed.substring(0, indexed.length() - BY_ITEM.length());
       return new UniqueKey(property, pathsOf(property), true);
     }
     return new UniqueKey(indexed, pathsOf(indexed), false);
   }
 
+  /**
+   * The property of an index of the plugin on a derived key, {@code null} for any other index. Asked by the write of any protocol, which
+   * a concurrent DDL can run next to: an index that is being dropped is none.
+   */
+  private static String keyIndexPropertyOf(final TypeIndex index) {
+    if (!index.isUniqueIfPresent())
+      return null;
+    final List<String> properties;
+    try {
+      properties = index.getPropertyNames();
+    } catch (final IndexException e) {
+      return null;
+    }
+    if (properties.size() != 1)
+      return null;
+    final String property = properties.getFirst();
+    // a list key property is only ever indexed by item: a plain index on one is not the plugin's
+    return isKeyProperty(property) && (!isMultikeyProperty(property) || property.endsWith(BY_ITEM)) ? property : null;
+  }
+
   /** The properties of the indexes on derived keys that are on the records of a type, its own and the ones it inherits. */
   static List<String> keyIndexProperties(final DocumentType type) {
     final Set<String> properties = new TreeSet<>();
-    for (final TypeIndex index : type.getAllIndexes(true))
-      if (isIdKeyIndex(index) || uniqueKeyOf(index) != null)
-        properties.add(index.getPropertyNames().getFirst());
+    for (final TypeIndex index : type.getAllIndexes(true)) {
+      final String property = keyIndexPropertyOf(index);
+      if (property != null)
+        properties.add(property);
+    }
     return new ArrayList<>(properties);
   }
 
   /** Whether {@code properties} has the {@link #keyIndexProperties} of a type: asked by every write command. */
   static boolean areKeyIndexesIn(final DocumentType type, final Collection<?> properties) {
-    for (final TypeIndex index : type.getAllIndexes(true))
-      if (index.isUniqueIfPresent() && index.getPropertyNames().size() == 1) {
-        final String property = index.getPropertyNames().getFirst();
-        if (isKeyProperty(property) && !properties.contains(property))
-          return false;
-      }
+    for (final TypeIndex index : type.getAllIndexes(true)) {
+      final String property = keyIndexPropertyOf(index);
+      if (property != null && !properties.contains(property))
+        return false;
+    }
     return true;
   }
 
@@ -412,7 +428,7 @@ final class MongoKeys {
   }
 
   private static boolean isIdKeyIndex(final TypeIndex index) {
-    return index.isUniqueIfPresent() && index.getPropertyNames().size() == 1 && ID_KEY.equals(index.getPropertyNames().getFirst());
+    return ID_KEY.equals(keyIndexPropertyOf(index));
   }
 
   /**

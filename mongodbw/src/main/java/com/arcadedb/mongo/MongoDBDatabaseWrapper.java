@@ -1001,8 +1001,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       // their keys first, under the collection's exclusive lock so no write of the plugin goes in between
       // before the exclusive lock is asked for: building an index is a schema change, as it is for the other indexes
       ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
-      final Lock lock = MongoDBCollectionWrapper.idIndexLock(database, collectionName).writeLock();
-      lock.lock();
+      final List<Lock> locks = MongoDBCollectionWrapper.lockToBuild(database, collectionName);
       try {
         // the unique index of the _id is the one every collection has, built on its own key
         if (propertyNames.length == 1 && "_id".equals(propertyNames[0]))
@@ -1010,7 +1009,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         else
           MongoDBCollectionWrapper.ensureUniqueKeyIndex(database, collectionName, propertyNames);
       } finally {
-        lock.unlock();
+        MongoDBCollectionWrapper.unlock(locks);
       }
       return;
     }
