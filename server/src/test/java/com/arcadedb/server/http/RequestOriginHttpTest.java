@@ -60,7 +60,7 @@ class RequestOriginHttpTest extends BaseGraphServerTest {
   void resetTheList() {
     allow("");
     if (getServer(0).existsDatabase(CREATED_DB))
-      getServer(0).getDatabase(CREATED_DB).getEmbedded().drop();
+      getServer(0).getDatabaseForOperator(CREATED_DB).getEmbedded().drop();
   }
 
   @Test
