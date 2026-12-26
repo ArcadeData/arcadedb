@@ -23,6 +23,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.FileUtils;
@@ -40,6 +41,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -242,6 +244,8 @@ class CrossDatabaseLinkGremlinTest {
   @Test
   void aGraphAnalyticalViewDoesNotHideTheLinkedVertices() {
     orders.command("sql", "CREATE GRAPH ANALYTICAL VIEW v VERTEX TYPES (Order) EDGE TYPES (Contains, Follows)").close();
+    // UNTIL IT IS BUILT THE TRAVERSALS WOULD NOT USE IT WHATEVER IT HOLDS
+    assertThat(GraphAnalyticalViewRegistry.get(orders, "v").awaitReady(1, TimeUnit.MINUTES)).isTrue();
     assertThat(g().V().hasLabel("Order").out("Contains").values("name").toList()).containsExactlyInAnyOrder("bike", "bike", "wheel");
     assertThat(g().V(order).out().out().values("name").toList()).containsExactlyInAnyOrder("wheel", "bike", "wheel");
     assertThat(g().V().hasLabel("Order").where(__.outE("Contains").count().is(P.gt(1))).values("name").toList()).containsExactly("o2");

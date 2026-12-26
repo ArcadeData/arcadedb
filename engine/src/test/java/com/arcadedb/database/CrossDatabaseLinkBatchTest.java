@@ -155,6 +155,24 @@ class CrossDatabaseLinkBatchTest {
     orders.batch().build().close();
   }
 
+  /** What the batch remembers of the edge lists is no longer true once one of the commits went through, whatever the next one does. */
+  @Test
+  void theEdgesAfterALinkedLoadThatFailedHalfWayExtendTheSameLists() {
+    final GraphBatch batch = orders.batch().withBatchSize(3).withCommitEvery(1).withCommitRetries(1).withCommitRetryDelay(1).build();
+    final RID[] order = batch.createVertices("Order", 2);
+    batch.newEdge(order[0], "Contains", linked(0));
+    batch.newEdge(order[0], "Contains", linked(1));
+    products.transaction(() -> product[1].asVertex().delete());
+    assertThatThrownBy(() -> batch.newEdge(order[0], "Contains", linked(2))).isInstanceOf(RuntimeException.class);
+    batch.newEdge(order[0], "Follows", order[1]);
+    assertThatThrownBy(batch::close).isInstanceOf(RuntimeException.class);
+    orders.transaction(() -> {
+      assertThat(order[0].asVertex().getVertices(Vertex.DIRECTION.OUT, "Contains").toList()).extracting(Vertex::getIdentity).containsExactly(linked(0));
+      assertThat(order[0].asVertex().countEdges(Vertex.DIRECTION.OUT, "Follows")).isEqualTo(1);
+      assertThat(order[1].asVertex().countEdges(Vertex.DIRECTION.IN, "Follows")).isEqualTo(1);
+    });
+  }
+
   @Test
   void anAbandonedLoadWritesNoLinkedEdge() {
     final GraphBatch batch = orders.batch().build();

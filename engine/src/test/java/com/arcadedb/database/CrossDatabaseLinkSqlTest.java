@@ -39,6 +39,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -170,6 +171,45 @@ class CrossDatabaseLinkSqlTest {
     assertThat(DatabaseLinks.list(products)).hasSize(1);
     assertThat(one("CREATE DATABASE LINK TO products").<Integer>getProperty("id")).isEqualTo(1);
     assertThat(DatabaseLinks.list(products)).extracting(DatabaseLinks.DatabaseLink::id).containsExactly(1);
+  }
+
+  /** Two threads that did it from the two ends would wait for each other, each with the schema of a database locked. */
+  @Test
+  void aLinkInBothDirectionsIsNotCreatedInsideAnotherSchemaChange() {
+    for (final Database outer : new Database[] { orders, products })
+      assertThatThrownBy(() -> outer.getSchema().bulkChange(() -> DatabaseLinks.create(orders, "products"))).hasStackTraceContaining(
+          "from inside another schema change");
+    assertThat(DatabaseLinks.list(orders)).isEmpty();
+    assertThat(DatabaseLinks.list(products)).isEmpty();
+
+    orders.getSchema().bulkChange(() -> DatabaseLinks.createUnidirectional(orders, "products"));
+    products.getSchema().bulkChange(() -> DatabaseLinks.create(products, "orders"));
+    assertThat(DatabaseLinks.list(orders)).hasSize(1);
+    assertThat(DatabaseLinks.list(products)).hasSize(1);
+  }
+
+  /** The other parts of the schema are published while the links are read. */
+  @Test
+  @Timeout(value = 2, unit = TimeUnit.MINUTES) // a hang detector
+  void theLinksStayVisibleWhileTheSchemaIsReloaded() throws Exception {
+    DatabaseLinks.create(orders, "products");
+    final AtomicBoolean done = new AtomicBoolean();
+    final AtomicInteger missing = new AtomicInteger();
+    final Thread reader = new Thread(() -> {
+      while (!done.get())
+        if (DatabaseLinks.list(orders).isEmpty())
+          missing.incrementAndGet();
+    });
+    reader.start();
+    try {
+      for (int i = 0; i < 300; i++)
+        orders.getSchema().getEmbedded().load(ComponentFile.MODE.READ_WRITE, true);
+    } finally {
+      done.set(true);
+      reader.join();
+    }
+    assertThat(missing.get()).isZero();
+    assertThat(DatabaseLinks.list(orders)).hasSize(1);
   }
 
   /** Two that link the same databases from the two ends, in a script too, do not wait for each other. */

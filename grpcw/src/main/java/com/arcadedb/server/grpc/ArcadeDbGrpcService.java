@@ -5170,8 +5170,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       if (colonIdx < 0)
         throw new IllegalArgumentException("Malformed RID '" + ref + "'");
       if (ref.indexOf(':', colonIdx + 1) > 0) {
-        // A VERTEX OF A LINKED DATABASE: #link:bucket:position (#15819). THE RID ITSELF IGNORES WHAT FOLLOWS A THIRD NUMBER
-        if (!RID.is(ref))
+        // A VERTEX OF A LINKED DATABASE: #link:bucket:position (#15819). THE RID ITSELF IGNORES WHAT FOLLOWS A THIRD NUMBER, AND A LAST SEPARATOR
+        if (ref.endsWith(":") || !RID.is(ref))
           throw new IllegalArgumentException("Malformed RID '" + ref + "'");
         return new RID(ref);
       }

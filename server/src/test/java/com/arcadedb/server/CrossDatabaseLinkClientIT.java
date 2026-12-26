@@ -290,7 +290,8 @@ class CrossDatabaseLinkClientIT extends BaseGraphServerTest {
 
     final String edge = "{\"@type\":\"edge\",\"@class\":\"Holds\",\"@from\":\"%s\",\"@to\":\"%s\"}\n";
     final RID order = source.iterateType("Order", false).next().getIdentity();
-    for (final String wrong : new String[] { edge.formatted(linked, order), edge.formatted(order, linked + ":1"), edge.formatted(order, linked + "9999") }) {
+    for (final String wrong : new String[] { edge.formatted(linked, order), edge.formatted(order, linked + ":1"), edge.formatted(order, linked + "9999"),
+        edge.formatted(order, linked + ":"), edge.formatted(order, order + ":") }) {
       final HttpResponse<String> refused = batch(wrong);
       assertThat(refused.statusCode()).as(wrong + refused.body()).isBetween(400, 499);
     }

@@ -31,6 +31,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
@@ -150,10 +151,13 @@ class CrossDatabaseLinkCheckTest {
 
   /** A record of the other database that cannot be read is a problem of that database: nothing is deleted here for it. */
   @ParameterizedTest
-  @ValueSource(strings = { "Contains", "Likes", "Saw" })
-  void anUnreadableRecordOfTheOtherDatabaseDeletesNothingHere(final String type) {
+  @CsvSource({ "Contains, false", "Likes, false", "Saw, false", "Contains, true", "Likes, true", "Saw, true" })
+  void anUnreadableRecordOfTheOtherDatabaseDeletesNothingHere(final String type, final boolean hidden) {
     connect(type);
     final BeforeRecordReadListener failing = event -> {
+      if (hidden)
+        // THE READ ANSWERS THAT THE RECORD DOES NOT EXIST
+        return false;
       throw new IllegalStateException("unreadable");
     };
     products.getSchema().getType("Product").getEvents().registerListener(failing);

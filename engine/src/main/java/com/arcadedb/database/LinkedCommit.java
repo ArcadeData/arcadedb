@@ -681,12 +681,33 @@ public final class LinkedCommit {
     return new DatabaseRID(database, RID.linkedBucketId(link, RID.localBucketOf(rid.getBucketId())), rid.getPosition());
   }
 
-  private static Vertex vertexOrNull(final DatabaseInternal database, final RID rid) {
-    try {
-      return database.existsRecord(rid) && database.lookupByRID(rid, true) instanceof Vertex vertex ? vertex : null;
-    } catch (final RecordNotFoundException e) {
+  /**
+   * The record, null when it does not exist. One a listener hides exists: taken for a missing one, the other side of its edges would be deleted.
+   */
+  private static Record recordOrNull(final DatabaseInternal database, final RID rid) {
+    if (!database.existsRecord(rid))
       return null;
+    try {
+      final Record record = database.lookupByRID(rid, true);
+      if (record != null)
+        return record;
+    } catch (final RecordNotFoundException e) {
+      // HIDDEN, OR DELETED MEANWHILE
     }
+    if (database.existsRecord(rid))
+      throw new HiddenRecordException("Record " + rid + " of the linked database '" + database.getName()
+          + "' exists but a listener does not let it be read: its edges between the two databases are left as they are");
+    return null;
+  }
+
+  private static final class HiddenRecordException extends DatabaseLinkException {
+    private HiddenRecordException(final String message) {
+      super(message);
+    }
+  }
+
+  private static Vertex vertexOrNull(final DatabaseInternal database, final RID rid) {
+    return recordOrNull(database, rid) instanceof Vertex vertex ? vertex : null;
   }
 
   private static boolean addPointer(final DatabaseInternal database, final RID vertexRID, final RID edge, final RID source) {
@@ -710,11 +731,7 @@ public final class LinkedCommit {
 
   /** The edge {@code rid} when it still ends in {@code destination}: its RID can be the one of a newer edge. */
   private static Edge edgeInto(final DatabaseInternal database, final RID rid, final RID destination) {
-    try {
-      return database.existsRecord(rid) && database.lookupByRID(rid, true) instanceof Edge edge && destination.equals(edge.getIn()) ? edge : null;
-    } catch (final RecordNotFoundException e) {
-      return null;
-    }
+    return recordOrNull(database, rid) instanceof Edge edge && destination.equals(edge.getIn()) ? edge : null;
   }
 
   private static void deleteEdge(final DatabaseInternal database, final RID rid, final RID destination) {
@@ -894,8 +911,17 @@ public final class LinkedCommit {
     final Map<CrossEdge, Boolean> edges = new LinkedHashMap<>();
     for (final Noted note : noted)
       edges.put(note.edge(), note.fromHolder());
+    HiddenRecordException hidden = null;
     for (final Map.Entry<CrossEdge, Boolean> entry : edges.entrySet())
-      settleEdge(entry.getKey(), entry.getValue());
+      try {
+        settleEdge(entry.getKey(), entry.getValue());
+      } catch (final HiddenRecordException e) {
+        // IT KEEPS NONE OF THE OTHERS FROM BEING SETTLED
+        hidden = e;
+      }
+    if (hidden != null)
+      // THE NOTES STAY, FOR WHEN IT CAN BE READ
+      throw hidden;
 
     // LAST: INTERRUPTED HERE, THE NEXT TIME STARTS OVER
     deleteNotes(database, notesHere);

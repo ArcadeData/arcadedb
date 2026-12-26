@@ -531,7 +531,8 @@ public class LocalSchema implements Schema {
    * every record write: empty, the common case, it costs one volatile read.
    */
   private volatile    Map<String, BackingTypeOwner>         backingTypeOwners             = Map.of();
-  protected final     Map<String, JSONObject>               extensions                    = new LinkedHashMap<>();
+  /** Replaced by a copy on every change, never changed in place: a reader takes no lock, and always finds a whole generation. */
+  protected volatile  Map<String, JSONObject>               extensions                    = Map.of();
   // THE EXTENSION OF THE DATABASE LINKS, READ (ISSUE #15819)
   private volatile    ReadDatabaseLinks                     databaseLinks;
   /** The index names of the truncates running on this node, each with its thread (issue #14339), see {@link #truncateRunning}. */
@@ -2366,6 +2367,11 @@ public class LocalSchema implements Schema {
     return recordFileChanges(change);
   }
 
+  /** Whether the calling thread is inside a schema change of this database, whose write lock it holds then. */
+  public boolean isChangedByCurrentThread() {
+    return frameOwner == Thread.currentThread();
+  }
+
   @Override
   public void setExtension(final String name, final JSONObject value) {
     if (PENDING_INDEX_REBUILD.equals(name))
@@ -2374,13 +2380,17 @@ public class LocalSchema implements Schema {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     // Inside a schema recording session, not followed by a bare saveConfiguration(): under HA only the session ships the
     // schema, so the extension existed on the leader alone (issue #9747)
-    recordChange(() -> {
-      if (value == null)
-        extensions.remove(name);
-      else
-        // THE CALLER GOES ON CHANGING ITS OWN OBJECT
-        extensions.put(name, value.copy());
-    });
+    // THE CALLER GOES ON CHANGING ITS OWN OBJECT
+    recordChange(() -> replaceExtension(name, value != null ? value.copy() : null));
+  }
+
+  private synchronized void replaceExtension(final String name, final JSONObject value) {
+    final Map<String, JSONObject> changed = new LinkedHashMap<>(extensions);
+    if (value == null)
+      changed.remove(name);
+    else
+      changed.put(name, value);
+    extensions = changed;
   }
 
   /**
@@ -2953,11 +2963,7 @@ public class LocalSchema implements Schema {
 
   /** Replaces the extension by {@code pending}, or removes it when it is empty. A new object, so a copy read before stays as it was. */
   private synchronized void storePendingIndexRebuilds(final PendingIndexRebuilds pending) {
-    final JSONObject extension = pending.toExtension();
-    if (extension == null)
-      extensions.remove(PENDING_INDEX_REBUILD);
-    else
-      extensions.put(PENDING_INDEX_REBUILD, extension);
+    replaceExtension(PENDING_INDEX_REBUILD, pending.toExtension());
   }
 
   @Override
@@ -4396,7 +4402,7 @@ public class LocalSchema implements Schema {
     syncPreviousSchemaCopy();
     materializedViews.clear();
     continuousAggregates.clear();
-    extensions.clear();
+    extensions = Map.of();
     files.clear();
     for (final DocumentType type : published.types().values()) {
       if (type instanceof LocalTimeSeriesType tsType)
@@ -7031,7 +7037,7 @@ public class LocalSchema implements Schema {
         stage != null ? stage.continuousAggregates : continuousAggregates;
     final Map<String, FunctionLibraryDefinition> libraryTarget =
         stage != null ? stage.functionLibraries : functionLibraries;
-    final Map<String, JSONObject> extensionTarget = stage != null ? stage.extensions : extensions;
+    final Map<String, JSONObject> extensionTarget = stage != null ? stage.extensions : new LinkedHashMap<>(extensions);
 
     int failures = 0;
 
@@ -7332,6 +7338,8 @@ public class LocalSchema implements Schema {
         }
       }
     }
+    if (stage == null)
+      extensions = extensionTarget;
 
     return failures;
   }
@@ -7388,8 +7396,7 @@ public class LocalSchema implements Schema {
     functionLibraries.values().removeIf(l -> l.getLanguage() != null);
     functionLibraries.putAll(stage.functionLibraries);
 
-    extensions.clear();
-    extensions.putAll(stage.extensions);
+    extensions = new LinkedHashMap<>(stage.extensions);
     reportedPendingIndexRebuildProblems.clear();
 
     migratedFileIds.clear();

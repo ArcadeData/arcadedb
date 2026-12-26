@@ -132,6 +132,11 @@ public final class DatabaseLinks {
 
     // ALL THAT CAN BE REFUSED IS, IN BOTH DATABASES, BEFORE ANYTHING IS WRITTEN IN ONE
     final boolean linkBack = !unidirectional && linkTo(target, source.getName()) == 0;
+    if (linkBack && isChangedByCurrentThread(database) || !unidirectional && existing == null && isChangedByCurrentThread(target))
+      // THE SCHEMA OF ONE WOULD STAY LOCKED WHILE THE OTHER IS WAITED FOR: TWO THREADS THAT DO IT FROM THE TWO ENDS WOULD NEVER END
+      throw new SchemaException("The link between '" + source.getName() + "' and '" + targetDatabaseName
+          + "' cannot be created from inside another schema change, because it changes the schema of both databases. Nothing was created. Create it "
+          + "outside, or one direction at a time as UNIDIRECTIONAL");
     if (existing == null)
       checkCanBeLinked(database, targetDatabaseName);
     if (linkBack)
@@ -147,6 +152,10 @@ public final class DatabaseLinks {
       return new Creation(existing, linkedBack);
     final Creation creation = addLink(database, targetDatabaseName, ifNotExists);
     return new Creation(creation.link(), creation.created() || linkedBack);
+  }
+
+  private static boolean isChangedByCurrentThread(final DatabaseInternal database) {
+    return database.getSchema().getEmbedded().isChangedByCurrentThread();
   }
 
   /** Refuses when {@code database} cannot have a link to {@code targetDatabaseName} now. */

@@ -18,9 +18,13 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.event.BeforeRecordReadListener;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseLinkException;
+import com.arcadedb.exception.TransactionCommittedRemotelyException;
 import com.arcadedb.exception.TransactionException;
+import com.arcadedb.exception.TransactionOutcomeUnknownException;
+import com.arcadedb.graph.GraphBatch;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.utility.FileUtils;
@@ -142,6 +146,55 @@ class LinkedCommitReplicatedTest {
     connect();
     assertEdges(2, 2);
     assertReleased();
+  }
+
+  /** A load that goes on, or is closed, after the error does not write the same edges again. */
+  @Test
+  void aLoadDoesNotRepeatWhatTheClusterCommittedWithAnError() {
+    orders.reported = new TransactionCommittedRemotelyException("not confirmed by every peer");
+    try (final GraphBatch batch = orders.local.batch().withBatchSize(2).build()) {
+      batch.newEdge(order, "Contains", linkedBike());
+      assertThatThrownBy(() -> batch.newEdge(order, "Contains", linkedBike())).isSameAs(orders.reported);
+      assertThat(batch.getTotalEdgesCreated()).isEqualTo(2);
+      orders.reported = null;
+    }
+    assertEdges(2, 2);
+    assertReleased();
+  }
+
+  /** The cluster can have committed it or not: the edges are not counted, and not written again. */
+  @Test
+  void aLoadDoesNotRepeatACommitOfUnknownOutcome() {
+    orders.failPublishWith = new TransactionOutcomeUnknownException("no answer");
+    try (final GraphBatch batch = orders.local.batch().withBatchSize(2).build()) {
+      batch.newEdge(order, "Contains", linkedBike());
+      assertThatThrownBy(() -> batch.newEdge(order, "Contains", linkedBike())).isSameAs(orders.failPublishWith);
+      assertThat(batch.getTotalEdgesCreated()).isZero();
+      orders.failPublishWith = null;
+    }
+    assertNothingWritten();
+  }
+
+  /** A record a listener hides is there: the commit that was interrupted is completed when it can be read, and the others at once. */
+  @Test
+  void aHiddenRecordIsNotTakenForADeletedOne() {
+    products.failPublish = true;
+    connect();
+    products.failPublish = false;
+    final BeforeRecordReadListener hiding = rid -> false;
+    products.local.getSchema().getType("Product").getEvents().registerListener(hiding);
+    try {
+      assertThat(LinkedCommit.settleInterrupted(orders.served, 0L)).isFalse();
+    } finally {
+      products.local.getSchema().getType("Product").getEvents().unregisterListener(hiding);
+    }
+    assertEdges(1, 0);
+    assertThat(LinkedCommit.settleInterrupted(orders.served, 0L)).isTrue();
+    assertEdges(1, 1);
+  }
+
+  private RID linkedBike() {
+    return DatabaseLinks.newRID(orders.local, "products", bike);
   }
 
   @Test
@@ -299,6 +352,7 @@ class LinkedCommitReplicatedTest {
     private       boolean          failPrepare;
     private       boolean          failPublish;
     private       int              failLocalCommits;
+    private       RuntimeException failPublishWith;
     private       RuntimeException reported;
 
     private Node(final LocalDatabase local) {
@@ -372,6 +426,10 @@ class LinkedCommitReplicatedTest {
     public RuntimeException publish(final Object prepared) {
       final Prepared mine = (Prepared) prepared;
       steps.add("publish " + local.getName());
+      if (failPublishWith != null) {
+        mine.tx.rollback();
+        throw failPublishWith;
+      }
       if (failPublish) {
         mine.tx.rollback();
         throw new TransactionException("no quorum");

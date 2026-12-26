@@ -38,6 +38,8 @@ import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.TransactionCommittedRemotelyException;
+import com.arcadedb.exception.TransactionOutcomeUnknownException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.IndexMaintenanceSuspension;
@@ -986,7 +988,6 @@ public class GraphBatch implements AutoCloseable {
       if (!deferredHeads.isEmpty())
         batchUpdateVertexHeadChunks();
       writeLinkedEdges();
-      forgetEdgeLists();
     }
   }
 
@@ -999,11 +1000,13 @@ public class GraphBatch implements AutoCloseable {
 
   /**
    * Writes the buffered edges into the linked databases, {@link #MAX_LINKED_EDGES_PER_COMMIT} at most in one commit. The ones of a commit that
-   * went through leave the buffer at once, so a failure loses none of the others and a second call writes none twice.
+   * went through, or can have, leave the buffer at once, so a failure loses none of the others and a second call writes none twice.
    */
   private void writeLinkedEdges() {
     if (linkedEdges.isEmpty())
       return;
+    // Before the first commit: the ones that went through before a failure have extended the lists too
+    forgetEdgeLists();
     final int perCommit = commitEvery > 0 ? Math.min(commitEvery, MAX_LINKED_EDGES_PER_COMMIT) : MAX_LINKED_EDGES_PER_COMMIT;
     final WALFile.FlushType walFlushBefore = threadWalFlush();
     // The edges of one commit read the lists the previous ones of it changed
@@ -1013,7 +1016,18 @@ public class GraphBatch implements AutoCloseable {
       try {
         while (written < linkedEdges.size()) {
           final int to = Math.min(written + perCommit, linkedEdges.size());
-          commitLinkedEdges(written, to);
+          try {
+            commitLinkedEdges(written, to);
+          } catch (final TransactionCommittedRemotelyException e) {
+            // The cluster has them: an error to report, not edges to write again
+            totalEdgesCreated += to - written;
+            written = to;
+            throw e;
+          } catch (final TransactionOutcomeUnknownException e) {
+            // The cluster can have them: written again, they would be there twice. Not counted, as they can be missing
+            written = to;
+            throw e;
+          }
           totalEdgesCreated += to - written;
           written = to;
         }
