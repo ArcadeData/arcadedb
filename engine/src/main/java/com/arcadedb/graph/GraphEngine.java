@@ -337,9 +337,15 @@ public class GraphEngine {
     final ImmutableLightEdge edge = new ImmutableLightEdge(database, edgeType, edgeType.getFirstBucketId(),
         fromVertexRID, toVertex.getIdentity());
 
+    // the edge is its entries in the two lists, so nothing is there yet when the first one is refused
     connectOutgoingEdge(fromVertex, toVertex, edge);
-    if (wireIncoming && edgeType.isBidirectional())
-      connectIncomingEdge(toVertex, fromVertex.getIdentity(), edge.getIdentity());
+    try {
+      if (wireIncoming && edgeType.isBidirectional())
+        connectIncomingEdge(toVertex, fromVertex.getIdentity(), edge.getIdentity());
+    } catch (final RuntimeException | Error e) {
+      failedHalfway(database, "creating an edge of type '" + edgeTypeName + "'", e);
+      throw e;
+    }
 
     return edge;
   }
@@ -546,9 +552,15 @@ public class GraphEngine {
       final MutableLightEdge lightEdge = new MutableLightEdge(database, type, fromVertexRID, toVertex.getIdentity());
       if (initializer != null)
         initializer.accept(lightEdge);
+      // the edge is its entries in the two lists, so nothing is there yet when the first one is refused
       connectOutgoingEdge(fromVertex, toVertex, lightEdge);
-      if (wireIncoming && type.isBidirectional())
-        connectIncomingEdge(toVertex, fromVertexRID, lightEdge.getIdentity());
+      try {
+        if (wireIncoming && type.isBidirectional())
+          connectIncomingEdge(toVertex, fromVertexRID, lightEdge.getIdentity());
+      } catch (final RuntimeException | Error e) {
+        failedHalfway(database, "creating an edge of type '" + type.getName() + "'", e);
+        throw e;
+      }
 
       return lightEdge;
     }
@@ -564,15 +576,29 @@ public class GraphEngine {
     final VertexInternal source = (VertexInternal) newEdgeEndpoint(edge, Vertex.DIRECTION.OUT, fromVertex);
     final Identifiable destination = newEdgeEndpoint(edge, Vertex.DIRECTION.IN, toVertex);
 
-    // A VETO LEAVES THE EDGE WITHOUT AN IDENTITY: WIRING IT WOULD HAND THE ADJACENCY LIST A null RID (issue #10085)
-    if (!(bucketName != null ? edge.saveReportingVeto(bucketName) : edge.saveReportingVeto()))
-      return null;
+    try {
+      // A VETO LEAVES THE EDGE WITHOUT AN IDENTITY: WIRING IT WOULD HAND THE ADJACENCY LIST A null RID (issue #10085)
+      if (!(bucketName != null ? edge.saveReportingVeto(bucketName) : edge.saveReportingVeto()))
+        return null;
 
-    connectOutgoingEdge(source, destination, edge);
-    if (wireIncoming && type.isBidirectional())
-      connectIncomingEdge(destination, source.getIdentity(), edge.getIdentity());
+      connectOutgoingEdge(source, destination, edge);
+      if (wireIncoming && type.isBidirectional())
+        connectIncomingEdge(destination, source.getIdentity(), edge.getIdentity());
+    } catch (final RuntimeException | Error e) {
+      // without an identity the record was not stored, or its save took it back
+      if (edge.getIdentity() != null)
+        failedHalfway(database, "creating an edge of type '" + type.getName() + "'", e);
+      throw e;
+    }
 
     return edge;
+  }
+
+  /** {@link TransactionContext#failedHalfway} of the transaction that runs, if one does. */
+  private static void failedHalfway(final DatabaseInternal database, final String operation, final Throwable cause) {
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx != null && tx.isActive())
+      tx.failedHalfway(operation, cause);
   }
 
   /**
@@ -672,9 +698,9 @@ public class GraphEngine {
    *                      {@link MutableVertex#newEdge(String, Identifiable, boolean, Object...)} refuses it. This check runs on
    *                      every connection before any edge of the batch is created, as do the checks of every destination (one
    *                      this transaction deleted, or one of a unidirectional type that does not exist), so these refusals leave
-   *                      nothing behind; a failure met later while creating the edges (a property, a duplicated key) can still
-   *                      leave the earlier edges of the batch in the caller's transaction. {@code true} is
-   *                      what every type accepts, and a unidirectional type still gets no incoming side.
+   *                      nothing behind; after a failure met later, once an edge of the batch was created (a property of the next
+   *                      one), the caller's transaction cannot be committed (see {@link TransactionContext#failedHalfway}).
+   *                      {@code true} is what every type accepts, and a unidirectional type still gets no incoming side.
    *
    * @throws IllegalArgumentException if {@code bidirectional} is {@code false} and a connection names a bidirectional edge type
    */
@@ -709,84 +735,92 @@ public class GraphEngine {
     final List<Pair<Identifiable, Identifiable>> outEdgePairs = new ArrayList<>();
     List<Pair<Identifiable, Identifiable>> inEdgePairs = null;
 
-    for (int i = 0; i < size; ++i) {
-      final CreateEdgeOperation connection = connections.get(i);
-      final Identifiable destinationVertex = connection.destinationVertex;
-
-      final EdgeType edgeType = edgeTypes[i];
-
-      // THE STORAGE SHAPE IS A PROPERTY OF THE TYPE, NOT OF THE CALL: A LIGHTWEIGHT EDGE TAKES THE SINGLE-EDGE PATH, WHICH REFUSES
-      // PROPERTIES, CHECKS UNIQUENESS AND CREATE_RECORD AND NOTIFIES THE LIGHT-EDGE LISTENERS, INSTEAD OF STORING A RECORD (issue #10136)
-      if (edgeType.isLightweight()) {
-        // AN EARLIER LIGHT EDGE OF THIS BATCH MAY HAVE CREATED THE OUT LIST ON THE TRANSACTION'S COPY OF THE VERTEX: THE UNIQUENESS
-        // CHECK HAS TO READ THAT COPY, OR A UNIQUE TYPE ACCEPTS THE SAME PAIR TWICE IN ONE BATCH
-        final MutableEdge lightEdge = createEdge(getMostUpdatedVertex(sourceVertex), connection.edgeTypeName, destinationVertex,
-            true, null, connection.edgeProperties);
-        if (lightEdge != null)
-          edges.add(lightEdge);
-        continue;
-      }
-
-      final MutableEdge edge = new MutableEdge(database, edgeType, sourceVertexRID, destinationVertex.getIdentity());
-
-      if (connection.edgeProperties != null && connection.edgeProperties.length > 0)
-        setProperties(edge, connection.edgeProperties);
-
-      // AN @out / @in AMONG THE PROPERTIES NAMED ANOTHER ENDPOINT FOR THE RECORD: THE LISTS FOLLOW THE RECORD (issue #12247), AND A
-      // REFUSED ENDPOINT STORES NOTHING OF THIS EDGE
-      final Identifiable source = newEdgeEndpoint(edge, Vertex.DIRECTION.OUT, sourceVertex);
-      final Identifiable destination = newEdgeEndpoint(edge, Vertex.DIRECTION.IN, destinationVertex);
-
-      // A REFUSED EDGE HAS NO IDENTITY TO WIRE: IT IS LEFT OUT, AND THE RETURNED LIST HOLDS ONLY THE EDGES CREATED (issue #10085)
-      if (!edge.saveReportingVeto())
-        continue;
-
-      if (source != sourceVertex) {
-        // THE RECORD NAMES ANOTHER SOURCE: THE EDGE BELONGS TO THE OUT LIST OF THAT VERTEX, NOT TO THE BATCH OF sourceVertex
-        connectOutgoingEdge((VertexInternal) source, destination, edge);
-        if (edgeType.isBidirectional())
-          connectIncomingEdge(destination, source.getIdentity(), edge.getIdentity());
-        edges.add(edge);
-        continue;
-      }
-
-      recordCreated(edgeType, edge, sourceVertexRID, destination.getIdentity());
-
-      final Pair<Identifiable, Identifiable> pair = new Pair<>(edge, destination);
-      outEdgePairs.add(pair);
-      // THE INCOMING SIDE IS A PROPERTY OF THE TYPE, NOT OF THE CALL: A UNIDIRECTIONAL TYPE HAS NONE (issue #10268)
-      if (edgeType.isBidirectional()) {
-        if (inEdgePairs == null)
-          inEdgePairs = new ArrayList<>(size);
-        inEdgePairs.add(pair);
-      }
-
-      edges.add(edge);
-    }
-
-    // EVERY EDGE WAS REFUSED: NOTHING TO WIRE, AND NO EDGE LIST TO CREATE FOR IT
-    if (outEdgePairs.isEmpty())
-      return edges;
-
-    // No eager modify() - see connectOutgoingEdge.
-    // #11590: inside the edge-append window, see appendToEdgeList
-    if (tx != null)
-      tx.beginEdgeAppend();
+    MutableEdge last = null;
     try {
-      getOrCreateEdgeList(sourceVertex, Vertex.DIRECTION.OUT).addAll(outEdgePairs);
-    } finally {
-      if (tx != null)
-        tx.endEdgeAppend();
-    }
+      for (int i = 0; i < size; ++i) {
+        final CreateEdgeOperation connection = connections.get(i);
+        final Identifiable destinationVertex = connection.destinationVertex;
 
-    if (inEdgePairs != null)
-      for (int i = 0; i < inEdgePairs.size(); ++i) {
-        final Pair<Identifiable, Identifiable> edge = inEdgePairs.get(i);
-        // (destination, SOURCE VERTEX, EDGE): THE LAST TWO WERE PASSED SWAPPED, SO THE IN LIST NAMED THE VERTEX AS THE EDGE
-        connectIncomingEdge(edge.getSecond(), sourceVertexRID, edge.getFirst().getIdentity());
+        final EdgeType edgeType = edgeTypes[i];
+
+        // THE STORAGE SHAPE IS A PROPERTY OF THE TYPE, NOT OF THE CALL: A LIGHTWEIGHT EDGE TAKES THE SINGLE-EDGE PATH, WHICH REFUSES
+        // PROPERTIES, CHECKS UNIQUENESS AND CREATE_RECORD AND NOTIFIES THE LIGHT-EDGE LISTENERS, INSTEAD OF STORING A RECORD (issue #10136)
+        if (edgeType.isLightweight()) {
+          // AN EARLIER LIGHT EDGE OF THIS BATCH MAY HAVE CREATED THE OUT LIST ON THE TRANSACTION'S COPY OF THE VERTEX: THE UNIQUENESS
+          // CHECK HAS TO READ THAT COPY, OR A UNIQUE TYPE ACCEPTS THE SAME PAIR TWICE IN ONE BATCH
+          final MutableEdge lightEdge = createEdge(getMostUpdatedVertex(sourceVertex), connection.edgeTypeName, destinationVertex,
+              true, null, connection.edgeProperties);
+          if (lightEdge != null)
+            edges.add(lightEdge);
+          continue;
+        }
+
+        final MutableEdge edge = new MutableEdge(database, edgeType, sourceVertexRID, destinationVertex.getIdentity());
+        last = edge;
+
+        if (connection.edgeProperties != null && connection.edgeProperties.length > 0)
+          setProperties(edge, connection.edgeProperties);
+
+        // AN @out / @in AMONG THE PROPERTIES NAMED ANOTHER ENDPOINT FOR THE RECORD: THE LISTS FOLLOW THE RECORD (issue #12247), AND A
+        // REFUSED ENDPOINT STORES NOTHING OF THIS EDGE
+        final Identifiable source = newEdgeEndpoint(edge, Vertex.DIRECTION.OUT, sourceVertex);
+        final Identifiable destination = newEdgeEndpoint(edge, Vertex.DIRECTION.IN, destinationVertex);
+
+        // A REFUSED EDGE HAS NO IDENTITY TO WIRE: IT IS LEFT OUT, AND THE RETURNED LIST HOLDS ONLY THE EDGES CREATED (issue #10085)
+        if (!edge.saveReportingVeto())
+          continue;
+
+        if (source != sourceVertex) {
+          // THE RECORD NAMES ANOTHER SOURCE: THE EDGE BELONGS TO THE OUT LIST OF THAT VERTEX, NOT TO THE BATCH OF sourceVertex
+          connectOutgoingEdge((VertexInternal) source, destination, edge);
+          if (edgeType.isBidirectional())
+            connectIncomingEdge(destination, source.getIdentity(), edge.getIdentity());
+          edges.add(edge);
+          continue;
+        }
+
+        recordCreated(edgeType, edge, sourceVertexRID, destination.getIdentity());
+
+        final Pair<Identifiable, Identifiable> pair = new Pair<>(edge, destination);
+        outEdgePairs.add(pair);
+        // THE INCOMING SIDE IS A PROPERTY OF THE TYPE, NOT OF THE CALL: A UNIDIRECTIONAL TYPE HAS NONE (issue #10268)
+        if (edgeType.isBidirectional()) {
+          if (inEdgePairs == null)
+            inEdgePairs = new ArrayList<>(size);
+          inEdgePairs.add(pair);
+        }
+
+        edges.add(edge);
       }
 
-    return edges;
+      // EVERY EDGE WAS REFUSED: NOTHING TO WIRE, AND NO EDGE LIST TO CREATE FOR IT
+      if (outEdgePairs.isEmpty())
+        return edges;
+
+      // No eager modify() - see connectOutgoingEdge.
+      // #11590: inside the edge-append window, see appendToEdgeList
+      if (tx != null)
+        tx.beginEdgeAppend();
+      try {
+        getOrCreateEdgeList(sourceVertex, Vertex.DIRECTION.OUT).addAll(outEdgePairs);
+      } finally {
+        if (tx != null)
+          tx.endEdgeAppend();
+      }
+
+      if (inEdgePairs != null)
+        for (int i = 0; i < inEdgePairs.size(); ++i) {
+          final Pair<Identifiable, Identifiable> edge = inEdgePairs.get(i);
+          // (destination, SOURCE VERTEX, EDGE): THE LAST TWO WERE PASSED SWAPPED, SO THE IN LIST NAMED THE VERTEX AS THE EDGE
+          connectIncomingEdge(edge.getSecond(), sourceVertexRID, edge.getFirst().getIdentity());
+        }
+
+      return edges;
+    } catch (final RuntimeException | Error e) {
+      if (!edges.isEmpty() || last != null && last.getIdentity() != null)
+        failedHalfway((DatabaseInternal) database, "creating " + size + " edges", e);
+      throw e;
+    }
   }
 
   public void connectIncomingEdge(final Identifiable toVertex, final RID fromVertexRID, final RID edgeRID) {
@@ -4119,8 +4153,8 @@ public class GraphEngine {
   // caller only asked to move. Do not "fix" this warning by switching to newEdge().
   /**
    * A delete or a create a listener or a trigger refuses raises {@link RecordVetoedException} (issue #14975). The move rolls back the
-   * transaction it opened itself; in the caller's transaction the delete already applied stays until the caller rolls back (a
-   * statement's savepoint does it for MOVE VERTEX), so a caller that catches the refusal must not commit as if nothing happened.
+   * transaction it opened itself; in the caller's transaction the delete already applied stays, so the commit of a caller that catches the
+   * refusal is refused (see {@link TransactionContext#failedHalfway}). For MOVE VERTEX the savepoint of the statement takes it back.
    *
    * @param replacement the record the vertex becomes, or null to build it from the properties the vertex holds
    */
@@ -4128,6 +4162,7 @@ public class GraphEngine {
   private RID moveTo(final Vertex vertex, final MutableVertex replacement, final String typeName, final String bucketName) {
     final Database db = vertex.getDatabase();
     boolean moveTx = !db.isTransactionActive();
+    boolean deleted = false;
     try {
       if (moveTx)
         db.begin();
@@ -4164,6 +4199,7 @@ public class GraphEngine {
       // (ISSUE #14975): A REFUSED DELETE WOULD OTHERWISE LEAVE THE ORIGINAL BESIDE ITS COPY, A REFUSED CREATE WOULD LOSE THE VERTEX
       if (!((DatabaseInternal) db).deleteRecordReportingVeto(vertex))
         throw RecordVetoedException.ofDelete(oldIdentity);
+      deleted = true;
 
       if (!newVertex.saveReportingVeto(bucketName))
         throw RecordVetoedException.ofCreate(typeName);
@@ -4207,9 +4243,11 @@ public class GraphEngine {
 
       return newIdentity;
 
-    } catch (RuntimeException ex) {
+    } catch (final RuntimeException | Error ex) {
       if (moveTx)
         db.rollback();
+      else if (deleted)
+        failedHalfway((DatabaseInternal) db, "moving a vertex to type '" + typeName + "'", ex);
 
       throw ex;
     }
