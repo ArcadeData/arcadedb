@@ -3056,7 +3056,7 @@ function populateSettingsPanel() {
   let spacingVal = globalGraphSettings ? (globalGraphSettings.graphSpacing || 20) : 20;
   let cumulativeChecked = (globalGraphSettings && globalGraphSettings.cumulativeSelection) ? "checked" : "";
   let nodeSizeVal = globalGraphSettings ? (globalGraphSettings.nodeSize || 25) : 25;
-  let defaultLabelVal = globalGraphSettings ? (globalGraphSettings.defaultLabel != null ? globalGraphSettings.defaultLabel : "") : "";
+  let defaultLabelVal = graphDefaultLabelSetting(globalGraphSettings ? globalGraphSettings.defaultLabel : null);
   let maxLabelVal = globalGraphSettings ? (globalGraphSettings.maxLabelLength || 45) : 45;
   let physicsChecked = physicsEnabled() ? "checked" : "";
   let physicsRepulsionVal = physicsRepulsionSetting();
@@ -3070,7 +3070,8 @@ function populateSettingsPanel() {
   html += "<input type='range' class='form-range' id='settingNodeSize' min='15' max='80' step='5' value='" + nodeSizeVal + "'" + studioAction("applyNodeSize", [STUDIO_ARG_VALUE], "change") + "></div>";
   html += "<div class='settings-row'><label>Default Label</label>";
   html += "<select class='form-select form-select-sm' id='settingDefaultLabel'" + studioAction("applyDefaultLabel", [STUDIO_ARG_VALUE], "change") + ">";
-  html += "<option value=''" + (defaultLabelVal == "" ? " selected" : "") + ">(none)</option>";
+  html += "<option value='" + GRAPH_LABEL_AUTO + "'" + (defaultLabelVal == GRAPH_LABEL_AUTO ? " selected" : "") + ">Automatic (name, title or label)</option>";
+  html += "<option value='" + GRAPH_LABEL_NONE + "'" + (defaultLabelVal == GRAPH_LABEL_NONE ? " selected" : "") + ">(none)</option>";
   html += "<option value='name'" + (defaultLabelVal == "name" ? " selected" : "") + ">name</option>";
   html += "<option value='@type'" + (defaultLabelVal == "@type" ? " selected" : "") + ">@type</option>";
   html += "</select></div>";

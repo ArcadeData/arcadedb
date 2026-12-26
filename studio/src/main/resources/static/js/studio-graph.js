@@ -62,7 +62,7 @@ var globalGraphSettings = {
   physicsPadding: PHYSICS_DEFAULT_PADDING,
   cumulativeSelection: false,
   nodeSize: 25,
-  defaultLabel: "",
+  defaultLabel: "@auto",
   maxLabelLength: 45,
   types: {},
 };
