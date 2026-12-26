@@ -148,11 +148,13 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeParseException;
+import java.time.temporal.Temporal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -4274,7 +4276,7 @@ public class SelectExecutionPlanner {
    * and tag equalities (issue #10342). A DELETE is not undone by reading the result again, so the engine is given the predicate only
    * when it IS the WHERE: the same extraction a SELECT of the same WHERE pushes into the scan, under the proof that nothing is left
    * for a residual filter ({@link #isTimeSeriesWhereFullyPushedDown}). An OR, a predicate on a FIELD column, a tag compared with a
-   * parameter that is null or that its column cannot read, two equalities on one tag: none is a scope.
+   * parameter that is null or that its column cannot read, two equalities on one tag, an IN list: none is a scope.
    *
    * @param whereClause the WHERE of the statement, {@code null} for every sample
    */
@@ -4283,23 +4285,26 @@ public class SelectExecutionPlanner {
     final List<AndBlock> flattened = whereClause == null ? null : whereClause.flatten();
     if (!isTimeSeriesWhereFullyPushedDown(tsType, flattened, context, false))
       return null;
+    // exact for a scan, but a DELETE takes only equalities
+    if (flattened != null && !flattened.isEmpty() && flattened.getFirst().getSubBlocks().stream().anyMatch(InCondition.class::isInstance))
+      return null;
     final long[] range = extractTimeRangeUnion(flattened, tsType.getTimestampColumn(), context);
     final TagFilter tagFilter = extractTagFilter(flattened, tsType.getTsColumns(), tsType.getTimestampColumn(), context);
     return new TimeSeriesDeleteScope(range[0], range[1], tagFilter);
   }
 
   /**
-   * Extracts a TagFilter from the flattened WHERE clause by matching equality predicates on TAG columns.
+   * Extracts a TagFilter from the flattened WHERE clause by matching equality predicates and IN lists on TAG columns.
    * <p>
    * The flattened WHERE is in DNF form: a list of AndBlocks where the overall predicate is the OR of
-   * each block. A row qualifies for push-down only if every block constrains the tag column to a
-   * (possibly different) literal via equality; in that case we can safely push the union of those
+   * each block. A row qualifies for push-down only if every block constrains the tag column to
+   * (possibly different) literals via equality or IN; in that case we can safely push the union of those
    * values down as an IN filter (the residual FilterStep eliminates any false positives).
    * <p>
-   * If even one block has no equality on a given tag column, that block could match a row with any
+   * If even one block has neither on a given tag column, that block could match a row with any
    * tag value, so push-down on that column would be unsound and is skipped.
    * <p>
-   * Inside one block the equalities are AND'ed, so the values of a repeated tag are intersected; an empty
+   * Inside one block the conditions are AND'ed, so the values of a repeated tag are intersected; an empty
    * intersection is a block that matches nothing and contributes no value to the union (issue #8917).
    */
   private static TagFilter extractTagFilter(final List<AndBlock> flattenedWhere, final List<ColumnDefinition> columns,
@@ -4312,6 +4317,13 @@ public class SelectExecutionPlanner {
     for (final AndBlock andBlock : flattenedWhere) {
       final Map<Integer, Set<Object>> blockMap = new HashMap<>();
       for (final BooleanExpression expr : andBlock.getSubBlocks()) {
+        if (expr instanceof InCondition in) {
+          final int columnIndex = tagColumnOfInList(in, columns);
+          final Set<Object> values = columnIndex < 0 ? null : tagValuesOfInList(in, columns.get(columnIndex), context);
+          if (values != null)
+            blockMap.merge(nonTsIndexOf(columns, columnIndex), values, SelectExecutionPlanner::intersectTagValues);
+          continue;
+        }
         if (!(expr instanceof BinaryCondition binary))
           continue;
         if (!(binary.operator instanceof EqualsCompareOperator))
@@ -4352,13 +4364,9 @@ public class SelectExecutionPlanner {
             }
           } else
             coerced = col.coerceValue(value);
-          final Set<Object> existing = blockMap.get(nonTsIdx);
-          if (existing == null) {
-            final Set<Object> values = new HashSet<>();
-            values.add(coerced);
-            blockMap.put(nonTsIdx, values);
-          } else if (!existing.contains(coerced))
-            existing.clear();
+          final Set<Object> values = new HashSet<>();
+          values.add(coerced);
+          blockMap.merge(nonTsIdx, values, SelectExecutionPlanner::intersectTagValues);
           break;
         }
       }
@@ -4389,6 +4397,68 @@ public class SelectExecutionPlanner {
       filter = filter == null ? TagFilter.in(nonTsIdx, unionValues) : filter.andIn(nonTsIdx, unionValues);
     }
     return filter;
+  }
+
+  private static Set<Object> intersectTagValues(final Set<Object> values, final Set<Object> others) {
+    values.retainAll(others);
+    return values;
+  }
+
+  /** The index of the TAG column that {@code tag IN [...]} tests, or -1. */
+  private static int tagColumnOfInList(final InCondition in, final List<ColumnDefinition> columns) {
+    final String name = in.not || in.left == null ? null : identifierText(in.left);
+    for (int i = 0; name != null && i < columns.size(); i++)
+      if (columns.get(i).getRole() == ColumnDefinition.ColumnRole.TAG && columns.get(i).getName().equals(name))
+        return i;
+    return -1;
+  }
+
+  /**
+   * The values of {@code tag IN [...]} in the form the tag filter compares, or {@code null} when it is not certain that no other value
+   * of the column matches the list: a list that is not known at planning time (a sub-query, a property), an empty one, and one with a
+   * null or with an element of another type than the column, which SQL can match through a conversion that the filter does not do.
+   */
+  private static Set<Object> tagValuesOfInList(final InCondition in, final ColumnDefinition column, final CommandContext context) {
+    if (in.rightParam == null && (in.rightMathExpression == null || !in.rightMathExpression.isLiteral(true)))
+      return null;
+    if (!(in.evaluateRight((Result) null, context) instanceof Collection<?> list) || list.isEmpty())
+      return null;
+    final Set<Object> values = new HashSet<>();
+    for (final Object element : list) {
+      final Object value = tagValueOfElement(column, element, context);
+      if (value == null)
+        return null;
+      values.add(value);
+    }
+    return values;
+  }
+
+  private static Object tagValueOfElement(final ColumnDefinition column, final Object element, final CommandContext context) {
+    if (column.isTemporal()) {
+      if (!(element instanceof String || element instanceof Date || element instanceof Temporal))
+        return null;
+      try {
+        return column.epochOf(context.getDatabase(), element);
+      } catch (final RuntimeException e) {
+        // a value that is no date here, as a LocalTime or a Year: the filter above the fetch decides it
+        return null;
+      }
+    }
+    final boolean certain = switch (column.getDataType()) {
+      case STRING -> element instanceof String;
+      case BOOLEAN -> element instanceof Boolean;
+      case BYTE, SHORT, INTEGER, LONG -> isWholeNumber(element)
+          && ((Number) column.coerceValue(element)).longValue() == ((Number) element).longValue();
+      // not a zero, which has two forms, nor a number that the column rounds
+      case DOUBLE -> element instanceof Double number && number != 0D && !number.isNaN();
+      case FLOAT -> element instanceof Float number && number != 0F && !number.isNaN();
+      default -> false;
+    };
+    return certain ? column.coerceValue(element) : null;
+  }
+
+  private static boolean isWholeNumber(final Object value) {
+    return value instanceof Integer || value instanceof Long || value instanceof Short || value instanceof Byte;
   }
 
   /**
@@ -4798,11 +4868,8 @@ public class SelectExecutionPlanner {
       if (withFieldFilter && fieldFilterOf(expr, columns, context) != null)
         continue;
 
-      if (!(expr instanceof BinaryCondition binary) || !(binary.operator instanceof EqualsCompareOperator))
-        return false;
-
-      final String tagName = tagOfNonNullEquality(binary, columns, context);
-      // Two equalities on the same tag are an intersection (an empty one when the values differ) that the extracted
+      final String tagName = tagOfExactCondition(expr, columns, context);
+      // Two conditions on the same tag are an intersection (an empty one when the values differ) that the extracted
       // tag filter does not model as an exact filter, so they are left to the residual filter.
       if (tagName == null || !constrainedTags.add(tagName))
         return false;
@@ -4859,7 +4926,7 @@ public class SelectExecutionPlanner {
   /**
    * True for {@code tag = x OR tag = y ...}, optionally under a shared time range ({@code ts >= X AND (tag = x OR tag = y)}
    * flattens to {@code (ts >= X AND tag = x) OR (ts >= X AND tag = y)}): every AND block carries the SAME time predicates plus
-   * ONE equality, on the same TAG column, with a non-null value. The union of the blocks' ranges is then each block's range
+   * ONE equality or IN list, on the same TAG column, with non-null values. The union of the blocks' ranges is then each block's range
    * and the union of the values is an exact {@code IN}, so the aggregation push-down answers it with no residual filter,
    * which keeps the common dashboard shape on the fast path (issue #8916 made every other OR decline).
    */
@@ -4881,9 +4948,9 @@ public class SelectExecutionPlanner {
           timePredicates.add(List.of(range[0], range[1]));
           continue;
         }
-        if (tag != null || !(expr instanceof BinaryCondition binary))
+        if (tag != null)
           return false;
-        tag = tagOfNonNullEquality(binary, columns, context);
+        tag = tagOfExactCondition(expr, columns, context);
         if (tag == null)
           return false;
       }
@@ -4895,6 +4962,53 @@ public class SelectExecutionPlanner {
       sharedTimePredicates = timePredicates;
     }
     return true;
+  }
+
+  /** The TAG column of an equality or an IN list that the tag filter reproduces exactly, or null. */
+  private static String tagOfExactCondition(final BooleanExpression expr, final List<ColumnDefinition> columns,
+      final CommandContext context) {
+    if (expr instanceof InCondition in)
+      return tagOfExactInList(in, columns, context);
+    return expr instanceof BinaryCondition binary ? tagOfNonNullEquality(binary, columns, context) : null;
+  }
+
+  /**
+   * The TAG column of an IN list whose every value, coerced to the type of the column as {@link #extractTagFilter} coerces it, is still
+   * in the list for SQL. A value is compared with the element that it comes from, so the list is read once: to ask the list for every
+   * value would scan it from the start each time, as no hash key stands for a date (N * (N + 1) / 2 comparisons for N dates). A set
+   * finds an element by its hash, not by a conversion, so a set is asked itself, which takes one lookup for each value.
+   */
+  private static String tagOfExactInList(final InCondition in, final List<ColumnDefinition> columns, final CommandContext context) {
+    final int columnIndex = tagColumnOfInList(in, columns);
+    if (columnIndex < 0)
+      return null;
+    final ColumnDefinition column = columns.get(columnIndex);
+    final Set<Object> values = tagValuesOfInList(in, column, context);
+    if (values == null)
+      return null;
+    final Collection<?> list = (Collection<?>) in.evaluateRight((Result) null, context);
+    if (list instanceof Set) {
+      final ResultInternal row = new ResultInternal(context.getDatabase());
+      for (final Object value : values) {
+        row.setProperty(column.getName(), columnValueOf(column, value, context));
+        if (!Boolean.TRUE.equals(in.evaluate(row, context)))
+          return null;
+      }
+      return column.getName();
+    }
+    // two elements can give one value ('2026-01-02 10:00:00' and '2026-01-02' for a DATE): one that is equal to it is enough
+    for (final Object element : list) {
+      final Object value = tagValueOfElement(column, element, context);
+      if (values.contains(value)
+          && QueryOperatorEquals.equalsAgainstConstant(context.getDatabase(), columnValueOf(column, value, context), element, null))
+        values.remove(value);
+    }
+    return values.isEmpty() ? column.getName() : null;
+  }
+
+  /** The value a row of the column has, for a value in the form the tag filter compares. */
+  private static Object columnValueOf(final ColumnDefinition column, final Object value, final CommandContext context) {
+    return column.isTemporal() ? column.temporalOf(context.getDatabase(), (Long) value) : value;
   }
 
   /**
@@ -4962,7 +5076,7 @@ public class SelectExecutionPlanner {
    * Eligible queries have: simple aggregate functions (avg, max, min, sum, count), grouped by the ts.timeBucket, by TAG
    * columns, or not grouped at all (issue #9612: one row over the whole range, answered from the block statistics of every
    * block wholly inside it), no DISTINCT, no UNWIND, no LET, and a WHERE the engine reproduces exactly: a time range, tag
-   * equalities and range predicates on numeric FIELD columns (issue #9612).
+   * equalities, IN lists on tags and range predicates on numeric FIELD columns (issue #9612).
    */
   private boolean tryTimeSeriesAggregationPushDown(final SelectExecutionPlan plan, final LocalTimeSeriesType tsType,
       final long fromTs, final long toTs, final FieldFilter fieldFilter, final QueryPlanningInfo info, final CommandContext context) {
