@@ -2399,10 +2399,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       restored = false;
     }
 
-    if (restored)
-      // the indexes hold what the record holds, the state a save leaves it in
-      record.clearAssignedAfterSave();
-    else
+    if (restored) {
+      // the indexes hold what the record holds, the state a save leaves it in. Not when an indexed property is computed from others, which
+      // hold the refused values still: the commit computes and indexes it again, and is refused if they have not been changed (#12592)
+      if (!((LocalDocumentType) record.getType()).hasDerivedProperties())
+        record.clearAssignedAfterSave();
+    } else
       tx.setRollbackOnly("an index refused the update of record " + record.getIdentity() + " (" + cause.getClass().getSimpleName()
           + "), which the transaction had already updated, and the transaction cannot take the value it assigned back off the record");
   }

@@ -70,6 +70,7 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiPredicate;
@@ -103,8 +104,14 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
    */
   static final String KEYS_RECONCILED = "mongodbKeysReconciled";
 
-  /** The collections {@link #reconcileKeys} failed on: not scanned again on every write, but once more after a restart. */
-  private static final Set<String> KEYS_RECONCILE_GAVE_UP = ConcurrentHashMap.newKeySet();
+  /**
+   * The collections {@link #reconcileKeys} failed on, with the {@link System#nanoTime()} of the failure: not scanned again on every write,
+   * but once {@link #keysReconcileRetryMs} have passed, because most failures (a write conflict, a lock) do.
+   */
+  private static final Map<String, Long> KEYS_RECONCILE_FAILED = new ConcurrentHashMap<>();
+
+  /** Not final for the tests only. */
+  static volatile long keysReconcileRetryMs = TimeUnit.MINUTES.toMillis(10);
 
   private final Database database;
   //  private final int      collectionId;
@@ -392,7 +399,7 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
     ID_INDEX_GAVE_UP.removeIf(key -> key.startsWith(prefix));
     ID_INDEX_SLOW_PATH_LOGGED.removeIf(key -> key.startsWith(prefix));
     MULTIKEY_UPGRADE_GAVE_UP.removeIf(key -> key.startsWith(prefix));
-    KEYS_RECONCILE_GAVE_UP.removeIf(key -> key.startsWith(prefix));
+    KEYS_RECONCILE_FAILED.keySet().removeIf(key -> key.startsWith(prefix));
   }
 
   /**
@@ -405,7 +412,7 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
     ID_INDEX_GAVE_UP.remove(key);
     ID_INDEX_SLOW_PATH_LOGGED.remove(key);
     MULTIKEY_UPGRADE_GAVE_UP.remove(key);
-    KEYS_RECONCILE_GAVE_UP.remove(key);
+    KEYS_RECONCILE_FAILED.remove(key);
   }
 
   /**
@@ -650,9 +657,16 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
   /**
    * Builds the unique index on a derived key property; a failed build (a duplicate) leaves no partial index behind. Only an index
    * this call created is dropped on failure: one that already existed on the property is left as it was.
+   * <p>
+   * The mark of {@link #reconcileKeys} is about the indexes there were: it goes before the index is built, and the caller corrects the
+   * keys after. A server that stops in between corrects them on the next write. An index that fails leaves the mark as it was.
    */
   static void createKeyIndex(final Database database, final String collectionName, final String property) {
     final List<String> before = keyIndexNames(database, collectionName, property);
+    final DocumentType type = database.getSchema().getType(collectionName);
+    final Object reconciled = type.getCustomValue(KEYS_RECONCILED);
+    if (reconciled != null)
+      type.setCustomValue(KEYS_RECONCILED, null);
     try {
       final TypeIndexBuilder builder = database.getSchema().buildTypeIndex(collectionName, new String[] { property });
       builder.withType(Schema.INDEX_TYPE.LSM_TREE);
@@ -664,6 +678,8 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
       for (final String name : keyIndexNames(database, collectionName, property))
         if (!before.contains(name))
           database.getSchema().dropIndex(name);
+      if (reconciled != null)
+        type.setCustomValue(KEYS_RECONCILED, reconciled);
       throw e;
     }
   }
@@ -762,10 +778,13 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
     }
   }
 
+  /** Whether there is nothing to correct in the collection, or nothing to try now. */
   private static boolean areKeysReconciled(final Database database, final String collectionName) {
     final DocumentType type = database.getSchema().getTypeOrNull(collectionName);
-    return type == null || type.getCustomValue(KEYS_RECONCILED) != null || KEYS_RECONCILE_GAVE_UP.contains(
-        idIndexKey(database, collectionName)) || MongoKeys.keysOf(type) == null;
+    if (type == null || type.getCustomValue(KEYS_RECONCILED) != null || MongoKeys.keysOf(type) == null)
+      return true;
+    final Long failedAt = KEYS_RECONCILE_FAILED.get(idIndexKey(database, collectionName));
+    return failedAt != null && System.nanoTime() - failedAt < TimeUnit.MILLISECONDS.toNanos(keysReconcileRetryMs);
   }
 
   /**
@@ -820,13 +839,14 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
 
       if (isCurrentType(database, type) && type.getCustomValue(KEYS_RECONCILED) == null)
         type.setCustomValue(KEYS_RECONCILED, true);
+      KEYS_RECONCILE_FAILED.remove(idIndexKey(database, collectionName));
     } catch (final RuntimeException e) {
       // what this user may not do another one may, and a type replaced meanwhile says nothing of the one that has its name now
       if (ErrorCategory.of(e) == ErrorCategory.SECURITY || !isCurrentType(database, type))
         return;
-      KEYS_RECONCILE_GAVE_UP.add(idIndexKey(database, collectionName));
+      KEYS_RECONCILE_FAILED.put(idIndexKey(database, collectionName), System.nanoTime());
       LogManager.instance().log(MongoDBCollectionWrapper.class, Level.WARNING,
-          "Cannot check the keys of the unique indexes of collection '%s': a record written through another protocol before this release may not be found by its _id (%s)",
+          "Cannot check the keys of the unique indexes of collection '%s': a record written through another protocol before this release may not be found by its _id until a later write tries again (%s)",
           null, collectionName, e.getMessage());
     }
   }

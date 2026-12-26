@@ -28,6 +28,7 @@ import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.event.BeforeRecordCreateListener;
 import com.arcadedb.event.BeforeRecordReadListener;
 import com.arcadedb.event.BeforeRecordUpdateListener;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.graph.GraphBatch;
@@ -403,6 +404,81 @@ class Issue12592MongoKeysOnEveryWriteTest {
     assertThat(database.getSchema().getType("Replaced").getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isNull();
     insert("Replaced", new Document("_id", 3));
     assertThat(ks("Replaced", new Document("_id", 2))).containsExactly("successor");
+  }
+
+  /** A server stopped between the build of a new unique index and its correction: the mark of the indexes before it says nothing of it. */
+  @Test
+  void aNewUniqueIndexIsNotTakenForCorrected() {
+    insert("Stopped", new Document("_id", 1).append("a", 1));
+    final DocumentType type = database.getSchema().getType("Stopped");
+    assertThat(type.getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+
+    MongoDBCollectionWrapper.backfillKeys(database, "Stopped", A_KEYS, new String[] { "a" });
+    // written between the backfill and the index, by a protocol that finds no index to keep the key of
+    sql("INSERT INTO Stopped SET _id = 2, a = 2");
+    MongoDBCollectionWrapper.createKeyIndex(database, "Stopped", MongoKeys.multikeyIndexPropertyOf(new String[] { "a" }));
+
+    insert("Stopped", new Document("_id", 3).append("a", 3));
+    assertThat(type.getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+    assertThatThrownBy(() -> insert("Stopped", new Document("_id", 4).append("a", 2))).isInstanceOf(DuplicatedKeyException.class);
+  }
+
+  /** The index that could not be built leaves the collection as corrected as it was. */
+  @Test
+  void aUniqueIndexThatFailsKeepsTheMark() {
+    insert("Failed", new Document("_id", 1).append("a", 1), new Document("_id", 2).append("a", 1));
+    assertThatThrownBy(() -> createUniqueIndex("Failed", new Document("a", 1))).isInstanceOf(RuntimeException.class);
+    assertThat(MongoKeys.uniquePaths(database.getSchema().getType("Failed"))).isEmpty();
+    assertThat(database.getSchema().getType("Failed").getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+  }
+
+  /** A failure that passes (a write conflict, a lock) puts the correction off, and does not give it up until the next restart. */
+  @Test
+  void aCorrectionThatFailedIsTriedAgain() {
+    insert("Again", new Document("_id", 1));
+    asAnEarlierRelease("Again", () -> database.newDocument("Again").set("_id", 1).set("k", "duplicate").save());
+    final DocumentType type = database.getSchema().getType("Again");
+
+    final long delay = MongoDBCollectionWrapper.keysReconcileRetryMs;
+    try {
+      warningsOf(() -> insert("Again", new Document("_id", 2)), () -> {
+        throw new ConcurrentModificationException("a conflict that passes");
+      });
+      insert("Again", new Document("_id", 3));
+      assertThat(type.getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).as("not scanned again on every write").isNull();
+
+      MongoDBCollectionWrapper.keysReconcileRetryMs = 0;
+      insert("Again", new Document("_id", 4));
+      assertThat(type.getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+    } finally {
+      MongoDBCollectionWrapper.keysReconcileRetryMs = delay;
+    }
+  }
+
+  /** The second save of a record in a transaction is refused and the caller goes on: the _id and its key are of one value. */
+  @Test
+  void aRefusedSaveOfAnUpdatedRecordStoresNoKeyOfAnotherValue() {
+    insert("Refused", new Document("_id", 2).append("k", "two"));
+    final RID rid = database.query("sql", "SELECT FROM Refused WHERE k = 'two'").next().getIdentity().orElseThrow();
+
+    assertThatThrownBy(() -> database.transaction(() -> {
+      database.newDocument("Refused").set("_id", 1).save();
+      final MutableDocument record = rid.asDocument().modify();
+      record.set("z", 1).save();
+      assertThatThrownBy(() -> record.set("_id", 1).save()).isInstanceOf(DuplicatedKeyException.class);
+    }, false, 1)).isInstanceOf(DuplicatedKeyException.class);
+    assertThat(ks("Refused", new Document("_id", 2))).containsExactly("two");
+
+    // with the value taken back, the transaction commits
+    database.transaction(() -> {
+      database.newDocument("Refused").set("_id", 1).save();
+      final MutableDocument record = rid.asDocument().modify();
+      record.set("z", 1).save();
+      assertThatThrownBy(() -> record.set("_id", 1).save()).isInstanceOf(DuplicatedKeyException.class);
+      record.set("_id", 2);
+    }, false, 1);
+    assertThat(ks("Refused", new Document("_id", 2))).containsExactly("two");
+    assertThat(rid.asDocument().getInteger("z")).isEqualTo(1);
   }
 
   /** Runs {@code work} and answers the warnings the plugin logged about the keys, running {@code onFirst} when the first one is. */
