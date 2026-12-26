@@ -689,6 +689,35 @@ public class PageManager extends LockContext {
   }
 
   /**
+   * Whether a committed page of the database is missing from its file because its write failed (issue #15918). Such a page is not
+   * part of the backlog {@link #waitPagesPendingNowOfDatabaseAreFlushed} waits for, so a reader of the files that only wants to know
+   * whether they are complete asks this too (issue #15924). One emptiness check in the steady state.
+   */
+  public boolean hasFailedFlushOf(final Database database) {
+    final PageManagerFlushThread thread = flushThread;
+    return thread != null && thread.hasFailedFlushOf(database);
+  }
+
+  /**
+   * Gives the retry of the pages of the database whose write failed up to {@code maxWaitMillis} to put them in their files (issue
+   * #15924). Returns at once when there is none, and when the flush of the database is suspended, since nothing is retried then.
+   *
+   * @return {@code true} when no failed page is left, {@code false} when one still is at the bound or the calling thread was
+   *     interrupted (its interrupt flag is restored)
+   */
+  public boolean waitFailedFlushesOfDatabase(final Database database, final long maxWaitMillis) {
+    final PageManagerFlushThread thread = flushThread;
+    if (thread == null)
+      return true;
+    try {
+      return thread.waitFailedFlushesOfDatabaseUntil(database, System.currentTimeMillis() + Math.max(0L, maxWaitMillis));
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return false;
+    }
+  }
+
+  /**
    * Makes the pages a writer committed WITHOUT the WAL durable, for a writer that must not report its work done before it
    * is (issue #11238): such a commit only hands its pages to the asynchronous flush, so a process killed before the flush
    * wrote them leaves the file without them, and the first WAL-logged change of one of those pages then leaves recovery a

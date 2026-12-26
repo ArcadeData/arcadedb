@@ -120,10 +120,12 @@ class ArcadeStateMachineBootstrapApplyDuringShutdownTest {
       }
 
       @Override
-      BootstrapBaseline readLocalBootstrapState(final String dbName) throws Exception {
+      BootstrapBaseline readLocalBootstrapState(final String dbName, final long maxSettleMillis, final boolean waitForFailedWrites)
+          throws Exception {
+        // The overload every other one ends in, and the one the verification of a baseline calls (issue #15924)
         if (closeBeforeTheRead)
           db.close();
-        return super.readLocalBootstrapState(dbName);
+        return super.readLocalBootstrapState(dbName, maxSettleMillis, waitForFailedWrites);
       }
     };
     sm.setServer(server);

@@ -1177,10 +1177,12 @@ public class ClusterAlerts {
         .put("severity", SEVERITY_CRITICAL)
         .put("title", "Database(s) kept a local copy the cluster never adopted")
         .put("message", "At first cluster formation this node held " + diverged.size() + " database(s) fresher than "
-            + "the cluster's chosen bootstrap baseline, so they were kept instead of being reinstalled from the "
-            + "leader. Their file ids were assigned by an independent history and are out of step with every other "
-            + "peer: a later replicated schema change that reuses one of them fails and forces a full resync of the "
-            + "database. The copies are otherwise intact - nothing has been lost.")
+            + "the cluster's chosen bootstrap baseline, or that it could not compare with it because a committed page "
+            + "was not in its file yet (issue #15924), so they were kept instead of being reinstalled from the "
+            + "leader. Unless a later check finds them equal to the leader's, their file ids were assigned by an "
+            + "independent history and are out of step with every other peer: a later replicated schema change that "
+            + "reuses one of them fails and forces a full resync of the database. The copies are otherwise intact - "
+            + "nothing has been lost.")
         .put("recommendation", "Decide which copy the cluster should keep. To preserve this node's data, stop the "
             + "cluster, copy its database directory to every peer and restart. To discard it and adopt the leader's "
             + "copy, run POST /api/v1/cluster/resync/{database} on this node.")
