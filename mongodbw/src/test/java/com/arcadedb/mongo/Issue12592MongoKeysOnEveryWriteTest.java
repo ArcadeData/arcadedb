@@ -21,8 +21,11 @@ package com.arcadedb.mongo;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.event.AfterRecordReadListener;
+import com.arcadedb.event.BeforeRecordCreateListener;
 import com.arcadedb.event.BeforeRecordUpdateListener;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ValidationException;
@@ -30,11 +33,14 @@ import com.arcadedb.graph.GraphBatch;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.VertexType;
 import com.arcadedb.utility.FileUtils;
 import de.bwaldvogel.mongo.bson.Document;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -292,6 +298,38 @@ class Issue12592MongoKeysOnEveryWriteTest {
 
     assertThat(updates.get()).isZero();
     assertThat(ks("Quiet", new Document("_id", 2))).containsExactly("sql");
+  }
+
+  /** An application that encrypts a field through the listeners: the correction reads and writes the record as it is stored. */
+  @ParameterizedTest
+  @ValueSource(booleans = { false, true })
+  void theCorrectionOfTheKeysStoresNothingAReadListenerDecrypted(final boolean vertex) {
+    final DocumentType type = vertex ? database.getSchema().createVertexType("Sealed") : database.getSchema().createDocumentType("Sealed");
+    createUniqueIndex("Sealed", new Document("a", 1));
+    final BeforeRecordCreateListener encrypt = record -> {
+      final MutableDocument document = (MutableDocument) record;
+      document.set("secret", "sealed:" + document.getString("secret"));
+      return true;
+    };
+    final AfterRecordReadListener decrypt = record -> {
+      final MutableDocument document = record.asDocument().modify();
+      return document.set("secret", document.getString("secret").replaceFirst("^sealed:", ""));
+    };
+    type.getEvents().registerListener(encrypt);
+    type.getEvents().registerListener(decrypt);
+    asAnEarlierRelease("Sealed", () -> {
+      final MutableDocument record = type instanceof VertexType ? database.newVertex("Sealed") : database.newDocument("Sealed");
+      record.set("_id", 1).set("a", 1).set("secret", "plain").save();
+    });
+
+    update("Sealed", new Document("_id", 100), new Document("$set", new Document("z", 1)));
+
+    assertThat(type.getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+    assertThat(database.iterateType("Sealed", true).next().asDocument().getString("secret")).isEqualTo("plain");
+    type.getEvents().unregisterListener(decrypt);
+    final com.arcadedb.database.Document stored = database.iterateType("Sealed", true).next().asDocument();
+    assertThat(stored.getString("secret")).isEqualTo("sealed:plain");
+    assertThat(stored.<Object>get(A_KEYS)).as("the record was corrected").isEqualTo(List.of(MongoKeys.key(1)));
   }
 
   @Test

@@ -678,6 +678,7 @@ public class ArcadeDBServer {
 
     // Discover plugins from lib/plugins directory
     pluginManager.discoverPlugins();
+    notifyAlreadyRegistered();
 
     LogManager.instance().log(this, Level.INFO, "Starting ArcadeDB Server in %s mode with plugins %s ...",
         configuration.getValueAsString(GlobalConfiguration.SERVER_MODE),
@@ -2457,6 +2458,18 @@ public class ArcadeDBServer {
         LogManager.instance().log(this, Level.SEVERE, "Error on notifying plugin '%s' that database '%s' is opening", e, plugin.getName(),
             databaseName);
       }
+  }
+
+  /**
+   * {@link #notifyOpening} for the databases an embedder registered or created before the start of the server, when no plugin was
+   * discovered yet. No listener is up at this point, so no request can have reached them.
+   */
+  private void notifyAlreadyRegistered() {
+    synchronized (databasesLock) {
+      for (final Map.Entry<String, ServerDatabase> entry : databases.entrySet())
+        if (entry.getValue().isOpen())
+          notifyOpening(entry.getKey(), entry.getValue().getWrappedDatabaseInstance());
+    }
   }
 
   /**

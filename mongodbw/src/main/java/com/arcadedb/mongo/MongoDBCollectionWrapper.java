@@ -23,7 +23,9 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.OwnTransaction;
+import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -34,10 +36,12 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.TimeSeriesType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.TypeIndexBuilder;
+import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
 import de.bwaldvogel.mongo.MongoCollection;
@@ -51,6 +55,7 @@ import de.bwaldvogel.mongo.bson.ObjectId;
 import de.bwaldvogel.mongo.exception.MongoServerError;
 import de.bwaldvogel.mongo.oplog.Oplog;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -822,7 +827,8 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
 
   /**
    * Writes the records whose keys {@code change} changes, in one transaction. No event is fired: nothing a listener or a trigger of the
-   * application looks at changes, and none of them can refuse the keys.
+   * application looks at changes, and none of them can refuse the keys. The read listeners are not asked either: what they make of a
+   * record (a field decrypted) would be stored in place of what the record holds, with no update listener to turn it back.
    */
   private static void writeKeysOf(final Database database, final List<RID> rids,
       final BiPredicate<MongoKeys.TypeKeys, MutableDocument> change) {
@@ -832,7 +838,7 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
         for (final RID rid : rids) {
           final MutableDocument record;
           try {
-            record = rid.asDocument().modify();
+            record = loadStored((DatabaseInternal) database, rid);
           } catch (final RecordNotFoundException e) {
             continue;
           }
@@ -846,6 +852,28 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
         tx.rollbackIfMine();
       }
     });
+  }
+
+  /**
+   * The record as it is stored, to be modified: {@code rid.asDocument().modify()} without the after-read listeners. The caller is in a
+   * transaction of its own that has not touched the record.
+   */
+  private static MutableDocument loadStored(final DatabaseInternal database, final RID rid) {
+    final LocalSchema schema = database.getSchema().getEmbedded();
+    final LocalBucket bucket = schema.getBucketById(rid.getBucketId(), false);
+    if (bucket == null)
+      throw new RecordNotFoundException("Record " + rid + " not found", rid);
+    final DocumentType type = schema.getTypeByBucketId(rid.getBucketId());
+    if (type instanceof VertexType)
+      // modify() pins the page of a vertex, and reads the vertex again through the listeners unless the transaction holds it already
+      try {
+        bucket.fetchPageInTransaction(rid);
+      } catch (final IOException e) {
+        throw new DatabaseOperationException("Cannot read record " + rid, e);
+      }
+    final DatabaseInternal instance = database.getWrappedDatabaseInstance();
+    return instance.getRecordFactory().newImmutableRecord(instance, type, rid, bucket.getRecord(rid).copyOfContent(), null).asDocument()
+        .modify();
   }
 
   private static void reconcileOneByOne(final Database database, final List<RID> rids, final List<RID> refused) {
