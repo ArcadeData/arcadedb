@@ -799,7 +799,8 @@ public class LSMTreeIndexCursor implements IndexCursor {
             // FOUND A CANDIDATE (LIVE ADDS, PENDING REMOVES, OR BOTH). All entries of this batch share the single
             // overlay key just navigated to; cache it so fetchNext() can peek the batch key without consuming an
             // entry (#5055), and so a REMOVE-only batch is still visible to it at all (#6927).
-            txCursorKeys = tmpKeys;
+            // a copy: getKeys() hands this array to the caller, and the original keys the pending changes of the transaction
+            txCursorKeys = tmpKeys.clone();
             break;
           }
 
