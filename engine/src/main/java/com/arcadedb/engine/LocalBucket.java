@@ -27,6 +27,7 @@ import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.RecordEventsRegistry;
+import com.arcadedb.database.RecordFactory;
 import com.arcadedb.database.RecordInternal;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.BrokenChunkChainException;
@@ -3086,6 +3087,36 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     }
   }
 
+  /**
+   * {@link #fireBeforeReadEvents(RID)} for a caller that has the content of the record in hand: the listeners are not asked about the
+   * records of an edge list, which the engine keeps to link the graph (issue #14358). They are asked about the value of an EXTERNAL
+   * property, so a listener can hide it.
+   */
+  boolean fireBeforeReadEvents(final RID rid, final Binary content) {
+    if (!hasBeforeReadListenersInDatabase())
+      return true;
+    return isEdgeListRecordOfUnownedBucket(content) || fireBeforeReadEvents(rid);
+  }
+
+  /**
+   * Whether the content is a segment or the stripe directory of an edge list. Told by the type byte of the record and not by its bucket:
+   * a bucket that was the application's can be adopted for the edge lists with its records in it, and the edge lists of a detached
+   * vertex bucket belong to no type any more. A bucket a type owns holds none of them, so its records are not looked at.
+   */
+  private boolean isEdgeListRecordOfUnownedBucket(final Binary content) {
+    return database.getSchema().getTypeByBucketId(fileId) == null && content.size() > 0
+        && RecordFactory.isEdgeListRecordType(content.getByte(0));
+  }
+
+  /** Whether a BEFORE READ listener exists and no type owns this bucket: only the content tells whose its records are. */
+  boolean firesBeforeReadEventsByContent() {
+    return hasBeforeReadListenersInDatabase() && database.getSchema().getTypeByBucketId(fileId) == null;
+  }
+
+  private boolean hasBeforeReadListenersInDatabase() {
+    return ((RecordEventsRegistry) database.getEvents()).hasBeforeReadListenersInDatabase();
+  }
+
   private boolean dispatchBeforeRead(final RID rid, final RecordEventsRegistry databaseEvents,
       final LocalDocumentType typeEvents) {
     // #11590: only reached when a before-read listener is registered. The listener is the application, so its reads inside an
@@ -3139,8 +3170,15 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       throw new RecordNotFoundException("Record " + rid + " not found", rid);
 
     // INVOKE EVENT CALLBACKS
-    if (fireEvents && !fireBeforeReadEvents(rid))
-      return null;
+    if (fireEvents && hasBeforeReadListenersInDatabase()) {
+      if (firesBeforeReadEventsByContent()) {
+        // Loaded first, and handed out only if the listeners agree
+        final Binary content = getRecordInternal(rid, readPlaceHolderContent, false);
+        return content != null && fireBeforeReadEvents(rid, content) ? content : null;
+      }
+      if (!fireBeforeReadEvents(rid))
+        return null;
+    }
 
     final int pageId = (int) (rid.getPosition() / maxRecordsInPage);
     final int positionInPage = (int) (rid.getPosition() % maxRecordsInPage);

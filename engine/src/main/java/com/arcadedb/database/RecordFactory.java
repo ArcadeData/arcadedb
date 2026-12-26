@@ -35,6 +35,17 @@ import com.arcadedb.schema.LocalVertexType;
 import com.arcadedb.schema.VertexType;
 
 public class RecordFactory {
+  /**
+   * Whether the type byte is that of a record that only links the graph: a segment or the stripe directory of an edge list. The value of
+   * an EXTERNAL property is not one of them: it is the application's data, and a listener that filters the reads can hide it.
+   */
+  public static boolean isEdgeListRecordType(final byte recordType) {
+    return switch (recordType) {
+      case EdgeSegment.RECORD_TYPE, StripeDirectory.RECORD_TYPE -> true;
+      default -> false;
+    };
+  }
+
   public Record newImmutableRecord(final Database database, final DocumentType type, final RID rid, final byte recordType) {
     return switch (recordType) {
       case Document.RECORD_TYPE -> new ImmutableDocument(database, type, rid, null);
