@@ -1515,6 +1515,17 @@ public class TransactionContext implements Transaction {
     }
   }
 
+  void restoreUpdateUser(final RID rid, final SecurityDatabaseUser previous) {
+    if (previous == null) {
+      if (updatesOfTriggerBodies != null)
+        updatesOfTriggerBodies.remove(rid);
+    } else {
+      if (updatesOfTriggerBodies == null)
+        updatesOfTriggerBodies = new HashMap<>();
+      updatesOfTriggerBodies.put(rid, previous);
+    }
+  }
+
   void restoreOffPageFingerprint(final RID rid, final Long previous) {
     if (previous == null) {
       if (offPageFingerprints != null)
@@ -2677,10 +2688,15 @@ public class TransactionContext implements Transaction {
       if (!isUpdateQueued(rid)) {
         if (updatesOfTriggerBodies == null)
           updatesOfTriggerBodies = new HashMap<>();
-        updatesOfTriggerBodies.put(rid, user);
+        final SecurityDatabaseUser previous = updatesOfTriggerBodies.put(rid, user);
+        if (statement != null)
+          statement.updateUserChanged(rid, previous);
       }
-    } else if (updatesOfTriggerBodies != null)
-      updatesOfTriggerBodies.remove(rid);
+    } else if (updatesOfTriggerBodies != null) {
+      final SecurityDatabaseUser previous = updatesOfTriggerBodies.remove(rid);
+      if (previous != null && statement != null)
+        statement.updateUserChanged(rid, previous);
+    }
   }
 
   /** Runs a step of the commit about the update queued for {@code rid} as the user {@link #noteWhoQueuesTheUpdate} noted, if any. */

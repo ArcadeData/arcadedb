@@ -217,6 +217,32 @@ class TriggerCreatorServerTest extends BaseGraphServerTest {
   }
 
   @Test
+  void aStatementTakenBackLeavesTheUpdateOfABodyToItsCreator() {
+    database.command("sql", "CREATE PROPERTY Log.n INTEGER (max 50)").close();
+    as(null, "INSERT INTO Log SET name = 'total', n = 0");
+    as(null, "INSERT INTO Log SET name = 'other', n = 20");
+    asCreator("CREATE TRIGGER U AFTER CREATE ON TYPE Source EXECUTE SQL 'UPDATE Log SET n = n + 1 WHERE name = \"total\"'");
+    final ServerSecurityUser writer = writer();
+    try {
+      bind(writer);
+      database.begin();
+      database.command("sql", "INSERT INTO Source SET name = 'a'").close();
+      // Another user updates the same record in a statement that fails on the next one
+      bind(security.getUser("root"));
+      assertThatThrownBy(() -> database.command("sql", "UPDATE Log SET n = n + 40").close()).hasStackTraceContaining("50");
+      bind(writer);
+      database.commit();
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+      bind(null);
+    }
+    assertThat(((Number) single("SELECT n FROM Log WHERE name = 'total'", "n")).intValue()).isEqualTo(1);
+    assertThat(((Number) single("SELECT n FROM Log WHERE name = 'other'", "n")).intValue()).isEqualTo(20);
+    assertThat(count("Source")).isEqualTo(1);
+  }
+
+  @Test
   void whatIsAssignedToARecordAfterTheBodySavedItIsWrittenAsWhoCommits() {
     as(null, "INSERT INTO Log SET name = 'total', n = 0");
     final RID total = (RID) single("SELECT @rid AS r FROM Log", "r");
