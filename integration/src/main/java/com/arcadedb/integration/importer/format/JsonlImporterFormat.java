@@ -139,6 +139,9 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
   // embedded document's property, at any depth), so reconciliation rewrites that element and nothing else, and a link whose
   // target never arrives - deleted before the export, or left out of it - is set to null instead of being left on its old
   // RID, which after the import names another record.
+  //
+  // Issue #15981: until then the record holds a stand-in for the link (see standInOf), never the source RID: that one can be the
+  // identity another record of this database has by now, and a UNIQUE index over the property then met the same key twice.
   private final Map<RID, List<PendingLink>> pendingLinkReconciliation = new HashMap<>();
 
   // The mappings of the record being loaded, published once it landed (see stageRecord)
@@ -146,7 +149,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
   private RID               stagedNewRid;
   private List<PendingLink> stagedUnresolvedLinks;
 
-  /** A link that pass 1 could not resolve: where it is in the record, and the source RID it holds. */
+  /** A link that pass 1 could not resolve: where it is in the record, and the source RID the record holds the stand-in of. */
   private record PendingLink(String property, Object[] path, RID oldRid) {
   }
 
@@ -1174,8 +1177,8 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
 
   /**
    * Saves a record read from the file. One that holds a link to a record the file has not reached yet (a forward reference, see
-   * {@link #pendingLinkReconciliation}) is saved with the check of the link's target type suspended: the link still holds the
-   * identity the target had in the SOURCE database, which in this one names a record of another type - or none - so the check would
+   * {@link #pendingLinkReconciliation}) is saved with the checks of the link's target type and REGEXP suspended: the link still holds a
+   * stand-in for the identity of the target (see {@link #standInOf}), which names no record, so the check would
    * refuse every restore of a {@code LINK OF T}, {@code LIST OF T} or {@code MAP OF T} that points at a record exported later, and
    * the exporter writes every vertex before every document. Nothing else is relaxed, and the check is not dropped:
    * {@link #reconcileUnresolvedLinks} saves the record again with the real link, and that save validates all of it (issue #10483).
@@ -1448,7 +1451,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
   /**
    * Remaps every LINK-typed value in {@code properties} in place, consulting {@code ridIndex} for the schema-declared
    * LINK properties of {@code type} (scalar LINK, and LIST/MAP declared {@code OF LINK}). A value that {@code
-   * ridIndex} does not (yet) know about is left untouched and returned with its position in the record.
+   * ridIndex} does not (yet) know about is replaced by its {@link #standInOf stand-in} and returned with its position in the record.
    * <p>
    * An undeclared property is inspected only when the type tree names it: without a declared type or a type tree there is
    * no reliable way to tell a LINK string ("#12:34") apart from an ordinary string that merely looks like one, while a
@@ -1503,7 +1506,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       if (newRid != null)
         return newRid;
       unresolved.add(new PendingLink(property, path.toArray(), rid));
-      return value;
+      return standInOf(rid);
     }
 
     if (value instanceof List<?> list) {
@@ -1535,8 +1538,8 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
   /**
    * Resolves a single LINK value (the exported source RID, as a String) to the RID the referenced record was
    * actually recreated at. If {@code ridIndex} has no mapping yet for it - the referenced record has not been
-   * imported so far - its OLD/source RID is recorded into {@code unresolved} and the original value is returned
-   * unchanged, to be revisited by {@link #reconcileUnresolvedLinks}.
+   * imported so far - its OLD/source RID is recorded into {@code unresolved} and its {@link #standInOf stand-in} is returned, to be
+   * revisited by {@link #reconcileUnresolvedLinks}.
    */
   private Object remapLinkValue(final Object value, final String property, final Object[] path,
       final List<PendingLink> unresolved) {
@@ -1561,7 +1564,21 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       return value instanceof RID ? newRid : newRid.toString();
 
     unresolved.add(new PendingLink(property, path, oldRid));
-    return value;
+    final RID standIn = standInOf(oldRid);
+    return value instanceof RID ? standIn : standIn.toString();
+  }
+
+  /**
+   * What a record holds in place of a link to a record the file has not reached yet: the source RID moved to a negative bucket id,
+   * where no record is (issue #15981). The source RID itself can be the identity a record has in this database, so a UNIQUE index
+   * over the link met the key of a resolved link twice. Two links share a stand-in only when they share their target, so what the
+   * constraint does forbid is still refused, and unlike a null it is accepted by a property that is mandatory or not null, and by an
+   * index that takes no null. The ids start from -2, -1 being the bucket of the null link. A source RID that has a negative bucket
+   * already names no record: it goes to the other end of the negative ids, so it does not meet the stand-in of another link.
+   */
+  private static RID standInOf(final RID sourceRid) {
+    final int bucketId = sourceRid.getBucketId();
+    return new RID(bucketId >= 0 ? -2 - bucketId : Integer.MIN_VALUE - 1 - bucketId, sourceRid.getPosition());
   }
 
   /**
@@ -1572,18 +1589,10 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
    * from a {@code LIST OF} / {@code MAP OF} that holds no null, and counted in {@code danglingLinks}: left on its source
    * RID, it named whatever record of THIS database the import placed there (issue #10201).
    * <p>
-   * <b>Known limitation:</b> until this method runs, an unresolved forward-reference LINK value sits in the record
-   * as the raw <i>source</i>-database RID (see {@link #remapLinkValue}) rather than a null or otherwise-neutral
-   * placeholder. If that property backs a UNIQUE index, this transient value can coincidentally collide with
-   * another record's already-resolved value in the <i>target</i> database, raising a {@code DuplicateKeyException}
-   * for data that would otherwise import cleanly. Accepted as a known limitation for now rather than fixed, since
-   * closing it properly (a null placeholder, a pre-scan of forward references, or documenting it permanently) is a
-   * design choice, not a mechanical patch - see PR #6654's "Review follow-ups" for the options considered.
-   * <p>
-   * A failure reconciling one record (including the {@code DuplicateKeyException} above) is handled exactly like a
-   * per-record failure in the main import loop (issue #6468, {@link #load}): logged, counted into
-   * {@code context.errors}, and either aborted via {@link ImportException} or skipped per {@code skipOnRowError},
-   * rather than propagating raw and uncounted past this method.
+   * A failure reconciling one record is handled exactly like a per-record failure in the main import loop (issue #6468,
+   * {@link #load}): logged, counted into {@code context.errors}, and either aborted via {@link ImportException} or skipped per
+   * {@code skipOnRowError}, rather than propagating raw and uncounted past this method. A skipped record is in the database already:
+   * its waiting links are cleared (see {@link #clearUnresolvedLinks}).
    */
   private void reconcileUnresolvedLinks(final DatabaseInternal database, final ImporterContext context, final boolean skipOnRowError,
       final boolean ownsTransaction, final boolean[] txOpen, final TransactionContext[] ownTx) {
@@ -1594,47 +1603,8 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     int reconciled = 0;
     for (final Map.Entry<RID, List<PendingLink>> entry : pendingLinkReconciliation.entrySet()) {
       try {
-        final Record record = database.lookupByRID(entry.getKey(), true);
-        if (!(record instanceof Document document))
+        if (!rewriteLinks(database, entry.getKey(), entry.getValue(), false, context.danglingLinks))
           continue;
-
-        final MutableDocument mutable = document.modify();
-        // The references are rewritten from this very record's reloaded content: no stale-read refusal (#8610)
-        mutable.clearBasedOnStaleRead();
-        // The properties whose links are rewritten, null while there is none
-        Set<String> rewritten = null;
-
-        // A PROPERTY IS REWRITTEN ONCE, WHATEVER THE NUMBER OF ITS LINKS: ONE COPY OF EACH CONTAINER ON THE WAY TO THEM, ONE set()
-        final DocumentType type = document.getType();
-        for (final Map.Entry<String, Object> site : linkSitesByProperty(entry.getValue()).entrySet()) {
-          final String name = site.getKey();
-          // A LIST OF or MAP OF holds no null element: one whose target is missing is removed from it instead
-          final Property property = type.getPolymorphicPropertyIfExists(name);
-          final boolean removeIfMissing =
-              property != null && property.getOfType() != null && (property.getType() == Type.LIST || property.getType() == Type.MAP);
-          final LinkResolution resolution = new LinkResolution(entry.getKey(), name, context.danglingLinks);
-          final Object updated = resolveLinks(mutable.get(name), site.getValue(), removeIfMissing, resolution);
-          if (resolution.replaced == 0)
-            continue;
-
-          mutable.set(name, updated);
-          if (rewritten == null)
-            rewritten = new HashSet<>();
-          rewritten.add(name);
-        }
-
-        // The record was saved with the check of its links' target types suspended (see saveReadRecord): this is where it is made.
-        // A save validates the whole record; a record none of whose links was found to replace is validated as it stands. That is one
-        // more validation for each record that waited for a link, and only for those: the price of keeping the check on a big restore.
-        // The rewrite of the links is the second half of creating the record, so a READONLY link property is not refused as altered
-        // here (issue #12722): only for the one save, of this record, and for the properties rewritten above. Every other constraint
-        // is checked as always, and so is READONLY on anything a listener of this save writes
-        if (rewritten != null) {
-          try (final ReadonlyDeferral ignored = DocumentValidator.deferReadonlyChecks(mutable, rewritten)) {
-            mutable.save();
-          }
-        } else
-          mutable.validate();
 
         // Skip mode commits each record inside its handler, as load() does, so a refused commit skips this record only
         if (skipOnRowError) {
@@ -1652,6 +1622,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
 
         ImporterTransactions.rollbackOwnTransaction(database, txOpen, ownTx);
         ImporterTransactions.beginOwnTransaction(database, txOpen, ownTx);
+        clearUnresolvedLinks(database, entry.getKey(), entry.getValue(), txOpen, ownTx);
         continue;
       }
 
@@ -1681,8 +1652,82 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
   }
 
   /**
+   * Rewrites the waiting links of one record, saves it and validates it.
+   *
+   * @param clear whether every waiting link is cleared, rather than resolved
+   *
+   * @return false when there is no record to rewrite
+   */
+  private boolean rewriteLinks(final DatabaseInternal database, final RID rid, final List<PendingLink> links, final boolean clear,
+      final AtomicLong danglingLinks) {
+    final Record record = database.lookupByRID(rid, true);
+    if (!(record instanceof Document document))
+      return false;
+
+    final MutableDocument mutable = document.modify();
+    // The references are rewritten from this very record's reloaded content: no stale-read refusal (#8610)
+    mutable.clearBasedOnStaleRead();
+    // The properties whose links are rewritten, null while there is none
+    Set<String> rewritten = null;
+
+    // A PROPERTY IS REWRITTEN ONCE, WHATEVER THE NUMBER OF ITS LINKS: ONE COPY OF EACH CONTAINER ON THE WAY TO THEM, ONE set()
+    final DocumentType type = document.getType();
+    for (final Map.Entry<String, Object> site : linkSitesByProperty(links).entrySet()) {
+      final String name = site.getKey();
+      // A LIST OF or MAP OF holds no null element: one whose target is missing is removed from it instead
+      final Property property = type.getPolymorphicPropertyIfExists(name);
+      final boolean removeIfMissing =
+          property != null && property.getOfType() != null && (property.getType() == Type.LIST || property.getType() == Type.MAP);
+      final LinkResolution resolution = new LinkResolution(rid, name, clear, danglingLinks);
+      final Object updated = resolveLinks(mutable.get(name), site.getValue(), removeIfMissing, resolution);
+      if (resolution.replaced == 0)
+        continue;
+
+      mutable.set(name, updated);
+      if (rewritten == null)
+        rewritten = new HashSet<>();
+      rewritten.add(name);
+    }
+
+    // The record was saved with the check of its links' target types suspended (see saveReadRecord): this is where it is made.
+    // A save validates the whole record; a record none of whose links was found to replace is validated as it stands. That is one
+    // more validation for each record that waited for a link, and only for those: the price of keeping the check on a big restore.
+    // The rewrite of the links is the second half of creating the record, so a READONLY link property is not refused as altered
+    // here (issue #12722): only for the one save, of this record, and for the properties rewritten above. Every other constraint
+    // is checked as always, and so is READONLY on anything a listener of this save writes
+    if (rewritten != null) {
+      try (final ReadonlyDeferral ignored = DocumentValidator.deferReadonlyChecks(mutable, rewritten)) {
+        // A veto is a failure like any other: ignored, it would leave the record with the stand-ins of its links
+        if (!mutable.saveReportingVeto())
+          throw RecordVetoedException.ofUpdate(type.getName(), rid);
+      }
+    } else
+      mutable.validate();
+    return true;
+  }
+
+  /**
+   * Takes the waiting links out of a record whose resolution was refused under {@code -onRowError skip}, so that it does not keep
+   * their stand-ins. The failure is counted already: a record that is refused without its links as well (a link that is mandatory or
+   * not null) is left as it is, with links that name no record.
+   */
+  private void clearUnresolvedLinks(final DatabaseInternal database, final RID rid, final List<PendingLink> links,
+      final boolean[] txOpen, final TransactionContext[] ownTx) {
+    if (links.isEmpty())
+      return;
+    try {
+      rewriteLinks(database, rid, links, true, null);
+      ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
+    } catch (final Exception e) {
+      LogManager.instance().log(this, Level.WARNING, "Record '%s' keeps links that name no record: they cannot be cleared", e, rid);
+      ImporterTransactions.rollbackOwnTransaction(database, txOpen, ownTx);
+    }
+    ImporterTransactions.beginOwnTransaction(database, txOpen, ownTx);
+  }
+
+  /**
    * The positions of the pending links of one record, by property, in the order of the property names. A property that is a link
-   * itself maps to the source RID it holds; a container maps to the {@link LinkSite} of the positions inside it.
+   * itself maps to the source RID of its target; a container maps to the {@link LinkSite} of the positions inside it.
    */
   private static Map<String, Object> linkSitesByProperty(final List<PendingLink> links) {
     final Map<String, Object> sites = new TreeMap<>();
@@ -1702,7 +1747,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
   }
 
   /**
-   * {@code current} with the links at {@code site} resolved: each one that still holds the identity it had in the source is
+   * {@code current} with the links at {@code site} resolved: each one that still holds its {@link #standInOf stand-in} is
    * replaced by the identity of the record that took its place, or by null when the export does not hold it. Containers are
    * copied rather than changed, since a value read from a record is not necessarily mutable, and each one only once, however many
    * links it holds: an element of a {@code LIST OF} / {@code MAP OF} whose target is missing is taken out of the copy, a list's
@@ -1714,8 +1759,13 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
    */
   private Object resolveLinks(final Object current, final Object site, final boolean removeIfMissing, final LinkResolution resolution) {
     if (site instanceof RID oldRid) {
-      if (!(current instanceof Identifiable identifiable) || !oldRid.equals(identifiable.getIdentity()))
+      if (!(current instanceof Identifiable identifiable) || !standInOf(oldRid).equals(identifiable.getIdentity()))
         return current;
+
+      if (resolution.clear) {
+        resolution.replaced++;
+        return null;
+      }
 
       // Null when the target is not in the export: deleted before it was taken, or left out of it. Its old RID names
       // another record of this database, or none, so it is cleared rather than kept (issue #10201)
@@ -1798,13 +1848,16 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
   private static final class LinkResolution {
     private final RID        record;
     private final String     property;
+    /** Whether every link is cleared, wherever its target is. */
+    private final boolean    clear;
     private final AtomicLong danglingLinks;
     /** The links found at the position they were recorded at and replaced. */
     private int              replaced;
 
-    private LinkResolution(final RID record, final String property, final AtomicLong danglingLinks) {
+    private LinkResolution(final RID record, final String property, final boolean clear, final AtomicLong danglingLinks) {
       this.record = record;
       this.property = property;
+      this.clear = clear;
       this.danglingLinks = danglingLinks;
     }
   }

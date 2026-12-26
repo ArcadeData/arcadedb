@@ -2147,8 +2147,9 @@ public class CypherOptimizer {
         relationship.getVariable(), targetVariable, relationship.getPathVariable());
     final VarLengthExpand.TraversalSpec traversal = new VarLengthExpand.TraversalSpec(relationship.getPattern(),
         direction, reverseResultPath, relationship.getPathMode());
-    // The hop's ends as written, whichever of them the plan starts from: the rule is the same in both directions
-    final boolean distinctEndpoints = segment == null && VariableLengthDistinctEndpoints.applies(statement, null, relationship.getPattern(),
+    // The hop's ends as written, whichever of them the plan starts from: the rule is the same in both directions. It holds for a
+    // statement that is one MATCH and its RETURN, which the body of a subquery may be too: its row binds the ends or nothing (#15593)
+    final boolean distinctEndpoints = (segment == null || segment.seeded()) && VariableLengthDistinctEndpoints.applies(statement, null, relationship.getPattern(),
         relationship.getSourceVariable(), relationship.getTargetVariable(), relationship.getPathVariable());
 
     // A reachability search the view can answer alone walks its adjacency instead of the edge lists (issue #10548)

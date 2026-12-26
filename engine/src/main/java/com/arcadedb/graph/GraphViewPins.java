@@ -42,7 +42,35 @@ import java.util.concurrent.ConcurrentHashMap;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public final class GraphViewPins {
-  private final ConcurrentHashMap<GraphTraversalProvider, GraphTraversalProvider> pins = new ConcurrentHashMap<>(4);
+  private final ConcurrentHashMap<GraphTraversalProvider, GraphTraversalProvider> pins;
+  private final boolean                                                           nodesWithheld;
+
+  public GraphViewPins() {
+    this(new ConcurrentHashMap<>(4), false);
+  }
+
+  private GraphViewPins(final ConcurrentHashMap<GraphTraversalProvider, GraphTraversalProvider> pins, final boolean nodesWithheld) {
+    this.pins = pins;
+    this.nodesWithheld = nodesWithheld;
+  }
+
+  /**
+   * The scope of a part of this statement whose rows are read after another part has written, a branch of a UNION next to one that
+   * writes (issue #15997): the same pins, under which {@link #withholdsNodes} answers true. A node of a view loads its record only
+   * when a property the view does not hold is asked for, and would then show what the other part wrote.
+   */
+  public GraphViewPins withholdingNodes() {
+    return nodesWithheld ? this : new GraphViewPins(pins, true);
+  }
+
+  /**
+   * Whether a step run on {@code context} must take the nodes it answers from the records and not from a view, see
+   * {@link #withholdingNodes()}. A read that answers no node, such as a count, needs not ask.
+   */
+  public static boolean withholdsNodes(final CommandContext context) {
+    final GraphViewPins pins = context != null ? context.getGraphViewPins() : null;
+    return pins != null && pins.nodesWithheld;
+  }
 
   /**
    * {@code provider} as this statement reads it: pinned on first use, the same pin on every later one.

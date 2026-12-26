@@ -2292,11 +2292,12 @@ public class ArcadeDBServer {
    * Validates a name about to be given to a NEW database: {@link #checkDatabaseNameIsValid} and two more refusals (issues #14612
    * and #14596).
    * <p>
-   * A {@code ?} is refused here and not in the shared check. The HTTP server decodes the path of a request before it matches the
-   * {@code /{database}} template, and the template ends its parameter at the first {@code ?} of the decoded path, so no request can
-   * name such a database, whatever its encoding: it is not found, or, worse, the request runs on the database named by what precedes
-   * the {@code ?}. The shared check is also the gate of every open, backup and drop, which a database that was created with such a
-   * name before this refusal still needs, so only the commands that create a database ask this one.
+   * A {@code ?} is refused here and not in the shared check. The path of a request ends at its first {@code ?}, so a request that
+   * writes the name as it is does not find the database, or, worse, runs on the database named by what precedes the {@code ?}.
+   * Only a request that encodes it ({@code %3F}) names such a database, and only since the router reads the encoded character as
+   * part of the name (issue #15562): until then no request could, whatever its encoding. The shared check is also the gate of every
+   * open, backup and drop, which a database that was created with such a name before this refusal still needs, so only the commands
+   * that create a database ask this one.
    * <p>
    * A {@linkplain #isReservedDatabaseName reserved} name is refused here for the same reason. The server does not register, list
    * or open a database whose name starts with {@value #RESERVED_DATABASE_PREFIX} or is {@value #FILESYSTEM_RECOVERY_DIRECTORY},

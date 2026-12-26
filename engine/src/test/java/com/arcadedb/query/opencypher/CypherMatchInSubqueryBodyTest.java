@@ -466,6 +466,35 @@ class CypherMatchInSubqueryBodyTest extends TestHelper {
     assertThat(readRecords() - before).isLessThan(150_000);
   }
 
+  /** A body that returns only the distinct ends of a walk of any length visits each node once, and not once per path between the two. */
+  @Test
+  void theDistinctEndsOfAWalkAreFoundWithoutListingItsPaths() {
+    database.command("sql", "CREATE VERTEX TYPE Ladder");
+    database.command("sql", "CREATE EDGE TYPE Rung");
+    database.transaction(() -> {
+      // 14 diamonds in a row: 43 nodes, and 2^14 paths from the first to the last
+      MutableVertex from = database.newVertex("Ladder").set("id", 0).save();
+      for (int i = 0; i < 14; i++) {
+        final MutableVertex to = database.newVertex("Ladder").set("id", 3 * i + 3).save();
+        for (int side = 1; side <= 2; side++) {
+          final MutableVertex middle = database.newVertex("Ladder").set("id", 3 * i + side).save();
+          from.newEdge("Rung", middle).save();
+          middle.newEdge("Rung", to).save();
+        }
+        from = to;
+      }
+    });
+    for (final String query : new String[] { "MATCH (a:Ladder {id: 0}) CALL (a) { MATCH (a)-[:Rung*1..28]->(n) RETURN DISTINCT n } RETURN n.id",
+        "MATCH (a:Ladder {id: 0}) CALL (a) { MATCH (a)-[:Rung*1..28]->(n) RETURN count(DISTINCT n) AS c } RETURN c",
+        "CALL { MATCH (a:Ladder {id: 0})-[:Rung*1..28]->(n) RETURN DISTINCT n } RETURN n.id",
+        "MATCH (a:Ladder {id: 0}) RETURN COLLECT { MATCH (a)-[:Rung*1..28]->(n) RETURN DISTINCT n.id } AS l" }) {
+      final long before = readRecords();
+      assertThat(rows(query)).as(query).isNotEmpty();
+      assertThat(readRecords() - before).as(query).isLessThan(2_000);
+      BothPaths.assertBothPathsAgree(database, query, Map.of());
+    }
+  }
+
   /**
    * A user without read permission on the type gets the same rows as on the steps, also after a user with it ran the statement and left
    * the plan of its body in the cache.

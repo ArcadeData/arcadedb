@@ -42,6 +42,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.LockManager;
+import org.awaitility.core.ConditionFactory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -51,7 +52,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.ZoneId;
@@ -314,6 +317,25 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
 
     assertThat(bucketIndex.scheduleCompaction()).as("the index can be scheduled again").isTrue();
     assertThat(bucketIndex.compact()).isTrue();
+  }
+
+  /** The wait for a compaction lists the folder while the replaced file is dropped: the listing that meets it is repeated (issue #15916). */
+  @Test
+  void aListingThatMeetsAFileBeingDroppedIsRepeated() {
+    final AtomicInteger polls = new AtomicInteger();
+    awaitWhileFilesAreDropped().untilAsserted(() -> {
+      if (polls.incrementAndGet() == 1)
+        throw new UncheckedIOException(new NoSuchFileException("Kept_1_1.4.2048.v1.umtidx"));
+    });
+    assertThat(polls.get()).isEqualTo(2);
+
+    // Only that failure is repeated
+    polls.set(0);
+    assertThatThrownBy(() -> awaitWhileFilesAreDropped().untilAsserted(() -> {
+      polls.incrementAndGet();
+      throw new UncheckedIOException(new AccessDeniedException("Kept_1_1.4.2048.v1.umtidx"));
+    })).hasRootCauseInstanceOf(AccessDeniedException.class);
+    assertThat(polls.get()).isEqualTo(1);
   }
 
   /** One worker with a queue of two, from the executor the reopened database creates. */
@@ -745,12 +767,22 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
 
   /** The round that gave up is repeated by itself: every bucket index gets new files, on disk and in the schema, and the old ones go. */
   private void awaitCompacted(final TypeIndex index, final List<String> oldFiles) {
-    await().atMost(HANG).untilAsserted(() -> {
+    awaitWhileFilesAreDropped().untilAsserted(() -> {
       assertThat(filesOf(index)).doesNotContainAnyElementsOf(oldFiles);
       assertThat(filesInTheSchemaFile(index.getTypeName())).containsExactlyInAnyOrderElementsOf(filesOf(index));
       assertThat(CrashImages.files(databasePath())).noneMatch(name -> oldFiles.stream().anyMatch(old -> name.startsWith(old + ".")));
       assertThat(index.isCompacting()).isFalse();
     });
+  }
+
+  /**
+   * A wait whose condition lists the folder of the database while a compaction may still drop the file it replaced: a file that is gone
+   * between the listing of its folder and the read of its attributes makes the listing fail, and the condition is polled again. Any
+   * other exception ends the wait (issue #15916).
+   */
+  private static ConditionFactory awaitWhileFilesAreDropped() {
+    return await().atMost(HANG)
+        .ignoreExceptionsMatching(e -> e instanceof UncheckedIOException && e.getCause() instanceof NoSuchFileException);
   }
 
   private void createIndexed(final String typeName) {

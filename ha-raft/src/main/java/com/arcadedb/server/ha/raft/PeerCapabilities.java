@@ -171,8 +171,11 @@ public final class PeerCapabilities {
    * <p>
    * Not an entry and not a section: the name lives inside the group and the API-token documents. A build that predates it installs
    * the document, and then either ignores the name or, before issue #14077 was fixed, fails every request of the users it was
-   * granted to. So a document that carries the name is refused while any peer has not advertised this token, see
-   * {@link SecurityEntryCapabilityGate#requireEveryPeerKnowsThePermissions}. A document without it is not affected.
+   * granted to. So a change that adds a grant of it is refused while any peer has not advertised this token, and so is the
+   * seed of a joining peer when the documents in force grant it at all, see
+   * {@link SecurityEntryCapabilityGate#requireEveryPeerKnowsThePermissions}. A change that adds none is not affected, whatever
+   * the document already grants (issue #15977): a revocation, or the removal of access from a group, must not wait for a peer
+   * because another group or token holds the permission.
    */
   public static final String SECURITY_BACKUP_PERMISSION = "security-backup-permission";
 

@@ -28,6 +28,7 @@ import com.arcadedb.graph.GAVVertex;
 import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
+import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.graph.Vertex;
@@ -984,7 +985,8 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
     if (!gavProviderResolved) {
       final Database db = context.getDatabase();
       // Pinned for the statement: every row of this step, and every operator the rows go on to, reads one snapshot (issue #10415)
-      final GraphTraversalProvider resolved = GraphTraversalProviderRegistry.findProvider(context, edgeTypes);
+      final GraphTraversalProvider resolved =
+          GraphViewPins.withholdsNodes(context) ? null : GraphTraversalProviderRegistry.findProvider(context, edgeTypes);
       if (resolved == null && context.isProfiling()) {
         final List<GraphTraversalProvider> allProviders = GraphTraversalProviderRegistry.getProviders(db);
         gavProviderDebug = "db=" + db.getClass().getSimpleName() + ", providers=" + allProviders.size();

@@ -22,6 +22,7 @@ import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
+import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
@@ -448,11 +449,13 @@ public class ExpandPathStep extends AbstractExecutionStep implements DistinctEnd
   /**
    * The walk of the distinct end vertices through a ready Graph Analytical View that covers the pattern's types and every vertex
    * type, or null to walk the records (issue #10548). Asked at execution, where the plan of this step is built: a view the
-   * statement's own uncommitted writes are missing from is never returned. A relationship with an inline property map or
-   * {@code WHERE} tests what no view stores, and walks the records.
+   * statement's own uncommitted writes are missing from is never returned, nor is one to a branch of a UNION next to one that
+   * writes (issue #15997). A relationship with an inline property map or {@code WHERE} tests what no view stores, and walks the
+   * records.
    */
   private GAVDistinctEndpointTraverser createViewTraverser(final CommandContext context) {
-    if (!GraphTraversalProviderRegistry.hasAnyProviders() || !GAVVarLengthExpand.isAnswerableByView(pattern))
+    if (!GraphTraversalProviderRegistry.hasAnyProviders() || !GAVVarLengthExpand.isAnswerableByView(pattern)
+        || GraphViewPins.withholdsNodes(context))
       return null;
     final String[] types = pattern.hasTypes() ? pattern.getTypes().toArray(new String[0]) : new String[0];
     final GraphTraversalProvider provider = GraphTraversalProviderRegistry.findProvider(context, types);

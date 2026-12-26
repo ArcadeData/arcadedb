@@ -2418,7 +2418,7 @@ public class PageManager extends LockContext {
       // read cache evicts it a reader and the next version probe get the older file image. Its WAL ack, and those of the older
       // copies, stay withheld, so the WAL still replays them
       if (!thread.tryRegisterFailedFlush(mostRecent))
-        thread.pageIndex.put(mostRecent);
+        thread.pageIndex.putBackFailed(mostRecent);
       throw e;
     }
 
