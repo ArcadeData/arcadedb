@@ -4974,7 +4974,9 @@ public class SelectExecutionPlanner {
 
   /**
    * The TAG column of an IN list whose every value, coerced to the type of the column as {@link #extractTagFilter} coerces it, is still
-   * in the list for SQL: the list itself is asked, over a row that holds the value.
+   * in the list for SQL. A value is compared with the element that it comes from, so the list is read once: to ask the list for every
+   * value would scan it from the start each time, as no hash key stands for a date (N * (N + 1) / 2 comparisons for N dates). A set
+   * finds an element by its hash, not by a conversion, so a set is asked itself, which takes one lookup for each value.
    */
   private static String tagOfExactInList(final InCondition in, final List<ColumnDefinition> columns, final CommandContext context) {
     final int columnIndex = tagColumnOfInList(in, columns);
@@ -4984,13 +4986,29 @@ public class SelectExecutionPlanner {
     final Set<Object> values = tagValuesOfInList(in, column, context);
     if (values == null)
       return null;
-    final ResultInternal row = new ResultInternal(context.getDatabase());
-    for (final Object value : values) {
-      row.setProperty(column.getName(), column.isTemporal() ? column.temporalOf(context.getDatabase(), (Long) value) : value);
-      if (!Boolean.TRUE.equals(in.evaluate(row, context)))
-        return null;
+    final Collection<?> list = (Collection<?>) in.evaluateRight((Result) null, context);
+    if (list instanceof Set) {
+      final ResultInternal row = new ResultInternal(context.getDatabase());
+      for (final Object value : values) {
+        row.setProperty(column.getName(), columnValueOf(column, value, context));
+        if (!Boolean.TRUE.equals(in.evaluate(row, context)))
+          return null;
+      }
+      return column.getName();
     }
-    return column.getName();
+    // two elements can give one value ('2026-01-02 10:00:00' and '2026-01-02' for a DATE): one that is equal to it is enough
+    for (final Object element : list) {
+      final Object value = tagValueOfElement(column, element, context);
+      if (values.contains(value)
+          && QueryOperatorEquals.equalsAgainstConstant(context.getDatabase(), columnValueOf(column, value, context), element, null))
+        values.remove(value);
+    }
+    return values.isEmpty() ? column.getName() : null;
+  }
+
+  /** The value a row of the column has, for a value in the form the tag filter compares. */
+  private static Object columnValueOf(final ColumnDefinition column, final Object value, final CommandContext context) {
+    return column.isTemporal() ? column.temporalOf(context.getDatabase(), (Long) value) : value;
   }
 
   /**

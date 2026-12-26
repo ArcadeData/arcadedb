@@ -246,6 +246,55 @@ class TimeSeriesTagInListPushDownTest extends TestHelper {
       assertThat(plan(grouped.formatted(condition))).as(condition).doesNotContain("AGGREGATE FROM TIMESERIES").doesNotContain("TAGS").contains("FILTER");
   }
 
+  /** A date that counts how often it is read, which every comparison with it does. */
+  private static final class CountedDate extends Date {
+    private static long reads;
+
+    private CountedDate(final long time) {
+      super(time);
+    }
+
+    @Override
+    public long getTime() {
+      ++reads;
+      return super.getTime();
+    }
+  }
+
+  private long readsToPlan(final String tag, final int size) {
+    final List<Date> dates = new ArrayList<>();
+    for (int i = 0; i < size; i++)
+      dates.add(new CountedDate(i * 86_400_000L));
+    CountedDate.reads = 0;
+    assertThat(plan("SELECT ts, v FROM T WHERE " + tag + " IN ?", dates)).contains("TAGS").doesNotContain("FILTER");
+    return CountedDate.reads;
+  }
+
+  @Test
+  void aLongListOfDatesIsReadOnceNotOnceForEachDate() {
+    database.command("sql", "CREATE TIMESERIES TYPE T TIMESTAMP ts TAGS (day DATE, born DATETIME) FIELDS (v DOUBLE)");
+    for (final String tag : List.of("day", "born")) {
+      final long reads = readsToPlan(tag, 200);
+      assertThat(reads).as(tag).isPositive();
+      assertThat(readsToPlan(tag, 400)).as(tag).isLessThan(3 * reads);
+    }
+  }
+
+  @Test
+  void aListOfDatesIsExactWhenAnElementIsEqualToEveryValue() {
+    database.command("sql", "CREATE TIMESERIES TYPE T TIMESTAMP ts TAGS (day DATE) FIELDS (v DOUBLE)");
+    final String sql = "SELECT ts, v FROM T WHERE day IN ?";
+    // both give the same day, and only the second is equal to it
+    final LocalDateTime morning = LocalDateTime.of(2026, 1, 2, 10, 0);
+    final LocalDate day = LocalDate.of(2026, 1, 2);
+    final LocalDate next = LocalDate.of(2026, 1, 3);
+    assertThat(plan(sql, List.of(morning, day, next))).contains("TAGS").doesNotContain("FILTER");
+    assertThat(plan(sql, List.of(day, morning))).contains("TAGS").doesNotContain("FILTER");
+    assertThat(plan(sql, List.of(morning, next))).contains("FILTER");
+    // a set is asked by hash, where a text is no date
+    assertThat(plan(sql, new LinkedHashSet<>(List.of("2026-01-02", "2026-01-03")))).contains("FILTER");
+  }
+
   @Test
   void aDeleteTakesNoList() {
     forEachState(() -> {
