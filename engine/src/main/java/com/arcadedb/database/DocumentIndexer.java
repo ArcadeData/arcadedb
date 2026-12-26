@@ -1090,10 +1090,11 @@ public class DocumentIndexer {
       updateDocumentInTransaction(tx, document, indexes);
   }
 
-  public void deleteDocument(final Document record) {
+  /** @return whether the removal of an entry was queued in the transaction */
+  public boolean deleteDocument(final Document record) {
     if (record.getIdentity() == null)
       // RECORD IS NOT PERSISTENT
-      return;
+      return false;
 
     final int bucketId = record.getIdentity().getBucketId();
 
@@ -1101,9 +1102,10 @@ public class DocumentIndexer {
     if (type == null)
       // A BUCKET NO TYPE OWNS ANY MORE: THE INDEXES OF THE TYPE IT LEFT DROPPED THEIR SUB-INDEX OF IT, SO THERE IS NOTHING TO REMOVE
       // (ISSUE #11335)
-      return;
+      return false;
 
     final List<IndexInternal> metadata = type.getPolymorphicBucketIndexMaintainedInTransaction(bucketId);
+    final int queuedBefore = database.getTransaction().getIndexChanges().getQueuedOperations();
     if (metadata != null && !metadata.isEmpty()) {
       final List<IndexInternal> allIndexes = new ArrayList(metadata);
       for (final IndexInternal index : metadata) {
@@ -1112,33 +1114,41 @@ public class DocumentIndexer {
           allIndexes.add(assIndex);
       }
 
-      for (final IndexInternal index : allIndexes) {
-        final List<String> keyNames = index.getPropertyNames();
+      try {
+        for (final IndexInternal index : allIndexes) {
+          final List<String> keyNames = index.getPropertyNames();
 
-        // Detect a collection modifier ("by item" for LIST, "by key"/"by value" for MAP) on each property.
-        final String[] propertyNamesArray = new String[keyNames.size()];
-        final KeyExpansion[] expansions = detectExpansions(keyNames, propertyNamesArray);
-        final boolean expanded = hasExpansion(expansions);
+          // Detect a collection modifier ("by item" for LIST, "by key"/"by value" for MAP) on each property.
+          final String[] propertyNamesArray = new String[keyNames.size()];
+          final KeyExpansion[] expansions = detectExpansions(keyNames, propertyNamesArray);
+          final boolean expanded = hasExpansion(expansions);
 
-        if (isFullText(index) && expanded)
-          // Remove the per-field element unions of a full-text index over expanded properties (issues #5181, #10209), the one
-          // key the record was put with
-          index.remove(buildFullTextExpandedKey(record, propertyNamesArray, expansions), record.getIdentity());
-        else if (!expanded) {
-          // Standard deletion
-          final Object[] keyValues = new Object[keyNames.size()];
-          for (int i = 0; i < keyNames.size(); ++i)
-            keyValues[i] = indexKeyValue(record, propertyNamesArray[i]);
-          index.remove(keyValues, record.getIdentity());
-        } else
-          // Delete every entry of an index over BY ITEM / BY KEY / BY VALUE properties: the keys the insert put
-          forEachExpandedKey(record, propertyNamesArray, expansions, keyValues -> index.remove(keyValues, record.getIdentity()));
+          if (isFullText(index) && expanded)
+            // Remove the per-field element unions of a full-text index over expanded properties (issues #5181, #10209), the one
+            // key the record was put with
+            index.remove(buildFullTextExpandedKey(record, propertyNamesArray, expansions), record.getIdentity());
+          else if (!expanded) {
+            // Standard deletion
+            final Object[] keyValues = new Object[keyNames.size()];
+            for (int i = 0; i < keyNames.size(); ++i)
+              keyValues[i] = indexKeyValue(record, propertyNamesArray[i]);
+            index.remove(keyValues, record.getIdentity());
+          } else
+            // Delete every entry of an index over BY ITEM / BY KEY / BY VALUE properties: the keys the insert put
+            forEachExpandedKey(record, propertyNamesArray, expansions, keyValues -> index.remove(keyValues, record.getIdentity()));
+        }
+      } catch (final RuntimeException | Error e) {
+        // the entries removed before the failure are gone: a part of the delete is in the transaction
+        if (database.getTransaction().getIndexChanges().getQueuedOperations() != queuedBefore)
+          database.getTransaction().countCompletedRecordWrite();
+        throw e;
       }
 
       // Reset dirty flag AFTER properties have been read for index deletion
       if (record instanceof RecordInternal internal)
         internal.unsetDirty();
     }
+    return database.getTransaction().getIndexChanges().getQueuedOperations() != queuedBefore;
   }
 
   /**

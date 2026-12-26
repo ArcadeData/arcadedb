@@ -1577,17 +1577,28 @@ public class GraphEngine {
    * has no record
    */
   public boolean deleteEdge(final Edge edge, final RID skipEndpoint, final Vertex.DIRECTION skipDirection) {
-    final Database database = edge.getDatabase();
     if (edge.getType() instanceof EdgeType edgeType && !edgeType.isBidirectional()
-        && this.database.getTransactionIfExists() instanceof TransactionContext tx
+        && database.getTransactionIfExists() instanceof TransactionContext tx
         && tx.getUnidirectionalEdgeChangesIfAny() instanceof UnidirectionalEdgeChanges changes && changes.isRecording())
       changes.edgeDeleted(edge.getIdentity());
 
     checkEdgeRecordNotReplaced(edge);
 
-    disconnectEndpoint(edge, Vertex.DIRECTION.OUT, skipEndpoint, skipDirection);
-    disconnectEndpoint(edge, Vertex.DIRECTION.IN, skipEndpoint, skipDirection);
+    boolean changed = false;
+    try {
+      changed = disconnectEndpoint(edge, Vertex.DIRECTION.OUT, skipEndpoint, skipDirection);
+      changed |= disconnectEndpoint(edge, Vertex.DIRECTION.IN, skipEndpoint, skipDirection);
+      return deleteEdgeRecord(edge);
+    } catch (final RuntimeException | Error e) {
+      // a part of the delete is in the transaction: counted, for the delete of the record to see it (LocalDatabase.failedInDelete)
+      if (changed)
+        database.getTransaction().countCompletedRecordWrite();
+      throw e;
+    }
+  }
 
+  /** The record alone. @return false when it was gone already */
+  private boolean deleteEdgeRecord(final Edge edge) {
     final RID edgeRID = edge.getIdentity();
     // A RECORD-LESS RID NAMES NO SLOT: THERE IS NO RECORD TO REMOVE (THE BUCKET ANSWERED IT WITH A NOT-FOUND THAT WAS IGNORED)
     if (edgeRID != null && !(edge instanceof LightEdge) && edgeRID.getPosition() >= 0)
@@ -1607,7 +1618,7 @@ public class GraphEngine {
         // coincidence - the bucket handed the just-freed slot straight back, so the stale entry landed on the new
         // record with the same key - which a second bucket, a concurrent allocation taking the slot, or a UNIQUE
         // index all break. A NEW caller inherits the same obligation.
-        final LocalBucket bucket = (LocalBucket) database.getSchema().getBucketById(edge.getIdentity().getBucketId());
+        final LocalBucket bucket = (LocalBucket) edge.getDatabase().getSchema().getBucketById(edge.getIdentity().getBucketId());
         bucket.deleteRecord(edge.getIdentity());
       } catch (final RecordNotFoundException e) {
         // A concurrent transaction deleted the edge this one READ (#10263, as #8984 does for a document): retrying re-reads
@@ -1625,8 +1636,10 @@ public class GraphEngine {
   /**
    * Removes {@code edge} from the edge list of its endpoint in {@code direction}, unless that list is the one the
    * caller handles itself (see {@link #deleteEdge(Edge, RID, Vertex.DIRECTION)}).
+   *
+   * @return whether an entry was removed
    */
-  private void disconnectEndpoint(final Edge edge, final Vertex.DIRECTION direction, final RID skipEndpoint,
+  private boolean disconnectEndpoint(final Edge edge, final Vertex.DIRECTION direction, final RID skipEndpoint,
       final Vertex.DIRECTION skipDirection) {
     final boolean lightweight = edge instanceof LightEdge || edge.getIdentity().getPosition() < 0;
     if (skipEndpoint != null && (skipDirection == null || skipDirection == direction) && skipEndpoint.equals(
@@ -1637,12 +1650,12 @@ public class GraphEngine {
         // trigger that took it out first, through this transaction. Counting it then over-counts by one, which can only
         // hide a stale view (the delete lost, as before #10302), never invent a conflict
         lightEdgeEntriesRemoved(skipEndpoint, direction, edge, 1);
-      return;
+      return false;
     }
 
     final VertexInternal endpoint = resolveEndpointToDisconnect(edge, direction);
     if (endpoint == null)
-      return;
+      return false;
 
     final EdgeLinkedList list;
     try {
@@ -1661,31 +1674,31 @@ public class GraphEngine {
       LogManager.instance()
           .log(this, Level.FINE, "Cannot disconnect edge %s from its %s endpoint %s: the vertex no longer exists", e,
               edge.getIdentity(), direction, endpoint.getIdentity());
-      return;
+      return false;
     }
     final int removed = list == null ? 0 : list.removeEdge(edge);
     if (removed > 0) {
       if (lightweight)
         // ONE ENTRY AT MOST, STRIPED OR NOT (#10314)
         lightEdgeEntriesRemoved(endpoint.getIdentity(), direction, edge, removed);
-      return;
+      return true;
     }
 
     if (direction == Vertex.DIRECTION.IN && edge.getType() instanceof EdgeType edgeType && !edgeType.isBidirectional())
       // A UNIDIRECTIONAL EDGE IS NEVER IN THE IN LIST: NOTHING WAS MISSED
-      return;
+      return false;
 
     if (lightweight) {
       // A LIGHTWEIGHT EDGE HAS NO RECORD TO OUTLIVE ITS ENTRY OR TO REUSE ITS RID, AND ITS TWINS (SAME TYPE, SAME NEIGHBOUR)
       // ARE INDISTINGUISHABLE: AN ENTRY IN THE COMMITTED LIST CAN BE ONE THIS TRANSACTION HAS ALREADY REMOVED, SO IT IS
       // COUNTED INSTEAD (#10302)
       checkLightEdgeListNotStale(endpoint, direction, edge);
-      return;
+      return false;
     }
 
     if (database.getTransactionIfExists() instanceof TransactionContext tx && tx.isDeletedInTransaction(edge.getIdentity()))
       // THIS TRANSACTION HAS ALREADY DELETED THE EDGE, AND REMOVED THE ENTRY WITH IT: THE COMMITTED LIST STILL HOLDS IT
-      return;
+      return false;
 
     if (committedEdgeListHolds(endpoint, direction, edge))
       // #10263: the list this transaction reads does not hold the entry, the committed one does. The transaction read
@@ -1698,6 +1711,7 @@ public class GraphEngine {
               + " but not in the one this transaction read: the list changed after it was read");
 
     keepEdgeRecordPageOutOfSlotMerge(edge);
+    return false;
   }
 
   /**
@@ -2049,41 +2063,52 @@ public class GraphEngine {
       // of one is (LocalDatabase.storedImageForCleanup)
       refuseMoveOfMissingEdge(edgeRID);
 
-    cleanUpBeforePhysicalDelete(edge);
-    if (!deleteEdge(edge))
-      // THE BACKSTOP OF THE CHECK ABOVE: the replacement would bring the deleted edge back
-      throw missingEdgeOnMove(edgeRID);
+    final long writesBefore = database.getTransaction().getCompletedRecordWrites();
+    boolean written = false;
+    try {
+      written = cleanUpBeforePhysicalDelete(edge);
+      final boolean deleted = deleteEdge(edge);
+      written = true;
+      if (!deleted)
+        // THE BACKSTOP OF THE CHECK ABOVE: the replacement would bring the deleted edge back
+        throw missingEdgeOnMove(edgeRID);
 
-    // The replacement folds its own +1 when it is created, so without this the move inflates the cached record count of the
-    // type by one for every edge ever moved. Only once the record is known to be removed: a -1 for a record that was not
-    // there drifts the counter behind the bucket (issue #13190)
-    if (recordBacked)
-      database.getTransaction().updateBucketRecordDelta(database.getSchema().getBucketById(edgeRID.getBucketId()).getFileId(), -1);
+      // The replacement folds its own +1 when it is created, so without this the move inflates the cached record count of the
+      // type by one for every edge ever moved. Only once the record is known to be removed: a -1 for a record that was not
+      // there drifts the counter behind the bucket (issue #13190)
+      if (recordBacked)
+        database.getTransaction().updateBucketRecordDelta(database.getSchema().getBucketById(edgeRID.getBucketId()).getFileId(), -1);
 
-    final EdgeType edgeType = (EdgeType) database.getSchema().getType(typeName);
-    final VertexInternal fromVertex = (VertexInternal) database.lookupByRID(newOut, false);
-    final Identifiable toVertex = database.lookupByRID(newIn, false);
+      final EdgeType edgeType = (EdgeType) database.getSchema().getType(typeName);
+      final VertexInternal fromVertex = (VertexInternal) database.lookupByRID(newOut, false);
+      final Identifiable toVertex = database.lookupByRID(newIn, false);
 
-    final MutableEdge newEdge = new MutableEdge(database, edgeType, newOut, newIn);
-    if (!properties.isEmpty())
-      // Every property, an `@special` one included, which set(Map) would skip as metadata. Only a reserved name is
-      // left behind: an edge persisted before #9799 can carry a phantom "@in"/"@out" key, which would otherwise be
-      // taken for an endpoint assignment and point the replacement somewhere else
-      for (final Map.Entry<String, Object> entry : properties.entrySet())
-        if (!MutableDocument.isReservedName(entry.getKey()))
-          newEdge.set(entry.getKey(), entry.getValue());
-    newEdge.save();
+      final MutableEdge newEdge = new MutableEdge(database, edgeType, newOut, newIn);
+      if (!properties.isEmpty())
+        // Every property, an `@special` one included, which set(Map) would skip as metadata. Only a reserved name is
+        // left behind: an edge persisted before #9799 can carry a phantom "@in"/"@out" key, which would otherwise be
+        // taken for an endpoint assignment and point the replacement somewhere else
+        for (final Map.Entry<String, Object> entry : properties.entrySet())
+          if (!MutableDocument.isReservedName(entry.getKey()))
+            newEdge.set(entry.getKey(), entry.getValue());
+      newEdge.save();
 
-    connectOutgoingEdge(fromVertex, toVertex, newEdge);
-    if (edgeType.isBidirectional())
-      connectIncomingEdge(toVertex, newOut, newEdge.getIdentity());
+      connectOutgoingEdge(fromVertex, toVertex, newEdge);
+      if (edgeType.isBidirectional())
+        connectIncomingEdge(toVertex, newOut, newEdge.getIdentity());
 
-    // Once the replacement exists, so a move that fails half-way has told no listener of a removal. Still the record being
-    // replaced: its identity and endpoints change only on the next line
-    ((RecordEventsRegistry) database.getEvents()).onAfterDelete(edge);
-    ((LocalDocumentType) edge.getType()).fireAfterDelete(edge);
+      // Once the replacement exists, so a move that fails half-way has told no listener of a removal. Still the record being
+      // replaced: its identity and endpoints change only on the next line
+      ((RecordEventsRegistry) database.getEvents()).onAfterDelete(edge);
+      ((LocalDocumentType) edge.getType()).fireAfterDelete(edge);
 
-    edge.updateIdentity(newEdge.getIdentity(), newOut, newIn, newEdge.getBuffer());
+      edge.updateIdentity(newEdge.getIdentity(), newOut, newIn, newEdge.getBuffer());
+    } catch (final RuntimeException | Error e) {
+      // the old edge is gone, in part or whole, and the new one is not there in full
+      if (written || database.getTransaction().getCompletedRecordWrites() != writesBefore)
+        database.getTransaction().failedHalfway("moving edge " + edgeRID, e);
+      throw e;
+    }
   }
 
   /**
@@ -2133,11 +2158,13 @@ public class GraphEngine {
    * being absent, not as an exception. Nothing here can then learn the key the index holds, so that entry outlives
    * the record. It is not a leak this method can close, and not one it introduces: {@code deleteRecordNoLock}
    * degrades identically on the same record, and CHECK DATABASE does not detect a dangling LSM entry either.
+   *
+   * @return whether index entries were removed
    */
-  private void cleanUpBeforePhysicalDelete(final MutableEdge edge) {
+  private boolean cleanUpBeforePhysicalDelete(final MutableEdge edge) {
     final RID edgeRID = edge.getIdentity();
     if (edgeRID == null || edge instanceof LightEdge || edgeRID.getPosition() < 0)
-      return;
+      return false;
 
     // Cascade-delete EXTERNAL property values living in the paired external bucket, while the buffer is still
     // readable. moveEdge writes FRESH external records for the replacement, so without this the old ones are
@@ -2155,13 +2182,15 @@ public class GraphEngine {
       final Bucket externalBucket = database.getSchema().getBucketByIdIfExists(externalRID.getBucketId());
       if (externalBucket != null) {
         externalBucket.deleteRecord(externalRID);
+        // a half when anything after it fails, see the catch of moveEdge
+        database.getTransaction().countCompletedRecordWrite();
         database.getTransaction().trackExternalValueWrite(externalRID);
         database.getTransaction().updateBucketRecordDelta(externalBucket.getFileId(), -1);
       }
     }
 
-    database.getIndexer().deleteDocument(indexedImageOf(edge));
     // THE BUCKET RECORD COUNTER IS LEFT TO moveEdge, ONCE THE PHYSICAL DELETE HAS REMOVED THE RECORD (issue #13190)
+    return database.getIndexer().deleteDocument(indexedImageOf(edge));
   }
 
   /**

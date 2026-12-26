@@ -2613,6 +2613,21 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   /**
+   * A delete that fails after it removed index entries or EXTERNAL values, took an edge out of a list, or deleted an edge of
+   * the vertex is a half that a caller who handles the failure must not commit. The half is counted as a write, so the delete
+   * of the vertex that asked for this one sees it: that delete refuses the commit, or goes on where it repairs a damaged
+   * vertex and leaves the edge behind.
+   */
+  private void failedInDelete(final Record record, final long writesBefore, final boolean cleaned, final boolean ofVertex,
+      final Throwable e) {
+    final TransactionContext tx = getTransaction();
+    if (cleaned)
+      tx.countCompletedRecordWrite();
+    if (!ofVertex && tx.getCompletedRecordWrites() != writesBefore)
+      tx.failedHalfway("deleting " + (record instanceof Vertex ? "vertex " : record instanceof Edge ? "edge " : "record ") + record.getIdentity(), e);
+  }
+
+  /**
    * @param skipEdgeEndpoint when {@code record} is an edge, the endpoint vertex whose edge list must NOT be
    *                         touched by the disconnection (#5760, see
    *                         {@link #deleteEdgeSkippingEndpoint(Edge, RID, Vertex.DIRECTION)}). Ignored for any other
@@ -2684,6 +2699,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       boolean forceBrokenChainDelete = false;
       final boolean tolerateBrokenChain = configuration.getValueAsBoolean(GlobalConfiguration.DELETE_TOLERATE_BROKEN_CHAIN);
 
+      final long writesBefore = getTransaction().getCompletedRecordWrites();
+      // the edge goes because its vertex does: that delete says what a failure means
+      final boolean ofVertex = skipEdgeEndpoint != null && skipEdgeDirection == null;
+      // whether index entries or EXTERNAL values are gone
+      boolean cleaned = false;
       if (record instanceof Document document) {
         try {
           // #11733: the entries to remove are those the index holds for the record now, not those of the values the caller's
@@ -2691,10 +2711,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
           // moved the index forward with an update saved before the delete, or assigned a property it never saved
           final Document current = storedImageForCleanup(bucket, document);
           final Document indexed = getTransaction().getLastIndexedSnapshot(document.getIdentity());
-          indexer.deleteDocument(indexed != null ? indexed : current);
+          cleaned = indexer.deleteDocument(indexed != null ? indexed : current);
           // Cascade-delete EXTERNAL property values living in paired external buckets. This must run BEFORE the primary
           // record is deleted, so the buffer is still readable. Both deletes ride the same transaction.
-          cascadeDeleteExternalValues(current);
+          cleaned |= cascadeDeleteExternalValues(current, false);
         } catch (final SerializationException | NegativeArraySizeException | BufferUnderflowException
                        | IndexOutOfBoundsException | IllegalArgumentException e) {
           // The record buffer is corrupted (e.g. written by a version affected by issue #4319 in HA), so its indexed
@@ -2716,10 +2736,15 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
           // disambiguate here: the body cannot be assembled and never will be. Same tolerant path as the branch below,
           // minus the structural probe that branch has to run because a ConcurrentModificationException does not say
           // which of the two problems it is. Still gated on the opt-in: forcing through is an admin decision either way.
-          if (!tolerateBrokenChain)
+          if (!tolerateBrokenChain) {
+            failedInDelete(record, writesBefore, cleaned, ofVertex, e);
             throw e;
+          }
           forceBrokenChainDelete = true;
           logBrokenChainForceDelete(record.getIdentity(), e);
+        } catch (final RuntimeException | Error e) {
+          failedInDelete(record, writesBefore, cleaned, ofVertex, e);
+          throw e;
         }
         // NO ConcurrentModificationException ARM, AND ITS REMOVAL IS THE POINT (#6282). It used to re-walk the chain
         // with isChunkChainBroken and force the delete through when that walk agreed. That probe asks a STRICTLY
@@ -2795,6 +2820,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // nothing undoes them. Make the commit fail rather than let a caller that goes on publish the half-applied delete
         // (issue #9305).
         doomAfterRefusedDelete(record, e);
+        throw e;
+      } catch (final RuntimeException | Error e) {
+        failedInDelete(record, writesBefore, cleaned, ofVertex, e);
         throw e;
       }
 
@@ -2982,20 +3010,17 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    * Deletes all external-bucket records referenced by the given document's TYPE_EXTERNAL property pointers, in the same
    * transaction as the primary delete. No-op if the type that owns the record's bucket never had paired external buckets
    * or the document was not loaded with a buffer.
-   */
-  private void cascadeDeleteExternalValues(final Document document) {
-    cascadeDeleteExternalValues(document, false);
-  }
-
-  /**
+   *
    * @param retract true when the engine undoes its own write (a refused create): the external records are retracted
    *                without the user-delete permission check, like the primary body (issue #8922)
+   * @return whether an external record was deleted
    */
-  private void cascadeDeleteExternalValues(final Document document, final boolean retract) {
+  private boolean cascadeDeleteExternalValues(final Document document, final boolean retract) {
     // No hasExternalProperties() pre-gate (#9683): it is false between setExternal(false) and REBUILD TYPE, and wrong for a
     // record a polymorphic scan tagged with its parent type. findExistingExternalRids gates on the bucket owner instead.
     final Map<String, RID> externalRids = serializer.findExistingExternalRids(this, document);
     RuntimeException failure = null;
+    boolean deleted = false;
     for (final RID extRid : externalRids.values()) {
       final LocalBucket externalBucket = schema.getBucketById(extRid.getBucketId(), false);
       if (externalBucket != null) {
@@ -3004,11 +3029,16 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
             externalBucket.retractRecord(extRid);
           else
             externalBucket.deleteRecord(extRid);
+          deleted = true;
           getTransaction().trackExternalValueWrite(extRid);
         } catch (final RuntimeException e) {
           // A retraction takes back as many external records as it can, so one failure does not strand the others
-          if (!retract)
+          if (!retract) {
+            if (deleted)
+              // a part of the values is gone, see failedInDelete
+              getTransaction().countCompletedRecordWrite();
             throw e;
+          }
           if (failure == null)
             failure = e;
           else
@@ -3021,6 +3051,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     }
     if (failure != null)
       throw failure;
+    return deleted;
   }
 
   @Override
