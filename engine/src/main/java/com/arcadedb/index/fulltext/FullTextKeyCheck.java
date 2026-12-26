@@ -24,12 +24,14 @@ import com.arcadedb.database.DocumentIndexer;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.log.LogManager;
 
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.logging.Level;
 
 /**
  * Tells whether a record, as it reads now, is still an answer of the lookup of a full-text index that named it (issue #16049). The
@@ -42,6 +44,7 @@ public final class FullTextKeyCheck {
   private final DatabaseInternal           database;
   private final Object[]                   key;
   private final Map<Integer, BucketLookup> lookups = new HashMap<>();
+  private       boolean                    failureLogged;
 
   private record BucketLookup(LSMTreeFullTextIndex index, List<Set<Object>> wanted) {
   }
@@ -78,8 +81,19 @@ public final class FullTextKeyCheck {
       final Document indexed = indexer.getIndexedStateIfDifferent(record);
       return indexed != null && matches(indexer, lookup, indexed);
     } catch (final IndexException | IllegalArgumentException | UnsupportedOperationException | ClassCastException e) {
+      logFailure(lookup, record, e);
       return true;
     }
+  }
+
+  /** Once per check: what fails on one record can fail on every record of the search. */
+  private void logFailure(final BucketLookup lookup, final Document record, final RuntimeException e) {
+    if (failureLogged)
+      return;
+    failureLogged = true;
+    LogManager.instance().log(this, Level.FINE,
+        "Record %s cannot be checked against full-text index '%s' and is kept in the answer, as is any other the check fails on", e,
+        record.getIdentity(), lookup.index().getName());
   }
 
   private static boolean matches(final DocumentIndexer indexer, final BucketLookup lookup, final Document record) {

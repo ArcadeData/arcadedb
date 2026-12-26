@@ -22,18 +22,30 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database.TRANSACTION_ISOLATION_LEVEL;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.index.IndexException;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.log.Logger;
 import com.arcadedb.query.sql.executor.ResultSet;
+import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.TokenFilter;
+import org.apache.lucene.analysis.TokenStream;
+import org.apache.lucene.analysis.Tokenizer;
+import org.apache.lucene.analysis.core.WhitespaceTokenizer;
+import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntPredicate;
+import java.util.logging.Level;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
@@ -196,6 +208,87 @@ class FullTextSearchOverlapTest extends TestHelper {
       database.rollback();
     }
     assertThat(answer).containsExactlyInAnyOrderElementsOf(IntStream.rangeClosed(0, NOTES).filter(n -> n != 5).boxed().toList());
+  }
+
+  /** A record the analyzer fails on cannot be checked: it stays in the answer, and the log tells it once for the search, not per record. */
+  @Test
+  void aNoteThatCannotBeCheckedStaysAndIsLogged() throws Exception {
+    createNotes("(body) FULL_TEXT METADATA {\"analyzer\": \"" + FailingAnalyzer.class.getName() + "\"}", body("java"));
+
+    final CapturingLogger logger = new CapturingLogger();
+    final Logger replaced = LogManager.instance().getLogger();
+    LogManager.instance().setLogger(logger);
+    try {
+      final List<Integer> answer = searchOverlappedBy(TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED,
+          "SELECT n FROM Note WHERE body CONTAINSTEXT 'java'", () -> {
+            replace(REPLACED, body("cobol"));
+            replace(REPLACED - 1, body("cobol"));
+            FailingAnalyzer.failing = true;
+          });
+
+      assertThat(answer).containsExactlyElementsOf(notes(n -> true));
+    } finally {
+      FailingAnalyzer.failing = false;
+      LogManager.instance().setLogger(replaced);
+    }
+    assertThat(logger.unchecked).hasSize(1);
+    assertThat(logger.unchecked.getFirst()).isInstanceOf(IndexException.class);
+  }
+
+  /** Fails on the word cobol while {@link #failing}. */
+  public static final class FailingAnalyzer extends Analyzer {
+    private static volatile boolean failing;
+
+    @Override
+    protected TokenStreamComponents createComponents(final String fieldName) {
+      final Tokenizer source = new WhitespaceTokenizer();
+      return new TokenStreamComponents(source, new FailingFilter(source));
+    }
+  }
+
+  private static final class FailingFilter extends TokenFilter {
+    private final CharTermAttribute term = addAttribute(CharTermAttribute.class);
+
+    private FailingFilter(final TokenStream input) {
+      super(input);
+    }
+
+    @Override
+    public boolean incrementToken() throws IOException {
+      if (!input.incrementToken())
+        return false;
+      if (FailingAnalyzer.failing && "cobol".contentEquals(term))
+        throw new IOException("the analyzer fails");
+      return true;
+    }
+  }
+
+  /** Keeps the exceptions {@link FullTextKeyCheck} logs. */
+  private static final class CapturingLogger implements Logger {
+    private final List<Throwable> unchecked = new CopyOnWriteArrayList<>();
+
+    @Override
+    public void log(final Object requester, final Level level, final String message, final Throwable exception, final String context,
+        final Object arg1, final Object arg2, final Object arg3, final Object arg4, final Object arg5, final Object arg6, final Object arg7,
+        final Object arg8, final Object arg9, final Object arg10, final Object arg11, final Object arg12, final Object arg13,
+        final Object arg14, final Object arg15, final Object arg16, final Object arg17) {
+      keep(requester, level, exception);
+    }
+
+    @Override
+    public void log(final Object requester, final Level level, final String message, final Throwable exception, final String context,
+        final Object... args) {
+      keep(requester, level, exception);
+    }
+
+    private void keep(final Object requester, final Level level, final Throwable exception) {
+      if (requester instanceof FullTextKeyCheck && level == Level.FINE)
+        unchecked.add(exception);
+    }
+
+    @Override
+    public void flush() {
+    }
   }
 
   private void createNotes(final String index, final Map<String, Object> values) {
