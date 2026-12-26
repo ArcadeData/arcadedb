@@ -22,75 +22,77 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.engine.Bucket;
 import org.junit.jupiter.api.Test;
 
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.List;
+import java.util.function.IntPredicate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * The bucket maps are marked stale by a plain write that does not wait for a rebuild in flight on another thread, and the
  * rebuild resets the mark only when none arrived while it was reading the types (issue #13736). These are the fast companions
- * of {@link ReclaimExternalBucketsConcurrentSchemaChangeTest}, which reproduces the lost mark itself and needs half a minute
- * of racing to do it: here the lookups are checked to stay right while marks keep landing on the rebuilds that serve them, and
- * the reclaim is checked on the pair it finds already half undone.
+ * of {@link ReclaimExternalBucketsConcurrentSchemaChangeTest}, which races whole schema changes for half a minute: here
+ * {@link MarkedWhileReadType} makes the mark of another thread land inside a rebuild on purpose, so nothing depends on how the
+ * threads are scheduled (issue #15995), and the reclaim is checked on the pair it finds already half undone.
  *
  * @author robfrank (ro.franchini@gmail.com)
  */
 class BucketMapsStaleMarkTest extends TestHelper {
 
-  private static final int PADDING_TYPES  = 200;
-  private static final int RACED_REBUILDS = 50;
-  private static final int MAX_LOOKUPS    = 500_000;
-
   @Test
-  void lookupsStayRightWhileMarksLandOnTheRebuildsThatServeThem() throws Exception {
-    // more types make each rebuild of the bucket maps longer, so a mark of the other thread lands inside it
-    for (int i = 0; i < PADDING_TYPES; i++)
-      database.getSchema().createDocumentType("Padding" + i, 1);
-
+  void aMarkThatLandsInsideARebuildSurvivesIt() {
     final LocalSchema schema = (LocalSchema) database.getSchema().getEmbedded();
-    final LocalDocumentType type = (LocalDocumentType) database.getSchema().createDocumentType("Doc", 1);
-    final Property blob = type.createProperty("blob", Type.STRING);
-    blob.setExternal(true);
+    final MarkedWhileReadType type = createMarkedWhileReadType(schema);
     final int primaryId = type.getBuckets(false).getFirst().getFileId();
     final int externalId = type.getExternalBucketIdFor(primaryId);
 
-    final AtomicBoolean stop = new AtomicBoolean();
-    final AtomicLong marks = new AtomicLong();
-    final Thread marker = new Thread(() -> {
-      // what an unpairing does to the maps, without the change of the types: the maps the rebuilds compute stay the same
-      while (!stop.get()) {
-        schema.bucketMembershipChanged();
-        marks.incrementAndGet();
-      }
-    }, "stale-marker");
+    // what an unpairing does to the maps, without the change of the types: the maps the rebuilds compute stay the same
+    schema.bucketMembershipChanged();
+    final long rebuilds = schema.getBucketTypeMapRebuilds();
 
-    int racedRebuilds = 0;
-    int lookups = 0;
-    marker.start();
-    try {
-      for (; lookups < MAX_LOOKUPS && racedRebuilds < RACED_REBUILDS; lookups++) {
-        final long marksBefore = marks.get();
-        final long rebuildsBefore = schema.getBucketTypeMapRebuilds();
+    type.onceWhileRead(schema::bucketMembershipChanged);
+    assertThat(schema.getBucketInvolvedBy(externalId)).as("type involving the paired bucket").isSameAs(type);
+    type.assertMarkLanded();
+    assertThat(schema.getBucketTypeMapRebuilds()).as("the first lookup rebuilt the maps").isEqualTo(rebuilds + 1);
 
-        // a lookup that finds the mark rebuilds the maps on this thread and answers from what it built
-        assertThat(schema.getBucketInvolvedBy(externalId)).as("type involving the paired bucket, lookup %d", lookups).isSameAs(type);
-        assertThat(schema.getBucketOwner(primaryId)).as("owner of the primary bucket, lookup %d", lookups).isSameAs(type);
+    // the mark is still there, so this lookup rebuilds too, and meets another one
+    type.onceWhileRead(schema::bucketMembershipChanged);
+    assertThat(schema.getBucketOwner(primaryId)).as("owner of the primary bucket").isSameAs(type);
+    type.assertMarkLanded();
+    assertThat(schema.getBucketTypeMapRebuilds()).as("the mark made the second lookup rebuild").isEqualTo(rebuilds + 2);
 
-        if (schema.getBucketTypeMapRebuilds() > rebuildsBefore && marks.get() > marksBefore)
-          ++racedRebuilds;
-      }
-    } finally {
-      stop.set(true);
-      marker.join(30_000L);
-    }
-    assertThat(marker.isAlive()).as("the marking thread ended after the loop").isFalse();
-    // fewer than this means the marks never met a rebuild, and the lookups above proved nothing about one
-    assertThat(racedRebuilds).as("rebuilds a mark landed on, over %d lookups and %d marks", lookups, marks.get())
-        .isEqualTo(RACED_REBUILDS);
+    // no mark lands on the third rebuild: it resets the one the second left, and the maps are served as published from here on
+    assertThat(schema.getBucketInvolvedBy(externalId)).as("type involving the paired bucket").isSameAs(type);
+    assertThat(schema.getBucketTypeMapRebuilds()).as("the mark made the third lookup rebuild").isEqualTo(rebuilds + 3);
+    assertThat(schema.getBucketInvolvedBy(externalId)).as("type involving the paired bucket").isSameAs(type);
+    assertThat(schema.getBucketOwner(primaryId)).as("owner of the primary bucket").isSameAs(type);
+    assertThat(schema.getBucketTypeMapRebuilds()).as("no mark left, no rebuild").isEqualTo(rebuilds + 3);
+  }
 
-    // whatever the last mark left behind, a change of the types made now is the one every lookup answers
-    blob.setExternal(false);
+  @Test
+  void aChangeOfTheTypesMadeInsideARebuildIsWhatTheNextLookupAnswers() {
+    final LocalSchema schema = (LocalSchema) database.getSchema().getEmbedded();
+    final MarkedWhileReadType type = createMarkedWhileReadType(schema);
+    final int primaryId = type.getBuckets(false).getFirst().getFileId();
+    final int externalId = type.getExternalBucketIdFor(primaryId);
+
+    schema.bucketMembershipChanged();
+    type.onceWhileRead(() -> {
+      type.externalBucketIdByPrimaryBucketId.remove(primaryId);
+      schema.bucketMembershipChanged();
+    });
+    // the rebuild had read the pair before it was undone: this lookup began before the change and may answer without it
+    assertThat(schema.getBucketInvolvedBy(externalId)).as("type involving the bucket when the lookup began").isSameAs(type);
+    type.assertMarkLanded();
+
+    assertThat(schema.getBucketInvolvedBy(externalId)).as("type involving the unpaired bucket").isNull();
+    assertThat(database.getSchema().getInvolvedTypeByBucketId(externalId)).as("published type of the unpaired bucket").isNull();
+
+    // the pair comes back, and a change of the types made by a reclaim is the one every lookup answers
+    type.externalBucketIdByPrimaryBucketId.put(primaryId, externalId);
+    schema.bucketMembershipChanged();
+    assertThat(schema.getBucketInvolvedBy(externalId)).as("type involving the bucket paired again").isSameAs(type);
+
+    type.getProperty("blob").setExternal(false);
     type.reclaimEmptyExternalBuckets();
 
     assertThat(schema.getBucketInvolvedBy(externalId)).as("type involving the reclaimed bucket").isNull();
@@ -145,5 +147,56 @@ class BucketMapsStaleMarkTest extends TestHelper {
     // nothing left to reclaim: the call only saves the schema
     type.reclaimEmptyExternalBuckets();
     assertThat(type.getExternalBucketIdFor(firstPrimaryId)).isNull();
+  }
+
+  private MarkedWhileReadType createMarkedWhileReadType(final LocalSchema schema) {
+    final MarkedWhileReadType type = new MarkedWhileReadType(schema, "Doc");
+    schema.registerType(type);
+    type.addBucket(schema.createBucket("Doc_0"));
+    type.createProperty("blob", Type.STRING).setExternal(true);
+    return type;
+  }
+
+  /**
+   * A document type that, once armed, runs a change on another thread right after a rebuild of the bucket maps has read the
+   * buckets it involves, and holds the rebuild until the change is made: the change is always inside the rebuild, and always
+   * too late for the maps it computes.
+   */
+  private static final class MarkedWhileReadType extends LocalDocumentType {
+    private static final long HANG_MS = 60_000L;
+
+    private Runnable change;
+    private Thread   changer;
+
+    private MarkedWhileReadType(final LocalSchema schema, final String name) {
+      super(schema, name);
+    }
+
+    private void onceWhileRead(final Runnable change) {
+      this.change = change;
+      this.changer = null;
+    }
+
+    private void assertMarkLanded() {
+      assertThat(changer).as("a rebuild read the type, and the change was made inside it").isNotNull();
+      assertThat(changer.isAlive()).as("the change waits for the rebuild in flight on another thread").isFalse();
+    }
+
+    @Override
+    List<Bucket> getInvolvedBuckets(final IntPredicate ownedByAType) {
+      final List<Bucket> involved = super.getInvolvedBuckets(ownedByAType);
+      if (change != null) {
+        changer = new Thread(change, "stale-marker");
+        change = null;
+        changer.start();
+        try {
+          // a hang detector: a change that waited for the rebuild would never end while the rebuild waits here
+          changer.join(HANG_MS);
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+      return involved;
+    }
   }
 }

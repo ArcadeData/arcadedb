@@ -92,6 +92,10 @@ public class PageManagerFlushThread extends Thread {
   // A new suspender arriving in that window waits on suspendLock(database) until the resume completes, so
   // its suspension window can never overlap the resume's page writes (issue #5068).
   private final        Set<Database>                                            resumingDatabases   = ConcurrentHashMap.newKeySet();
+  // Databases whose resume is writing the last of its deferred batches (issue #15886). This thread does not decide about a
+  // batch of theirs until the resume is done: every batch it holds or finds in the queue was committed after the deferred
+  // ones, and written first it would be overwritten by an older image. Guarded by suspendLock(database).
+  private final        Set<Database>                                            writingLastDeferred = ConcurrentHashMap.newKeySet();
   // Test-only (review on PR #8128, round 5): lets a test pause resumeFlushing right after it has snapshotted the
   // deferred backlog it is about to flush, so a commit issued while paused deterministically becomes a FRESH
   // deferred entry the snapshot did not capture (a genuine "newDeferred") instead of racing thread scheduling to
@@ -101,6 +105,9 @@ public class PageManagerFlushThread extends Thread {
   // before the batch is in it, so a test can hold that moment open and run the resume's detach inside it. No-op (null)
   // outside tests.
   volatile              Runnable                                                testHookWhileABatchIsBeingDeferred;
+  // Test-only: runs in registerFailedFlush between the look at the synchronous writes and the registration of the page, so a
+  // test can put a synchronous write there, or make the registration fail. No-op (null) outside tests.
+  volatile              Runnable                                                testHookBeforeAFailedFlushIsKept;
   private final static PagesToFlush                                             SHUTDOWN_THREAD     = new PagesToFlush(null);
   /** Fallback wake-up interval of {@link #waitAllPagesOfDatabaseAreFlushed(Database)} - see {@link #flushWaitPollMillis}. */
   private final static long                                                     DEFAULT_FLUSH_WAIT_POLL_MILLIS = 10;
@@ -178,6 +185,7 @@ public class PageManagerFlushThread extends Thread {
    */
   private final        ConcurrentHashMap<PageId, MutablePage>     failedFlushPages = new ConcurrentHashMap<>();
   private static final long                                       FAILED_FLUSH_RETRY_INTERVAL_MS = 1_000L;
+  private static final long                                       FAILED_FLUSH_WAIT_POLL_MILLIS  = 50L;
   private              long                                       lastFailedFlushRetryMs;
   /**
    * Issue #13441: per page, the version a SYNCHRONOUS write put on its file while older copies of the page could still
@@ -200,6 +208,8 @@ public class PageManagerFlushThread extends Thread {
   private final        ConcurrentHashMap<PageId, long[]>          syncWrittenVersions = new ConcurrentHashMap<>();
   // Flush cycles completed by run(): see syncWrittenVersions
   private volatile     long                                       flushCycles         = 0;
+  // How long run() waits on an empty queue
+  private static final long                                       IDLE_POLL_MILLIS    = 1_000L;
 
   /**
    * Maximum bytes of dirty pages that may sit deferred (in {@link #deferredByDatabase}) while flushing is
@@ -283,6 +293,32 @@ public class PageManagerFlushThread extends Thread {
   final ConcurrentHashMap<BasicDatabase, AtomicLong> flushedPagesPerDatabase = new ConcurrentHashMap<>();
 
   /**
+   * Per database, the batches that entered {@link #queue} and the ones this thread is done with (issue #15871). {@link #pageIndex} counts
+   * the pages still to write, but a synchronous write takes its page out of that count while the batch being written still holds a copy
+   * of it: only the end of that batch tells that nothing of it is written any more. Read through the entry a batch carries, for the
+   * reason {@link #flushedPagesPerDatabase} is, and dropped with it by {@link #removeAllPagesOfDatabase(Database, boolean)}.
+   */
+  private final ConcurrentHashMap<BasicDatabase, BatchProgress> batchProgressPerDatabase = new ConcurrentHashMap<>();
+
+  /** How many times {@link #waitBatchesInTheQueue} looks again at once before it parks: the end of a batch follows its last page closely. */
+  private final static int BATCH_END_SPINS = 1_000;
+
+  /** The batches of one database that entered the queue, and the ones that left the pipeline. */
+  private static final class BatchProgress {
+    final AtomicLong    offered = new AtomicLong();
+    final AtomicLong    done    = new AtomicLong();
+    final AtomicInteger waiters = new AtomicInteger();
+
+    void batchDone() {
+      done.incrementAndGet();
+      if (waiters.get() > 0)
+        synchronized (this) {
+          notifyAll();
+        }
+    }
+  }
+
+  /**
    * Running total of bytes currently deferred across all suspended databases. Package-private so the white-box
    * regression test for issue #4728 can assert the backlog stays bounded.
    * <p>
@@ -359,6 +395,8 @@ public class PageManagerFlushThread extends Thread {
      * Plain field, no volatile, on the same happens-before as {@link #slotCharged}.
      */
     private AtomicLong flushProgress;
+    /** The {@link #batchProgressPerDatabase} entry this batch is counted in, captured with {@link #flushProgress}. */
+    private BatchProgress batchProgress;
 
     public PagesToFlush(final List<MutablePage> pages) {
       // removeAllPagesOfDatabase()/removePagesOfFileFromBatch() mutate this list (clear()/it.remove()) when a
@@ -506,6 +544,8 @@ public class PageManagerFlushThread extends Thread {
       // entry eagerly rather than on the database's first bounded wait keeps it exactly as bounded as it was (one
       // per open database, dropped by removeAllPagesOfDatabase) and lets the flush loop stop looking it up per page.
       batch.flushProgress = flushedPagesPerDatabase.computeIfAbsent(batch.database, k -> new AtomicLong());
+      batch.batchProgress = batchProgressPerDatabase.computeIfAbsent(batch.database, k -> new BatchProgress());
+      batch.batchProgress.offered.incrementAndGet();
       if (!slotHeld)
         batch.slotCharged.incrementAndGet();
     }
@@ -686,7 +726,7 @@ public class PageManagerFlushThread extends Thread {
     while (running || !queue.isEmpty()) {
       try {
         // FLUSH ALL THE PAGES
-        flushPagesFromQueueToDisk(null, 1_000L);
+        flushPagesFromQueueToDisk(null, IDLE_POLL_MILLIS);
 
         retryFailedFlushes();
 
@@ -723,11 +763,13 @@ public class PageManagerFlushThread extends Thread {
   }
 
   /**
-   * Waits until all the pages of a database are flushed to disk.
+   * Waits until all the pages of a database are flushed to disk, and nothing queued before that writes to its files any more.
    * <p>
    * Uses the {@link #pageIndex} as the authoritative source of truth for pending pages. Entries are added to
    * pageIndex BEFORE enqueueing and removed AFTER flushing each page, so checking pageIndex is race-free unlike
-   * checking queue + nextPagesToFlush separately.
+   * checking queue + nextPagesToFlush separately. It does not count a copy a synchronous write took out while this thread was writing its
+   * batch (see {@link #detachCopiesSupersededBy}): the newer image is on disk, but the write of the copy could still be to come, and raise
+   * the page count of a file rolled back, moved or dropped since. So the batches in the pipeline are waited for next (issue #15871).
    *
    * @return {@code true} when every page of the database reached the disk, {@code false} when the wait gave
    *     up: either interrupted, or no flush PROGRESS was observed for {@code arcadedb.flushAllPagesTimeout}
@@ -746,7 +788,7 @@ public class PageManagerFlushThread extends Thread {
       final int pending = pageIndex.pendingOf(database);
 
       if (pending <= 0)
-        return true;
+        return waitBatchesInTheQueue(database, timeoutMs);
 
       final long now = System.currentTimeMillis();
       final long flushed = flushedCounter.get();
@@ -777,6 +819,64 @@ public class PageManagerFlushThread extends Thread {
         return false;
       }
     }
+  }
+
+  /**
+   * Waits until this thread is done with the batches of the database that are in the queue, or were taken from it, at the call. The ones
+   * queued later are not waited for: the queue is FIFO. A deferred batch is done with, its pages stay in {@link #pageIndex}.
+   *
+   * @return {@code false} when interrupted, or when no batch ended for {@code timeoutMs} (0 to wait without a bound)
+   */
+  private boolean waitBatchesInTheQueue(final Database database, final long timeoutMs) {
+    final BatchProgress progress = batchProgressPerDatabase.get(database);
+    if (progress == null)
+      return true;
+
+    final long target = progress.offered.get();
+    for (int i = 0; i < BATCH_END_SPINS; i++) {
+      if (progress.done.get() >= target)
+        return true;
+      Thread.onSpinWait();
+    }
+
+    long lastDone = progress.done.get();
+    long lastProgressAt = System.currentTimeMillis();
+    progress.waiters.incrementAndGet();
+    try {
+      // A thread that is not running writes nothing
+      while (isAlive()) {
+        final long done;
+        synchronized (progress) {
+          done = progress.done.get();
+          if (done >= target)
+            return true;
+          if (done == lastDone)
+            progress.wait(flushWaitPollMillis);
+        }
+        final long now = System.currentTimeMillis();
+        if (done > lastDone) {
+          lastDone = done;
+          lastProgressAt = now;
+        } else if (timeoutMs > 0 && now - lastProgressAt > timeoutMs && progress.done.get() == lastDone) {
+          LogManager.instance().log(this, Level.SEVERE,
+              "No flush progress for %d ms with a batch of pages of database '%s' still being written: giving up the wait", null, timeoutMs,
+              database.getName());
+          return false;
+        }
+      }
+      return true;
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return false;
+    } finally {
+      progress.waiters.decrementAndGet();
+    }
+  }
+
+  /** Whether a thread waits for the end of a batch of the database (see {@link #waitBatchesInTheQueue}), for tests. */
+  public boolean isABatchWaitedFor(final Database database) {
+    final BatchProgress progress = batchProgressPerDatabase.get(database);
+    return progress != null && progress.waiters.get() > 0;
   }
 
   protected void flushPagesFromQueueToDisk(final Database database, final long timeout) throws InterruptedException, IOException {
@@ -817,7 +917,10 @@ public class PageManagerFlushThread extends Thread {
               // observe "suspended" and the unsuspend's detach picks this batch up, or we observe "not
               // suspended" (flag already cleared) and fall through to flush it normally - never a defer that
               // outlives the detach.
-              synchronized (suspendLock(db)) {
+              final Object suspendLock = suspendLock(db);
+              synchronized (suspendLock) {
+                awaitLastDeferredBatches(db, suspendLock);
+
                 // AND THE LIVENESS CHECK BELONGS HERE, AHEAD OF THE SUSPENSION ONE (issue #6303, item 1). This is
                 // the ONLY place in this class that reaches a per-database map through a batch's `database` field
                 // rather than through a live instance the caller owns, and that field can be a database that closed
@@ -870,7 +973,7 @@ public class PageManagerFlushThread extends Thread {
                   // already walked it and Phase 2 finds no entry, so the batch was never written, its pages stayed in
                   // pageIndex and pinned the database's pending count above zero until close() gave up on it. compute()
                   // runs the offer inside the map's own section for the key, so the detach sees the batch or is followed
-                  // by an entry of its own, which Phase 2 re-enqueues.
+                  // by an entry of its own, which Phase 2 detaches and writes.
                   deferredByDatabase.compute(db, (key, backlog) -> {
                     final ConcurrentLinkedQueue<PagesToFlush> deferred = backlog != null ? backlog : new ConcurrentLinkedQueue<>();
                     final Runnable hook = testHookWhileABatchIsBeingDeferred;
@@ -932,17 +1035,22 @@ public class PageManagerFlushThread extends Thread {
                     // (issue #6440), mirroring removePagesOfFileFromBatch's existing policy for the same cause.
                     LogManager.instance().log(this, Level.WARNING, "Error on flushing page '%s' to disk", e2, page);
                     ackWalFileOfAbandonedPage(page);
-                  } catch (final IOException e2) {
-                    // Double fault: the retry failed too (a fresh interrupt broke the I/O-slot spin, or the disk
-                    // genuinely errored). Do NOT let it escape and abort the batch: the remaining pages must
-                    // still be flushed and released from pageIndex or the database close would hang. This page's
-                    // WAL entry was never acked (notifyPageFlushed not reached), so it is recovered from the WAL.
+                  } catch (final IOException | RuntimeException e2) {
+                    // Double fault: the retry failed too (a fresh interrupt broke the I/O-slot spin, the disk genuinely
+                    // errored, or an unchecked failure no sibling clause of this block contains, issue #15912). Do NOT let it
+                    // escape and abort the batch: the remaining pages must still be flushed and released from pageIndex
+                    // or the database close would hang. This page's WAL entry was never acked (notifyPageFlushed not reached), so
+                    // it is recovered from the WAL.
                     LogManager.instance().log(this, Level.SEVERE,
                         "Error on flushing page '%s' to disk after interrupt, the page will be recovered from the WAL on restart",
                         e2, page);
-                    registerFailedFlush(page);
+                    keepIndexed = !tryRegisterFailedFlush(page);
                     // A re-interrupt set the flag again: clear it so the rest of the batch can reach the disk.
                     Thread.interrupted();
+                  } catch (final Error e2) {
+                    // Same as an Error of the first attempt, below
+                    keepIndexed = !tryRegisterFailedFlush(page);
+                    throw e2;
                   }
                 } catch (final DatabaseMetadataException e) {
                   // FILE DELETED, CONTINUE WITH THE NEXT PAGES. Unlike a genuine I/O failure, there is nothing
@@ -960,7 +1068,7 @@ public class PageManagerFlushThread extends Thread {
                   // once the read cache evicts it, readers see the stale on-disk version.
                   LogManager.instance().log(this, Level.SEVERE,
                       "Error on flushing page '%s' to disk, the page will be recovered from the WAL on restart", e, page);
-                  registerFailedFlush(page);
+                  keepIndexed = !tryRegisterFailedFlush(page);
                 } catch (final RuntimeException e) {
                   // Same containment as the IOException above, for an UNCHECKED failure (issue #7363). Without it
                   // an IllegalArgumentException out of PaginatedComponentFile.write() - what a file closed under
@@ -974,18 +1082,14 @@ public class PageManagerFlushThread extends Thread {
                   LogManager.instance().log(this, Level.SEVERE,
                       "Unexpected error on flushing page '%s' to disk, the page will be recovered from the WAL on restart", e,
                       page);
-                  registerFailedFlush(page);
+                  keepIndexed = !tryRegisterFailedFlush(page);
                 } catch (final Error e) {
                   // An Error (typically OutOfMemoryError, which the JVM can raise at any allocation of a starved heap) still
                   // goes to the top-level handler, but NOT at the price of the page: the finally below used to drop it from
                   // the index unwritten, so once the read cache evicted it the next read - and the next commit's version
                   // probe - got the stale file image, and that commit silently overwrote this one. Kept readable instead:
                   // as a failed flush when that can be recorded, and in the index when even that fails.
-                  try {
-                    registerFailedFlush(page);
-                  } catch (final Throwable registration) {
-                    keepIndexed = true;
-                  }
+                  keepIndexed = !tryRegisterFailedFlush(page);
                   throw e;
                 } finally {
                   // Remove from index AFTER flushing: the page is now on disk and will be
@@ -1002,6 +1106,8 @@ public class PageManagerFlushThread extends Thread {
         }
       } finally {
         nextPagesToFlush.set(null);
+        if (pagesToFlush.batchProgress != null)
+          pagesToFlush.batchProgress.batchDone();
       }
     }
   }
@@ -1175,13 +1281,12 @@ public class PageManagerFlushThread extends Thread {
    * <p>
    * {@code isSuspended(database)} is a lock-free peek: a caller that reads it {@code true} and only afterwards
    * calls the WAITING {@link #trySuspendUntil} can straddle a resume that is already in flight. If that resume
-   * (another suspender's release) fully completes - {@code suspended.remove(database)} in Phase 2, THEN Phase 3
-   * re-enqueues whatever it deferred into the ASYNC queue rather than writing it synchronously, THEN
+   * (another suspender's release) fully completes - {@code suspended.remove(database)}, THEN
    * {@code resumingDatabases.remove(database)} - before {@code trySuspendUntil}'s wait returns, that call's own
    * {@code suspended.merge} is a genuine 0-to-1 transition: this caller has become the fresh first suspender of
    * a brand-new window, not a joiner of the old one. A caller that had already decided "joined, skip the #8111
-   * drain" from the stale peek would then run its callback against files that may still be missing whatever the
-   * departed suspender re-enqueued but had not yet been picked up by the ordinary flush thread - #8111 again,
+   * drain" from the stale peek would then run its callback against files that may still be missing whatever was
+   * committed during the resume and had not yet been picked up by the ordinary flush thread - #8111 again,
    * reintroduced through this specific interleaving.
    * <p>
    * This method closes the gap by making the check and the join ONE atomic step, under the same
@@ -1248,7 +1353,7 @@ public class PageManagerFlushThread extends Thread {
    * preserved and restored) and timed, so a lost notification degrades to polling instead of a hang.
    * <p>
    * Parking here uninterruptibly is an ACCEPTED TRADEOFF (#5074 review): the wait is bounded by the
-   * resume's Phase 1, which writes at most {@code FLUSH_SUSPEND_MAX_DEFERRED_RAM} (the #4728 backpressure
+   * resume's two phases, each of which writes at most {@code FLUSH_SUSPEND_MAX_DEFERRED_RAM} (the #4728 backpressure
    * cap) of deferred pages, and the only suspenders are admin-path threads - SQL BACKUP DATABASE, database
    * verify, and HA snapshot serving, the latter capped at {@code HA_SNAPSHOT_MAX_CONCURRENT} (default 2)
    * of Undertow's 500 workers and serialized per database by {@code SnapshotHttpHandler}. No pool can be
@@ -1311,17 +1416,31 @@ public class PageManagerFlushThread extends Thread {
     return true;
   }
 
-  /** Executes the resume of the LAST suspender: flushes the deferred batches and clears the suspension. */
+  /** What the writes of a resume met on the way, reported to the caller once the whole backlog is drained. */
+  private static final class ResumeOutcome {
+    /** The interrupt flag of the resuming thread was consumed: it is raised again at the end. */
+    boolean   interrupted;
+    /** The FIRST unexpected failure of a page write, re-raised at the end. */
+    Throwable unexpected;
+  }
+
+  /**
+   * Executes the resume of the LAST suspender: writes the deferred batches and clears the suspension.
+   * <p>
+   * EVERY deferred batch is written here, before any batch committed after it (issue #15886). The ones deferred while Phase 1
+   * was writing used to go back to the tail of {@link #queue} once the suspension was cleared, behind batches committed
+   * later: an older image of a page then landed over a newer one, and once both WAL entries were acknowledged nothing could
+   * repair the file.
+   */
   private void resumeFlushing(final Database database) {
-    // Phase 1: synchronously flush all deferred batches accumulated while suspended. If the unsuspending
-    // thread (e.g. backup/HA) is interrupted, the flag is consumed ONCE for the whole flush (a set flag makes
-    // concurrentPageAccess reject every subsequent write, one throw+retry cycle per page) and restored at the
-    // end of the method, so the caller still observes its own cancellation and the re-enqueue phase below runs
-    // interrupt-free.
-    boolean restoreCallerInterrupt = false;
-    // The FIRST unexpected failure of the page loop below, re-raised once the whole backlog has been drained.
-    Throwable unexpected = null;
+    // If the unsuspending thread (e.g. backup/HA) is interrupted, the flag is consumed ONCE for the whole flush (a set flag
+    // makes concurrentPageAccess reject every subsequent write, one throw+retry cycle per page) and restored at the end of
+    // the method, so the caller still observes its own cancellation.
+    final ResumeOutcome outcome = new ResumeOutcome();
     try {
+      // Phase 1: write the batches accumulated while suspended. The database still counts as suspended, so the flush thread
+      // goes on deferring its new batches, and serving the other databases, for as long as this takes.
+      //
       // Serialized against detachPendingPages: the detach must either see these batches (and take its page out of
       // them) or run after they have all reached the disk. Otherwise a superseded copy written here could land after
       // a replicated write and roll the page version backwards.
@@ -1330,197 +1449,181 @@ public class PageManagerFlushThread extends Thread {
         final Runnable testHook = testHookAfterDeferredBacklogSnapshot;
         if (testHook != null)
           testHook.run();
-        if (deferred != null) {
-          for (final PagesToFlush batch : deferred) {
-            synchronized (batch.pages) {
-              for (final MutablePage page : batch.pages) {
-                try {
-                  // A page whose database closed mid-unsuspend is NOT written - there is nothing left to write it
-                  // to - but it still leaves the backlog through the finally below. Skipping it (which is what the
-                  // `continue`/`break` here used to do) stranded its bytes in the deferred accounting for the life
-                  // of the process, and every LATER suspension would then be throttled by that much: the drift the
-                  // blanket "reset the counter when nothing is deferred anywhere" net existed to absorb. Releasing
-                  // it at the source is exact, and per database, so no reset can ever wipe a sibling's live count.
-                  // Its WAL ack is released too (issue #6440): nothing will ever replay it once the database is
-                  // gone, and withholding the ack only strands TransactionManager.close()'s retry loop.
-                  if (batch.database.isOpen()) {
-                    if (pageManager.flushPage(page))
-                      supersedeFailedFlush(page);
-                  } else
-                    ackWalFileOfAbandonedPage(page);
-                } catch (final DatabaseMetadataException e) {
-                  // FILE DELETED, CONTINUE WITH THE NEXT PAGES. Nothing left to recover this page onto - ack its
-                  // WAL file (issue #6440), mirroring removePagesOfFileFromBatch's policy for the same cause.
-                  LogManager.instance().log(this, Level.WARNING, "Error on flushing deferred page '%s' to disk", e, page);
-                  ackWalFileOfAbandonedPage(page);
-                } catch (final InterruptedIOException e) {
-                  // Don't drop the deferred dirty page, its WAL entry was already acked: consume the flag and
-                  // retry the write once.
-                  restoreCallerInterrupt = true;
-                  Thread.interrupted();
-                  try {
-                    if (pageManager.flushPage(page))
-                      supersedeFailedFlush(page);
-                  } catch (final DatabaseMetadataException e2) {
-                    // File dropped: nothing left to recover this page onto - ack its WAL file (issue #6440).
-                    LogManager.instance().log(this, Level.WARNING, "Error on flushing deferred page '%s' to disk", e2, page);
-                    ackWalFileOfAbandonedPage(page);
-                    Thread.interrupted();
-                  } catch (final IOException e2) {
-                    // Contain every retry failure (re-interrupt, real I/O error): letting it escape would skip
-                    // the unsuspend phases below, leaving the database suspended with batches stranded in the
-                    // deferred map. An unflushed page is recovered from the WAL (its entry was never acked).
-                    // A fresh re-interrupt set the flag again: clear it so the remaining pages flush cleanly.
-                    LogManager.instance().log(this, Level.WARNING, "Error on flushing deferred page '%s' to disk", e2, page);
-                    registerFailedFlush(page);
-                    Thread.interrupted();
-                  }
-                } catch (final IOException e) {
-                  LogManager.instance().log(this, Level.WARNING, "Error on flushing deferred page '%s' to disk", e, page);
-                  registerFailedFlush(page);
-                } catch (final Throwable e) {
-                  // ONE PAGE'S UNEXPECTED FAILURE MUST NOT ABANDON THE REST OF THE BACKLOG (review of #6223). Letting
-                  // it escape this loop left every page after it in the batch without the finally below: still in
-                  // pageIndex, so this database's pending count stays above zero and the next close waits out the
-                  // whole flushAllPagesTimeout before giving up. Contained like the I/O failures above - the page is
-                  // recovered from the WAL, its ack was never given - and re-raised once the backlog is drained, so
-                  // the caller still learns that the resume failed.
-                  if (unexpected == null)
-                    unexpected = e;
-                  LogManager.instance().log(this, Level.SEVERE,
-                      "Unexpected error on flushing deferred page '%s' to disk, the page will be recovered from the WAL on restart",
-                      e, page);
-                  registerFailedFlush(page);
-                } finally {
-                  // The page leaves the deferred backlog (flushed to disk), so release its reserved RAM (issue #4728).
-                  addDeferredRAM(database, -page.getPhysicalSize());
-                  removeFromFlushIndex(page);
-                  bumpFlushProgress(batch);
-                }
-              }
-            }
-          }
-        }
+        writeDeferredBatches(database, deferred, outcome);
       }
 
     } finally {
-      // PHASES 2 TO 4 RUN EVEN IF PHASE 1 THREW. Its per-page loop contains every failure it expects (a dropped
-      // file, an interrupt, an I/O error), but an UNEXPECTED exception escaping it used to abort the rest of the
-      // resume outright: the batches deferred during Phase 1 stayed undetached - their pages pinned in pageIndex
-      // forever, so the next close of that database would wait for a drain that can never happen - and its RAM
-      // charge stayed on the cap. The caller's own finally heals the suspension COUNT, but nothing healed those.
-      // Pre-existing shape, flagged in review of #6223 and closed here rather than left open, because the phases
-      // below are pure bookkeeping: they cannot fail, and the exception still propagates after them.
-      //
-      // THE ONE CASE THIS DOES NOT COVER, and the reason it is an accepted residual rather than an oversight: the
-      // per-page finally itself throwing. Every failure of the WRITE is contained per page now, so the loop always
-      // reaches the end of the backlog; a finally that fails abandons the pages after it, which keep their pageIndex
-      // entry, so this database's pending count stays above zero and its next close waits out
-      // arcadedb.flushAllPagesTimeout before giving up - preserving the WAL, so those pages are recovered on the
-      // next open rather than lost. Covering it would put a try/finally around the release of every deferred page,
-      // on the resume path of every one of them, to defend against three field reads on a MutablePage.
-
-      // Phase 2 + Phase 3a: under the per-database lock, clear the suspension refcount AND atomically detach
-      // any batches deferred during Phase 1. Holding the lock makes this transition mutually exclusive with
-      // the suspended-check + defer in flushPagesFromQueueToDisk: once the flag is cleared no further batch
-      // can be added to deferredByDatabase for this database, and every batch deferred up to that point is
-      // detached exactly once. A single detach therefore suffices - nothing can repopulate the map behind us.
-      // New suspenders are still gated out by resumingDatabases (removed by the caller AFTER Phase 3b), so
-      // the count going 1 to 0 here cannot interleave with a concurrent acquire.
-      final ConcurrentLinkedQueue<PagesToFlush> newDeferred;
-      synchronized (suspendLock(database)) {
-        suspended.remove(database);
-        newDeferred = deferredByDatabase.remove(database);
-      }
-
-      // Phase 3b: re-enqueue the detached batches into the main queue so the background thread picks them up.
-      // They are appended to the tail of the queue, so if any post-unsuspend commits have already been
-      // enqueued they will be flushed first. WAL-based recovery guarantees correctness even if the flush order
-      // differs from commit order. The reservation below can WAIT (this database is at its bound), and that wait is
-      // deliberately done OUTSIDE the lock: the only consumer that frees a slot is the flush thread, which needs the
-      // same per-database lock to make progress, so holding it across the wait would deadlock.
-      //
-      // AND IT RUNS INTERRUPT-FREE (issue #9832). The reservation is not an edge case that needs unusual load: a resume
-      // can carry more batches than the database's whole budget, so the loop routinely fills it with its own batches
-      // and then waits. An interrupt there used to `break` out of the loop and drop every batch it had not reached -
-      // out of the deferred map (Phase 3a detached them) and never in the queue, so nothing could see them again:
-      // their pageIndex entries pinned this database's pending count above zero for good, failing every later backup,
-      // verify, HA snapshot and file freeze on their first drain, and their WAL acks were never released. Phase 1
-      // consumed the flag only as a side effect of a page write failing on it, so a thread interrupted with nothing
-      // left to write, or interrupted DURING this loop, reached the wait with it set. It is consumed unconditionally
-      // here instead, and a fresh interrupt during the wait is consumed and the reservation retried; both are restored
-      // with Phase 1's in the same place at the end, so the caller still observes its own cancellation.
-      if (newDeferred != null) {
-        if (Thread.interrupted())
-          restoreCallerInterrupt = true;
-
-        boolean pipelineClosed = false;
-        for (final PagesToFlush batch : newDeferred) {
-          // The batch moves back to the main queue and leaves the deferred backlog accounting (issue #4728).
-          addDeferredRAM(database, -batchRAM(batch));
-
-          if (!pipelineClosed) {
-            // Re-entering the pipeline goes through the same admission control as any other enqueue (#6259): the
-            // batch gave its slot back when the flush thread polled it, and a resume can carry thousands of them, so
-            // without a reservation this loop could exhaust the database's budget under a committer that is holding
-            // one - putting that committer's offer back inside the page-manager lock, which is the whole bug.
-            boolean reserved = false;
-            boolean enqueued = false;
-            try {
-              while (true) {
-                try {
-                  reserved = reserveQueueSlot(database);
-                  break;
-                } catch (final InterruptedException e) {
-                  // The flag is already cleared by the throw, so the retry parks normally until a slot frees up or the
-                  // flush thread shuts down; only a further interrupt brings it back here. Deliberately uncapped: a
-                  // caller interrupting in a tight loop only delays the resume, while giving up would abandon the batch.
-                  // reserveQueueSlot cannot park past a shutdown either - it re-checks `running` every poll interval.
-                  restoreCallerInterrupt = true;
-                }
-              }
-              if (reserved && running) {
-                offerBatch(batch, true);
-                enqueued = true;
-              }
-            } finally {
-              if (reserved && !enqueued)
-                releaseQueueReservation(database);
-            }
-            if (enqueued)
-              continue;
-            // SHUTTING DOWN: the one case where giving up is right. This batch and every one after it is released
-            // below rather than dropped on the floor.
-            pipelineClosed = true;
-          }
-          abandonBatchOnShutdown(batch);
-        }
-      }
-
-      // Phase 4: this database's backlog has provably ended, so release whatever is still charged to it - and ONLY
-      // to it. The suspension was cleared under suspendLock in Phase 2 and resumingDatabases keeps a new suspender
-      // out until the caller's finally, so nothing can defer another of its batches behind us (the same argument
-      // Phase 2 rests on). With Phase 1 now releasing every page it skips, this should always find zero; it stays as
-      // the per-database safety net that the old blanket "if nothing is deferred anywhere, zero the counters" reset
-      // was - that one read `deferredByDatabase.isEmpty()` on this thread while the flush thread could be deferring
-      // the FIRST batch of an unrelated database, and would then wipe that database's fresh charge (review of #6200).
-      releaseResidualDeferredRAM(database);
-
-      if (restoreCallerInterrupt)
-        // Consumed during Phase 1 or Phase 3b: restore it so the caller still observes its own cancellation.
-        Thread.currentThread().interrupt();
+      // PHASE 2 RUNS EVEN IF PHASE 1 THREW: the batches deferred during Phase 1 would otherwise stay undetached, their pages
+      // pinned in pageIndex and their RAM charged to the cap for good. The one case not covered is the per-page finally of
+      // writeDeferredBatches itself throwing: the pages after it keep their pageIndex entry, the next close of the database
+      // waits out arcadedb.flushAllPagesTimeout and preserves the WAL, and they are recovered on the next open.
+      resumeWithTheLastDeferredBatches(database, outcome);
     }
 
-    if (unexpected != null) {
+    if (outcome.unexpected != null) {
       // Raised only now, with the backlog drained and the suspension cleared: the caller must still learn that its
       // resume failed, but not at the price of a pipeline left holding pages nothing will ever take out of it.
-      if (unexpected instanceof final RuntimeException runtime)
+      if (outcome.unexpected instanceof final RuntimeException runtime)
         throw runtime;
-      if (unexpected instanceof final Error error)
+      if (outcome.unexpected instanceof final Error error)
         throw error;
       throw new RuntimeException("Error on flushing the deferred pages of database '" + database.getName() + "'",
-          unexpected);
+          outcome.unexpected);
     }
+  }
+
+  /**
+   * Phase 2 of the resume: writes the batches deferred during Phase 1 with the flush thread held off this database, then
+   * clears the suspension.
+   * <p>
+   * Under suspendLock the flush thread is told to wait AND the backlog is detached, so every batch it polled before is in
+   * the backlog and every other one waits, in its hands or in the queue, until these are on disk. It waits by parking on the
+   * monitor, not by contending for it: {@link #trySuspendUntil} takes the same monitor with the JVM-wide page-manager lock
+   * held and a deadline to respect, so no page is written while holding it. The other databases wait behind it no longer
+   * than for this thread writing the same batches itself, which is what it did when they went back to the queue.
+   */
+  private void resumeWithTheLastDeferredBatches(final Database database, final ResumeOutcome outcome) {
+    // Consumed also when Phase 1 had nothing to write, or it would fail the first write below
+    if (Thread.interrupted())
+      outcome.interrupted = true;
+
+    // Resolved once: a close racing this resume forgets the monitor, and the flush thread may be parked on this one
+    final Object suspendLock = suspendLock(database);
+    try {
+      synchronized (replayDrainLock(database)) {
+        final ConcurrentLinkedQueue<PagesToFlush> lastDeferred;
+        synchronized (suspendLock) {
+          lastDeferred = deferredByDatabase.remove(database);
+          if (lastDeferred != null)
+            writingLastDeferred.add(database);
+          else
+            // NOTHING WAS DEFERRED MEANWHILE, THE COMMON CASE: RESUMED IN THE SAME STEP
+            suspended.remove(database);
+        }
+        writeDeferredBatches(database, lastDeferred, outcome);
+      }
+    } finally {
+      synchronized (suspendLock) {
+        // New suspenders are still gated out by resumingDatabases, removed by the caller after this
+        suspended.remove(database);
+        writingLastDeferred.remove(database);
+        suspendLock.notifyAll();
+      }
+
+      // This database's backlog has provably ended, so release whatever is still charged to it - and ONLY to it: nothing can
+      // defer another of its batches until the caller lets a new suspender in. Every page written or skipped above released
+      // its own bytes, so this should always find zero; it is the per-database safety net (review of #6200).
+      releaseResidualDeferredRAM(database);
+
+      if (outcome.interrupted)
+        // Consumed by one of the two phases: restore it so the caller still observes its own cancellation.
+        Thread.currentThread().interrupt();
+    }
+  }
+
+  /**
+   * Parks the flush thread while the resume of the database writes its last deferred batches (issue #15886). Called with the
+   * database's {@code suspendLock} held, before anything is decided about the batch just polled.
+   */
+  private void awaitLastDeferredBatches(final Database database, final Object suspendLock) {
+    while (writingLastDeferred.contains(database))
+      try {
+        // Timed, so a lost notification degrades to polling
+        suspendLock.wait(100);
+      } catch (final InterruptedException e) {
+        // A shutdown request, never permission to drop the batch already polled (#4924): stop accepting work and go on. The
+        // flag stays consumed, since any page write is rejected while it is set.
+        running = false;
+      }
+  }
+
+  /** Writes detached deferred batches in the order they were committed. Called with the database's {@link #replayDrainLock} held. */
+  private void writeDeferredBatches(final Database database, final ConcurrentLinkedQueue<PagesToFlush> deferred,
+      final ResumeOutcome outcome) {
+    if (deferred == null)
+      return;
+
+    for (final PagesToFlush batch : deferred) {
+      synchronized (batch.pages) {
+        for (final MutablePage page : batch.pages) {
+          boolean keepIndexed = false;
+          try {
+            // A page whose database closed mid-unsuspend is NOT written - there is nothing left to write it
+            // to - but it still leaves the backlog through the finally below. Skipping it (which is what the
+            // `continue`/`break` here used to do) stranded its bytes in the deferred accounting for the life
+            // of the process, and every LATER suspension would then be throttled by that much: the drift the
+            // blanket "reset the counter when nothing is deferred anywhere" net existed to absorb. Releasing
+            // it at the source is exact, and per database, so no reset can ever wipe a sibling's live count.
+            // Its WAL ack is released too (issue #6440): nothing will ever replay it once the database is
+            // gone, and withholding the ack only strands TransactionManager.close()'s retry loop.
+            if (batch.database.isOpen()) {
+              if (pageManager.flushPage(page))
+                supersedeFailedFlush(page);
+            } else
+              ackWalFileOfAbandonedPage(page);
+          } catch (final DatabaseMetadataException e) {
+            // FILE DELETED, CONTINUE WITH THE NEXT PAGES. Nothing left to recover this page onto - ack its
+            // WAL file (issue #6440), mirroring removePagesOfFileFromBatch's policy for the same cause.
+            LogManager.instance().log(this, Level.WARNING, "Error on flushing deferred page '%s' to disk", e, page);
+            ackWalFileOfAbandonedPage(page);
+          } catch (final InterruptedIOException e) {
+            // Don't drop the deferred dirty page, its WAL entry was already acked: consume the flag and
+            // retry the write once.
+            outcome.interrupted = true;
+            Thread.interrupted();
+            try {
+              if (pageManager.flushPage(page))
+                supersedeFailedFlush(page);
+            } catch (final DatabaseMetadataException e2) {
+              // File dropped: nothing left to recover this page onto - ack its WAL file (issue #6440).
+              LogManager.instance().log(this, Level.WARNING, "Error on flushing deferred page '%s' to disk", e2, page);
+              ackWalFileOfAbandonedPage(page);
+              Thread.interrupted();
+            } catch (final IOException e2) {
+              // Contain every retry failure (re-interrupt, real I/O error): letting it escape would skip
+              // the unsuspend phases below, leaving the database suspended with batches stranded in the
+              // deferred map. An unflushed page is recovered from the WAL (its entry was never acked).
+              // A fresh re-interrupt set the flag again: clear it so the remaining pages flush cleanly.
+              LogManager.instance().log(this, Level.WARNING, "Error on flushing deferred page '%s' to disk", e2, page);
+              keepIndexed = !tryRegisterFailedFlush(page);
+              Thread.interrupted();
+            } catch (final Throwable e2) {
+              // No sibling clause of this block contains it (issue #15912)
+              keepIndexed = !containUnexpectedFailure(page, e2, outcome);
+              Thread.interrupted();
+            }
+          } catch (final IOException e) {
+            LogManager.instance().log(this, Level.WARNING, "Error on flushing deferred page '%s' to disk", e, page);
+            keepIndexed = !tryRegisterFailedFlush(page);
+          } catch (final Throwable e) {
+            keepIndexed = !containUnexpectedFailure(page, e, outcome);
+          } finally {
+            // The page leaves the deferred backlog (flushed to disk), so release its reserved RAM (issue #4728).
+            addDeferredRAM(database, -page.getPhysicalSize());
+            if (!keepIndexed)
+              removeFromFlushIndex(page);
+            bumpFlushProgress(batch);
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * ONE PAGE'S UNEXPECTED FAILURE MUST NOT ABANDON THE REST OF THE BACKLOG (review of #6223). Letting it escape the loop of
+   * {@link #writeDeferredBatches} left every page after it in {@code pageIndex}, so the database's pending count stayed above
+   * zero and the next close waited out the whole flushAllPagesTimeout before giving up. Contained like an I/O failure - the
+   * page is recovered from the WAL, its ack was never given - and re-raised once the backlog is drained, so the caller still
+   * learns that the resume failed.
+   *
+   * @return as {@link #tryRegisterFailedFlush}
+   */
+  private boolean containUnexpectedFailure(final MutablePage page, final Throwable e, final ResumeOutcome outcome) {
+    if (outcome.unexpected == null)
+      outcome.unexpected = e;
+    LogManager.instance().log(this, Level.SEVERE,
+        "Unexpected error on flushing deferred page '%s' to disk, the page will be recovered from the WAL on restart", e, page);
+    return tryRegisterFailedFlush(page);
   }
 
   public boolean isSuspended(final Database database) {
@@ -1574,27 +1677,6 @@ public class PageManagerFlushThread extends Thread {
         removeFromFlushIndex(page);
         ackWalFileOfAbandonedPage(page);
       }
-    }
-  }
-
-  /**
-   * Gives up on a deferred batch the resume cannot put back into the pipeline because the flush thread is shutting
-   * down (issue #9832). It still leaves {@link #pageIndex}, so it cannot pin the database's pending count above zero -
-   * which is what used to make every later drain of that database time out. Its WAL ack is released only when the
-   * database is already closed, like {@link #abandonBatch}: while the database is open its files still exist, the
-   * page was simply never written, and the un-acked WAL entry is what replays it on the next open (see
-   * {@link #ackWalFileOfAbandonedPage}). Same outcome as a publication refused during shutdown in
-   * {@link #scheduleFlushOfPages(List, BasicDatabase)}.
-   */
-  private void abandonBatchOnShutdown(final PagesToFlush batch) {
-    if (batch.database != null && !batch.database.isOpen()) {
-      abandonBatch(batch);
-      return;
-    }
-    synchronized (batch.pages) {
-      for (final MutablePage page : batch.pages)
-        removeFromFlushIndex(page);
-      logFailedEnqueue(batch.pages);
     }
   }
 
@@ -1845,6 +1927,37 @@ public class PageManagerFlushThread extends Thread {
     return failedFlushPages.size();
   }
 
+  /**
+   * Whether a committed page of the database is missing from its file because its write failed (issue #15918). Such a page is not
+   * counted as pending, see {@link #registerFailedFlush}, so whoever needs the files to be complete asks this too. One emptiness
+   * check in the steady state.
+   */
+  boolean hasFailedFlushOf(final Database database) {
+    if (failedFlushPages.isEmpty())
+      return false;
+    for (final MutablePage page : failedFlushPages.values())
+      if (isOfOpenInstance(page) && database.equals(page.getPageId().getDatabase()))
+        return true;
+    return false;
+  }
+
+  /**
+   * Gives {@link #retryFailedFlushes} the time to write the failed pages of the database. The writes stay on the flush thread: made
+   * by the caller, one could land over a newer copy that thread is writing. Not worth waiting for while the database is suspended,
+   * since nothing is retried then.
+   *
+   * @return {@code true} when no failed page is left, {@code false} when one still is at the deadline
+   */
+  boolean waitFailedFlushesOfDatabaseUntil(final Database database, final long deadlineMillis) throws InterruptedException {
+    while (hasFailedFlushOf(database)) {
+      final long remaining = deadlineMillis - System.currentTimeMillis();
+      if (remaining <= 0 || isSuspended(database))
+        return false;
+      Thread.sleep(Math.min(remaining, FAILED_FLUSH_WAIT_POLL_MILLIS));
+    }
+    return true;
+  }
+
   /** The version of the newest copy of the page still waiting to reach its file (queued or failed), -1 when none. Nothing allocated. */
   long pendingVersionOf(final PageId pageId) {
     long version = -1;
@@ -1871,6 +1984,22 @@ public class PageManagerFlushThread extends Thread {
     if (page != null)
       return new CachedPage(page, true);
     return null;
+  }
+
+  /** @return {@code false} when even the registration failed (a starved heap): the page must then stay in {@link #pageIndex} */
+  boolean tryRegisterFailedFlush(final MutablePage page) {
+    try {
+      registerFailedFlush(page);
+      return true;
+    } catch (final Throwable registration) {
+      if (failedFlushPages.get(page.getPageId()) == page)
+        // Failed after the copy was recorded: the retry owns it, and nothing would ever take it out of the index
+        return true;
+      // Also on the copy itself, for the replay, which has taken it out of the index and puts it back
+      page.markMissingFromFile();
+      pageIndex.markMissingFromFile(page.getPageId());
+      return false;
+    }
   }
 
   /**
@@ -1900,7 +2029,7 @@ public class PageManagerFlushThread extends Thread {
    * wait gave up, which preserves the WAL whatever the acks say.
    * <p>
    * Not counted as pending: {@link #waitAllPagesOfDatabaseAreFlushed} keeps the #4928 guarantee of never hanging on a
-   * page the disk refuses.
+   * page the disk refuses. Whoever copies the files or declares them durable asks {@link #hasFailedFlushOf} too (#15918).
    */
   void registerFailedFlush(final MutablePage page) {
     final Database database = (Database) page.getPageId().getDatabase();
@@ -1917,30 +2046,50 @@ public class PageManagerFlushThread extends Thread {
       return;
     }
 
+    final Runnable testHook = testHookBeforeAFailedFlushIsKept;
+    if (testHook != null)
+      testHook.run();
+
     failedFlushPages.merge(page.getPageId(), page, PageManagerFlushThread::newerFailedCopy);
 
     if (!database.isOpen()) {
-      // By identity, as the purge does: another instance of the path can hold the entry of an equal PageId
-      final boolean[] removed = new boolean[1];
-      failedFlushPages.computeIfPresent(page.getPageId(), (id, kept) -> {
-        if (kept != page)
-          return kept;
-        removed[0] = true;
-        return null;
-      });
-      if (removed[0])
+      if (takeBackFailedFlush(page))
         ackWalFileOfAbandonedPage(page);
+    } else if (isOlderThanASyncWrite(page) && takeBackFailedFlush(page)) {
+      // Asked again AFTER the registration (issue #15919): a synchronous write that landed since the first look walked the pipeline
+      // without finding this copy. It recorded its version before that walk, and the record outlives the flush cycle this copy
+      // belongs to, so either the walk sees the copy or this look sees the record
+      page.markSupersededOnDisk();
+      ackWalFileOfAbandonedPage(page);
     }
   }
 
   /**
-   * The copy {@link #registerFailedFlush} keeps when the page already has one. Same instance: the newer version. Two instances of the
-   * same path (equal {@link PageId}s): the copy of the instance that is still open, whatever the versions say. Without that, a failure
-   * of a closing instance that passed the first open check could replace the copy of the next instance on the path, and the second
-   * check would then take it out by identity, leaving the next instance with no copy and the stale file image. Open state rather than
-   * database identity: a {@link PageId} can carry the embedded database or a wrapper of the same instance.
+   * Takes back a copy just registered, by identity, as the purge does: another instance of the path can hold the entry of an equal
+   * {@link PageId}.
+   *
+   * @return {@code false} when the copy was not there any more: who took it out answers for its WAL ack
    */
-  private static MutablePage newerFailedCopy(final MutablePage current, final MutablePage failed) {
+  private boolean takeBackFailedFlush(final MutablePage page) {
+    final boolean[] removed = new boolean[1];
+    failedFlushPages.computeIfPresent(page.getPageId(), (id, kept) -> {
+      if (kept != page)
+        return kept;
+      removed[0] = true;
+      return null;
+    });
+    return removed[0];
+  }
+
+  /**
+   * The copy {@link #registerFailedFlush} and {@link FlushPageIndex#putBackFailed} keep when the page already has one. Same instance:
+   * the newer version. Two instances of the same path (equal {@link PageId}s): the copy of the instance that is still open, whatever
+   * the versions say. Without that, a failure of a closing instance that passed the first open check could replace the copy of the next
+   * instance on the path, and the second check would then take it out by identity, leaving the next instance with no copy and the stale
+   * file image. Open state rather than database identity: a {@link PageId} can carry the embedded database or a wrapper of the same
+   * instance.
+   */
+  static MutablePage newerFailedCopy(final MutablePage current, final MutablePage failed) {
     if (!isOfOpenInstance(current))
       return failed;
     if (!isOfOpenInstance(failed))
@@ -2057,7 +2206,8 @@ public class PageManagerFlushThread extends Thread {
         // is gone and, since databases compare by PATH, a database reopened at the same path in the meantime would
         // be the one that resolved. Removing it here is what makes that window not exist rather than merely
         // survivable (issue #6281 review, round 9; the slot it held goes with the budget dropped below).
-        queue.remove(pagesToFlush);
+        if (queue.remove(pagesToFlush) && pagesToFlush.batchProgress != null)
+          pagesToFlush.batchProgress.batchDone();
       }
 
     // Also clean index entries for pages currently being flushed, and forget the database's pending count with them
@@ -2083,12 +2233,14 @@ public class PageManagerFlushThread extends Thread {
     synchronized (suspendLock(database)) {
       suspended.remove(database);
       resumingDatabases.remove(database);
+      writingLastDeferred.remove(database);
       droppedDeferred = deferredByDatabase.remove(database);
     }
     // Only now, or a defer racing the block above would resolve a FRESH monitor and be excluded by nothing.
     suspendLocks.remove(database);
     replayDrainLocks.remove(database);
     flushedPagesPerDatabase.remove(database);
+    batchProgressPerDatabase.remove(database);
     // Its pipeline budget goes with the rest of its bookkeeping (#6281). Batches of this database may still be in the
     // queue - emptied above, but still there - and will be polled after this: releaseSlotOfPolledBatch finds no entry
     // and does nothing, which is the right answer for a budget that no longer exists. Dropping it here is what keeps
@@ -2244,10 +2396,9 @@ public class PageManagerFlushThread extends Thread {
    * (issue #13441). O(1), per page and not per database, so a database that mixes the two modes (an index compaction
    * writes synchronously while the commits of the same database flush asynchronously) pays for the pages it actually
    * has pending. The newest pending copy of a page stays indexed until it reaches the disk (removeFromFlushIndex runs
-   * AFTER the write), older copies queued with it are flushed before it in FIFO order, and a failed copy is kept in
-   * failedFlushPages. A copy can only outlive its entry when a NEWER copy was written first (the backlog of a
-   * suspension, re-enqueued behind the commits made since), and that copy already reverts the page on its own,
-   * whatever happens here; the full walk of detachPendingPages is kept for the replay path, which must not trust this.
+   * AFTER the write), older copies queued with it are flushed before it in FIFO order, the backlog of a suspension
+   * included (issue #15886), and a failed copy is kept in failedFlushPages. The full walk of detachPendingPages is kept
+   * for the replay path, which must not trust this.
    */
   boolean hasPendingCopy(final PageId pageId) {
     return pageIndex.get(pageId) != null || (!failedFlushPages.isEmpty() && failedFlushPages.get(pageId) != null);

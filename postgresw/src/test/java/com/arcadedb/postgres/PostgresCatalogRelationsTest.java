@@ -443,8 +443,9 @@ class PostgresCatalogRelationsTest {
 
       // FORCE_QUOTE names a column the way the client announced it, so a duplicate is forced like its first.
       final StringBuilder row = new StringBuilder();
-      PostgresCopyStatement.parse("COPY (select 1) TO STDOUT WITH (FORMAT csv, FORCE_QUOTE (\"?column?\"))")
-          .appendRow(row, new String[] { "a", "b", "r" }, answer.columns.keySet().toArray(new String[0]));
+      PostgresCopyStatementTest.appendRow(
+          PostgresCopyStatement.parse("COPY (select 1) TO STDOUT WITH (FORMAT csv, FORCE_QUOTE (\"?column?\"))"), row,
+          new String[] { "a", "b", "r" }, answer.columns.keySet().toArray(new String[0]));
       assertThat(row.toString()).isEqualTo("\"a\",\"b\",r\n");
     }
 

@@ -22,33 +22,44 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.RecordVetoedException;
+import com.arcadedb.exception.VertexNotFoundException;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.EdgeLinkedList;
 import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.HeapEstimator;
+import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.utility.LongRangeList;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.logging.Level;
 
@@ -89,6 +100,14 @@ import java.util.logging.Level;
  * rows of a batch no refresh. The holds cost what the map already costs: one entry per replaced record (and per
  * re-attached heavy edge) in its bucket, for the length of the statement, and a page whose next append slot is held is
  * passed over until the statement ends.
+ * <p>
+ * <b>What a statement that keeps writing labels costs.</b> Every replacement leaves heap behind until the statement ends: its
+ * entries here, and the records the transaction rewrote for it, whose freed slots it does not reuse. A statement that relabels
+ * the same node once per row - a {@code SET n:L} and a {@code REMOVE n:L} over millions of rows, a net change of nothing -
+ * therefore held heap in proportion to its rows, which no limit saw, and ended the JVM with an {@code OutOfMemoryError} (issue
+ * #15421). So each replacement is charged to the heap budget of the queries before it writes anything
+ * ({@link #chargeHeap}), and the charge is given back with the held positions: such a statement is refused alone, with the
+ * error of the budget, and its transaction rolls back.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -100,6 +119,16 @@ public final class LabelReplacements {
    * {@code $CONTEXT} and fall back to the database's global variables when missing.
    */
   private static final String   CONTEXT_KEY   = "$cypher.labelReplacements";
+  /** What the heap budget is charged for, as its refusal names it. */
+  static final         String   HEAP_OPERATION = "label write";
+  /**
+   * The heap one replaced vertex leaves behind until the statement ends, its properties aside: the entries of the maps here, the
+   * held position, and what the transaction keeps of the deleted record and of its copy. Measured (issue #15421) at about 700
+   * bytes for a vertex with no property, over 40,000 replacements of one vertex in one transaction.
+   */
+  static final         int      REPLACED_VERTEX_BYTES = 704;
+  /** The same for each edge re-attached to the replacement, measured at 460 (lightweight) to 830 bytes with no property. */
+  static final         int      REPLACED_EDGE_BYTES   = 768;
 
   private final Map<RID, Vertex> vertices = new HashMap<>();
   private final Map<RID, Edge>   edges    = new HashMap<>();
@@ -124,6 +153,11 @@ public final class LabelReplacements {
   private final List<Undo> journal = new ArrayList<>();
   // HOW MANY SNAPSHOTS copy() HANDED OUT THAT release() HAS NOT TAKEN BACK YET
   private       int        liveSnapshots;
+  // WHAT THE REPLACEMENTS ARE CHARGED TO, THE HEAP BUDGET OF THE QUERIES (ISSUE #15421): CREATED BY THE FIRST REPLACEMENT OF A
+  // STATEMENT'S MAP, AND NEVER FOR A PRIVATE MAP, WHICH HAS NO QUERY TO CHARGE
+  private       OperationHeapLimit heap;
+  // SET ONCE THE CHARGE WAS GIVEN BACK: THE STATEMENT IS OVER, AND NOTHING WOULD GIVE A LATER CHARGE BACK
+  private       boolean            heapReleased;
 
   private record Undo(Map<Object, Object> map, Object key, Object previous) {
   }
@@ -184,9 +218,14 @@ public final class LabelReplacements {
 
   /**
    * Hands back the position of every record this map replaced, which {@link #replace} held so that no insert could reuse the
-   * RID while a binding may still name it (issue #12336). The map itself is left as it is.
+   * RID while a binding may still name it (issue #12336), and gives back the heap the replacements were charged. The map itself
+   * is left as it is.
    */
   public void releaseHeldPositions() {
+    // The statement is over: what its replacements were charged goes back to the heap budget (issue #15421)
+    heapReleased = true;
+    if (heap != null)
+      heap.release();
     if (database == null || positionsReleased)
       return;
     positionsReleased = true;
@@ -218,7 +257,15 @@ public final class LabelReplacements {
   public Object distinctKey(final Object value) {
     if (origins.isEmpty())
       return value;
+    return distinctKey(value, value instanceof List<?> || value instanceof Map<?, ?> ? new IdentityHashMap<>() : null);
+  }
 
+  /**
+   * @param keys the key of each list and map met so far, by identity: a container held at several positions is read once.
+   *             {@code null} for a value that is no container, which holds nothing to remember
+   */
+  @SuppressWarnings("PMD.CompareObjectsWithEquals") // identity says whether the element was replaced: a copy is built only then
+  private Object distinctKey(final Object value, final IdentityHashMap<Object, Object> keys) {
     if (value instanceof Vertex || value instanceof Edge) {
       final Identifiable origin = originOf((Identifiable) value);
       return origin != null ? origin.getIdentity() : value;
@@ -251,32 +298,47 @@ public final class LabelReplacements {
 
     // A lazy range holds numbers only: walking it would materialise what it exists not to
     if (value instanceof List<?> list && !(value instanceof LongRangeList)) {
+      final Object known = keys.get(value);
+      if (known != null)
+        return known;
       List<Object> rebuilt = null;
       for (int i = 0; i < list.size(); i++) {
         final Object element = list.get(i);
-        final Object key = distinctKey(element);
+        final Object key = distinctKey(element, containerKeys(element, keys));
         if (key != element && rebuilt == null)
           rebuilt = new ArrayList<>(list);
         if (rebuilt != null)
           rebuilt.set(i, key);
       }
-      return rebuilt != null ? rebuilt : value;
+      final Object answer = rebuilt != null ? rebuilt : value;
+      keys.put(value, answer);
+      return answer;
     }
 
     if (value instanceof Map<?, ?> map) {
+      final Object known = keys.get(value);
+      if (known != null)
+        return known;
       Map<Object, Object> rebuilt = null;
       for (final Map.Entry<?, ?> entry : map.entrySet()) {
         final Object element = entry.getValue();
-        final Object key = distinctKey(element);
+        final Object key = distinctKey(element, containerKeys(element, keys));
         if (key != element && rebuilt == null)
           rebuilt = new LinkedHashMap<>(map);
         if (rebuilt != null)
           rebuilt.put(entry.getKey(), key);
       }
-      return rebuilt != null ? rebuilt : value;
+      final Object answer = rebuilt != null ? rebuilt : value;
+      keys.put(value, answer);
+      return answer;
     }
 
     return value;
+  }
+
+  /** The memory of the containers met, for an element that is one: an element that is not holds nothing to remember. */
+  private static IdentityHashMap<Object, Object> containerKeys(final Object element, final IdentityHashMap<Object, Object> keys) {
+    return element instanceof List<?> || element instanceof Map<?, ?> ? keys : null;
   }
 
   /**
@@ -325,7 +387,7 @@ public final class LabelReplacements {
    */
   public Snapshot copy() {
     ++liveSnapshots;
-    return new Snapshot(journal.size());
+    return new Snapshot(journal.size(), chargedHeapBytes());
   }
 
   /**
@@ -350,6 +412,9 @@ public final class LabelReplacements {
           releasePosition((RID) undo.key);
       }
     }
+    // ... and they hold no heap: what they were charged since the snapshot goes back (issue #15421)
+    if (heap != null && heap.getChargedBytes() > snapshot.chargedHeapBytes)
+      heap.release(heap.getChargedBytes() - snapshot.chargedHeapBytes);
   }
 
   /**
@@ -364,6 +429,38 @@ public final class LabelReplacements {
       journal.clear();
   }
 
+  /**
+   * The estimated bytes the replacements recorded so far hold charged to the heap budget of the queries: none for a private map,
+   * while the budget is disabled, and once the statement has ended.
+   */
+  long chargedHeapBytes() {
+    return heap != null ? heap.getChargedBytes() : 0L;
+  }
+
+  /**
+   * Charges the heap budget of the queries for one replacement, before it writes anything: a refusal leaves the vertex as it was
+   * (issue #15421). An estimate, as every charge to the budget is: the fixed cost of a replaced record plus what its properties
+   * take, which the replacement holds in memory until the statement ends.
+   */
+  private void chargeHeap(final MutableVertex newVertex, final List<EdgeToMigrate> toMigrate) {
+    if (owner == null || heapReleased)
+      return;
+    if (heap == null)
+      heap = OperationHeapLimit.of(owner, HEAP_OPERATION);
+    if (!heap.isCharging())
+      return;
+    long bytes = REPLACED_VERTEX_BYTES + (long) REPLACED_EDGE_BYTES * toMigrate.size();
+    for (final Object value : newVertex.propertiesAsMap().values())
+      bytes += HeapEstimator.HASH_ENTRY_BYTES + HeapEstimator.estimate(value);
+    for (final EdgeToMigrate edge : toMigrate) {
+      final Object[] properties = edge.properties;
+      // Alternating name and value: the names are shared by every record of the type
+      for (int i = 1; i < properties.length; i += 2)
+        bytes += HeapEstimator.HASH_ENTRY_BYTES + HeapEstimator.estimate(properties[i]);
+    }
+    heap.charge(bytes);
+  }
+
   /** How many undo entries the journal holds: for tests, which check it is emptied once no snapshot is live. */
   int journalSize() {
     return journal.size();
@@ -375,16 +472,20 @@ public final class LabelReplacements {
    */
   public static final class Snapshot {
     private final int     mark;
+    // What the replacements recorded before the snapshot were charged to the heap budget
+    private final long    chargedHeapBytes;
     private       boolean released;
 
-    private Snapshot(final int mark) {
+    private Snapshot(final int mark, final long chargedHeapBytes) {
       this.mark = mark;
+      this.chargedHeapBytes = chargedHeapBytes;
     }
   }
 
   /**
    * Follows the replacement chain of a vertex - a node can be relabelled more than once in the same clause - and
-   * returns the live record, or the argument itself when it was never replaced.
+   * returns the live record, or the argument itself when it was never replaced. The entry of the record asked for is
+   * pointed straight at the live record on the way, so a chain is walked once from each record it holds.
    */
   public Vertex resolve(final Vertex vertex) {
     if (vertex == null || vertices.isEmpty())
@@ -396,8 +497,15 @@ public final class LabelReplacements {
     if (current == null)
       return vertex;
     Vertex next;
-    while ((next = vertices.get(current.getIdentity())) != null)
+    boolean chained = false;
+    while ((next = vertices.get(current.getIdentity())) != null) {
       current = next;
+      chained = true;
+    }
+    // The next reading of the same binding takes one step: the rows a barrier holds all name the node as it was matched, and a
+    // statement that relabels it once per row walked a chain one replacement longer for each of them (issue #15421)
+    if (chained)
+      put(vertices, rid, current);
     return current;
   }
 
@@ -417,8 +525,14 @@ public final class LabelReplacements {
     if (current == null)
       return edge;
     Edge next;
-    while ((next = edges.get(current.getIdentity())) != null)
+    boolean chained = false;
+    while ((next = edges.get(current.getIdentity())) != null) {
       current = next;
+      chained = true;
+    }
+    // As for a vertex: the next reading of the same binding takes one step
+    if (chained)
+      put(edges, rid, current);
     return current;
   }
 
@@ -568,6 +682,19 @@ public final class LabelReplacements {
    * @return the vertex that now holds the identity of the original
    */
   public MutableVertex replace(final Vertex matched, final String newTypeName) {
+    return replace(matched, newTypeName, false);
+  }
+
+  /**
+   * {@link #replace(Vertex, String)}, optionally writing the replacement before it satisfies the existence constraints ({@code
+   * MANDATORY}, {@code NOTNULL}) of the new type (issue #14509): a SET clause moves the node at its label item, and the items that
+   * follow it are what supplies the property the new label requires. The caller owes the check back on the vertex this returns, once
+   * the clause has applied every item ({@link DocumentValidator#requireExistenceConstraints}); every other constraint is checked at
+   * the write as always.
+   *
+   * @param deferExistenceChecks whether the replacement may be written without the properties the new type requires yet
+   */
+  public MutableVertex replace(final Vertex matched, final String newTypeName, final boolean deferExistenceChecks) {
     // #8538: the rewrite copies the vertex's properties and deletes it, so it must copy the LATEST committed record,
     // not the image the row read: a commit landing in between would otherwise vanish with the deleted original, and the
     // delete, taken on a page loaded fresh, has no older image left to refuse it against. modify() pins the page and
@@ -607,14 +734,24 @@ public final class LabelReplacements {
     final List<EdgeToMigrate> toMigrate = new ArrayList<>();
     // Outgoing first, so a self-loop is migrated exactly once: the incoming pass below skips it rather than
     // re-creating it as a second edge between the same pair.
-    for (final Edge edge : vertex.getEdges(Vertex.DIRECTION.OUT)) {
+    // #15729: the edges are read from pages already in the transaction, so a commit that changes one of them, or the lists, from
+    // here on refuses this one: what is re-created is what the delete below removes
+    final EdgeLinkedList outgoing = edgeListForRewrite((VertexInternal) vertex, Vertex.DIRECTION.OUT);
+    final EdgeLinkedList incoming = edgeListForRewrite((VertexInternal) vertex, Vertex.DIRECTION.IN);
+    for (final Iterator<Edge> it = edgesOf(outgoing); it.hasNext(); ) {
+      final Edge edge = it.next();
+      readListedEdge(database, edge, originalRid, Vertex.DIRECTION.OUT);
       final RID in = edge.getIn();
       toMigrate.add(new EdgeToMigrate(edge, edge.getTypeName(), null, originalRid.equals(in) ? null : in, propertiesOf(edge)));
     }
     final boolean anyUnidirectional = database.getSchema().hasUnidirectionalEdgeTypes();
-    for (final Edge edge : vertex.getEdges(Vertex.DIRECTION.IN)) {
+    for (final Iterator<Edge> it = edgesOf(incoming); it.hasNext(); ) {
+      final Edge edge = it.next();
       // A pointer a bulk load stored for a unidirectional type is migrated with the edges below, which answer for it
-      if (originalRid.equals(edge.getOut()) || (anyUnidirectional && isUnidirectional(database, edge)))
+      if (anyUnidirectional && isUnidirectional(database, edge))
+        continue;
+      readListedEdge(database, edge, originalRid, Vertex.DIRECTION.IN);
+      if (originalRid.equals(edge.getOut()))
         continue;
       toMigrate.add(new EdgeToMigrate(edge, edge.getTypeName(), edge.getOut(), null, propertiesOf(edge)));
     }
@@ -627,19 +764,27 @@ public final class LabelReplacements {
         toMigrate.add(new EdgeToMigrate(edge, edge.getTypeName(), edge.getOut(), null, propertiesOf(edge)));
       }
 
-    // The delete also deletes every edge collected above, on both of its endpoints
-    vertex.delete();
+    // What the replacement leaves in heap until the statement ends is charged before anything is written (issue #15421)
+    chargeHeap(newVertex, toMigrate);
 
-    newVertex.save();
-    for (final EdgeToMigrate edge : toMigrate) {
-      final Edge replacement;
-      if (edge.from == null)
-        // An outgoing edge, or a self-loop when it has no other endpoint
-        replacement = newVertex.newEdge(edge.typeName, edge.to != null ? edge.to : newVertex, edge.properties);
-      else
-        // The source is loaded after the delete, which rewrote its edge list
-        replacement = edge.from.asVertex(true).newEdge(edge.typeName, newVertex, edge.properties);
-      track(edge.original, replacement);
+    // The delete also deletes every edge collected above, on both of its endpoints. A step a listener or a trigger refuses fails
+    // the statement (issue #14975): a refused delete would otherwise leave the original beside its copy, a refused create would
+    // lose the vertex. The delete veto is checked before anything is touched; a create veto is rolled back with the statement
+    try {
+      if (!((DatabaseInternal) database).deleteRecordReportingVeto(vertex))
+        throw RecordVetoedException.ofDelete(originalRid);
+    } catch (final VertexNotFoundException e) {
+      // The content of the vertex was read before the commit that deleted it, and its page after: the conflict modify() reports above
+      if (!originalRid.equals(e.getRID()))
+        throw e;
+      throw new ConcurrentModificationException(
+          "Vertex " + originalRid + " was deleted by a concurrent transaction during its label write. Please retry the operation", e);
+    }
+
+    // The records the statement created whose type has a READONLY property: a replacement of one is still being created by it (#14551)
+    final CreatedReadonlyRecords createdRecords = CreatedReadonlyRecords.existing(owner);
+    try (final DocumentValidator.ExistenceDeferral ignored = deferExistenceChecks ? DocumentValidator.deferExistenceChecks(newVertex) : null) {
+      writeReplacement(database, newVertex, originalRid, toMigrate, createdRecords);
     }
     final long migratedEdges = toMigrate.size();
 
@@ -662,6 +807,107 @@ public final class LabelReplacements {
           originalRid, originalTypeName, newTypeName, migratedEdges);
 
     return newVertex;
+  }
+
+  /**
+   * The edge list of the vertex {@link #replace} rewrites, with its pages in the transaction, or null when there is none. Every
+   * neighbour the list names is one the commit checks (issue #15729): the RID of an edge whose neighbour a concurrent label write
+   * moved can hold another edge by the time its record is read, which names other vertices, or none when the record is gone.
+   */
+  private static EdgeLinkedList edgeListForRewrite(final VertexInternal vertex, final Vertex.DIRECTION direction) {
+    final DatabaseInternal database = (DatabaseInternal) vertex.getDatabase();
+    final EdgeLinkedList edges = database.getGraphEngine().getEdgeListForRewrite(vertex, direction);
+    if (edges == null)
+      return null;
+    final RID vertexRid = vertex.getIdentity();
+    final TransactionContext tx = database.getTransaction();
+    for (final Iterator<RID> it = edges.ridIterator(); it.hasNext(); ) {
+      final RID neighbour = it.next();
+      // A dangling entry can name a bucket that was dropped, which the commit could not lock
+      if (!vertexRid.equals(neighbour) && database.getSchema().getBucketByIdIfExists(neighbour.getBucketId()) != null)
+        tx.requireVertexNotDeletedSinceBegin(neighbour);
+    }
+    return edges;
+  }
+
+  private static Iterator<Edge> edgesOf(final EdgeLinkedList edges) {
+    return edges != null ? edges.edgeIteratorKnowingEndpoints() : Collections.emptyIterator();
+  }
+
+  /**
+   * Reads the record of an edge reached through the {@code direction} list of {@code vertexRid}, and refuses one that does not join
+   * the two vertices the entry of the list does (issue #15729). The RID of a relationship a concurrent label write re-created is
+   * free, and another relationship can have taken it after the list was read: re-created from that record, the relationship became a
+   * self loop. Refused as a conflict, like a list the delete cannot read; one that stays after a retry is a damaged list, and the
+   * delete would remove a relationship of other vertices through it.
+   */
+  private static void readListedEdge(final Database database, final Edge edge, final RID vertexRid, final Vertex.DIRECTION direction) {
+    // What the list says, as long as the record was not loaded: the iterator hands the endpoints over
+    final RID listedOut = edge.getOut();
+    final RID listedIn = edge.getIn();
+    RecordNotFoundException missing = null;
+    try {
+      ((DatabaseInternal) database).getGraphEngine().readEdgeForRewrite(edge);
+    } catch (final RecordNotFoundException e) {
+      missing = e;
+    }
+    if (missing != null || !vertexRid.equals(direction == Vertex.DIRECTION.OUT ? edge.getOut() : edge.getIn())
+        || !Objects.equals(listedOut, edge.getOut()) || !Objects.equals(listedIn, edge.getIn()))
+      throw new ConcurrentModificationException("The " + direction + " edge list of vertex " + vertexRid + " names edge "
+          + edge.getIdentity() + " (" + listedOut + " -> " + listedIn + "), whose record "
+          + (missing != null ? "is gone" : "joins " + edge.getOut() + " -> " + edge.getIn())
+          + ": a concurrent transaction changed it. Please retry the operation. If it persists the list is damaged: run `CHECK DATABASE RECORD "
+          + vertexRid + " FIX`", missing);
+  }
+
+  /** Saves the replacement of a vertex that was just deleted and re-creates its edges on it, as {@link #replace} left them to do. */
+  private void writeReplacement(final Database database, final MutableVertex newVertex, final RID originalRid,
+      final List<EdgeToMigrate> toMigrate, final CreatedReadonlyRecords createdRecords) {
+    // A create a listener or a trigger refuses fails the statement before anything reads the copy's identity (issue #14975): the
+    // original is deleted already, and the statement's rollback brings it back
+    if (!newVertex.saveReportingVeto())
+      throw RecordVetoedException.ofCreate(newVertex.getTypeName());
+    if (createdRecords != null)
+      createdRecords.moved(originalRid, newVertex);
+    // The vertex at the other end of each edge is named by the RID read from the edge list, before this vertex was created. When a
+    // concurrent label write moved that vertex and committed, its RID is free, and the new vertex can have taken it: the edges
+    // would then join the new vertex to itself, and the commit accepts them (a vertex created on a RID freed since the transaction
+    // began is taken for the transaction's own, issue #11592). The neighbour is gone: a conflict with that commit (issue #14065)
+    final RID createdRid = newVertex.getIdentity();
+    for (final EdgeToMigrate edge : toMigrate)
+      if (createdRid.equals(edge.from) || createdRid.equals(edge.to))
+        throw new ConcurrentModificationException("A vertex at the other end of " + originalRid
+            + " was moved or deleted by a concurrent transaction before its label write, and its RID taken by the moved vertex. Please retry the operation");
+    // The same holds for a RID taken by a vertex ANOTHER transaction created: a concurrent label write that moved the neighbour away
+    // and moved a vertex (the neighbour itself, or this one's previous image) onto its old RID leaves the RID naming a live vertex,
+    // so the edges below would join this vertex to whatever is there now (issue #15007). No read here can tell the two apart, and
+    // the delete can commit after this point: the commit refuses it, under its lock
+    final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
+    for (final EdgeToMigrate edge : toMigrate) {
+      if (edge.from != null)
+        tx.requireVertexNotDeletedSinceBegin(edge.from);
+      if (edge.to != null)
+        tx.requireVertexNotDeletedSinceBegin(edge.to);
+    }
+    for (final EdgeToMigrate edge : toMigrate) {
+      final Edge replacement;
+      try {
+        if (edge.from == null)
+          // An outgoing edge, or a self-loop when it has no other endpoint
+          replacement = newVertex.newEdge(edge.typeName, edge.to != null ? edge.to : newVertex, edge.properties);
+        else
+          // The source is loaded after the delete, which rewrote its edge list
+          replacement = edge.from.asVertex(true).newEdge(edge.typeName, newVertex, edge.properties);
+      } catch (final RecordNotFoundException e) {
+        // The vertex at the other end was read from the edge list of the original, and a concurrent label write has moved or
+        // deleted it since: a conflict with that commit, which the retry re-runs against (issue #14066). Not a 404 nothing retries
+        throw new ConcurrentModificationException("A vertex at the other end of " + originalRid
+            + " was moved or deleted by a concurrent transaction before its label write. Please retry the operation", e);
+      }
+      track(edge.original, replacement);
+      if (createdRecords != null)
+        createdRecords.moved(edge.original.getIdentity(), replacement);
+    }
   }
 
   /**

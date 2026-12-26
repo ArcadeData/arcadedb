@@ -23,6 +23,7 @@ import com.arcadedb.engine.MutablePage;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.PageUndoLog;
 import com.arcadedb.graph.MutableEdgeSegment;
+import com.arcadedb.graph.StripeDirectory;
 import com.arcadedb.index.fulltext.FullTextCorpusDeltas;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.FullTextIndexMetadata;
@@ -79,9 +80,13 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
   private static final byte OP_PAGE_COUNTER    = 9;
   private static final byte OP_CALLBACK_KEY    = 10;
   private static final byte OP_CORPUS          = 11;
+  private static final byte OP_VERTEX_READ     = 12;
+  private static final byte OP_EDGE_LIST_OWNER = 13;
+  private static final byte OP_IMMEDIATE_WRITE = 14;
+  private static final byte OP_SNAPSHOT        = 15;
 
   /** Larger log buffers are not kept for the next statement. */
-  private static final int  MAX_RETAINED_JOURNAL = 4096;
+  static final         int  MAX_RETAINED_JOURNAL = 4096;
   private static final int  MAX_RETAINED_LOGS    = 64;
 
   private final TransactionContext tx;
@@ -124,11 +129,14 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
   // The cached records the statement obtained clean: the ones that are dirty when it fails were changed by it and are reloaded
   private List<Record> obtained = new ArrayList<>();
   // The records an earlier statement queued for an update and this one read: the object IS the only copy of that update, so what the
-  // record held before the statement is kept, to be installed back in place if the statement fails
+  // record held before the statement is kept, to be installed back in place if the statement fails. Three kinds can be kept: a
+  // document whose type has no EXTERNAL property, an edge segment and the stripe directory of a super-node; reading a queued record
+  // of any other kind makes the statement unrestorable
   private       RidHashSet   snapshotted;
   private List<Record> pendingRecords   = new ArrayList<>();
   private List<Binary> pendingSnapshots = new ArrayList<>();
-  // The buffer each document held when its snapshot was taken (null for a segment): the image it was read with, given back as is
+  // The buffer each document held when its snapshot was taken (null for an edge segment or a stripe directory, whose content is given
+  // back as a copy of the snapshot): the image it was read with, given back as is
   // (issue #12747) even if the statement replaced it
   private List<Binary> pendingBuffers   = new ArrayList<>();
   private boolean[]    pendingDirty     = new boolean[8];
@@ -231,6 +239,11 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     return newRecordsMark;
   }
 
+  /** How many records the snapshot arrays of the queued records hold room for: what is kept between statements is bounded (issue #13479). */
+  int getPendingCapacity() {
+    return pendingDirty.length;
+  }
+
   // ------------------------------------------------------------------------------------------------------------------------------
   // JOURNAL
   // ------------------------------------------------------------------------------------------------------------------------------
@@ -312,8 +325,9 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
         snapshotted = new RidHashSet(16);
       if (snapshotted.add(rid))
         snapshotPending(rid, record);
-    } else if (record instanceof MutableEdgeSegment) {
-      // A segment the transaction created or read earlier is appended to in place, and a reload would hand it the page's own buffer
+    } else if (record instanceof MutableEdgeSegment || record instanceof StripeDirectory) {
+      // A segment the transaction created or read earlier is appended to in place, and a reload would hand it the page's own buffer.
+      // The directory of a super-node is written in place the same way (a stripe's head is set as the chain grows)
       if (snapshotted == null)
         snapshotted = new RidHashSet(16);
       if (snapshotted.add(rid))
@@ -328,7 +342,8 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
 
   private void snapshotPending(final RID rid, final Record record) {
     final boolean segment = record instanceof MutableEdgeSegment;
-    if (!segment && (!(record instanceof MutableDocument document) || (document.getType() instanceof LocalDocumentType type
+    final boolean directory = record instanceof StripeDirectory;
+    if (!segment && !directory && (!(record instanceof MutableDocument document) || (document.getType() instanceof LocalDocumentType type
         && type.hasExternalProperties()))) {
       // The content of an EXTERNAL property lives in a bucket of its own that a snapshot does not hold, and a record of any other
       // kind has no way to be put back
@@ -350,6 +365,9 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
       if (segment) {
         pendingSnapshots.add(((MutableEdgeSegment) record).snapshotContent());
         pendingBuffers.add(null);
+      } else if (directory) {
+        pendingSnapshots.add(((StripeDirectory) record).snapshotContent());
+        pendingBuffers.add(null);
       } else {
         final MutableDocument document = (MutableDocument) record;
         pendingSnapshots.add(database.getSerializer().serializeForRead(database, document).getNotReusable());
@@ -365,6 +383,16 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
 
   void deletedAdded(final RID rid) {
     add(OP_DELETED_ADDED, rid, null, null, 0, 0);
+  }
+
+  /** The statement wrote or deleted a record the transaction kept the snapshot of. */
+  void snapshotForgotten(final RID rid, final long[] chain, final byte[] content) {
+    add(OP_SNAPSHOT, rid, chain, content, 0, 0);
+  }
+
+  /** The statement is the first of the transaction to write the record at once. */
+  void immediateWriteAdded(final RID rid) {
+    add(OP_IMMEDIATE_WRITE, rid, null, null, 0, 0);
   }
 
   void bucketDelta(final int bucketId, final int delta) {
@@ -385,6 +413,14 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
 
   void unidirectionalTargetAdded(final long target) {
     add(OP_UNIDIR_TARGET, null, null, null, target, 0);
+  }
+
+  void vertexReadByRidAdded(final RID rid) {
+    add(OP_VERTEX_READ, rid, null, null, 0, 0);
+  }
+
+  void edgeListOwnerAdded(final RID rid) {
+    add(OP_EDGE_LIST_OWNER, rid, null, null, 0, 0);
   }
 
   void callbackKeyAdded(final String key) {
@@ -499,6 +535,9 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     // THE JOURNAL, newest first, so a key changed twice ends with the value it had before the statement
     final List<Record> mutatedInPlace = new ArrayList<>();
     RidHashSet deleted = null;
+    RidHashSet verticesRead = null;
+    RidHashSet edgeListOwners = null;
+    RidHashSet immediateWrites = null;
     List<Long> unidirectional = null;
     for (int i = size - 1; i >= 0; i--) {
       switch (ops[i]) {
@@ -529,6 +568,22 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
         tx.poisonPageMerges(pageId);
       }
       case OP_PAGE_COUNTER -> tx.restorePageCounter((int) n[i], m[i] < 0 ? null : (int) m[i]);
+      case OP_VERTEX_READ -> {
+        if (verticesRead == null)
+          verticesRead = new RidHashSet(16);
+        verticesRead.add((RID) a[i]);
+      }
+      case OP_EDGE_LIST_OWNER -> {
+        if (edgeListOwners == null)
+          edgeListOwners = new RidHashSet(16);
+        edgeListOwners.add((RID) a[i]);
+      }
+      case OP_IMMEDIATE_WRITE -> {
+        if (immediateWrites == null)
+          immediateWrites = new RidHashSet(16);
+        immediateWrites.add((RID) a[i]);
+      }
+      case OP_SNAPSHOT -> tx.restoreSnapshot((RID) a[i], (long[]) b[i], (byte[]) c[i]);
       case OP_CALLBACK_KEY -> tx.restoreCallbackKey((String) a[i]);
       case OP_CORPUS -> ((FullTextCorpusDeltas) a[i]).retract((FullTextIndexMetadata) b[i], (String) c[i], (int) n[i], m[i]);
       default -> throw new IllegalStateException("Unknown savepoint operation " + ops[i]);
@@ -536,6 +591,12 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     }
     if (deleted != null)
       tx.restoreDeletedRecords(deleted);
+    if (verticesRead != null)
+      tx.restoreVerticesReadByRid(verticesRead);
+    if (edgeListOwners != null)
+      tx.restoreEdgeListOwners(edgeListOwners);
+    if (immediateWrites != null)
+      tx.restoreImmediateWrites(immediateWrites);
     if (unidirectional != null)
       tx.restoreUnidirectionalTargets(unidirectional);
 
@@ -550,6 +611,8 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
       final Record record = pendingRecords.get(i);
       if (record instanceof MutableEdgeSegment segment)
         segment.restoreContent(pendingSnapshots.get(i));
+      else if (record instanceof StripeDirectory directory)
+        directory.restoreContent(pendingSnapshots.get(i));
       else
         ((MutableDocument) record).restoreQueuedContent(pendingSnapshots.get(i), pendingBuffers.get(i), pendingDirty[i],
             pendingAssigned[i]);

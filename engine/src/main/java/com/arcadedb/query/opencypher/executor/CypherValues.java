@@ -22,7 +22,12 @@ import com.arcadedb.database.Document;
 import com.arcadedb.exception.InvalidPropertyTypeException;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
+import com.arcadedb.query.opencypher.traversal.TraversalPath;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Property;
+import com.arcadedb.schema.Type;
 
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.List;
 import java.util.Map;
@@ -30,7 +35,8 @@ import java.util.StringJoiner;
 
 /**
  * Comparisons and validation shared by every openCypher write clause (CREATE, MERGE, SET) between a value stored on
- * a record and a value a query supplies.
+ * a record and a value a query supplies. The SQL {@code UPDATE ... SET} no-op skip uses {@link #equalValues} and
+ * {@link #asStored} too, so both languages agree on when a write changes a stored value.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -57,13 +63,16 @@ public final class CypherValues {
    * #9303): writing 0.0 over a stored -0.0 changes what the record holds ({@code 1/v} flips sign), so calling them equal
    * would silently drop the write (issue #9618). The same goes for the numeric kind: an INTEGER 1 and a FLOAT 1.0 are two
    * values in Cypher ({@code n.x / 2} is 0 for one and 0.5 for the other), so a write that changes the kind is a write
-   * (issue #12981); only the widths of one kind are told as one value.
+   * (issue #12981); only the widths of one kind are told as one value. Two decimals are compared exactly: read as doubles, those that
+   * differ past the 17th digit were one value, and the write of the second over the first was dropped (issue #15826).
    */
   public static boolean equalValues(final Object a, final Object b) {
     if (a == null)
       return b == null;
     if (a.equals(b))
       return true;
+    if (a instanceof BigDecimal decimalA && b instanceof BigDecimal decimalB)
+      return decimalA.compareTo(decimalB) == 0;
     if (a instanceof Number numberA && b instanceof Number numberB && isWholeKind(numberA) == isWholeKind(numberB))
       return numberA.longValue() == numberB.longValue()
           && Double.compare(numberA.doubleValue(), numberB.doubleValue()) == 0;
@@ -77,6 +86,27 @@ public final class CypherValues {
   private static boolean isWholeKind(final Number number) {
     return number instanceof Long || number instanceof Integer || number instanceof Short || number instanceof Byte
         || number instanceof BigInteger;
+  }
+
+  /**
+   * A number written to a property declared with a type is stored as that type ({@code SET n.price = 1} over a DOUBLE
+   * column stores 1.0), so it is compared in the form the write will give it: the INTEGER 1 is no new value for a stored
+   * 1.0 of a DOUBLE column, while it is for an undeclared property, whose kind the write keeps (issue #12981). The SQL
+   * {@code UPDATE ... SET} no-op skip compares the same way (issue #14808).
+   */
+  public static Object asStored(final Document doc, final String propertyName, final Object value) {
+    if (!(value instanceof Number))
+      return value;
+    final DocumentType type = doc.getType();
+    final Property property = type != null ? type.getPolymorphicPropertyIfExists(propertyName) : null;
+    if (property == null)
+      return value;
+    try {
+      return Type.convert(doc.getDatabase(), value, property.getType().getJavaImplementation(doc.getDatabase()), property);
+    } catch (final RuntimeException e) {
+      // a value the declared type cannot take: the write reports why
+      return value;
+    }
   }
 
   /**
@@ -131,16 +161,19 @@ public final class CypherValues {
           continue;
         }
         if (element instanceof Map<?, ?> map)
-          throw new InvalidPropertyTypeException(refusal(map, propertyName, valueOrigin, true));
-        if (element instanceof List)
+          throw new InvalidPropertyTypeException(refusal("a map " + describeKeys(map), propertyName, valueOrigin, true));
+        if (element instanceof List || element instanceof TraversalPath)
           validatePropertyValue(element, propertyName, valueOrigin, true);
       }
     } else if (value instanceof Map<?, ?> map) {
       if (isPointShaped(map))
         validatePointEntries(map, propertyName, valueOrigin, insideList);
       else
-        throw new InvalidPropertyTypeException(refusal(map, propertyName, valueOrigin, insideList));
-    }
+        throw new InvalidPropertyTypeException(refusal("a map " + describeKeys(map), propertyName, valueOrigin, insideList));
+    } else if (value instanceof TraversalPath)
+      // The record serializer has no type for a path and silently drops it (or stores null in a list), so a write
+      // that "succeeds" would lose the value: refuse it here like a map, as Neo4j does
+      throw new InvalidPropertyTypeException(refusal("a path", propertyName, valueOrigin, insideList));
   }
 
   /**
@@ -152,14 +185,14 @@ public final class CypherValues {
    * travels to a client and into the server log, and the keys are enough to identify which value was refused
    * without copying the data itself into either place. The list is capped for the same reason.
    */
-  private static String refusal(final Map<?, ?> map, final String propertyName, final Object valueOrigin,
+  private static String refusal(final String refusedValue, final String propertyName, final Object valueOrigin,
       final boolean insideList) {
     // No capacity hint: the finished length swings between roughly 120 and 300 characters depending on which
     // origin clause applies, so any single guess is wrong most of the time, and this runs only on the way to
     // throwing.
     final StringBuilder message = new StringBuilder();
     message.append("TypeError: InvalidPropertyType - Property values can only be of primitive types or arrays thereof. ")
-        .append("Encountered a map ").append(describeKeys(map));
+        .append("Encountered ").append(refusedValue);
     if (insideList)
       message.append(" inside the list");
     message.append(" assigned to ");

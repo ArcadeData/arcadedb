@@ -21,7 +21,6 @@ package com.arcadedb.function.sql.facet;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.InvalidArgumentException;
@@ -169,7 +168,8 @@ public class SQLFunctionFacetSearchValues extends SQLFunctionAbstract {
         continue;
       indexed = true;
       if (bucketColumn.kind() != ColumnKind.ORDINAL && bucketColumn.kind() != ColumnKind.ORDINAL_LIST)
-        throw new CommandExecutionException(NAME + ": " + type.getName() + "." + property + " is not a dictionary column (" + bucketColumn.kind()
+        // the caller named a property that holds no strings: its mistake, as the missing index below
+        throw new InvalidArgumentException(NAME + ": " + type.getName() + "." + property + " is not a dictionary column (" + bucketColumn.kind()
             + "): only string values can be searched by prefix");
       if (column == null)
         column = bucketColumn;
@@ -190,7 +190,8 @@ public class SQLFunctionFacetSearchValues extends SQLFunctionAbstract {
       // no bucket of the type is readable: the error the normal plan (and the internal count) raises for it, never an empty answer
       db.checkPermissionsOnFile(firstDenied, SecurityDatabaseUser.ACCESS.READ_RECORD);
 
-    // saturated to the int range (a limit above it is capped like any limit above topMax), never wrapped
+    // saturated to the int range (a limit above it is capped like any limit above topMax), never wrapped; a fraction is refused
+    // rather than truncated, which read -0.5 as 0 past the sign check above (issue #13596)
     final int limit = Math.min(requireIntArgument(number, "limit"), GlobalConfiguration.COLUMNAR_TOP_MAX.getValueAsInteger());
     final List<Map<String, Object>> rows = new ArrayList<>();
     if (limit == 0 || n == 0)
@@ -200,7 +201,7 @@ public class SQLFunctionFacetSearchValues extends SQLFunctionAbstract {
     final Search search = new Search(n, prefix, batch, shape(batch));
     Counter counter = null;
     try {
-      search.acquire(((LocalDatabase) db.getEmbedded()).getColumnarIndexManager(), bucketIds, bucketNames, column.property(), limit);
+      search.acquire(db.getColumnarIndexManager(), bucketIds, bucketNames, column.property(), limit);
       counter = new Counter(db, type, column.property(), Arrays.copyOf(readable, readableCount), search.shape, context);
       final List<String> candidates = new ArrayList<>(search.batch);
       for (int round = 0; round < MAX_BATCHES && rows.size() < limit; round++) {

@@ -25,12 +25,16 @@ import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.MaterializedViewSources;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
+import com.arcadedb.schema.VertexType;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Resolves the per-type ACL check for a {@link DocumentType} regardless of whether it owns a bucket a
@@ -143,11 +147,14 @@ public final class SecurityHelper {
    * internal caller, never an anonymous request - the server binds the user before a query is planned. Stated here
    * because the default is only safe while that holds: a caller reusing this from somewhere a request CAN arrive
    * without a user would be reading "allow everything" as "allow this one".
+   * <p>
+   * Only while the database is open, as for {@code LocalDatabase.checkPermissionsOnFile}: closing a database removes the context
+   * of every thread, the user a request bound included, so a closed database with no bound user answers no.
    */
   public static boolean canAccessFile(final DatabaseInternal database, final int fileId, final SecurityDatabaseUser.ACCESS access) {
     final DatabaseContext.DatabaseContextTL dbContext = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
     final SecurityDatabaseUser user = dbContext == null ? null : dbContext.getCurrentUser();
-    return user == null || user.requestAccessOnFile(fileId, access);
+    return user != null ? user.requestAccessOnFile(fileId, access) : database.isOpen();
   }
 
   /**
@@ -211,6 +218,25 @@ public final class SecurityHelper {
     return canAccessType(currentUser(database), type, SecurityDatabaseUser.ACCESS.READ_RECORD);
   }
 
+  /** Whether the user bound to {@code database}'s context may read every vertex type in full, each of its buckets asked. */
+  public static boolean canReadEveryVertexType(final DatabaseInternal database) {
+    final SecurityDatabaseUser user = currentUser(database);
+    if (user == null)
+      return true;
+
+    for (final DocumentType type : database.getSchema().getTypes()) {
+      if (!(type instanceof VertexType))
+        continue;
+      final List<Integer> bucketIds = type.getBucketIds(false);
+      if (bucketIds.isEmpty() && !user.requestAccessOnType(type.getName(), SecurityDatabaseUser.ACCESS.READ_RECORD))
+        return false;
+      for (int i = 0; i < bucketIds.size(); i++)
+        if (!user.requestAccessOnFile(bucketIds.get(i), SecurityDatabaseUser.ACCESS.READ_RECORD))
+          return false;
+    }
+    return true;
+  }
+
   /**
    * Whether the user bound to {@code database}'s context may see {@code index}: the question {@code SELECT FROM schema:indexes}
    * asks of each of its rows, whether the type the index belongs to is readable. An index bound to no type (a manual one) is
@@ -247,6 +273,68 @@ public final class SecurityHelper {
 
     final String typeName = index.getTypeName();
     return typeName == null || canAccessType(user, database.getSchema().getTypeOrNull(typeName), SecurityDatabaseUser.ACCESS.READ_RECORD);
+  }
+
+  /**
+   * Whether {@code user} may read every type of {@code database}: what a route asks before it presents something that belongs to
+   * no one type and may name any of them, such as the dictionary. A {@code null} user may.
+   */
+  public static boolean canReadEveryType(final Database database, final SecurityDatabaseUser user) {
+    if (user == null)
+      return true;
+
+    for (final DocumentType type : database.getSchema().getTypes())
+      if (!canAccessType(user, type, SecurityDatabaseUser.ACCESS.READ_RECORD))
+        return false;
+    return true;
+  }
+
+  /**
+   * The names of the types {@code user} may read and of their properties, the inherited ones included: what of the names of a
+   * database a user who may not read every type ({@link #canReadEveryType}) is shown.
+   */
+  public static Set<String> readableNames(final Database database, final SecurityDatabaseUser user) {
+    final Set<String> names = new HashSet<>();
+    for (final DocumentType type : readableTypes(database, user)) {
+      names.add(type.getName());
+      names.addAll(type.getPolymorphicPropertyNames());
+    }
+    return names;
+  }
+
+  /**
+   * A copy of {@code typeNames} without the types {@code user} may not read, for a route that presents the names of types another
+   * object refers to. A name no type has is kept.
+   */
+  public static List<String> readableTypeNames(final Database database, final SecurityDatabaseUser user,
+      final Collection<String> typeNames) {
+    final List<String> readable = new ArrayList<>(typeNames.size());
+    for (final String typeName : typeNames)
+      if (user == null || canAccessType(user, database.getSchema().getTypeOrNull(typeName), SecurityDatabaseUser.ACCESS.READ_RECORD))
+        readable.add(typeName);
+    return readable;
+  }
+
+  /**
+   * Whether {@code user} may be shown {@code query}, the defining query of a materialized view or of a continuous aggregate. The
+   * text names the types, properties and values of what it reads, so the user must be able to read every type it names, at any
+   * depth, in a FROM or anywhere else. A query that also reads something no type name announces (a bucket, an index, a MATCH, a
+   * TRAVERSE...), or that does not parse, is shown only to a user who may read every type. A {@code null} user is shown every
+   * query.
+   */
+  public static boolean canReadQuery(final Database database, final SecurityDatabaseUser user, final String query) {
+    // the common case, and the cheap one: a user who reads every type is answered without the query being parsed
+    if (canReadEveryType(database, user))
+      return true;
+
+    final Set<String> typeNames;
+    try {
+      typeNames = MaterializedViewSources.everyTypeNamedBy(database, query);
+    } catch (final RuntimeException e) {
+      return false;
+    }
+
+    return typeNames != null && readableTypeNames(database, user, typeNames).size() == typeNames.size();
   }
 
   /**

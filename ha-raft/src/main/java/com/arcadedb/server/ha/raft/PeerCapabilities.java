@@ -155,13 +155,39 @@ public final class PeerCapabilities {
   public static final String RESTORE_FENCE = "restore-fence";
 
   /**
+   * This node reads the "TSB5" block record of a sealed TimeSeries file, and the format version 5 that says the file may hold one
+   * (issue #12669).
+   * <p>
+   * Not a Raft section: the record lives in the bytes of the {@code .ts.sealed} file the leader ships whole after a compaction or a
+   * maintenance pass, and a build that predates it refuses the file at its header, which leaves the type without its engine on that
+   * node. So no node writes the record while any peer has not advertised this token; the "TSB4" record is written instead, in a file
+   * of version 4. Withholding is harmless: the granularity a block was downsampled to is then known until the next restart only, as
+   * before, and the next rewrite of the block records it.
+   */
+  public static final String TS_DOWNSAMPLED_GRANULARITY = "ts-downsampled-granularity";
+
+  /**
+   * This node knows the {@code backupDatabase} database permission (issue #11334).
+   * <p>
+   * Not an entry and not a section: the name lives inside the group and the API-token documents. A build that predates it installs
+   * the document, and then either ignores the name or, before issue #14077 was fixed, fails every request of the users it was
+   * granted to. So a change that adds a grant of it is refused while any peer has not advertised this token, and so is the
+   * seed of a joining peer when the documents in force grant it at all, see
+   * {@link SecurityEntryCapabilityGate#requireEveryPeerKnowsThePermissions}. A change that adds none is not affected, whatever
+   * the document already grants (issue #15977): a revocation, or the removal of access from a group, must not wait for a peer
+   * because another group or token holds the permission.
+   */
+  public static final String SECURITY_BACKUP_PERMISSION = "security-backup-permission";
+
+  /**
    * Everything this build can decode. Immutable, and deliberately a whitelist written out by hand rather than
    * derived from anything: a capability is a promise about the wire format, and the only thing that can make it
    * true is a human having checked that the decoder is present.
    */
   public static final Set<String> LOCAL = Set.of(SCHEMA_DELTA, SECURITY_PRECONDITION, SECURITY_GROUPS_ENTRY,
       SECURITY_API_TOKENS_ENTRY, TX_PREPARED_AT_INDEX, SCHEMA_FILE_RENAMES, DATABASE_CONFIGURATION_ENTRY,
-      TX_FULLTEXT_CORPUS_DELTAS, FIXED_WIDTH_FLOAT_ARRAYS, RESTORE_FENCE);
+      TX_FULLTEXT_CORPUS_DELTAS, FIXED_WIDTH_FLOAT_ARRAYS, RESTORE_FENCE, TS_DOWNSAMPLED_GRANULARITY,
+      SECURITY_BACKUP_PERMISSION);
 
   private PeerCapabilities() {
     // utility class

@@ -19,6 +19,7 @@
 package com.arcadedb.function.text;
 
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -55,12 +56,21 @@ public class TextSlug extends AbstractTextFunction {
 
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
-    final String str = asString(args[0]);
-    final String delimiter = args.length > 1 ? asString(args[1]) : "-";
+    final String str = requireString(args[0]);
+    final String delimiter = args.length > 1 ? requireString(args[1]) : "-";
     if (str == null || delimiter == null)
       return null;
 
     // The delimiter is literal text: APOC reads '$1' or '\' in it as a replacement pattern and fails
-    return NON_WORD.matcher(str.trim()).replaceAll(Matcher.quoteReplacement(delimiter));
+    final String trimmed = str.trim();
+    // Every run is at least one character, so this is the longest the answer can be
+    if (delimiter.length() > 1 && (long) trimmed.length() * delimiter.length() >= ExpressionHeapLimit.SMALL_BYTES) {
+      long length = trimmed.length();
+      final Matcher matcher = NON_WORD.matcher(trimmed);
+      while (matcher.find())
+        length += delimiter.length() - (matcher.end() - matcher.start());
+      ExpressionHeapLimit.checkText(context, getName() + "()", length);
+    }
+    return NON_WORD.matcher(trimmed).replaceAll(Matcher.quoteReplacement(delimiter));
   }
 }

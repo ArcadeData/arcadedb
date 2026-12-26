@@ -19,6 +19,7 @@
 package com.arcadedb.server.http.handler;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.serializer.JsonEncodingBudget;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.security.ServerSecurityUser;
@@ -59,8 +60,10 @@ public abstract class AbstractVectorSearchHandler extends DatabaseAbstractHandle
    * {@code com.arcadedb.query.search}; an {@link IllegalArgumentException} raised there is mapped to HTTP 400
    * by {@link AbstractServerHttpHandler}'s error mapping, which is what makes the argument bounds observable
    * to a client as a client error rather than a 500.
+   *
+   * @param budget what the hits are counted against while they are serialized
    */
-  protected abstract JSONObject search(Database database, JSONObject payload);
+  protected abstract JSONObject search(Database database, JSONObject payload, JsonEncodingBudget budget);
 
   /**
    * Name of the Micrometer counter this route increments, so the three searches are separable in the metrics
@@ -85,6 +88,9 @@ public abstract class AbstractVectorSearchHandler extends DatabaseAbstractHandle
       return new ExecutionResponse(400, "{ \"error\" : \"Request body is required\"}");
 
     Metrics.counter(metricName()).increment();
-    return new ExecutionResponse(200, search(database, payload).toString());
+    // The heap the answer takes, charged to the budget the queries share: given back here, or when the answer has been sent
+    try (final ResponseHeap heap = new ResponseHeap("HTTP response")) {
+      return new ExecutionResponse(200, search(database, payload, heap.encodingBudget(database)).toString()).holding(heap, exchange);
+    }
   }
 }

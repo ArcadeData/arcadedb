@@ -18,8 +18,8 @@
  */
 package com.arcadedb.function.geo;
 
-import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.StatelessFunction;
+import com.arcadedb.function.sql.geo.GeoUtils;
 import com.arcadedb.query.sql.executor.CommandContext;
 
 import java.util.Map;
@@ -55,12 +55,9 @@ public class CypherPointDistanceFunction implements StatelessFunction {
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
     checkArity(args);
-    if (args[0] == null || args[1] == null)
+    // A value that is not a point (a number, a string, a list, a record) has no distance: null, as in Neo4j (issue #13988)
+    if (!(args[0] instanceof Map<?, ?> p1) || !(args[1] instanceof Map<?, ?> p2))
       return null;
-    if (!(args[0] instanceof Map) || !(args[1] instanceof Map))
-      throw new TypeMismatchException("point.distance() arguments must be point values (maps)");
-    final Map<?, ?> p1 = (Map<?, ?>) args[0];
-    final Map<?, ?> p2 = (Map<?, ?>) args[1];
 
     final boolean geo1 = isGeographic(p1);
     final boolean geo2 = isGeographic(p2);
@@ -95,10 +92,11 @@ public class CypherPointDistanceFunction implements StatelessFunction {
     }
 
     // Cartesian: use Euclidean distance
-    final Number x1n = (Number) p1.get("x");
-    final Number y1n = (Number) p1.get("y");
-    final Number x2n = (Number) p2.get("x");
-    final Number y2n = (Number) p2.get("y");
+    // A coordinate that is not a number makes the map no point, as a missing one does (no ClassCastException, issue #13988)
+    final Number x1n = number(p1.get("x"));
+    final Number y1n = number(p1.get("y"));
+    final Number x2n = number(p2.get("x"));
+    final Number y2n = number(p2.get("y"));
     if (x1n == null || y1n == null || x2n == null || y2n == null)
       return null;
     final double dx = x2n.doubleValue() - x1n.doubleValue();
@@ -150,16 +148,18 @@ public class CypherPointDistanceFunction implements StatelessFunction {
     final Object v = p.get(primaryKey);
     if (v instanceof Number n)
       return n;
-    final Object f = p.get(fallbackKey);
-    return f instanceof Number n ? n : null;
+    return number(p.get(fallbackKey));
   }
 
-  private double haversineDistance(final double lat1, final double lon1, final double lat2, final double lon2) {
-    final double dLat = Math.toRadians(lat2 - lat1);
-    final double dLon = Math.toRadians(lon2 - lon1);
-    final double a = Math.pow(Math.sin(dLat / 2), 2)
-        + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2))
-        * Math.pow(Math.sin(dLon / 2), 2);
-    return 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)) * EARTH_RADIUS_M;
+  private static Number number(final Object value) {
+    return value instanceof Number n ? n : null;
+  }
+
+  /**
+   * The one haversine implementation the SQL geo functions use too, so a fix to it reaches both languages: the antipodal NaN
+   * of issue #12972 was there twice because the formula was copied here.
+   */
+  private static double haversineDistance(final double lat1, final double lon1, final double lat2, final double lon2) {
+    return GeoUtils.haversineRadians(lon1, lat1, lon2, lat2) * EARTH_RADIUS_M;
   }
 }

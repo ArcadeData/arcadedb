@@ -261,13 +261,27 @@ class BackupCoordinatorTest {
       assertThat(coordinator.begin("db", Operation.RESTORE)).isNull();
     }
 
+    /** An open is kept apart from a restore, a drop and a close, and from nothing else (issue #15060). */
+    @Test
+    void anOpenIsHeldUpOnlyByWhatTakesTheDatabaseAway() {
+      for (final Operation other : Operation.values()) {
+        final BackupCoordinator coordinator = new BackupCoordinator();
+        final boolean takesTheDatabaseAway = other == Operation.RESTORE || other == Operation.DROP || other == Operation.CLOSE;
+
+        assertThat(coordinator.begin("db", other)).isNull();
+        assertThat(coordinator.begin("db", Operation.OPEN)).isEqualTo(takesTheDatabaseAway ? other : null);
+        assertThat(Operation.OPEN.conflictsWith(other)).isEqualTo(other.conflictsWith(Operation.OPEN));
+      }
+    }
+
     @Test
     void anOperationAlwaysExcludesASecondOneOfItsOwnKind() {
       for (final Operation operation : Operation.values()) {
         // EXPORT IS THE ONE KIND THAT DOES NOT EXCLUDE ITSELF, AND IT IS DELIBERATE: TWO EXPORTS OF ONE DATABASE NAME
         // TWO DIFFERENT TARGETS, WHERE TWO BACKUPS RESOLVE TO ONE ARCHIVE (#6753). ITS OWN ADMISSION IS PINNED BY
         // BackupCoordinatorTest.ExportAdmission, WHICH COVERS BOTH THE COEXISTENCE AND THE RESTORE IT STILL EXCLUDES (#7450)
-        if (operation == Operation.EXPORT)
+        // NOR DOES AN OPEN: THE SECOND ONE FINDS THE DATABASE OPEN (#15060), SEE anOpenIsHeldUpOnlyByWhatTakesTheDatabaseAway
+        if (operation == Operation.EXPORT || operation == Operation.OPEN)
           continue;
 
         final BackupCoordinator coordinator = new BackupCoordinator();
