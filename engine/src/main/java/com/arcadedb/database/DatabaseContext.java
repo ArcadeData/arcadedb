@@ -500,6 +500,8 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
      * multi-database server is a silently missed event rather than a saved stack frame.
      */
     private      boolean                  firingReadEvents = false;
+    /** Whether the reads of this thread are made by an index for itself, see {@link IndexMaintenanceReads}. */
+    private      boolean                  indexMaintenanceRead = false;
     /**
      * The existence constraints the statement running on this thread has deferred to its own end, or null when no
      * statement has opened such a scope. See {@link DeferredExistenceChecks}.
@@ -561,6 +563,16 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
     /** See {@link #firingReadEvents}. Callers MUST restore the previous value in a finally. */
     public void setFiringReadEvents(final boolean firingReadEvents) {
       this.firingReadEvents = firingReadEvents;
+    }
+
+    /** See {@link #indexMaintenanceRead}. */
+    boolean isIndexMaintenanceRead() {
+      return indexMaintenanceRead;
+    }
+
+    /** See {@link #indexMaintenanceRead}. Callers MUST restore the previous value in a finally. */
+    void setIndexMaintenanceRead(final boolean indexMaintenanceRead) {
+      this.indexMaintenanceRead = indexMaintenanceRead;
     }
 
     /** See {@link #contentBeforeUpdate}. */

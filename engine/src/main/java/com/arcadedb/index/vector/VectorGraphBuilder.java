@@ -21,6 +21,7 @@ package com.arcadedb.index.vector;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.IndexMaintenanceReads;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
@@ -136,6 +137,12 @@ final class VectorGraphBuilder {
   }
 
   void buildGraphFromScratchExclusively(final GraphBuildCallback graphCallback, final boolean compactDataFile,
+      final boolean releaseResidentGraphFirst, final int buildCacheCapacityCap) {
+    IndexMaintenanceReads.run(index.getDatabase(),
+        () -> buildFromScratch(graphCallback, compactDataFile, releaseResidentGraphFirst, buildCacheCapacityCap));
+  }
+
+  private void buildFromScratch(final GraphBuildCallback graphCallback, final boolean compactDataFile,
       final boolean releaseResidentGraphFirst, final int buildCacheCapacityCap) {
     // Everything below reads the location index, and the id snapshot a few lines down reads the id sequence the
     // load derives from it, so materialise it up front (issue #6722) rather than at whichever of those happens to
@@ -978,7 +985,7 @@ final class VectorGraphBuilder {
     } else {
       // Without quantization: validate by reading from document.
       try {
-        final Record record = index.getDatabase().lookupByRID(vectorRid, false);
+        final Record record = IndexMaintenanceReads.lookupByRID(index.getDatabase(), vectorRid, false);
 
         final Document doc = (Document) record;
         final Object vectorObj = doc.get(validation.vectorProperty);
