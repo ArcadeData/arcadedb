@@ -23,7 +23,9 @@ import com.arcadedb.database.RID;
 import com.arcadedb.engine.BasePage;
 import com.arcadedb.engine.PageId;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 import static com.arcadedb.database.Binary.INT_SERIALIZED_SIZE;
 
@@ -123,6 +125,12 @@ public class LSMTreeIndexUnderlyingPageCursor extends LSMTreeIndexUnderlyingAbst
 
     final int leftmost = readPos;
 
+    // The values of every entry holding the same key are merged into one array. They are gathered first and copied once:
+    // growing the array by one entry at a time copied all the values read so far again for each entry of the key, which is
+    // quadratic in the number of entries a page holds for the key (a top-5 read of a key held by 40,000 records allocated 26 MB)
+    List<RID[]> adjacentValues = null;
+    int mergedLength = nextValue.length;
+
     for (int pos = readPos + 1; pos < totalKeys; ++pos) {
       contentPos = buffer.getInt(keyStartPosition + (pos * INT_SERIALIZED_SIZE));
       buffer.position(contentPos);
@@ -147,11 +155,21 @@ public class LSMTreeIndexUnderlyingPageCursor extends LSMTreeIndexUnderlyingAbst
       final RID[] adjacentValue = index.readEntryValues(buffer);
 
       if (adjacentValue.length > 0) {
-        final RID[] newArray = Arrays.copyOf(nextValue, nextValue.length + adjacentValue.length);
-        for (int i = nextValue.length; i < newArray.length; ++i)
-          newArray[i] = adjacentValue[i - nextValue.length];
-        nextValue = newArray;
+        if (adjacentValues == null)
+          adjacentValues = new ArrayList<>();
+        adjacentValues.add(adjacentValue);
+        mergedLength += adjacentValue.length;
       }
+    }
+
+    if (adjacentValues != null) {
+      final RID[] merged = Arrays.copyOf(nextValue, mergedLength);
+      int mergedPos = nextValue.length;
+      for (final RID[] adjacentValue : adjacentValues) {
+        System.arraycopy(adjacentValue, 0, merged, mergedPos, adjacentValue.length);
+        mergedPos += adjacentValue.length;
+      }
+      nextValue = merged;
     }
 
     if (!ascendingOrder)
