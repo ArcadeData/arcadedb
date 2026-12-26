@@ -520,7 +520,8 @@ final class DisconnectedPatternJoinPlanner {
       for (int i = 0; i < candidate.getPropertyNames().size() && i < keyTypes.length; i++) {
         final String property = candidate.getPropertyNames().get(i);
         EquiJoinKey key = fromLeft.get(property);
-        if (key != null && holdsOtherValuesThan(key.left(), keyTypes[i]))
+        if (key != null && (holdsOtherValuesThan(key.left(), keyTypes[i])
+            || index.getType() != Schema.INDEX_TYPE.LSM_TREE && holdsFloatsAgainstDoubles(key.left(), keyTypes[i])))
           // Every left row would read the label instead of seeking it: the hash join is the one to compare
           key = null;
         if (key != null)
@@ -674,6 +675,9 @@ final class DisconnectedPatternJoinPlanner {
     final Property property = declaredPropertyOf(expression);
     if (property == null)
       return false;
+    if (property.getType() == Type.FLOAT && indexKeyType == Type.DOUBLE)
+      // the doubles a FLOAT equals are found by an ordered index alone (#15884), which these indexes need not be
+      return true;
     final boolean fraction = property.getType() == Type.FLOAT || property.getType() == Type.DOUBLE;
     return kindOf(property.getType()) != kindOf(indexKeyType) || property.getType() == Type.DECIMAL
         || fraction && indexKeyType != Type.FLOAT && indexKeyType != Type.DOUBLE;
@@ -782,6 +786,15 @@ final class DisconnectedPatternJoinPlanner {
   private boolean holdsOtherValuesThan(final Expression expression, final Type indexKeyType) {
     final Property property = declaredPropertyOf(expression);
     return property != null && kindOf(property.getType()) != kindOf(indexKeyType);
+  }
+
+  /**
+   * Whether an expression of the left row is declared to hold FLOATs and is compared with DOUBLE keys: each is equal to every double that
+   * narrows to it, which an index with no key order cannot find, so every left row would read the whole label (#15884).
+   */
+  private boolean holdsFloatsAgainstDoubles(final Expression expression, final Type indexKeyType) {
+    final Property property = declaredPropertyOf(expression);
+    return property != null && property.getType() == Type.FLOAT && indexKeyType == Type.DOUBLE;
   }
 
   /** The declaration of the property an expression reads from a node of one label, null when it is not such an expression. */

@@ -69,7 +69,7 @@ import java.util.NoSuchElementException;
 public class NodeIndexSeek extends AbstractPhysicalOperator {
   // why a scan of the label answered in place of the seek, as the plan prints it
   private static final String LIST_LONGER_THAN_LABEL = "the computed IN list is longer than the label";
-  private static final String DECIMALS_WITHOUT_ORDER = "a hash index cannot find every DECIMAL a DOUBLE or FLOAT equals";
+  private static final String EQUAL_KEYS_WITHOUT_ORDER = "a hash index cannot find every key a DOUBLE or FLOAT equals";
 
   private final String       variable;
   private final String       label;
@@ -442,16 +442,17 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
       addSeekKey(keys, keyTypes, RowIndependentValues.resolve(propertyValue, context), trailing);
 
     final boolean wholeKey = 1 + trailing.size() == index.getPropertyNames().size();
-    final boolean lossyDecimalKey = hasLossyDecimalKey(keyTypes, keys);
-    // The decimals a DOUBLE or a FLOAT is equal to are each under a key of their own, and without a key order nothing tells which: the
-    // seek would find the one the value converts to and drop the others (issue #15849). A key cut short finds nothing there anyway
-    if (lossyDecimalKey && wholeKey && !index.supportsOrderedIterations())
-      return Seek.ofScan(index, Labels.isInheritedIndex(index, label), DECIMALS_WITHOUT_ORDER, trailing.size());
+    final boolean looseKey = hasLooseKey(keyTypes, keys);
+    // The decimals a DOUBLE or a FLOAT is equal to, or the doubles a FLOAT is, are each under a key of their own, and without a key order
+    // nothing tells which: the seek would find the one the value converts to and drop the others (issue #15849). A key cut short finds
+    // nothing there anyway
+    if (looseKey && wholeKey && !index.supportsOrderedIterations())
+      return Seek.ofScan(index, Labels.isInheritedIndex(index, label), EQUAL_KEYS_WITHOUT_ORDER, trailing.size());
 
     // An index inherited from a supertype spans every bucket in the hierarchy, so its cursor also yields
     // the parent's own records and every sibling child's. Those are not answers to (n:label) and are
     // dropped by the seek - the same thing the SQL plan for this query spells as FILTER ITEMS BY TYPE (#7021).
-    return new Seek(index, Labels.isInheritedIndex(index, label), keys, wholeKey, null, 0, lossyDecimalKey);
+    return new Seek(index, Labels.isInheritedIndex(index, label), keys, wholeKey, null, 0, looseKey);
   }
 
   /**
@@ -530,10 +531,10 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
   }
 
   /**
-   * Whether a key of the seek holds a DOUBLE or FLOAT value in a slot of a DECIMAL key: an index with a key order reads the keys
-   * around it, a hash index cannot and leaves the label to be scanned (issue #15849).
+   * Whether a key of the seek holds a DOUBLE or FLOAT value in a slot of a DECIMAL key, or a FLOAT in one of a DOUBLE key: an index with a
+   * key order reads the keys around it, a hash index cannot and leaves the label to be scanned (issue #15849).
    */
-  private static boolean hasLossyDecimalKey(final Type[] keyTypes, final List<Object[]> keys) {
+  private static boolean hasLooseKey(final Type[] keyTypes, final List<Object[]> keys) {
     for (final Object[] key : keys)
       if (FloatingKeyBound.hasLossyDecimal(keyTypes, key))
         return true;
@@ -548,7 +549,7 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
   private static IndexCursor openCursor(final TypeIndex index, final boolean wholeKey, final boolean widened, final Object[] key) {
     if (widened) {
       final Type[] keyTypes = index.getKeyTypes();
-      // The keys the value narrows to lie between the decimals next to it: the equality of the query evaluated on each vertex keeps
+      // The keys equal to the value lie between the ones next to it: the equality of the query evaluated on each vertex keeps
       // the ones it is equal to
       if (FloatingKeyBound.hasLossyDecimal(keyTypes, key))
         return index.rangeForQuery(true, FloatingKeyBound.widenedDecimals(keyTypes, key, false), true,

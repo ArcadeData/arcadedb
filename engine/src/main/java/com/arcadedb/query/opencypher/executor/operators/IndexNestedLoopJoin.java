@@ -300,9 +300,9 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
             return;
           if (keyUse == KeyUse.SCAN)
             use = KeyUse.SCAN;
-          else if (key[i] instanceof Float f && keyTypes[i] != Type.DECIMAL)
-            // Cypher reads a float through its decimal form: the index would widen its bits instead. A DECIMAL key is sought around
-            // the float itself: the decimals that narrow to it spread wider than the ones that narrow to its double
+          else if (key[i] instanceof Float f && !FloatingKeyBound.canBeLoose(keyTypes[i]))
+            // Cypher reads a float through its decimal form: the index would widen its bits instead. A DECIMAL or a DOUBLE key is
+            // sought around the float itself: the keys that narrow to it spread wider than the ones that narrow to its double
             key[i] = Type.widenFloat(f);
         }
 
@@ -349,14 +349,15 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
       // guarded readers: an index a concurrent CREATE, REBUILD or DROP INDEX is changing answers short with no error otherwise
       // (issue #14062). Null when the index cannot answer the key and the label has to be read
       private IndexCursor seek(final Object[] key) {
-        // A DOUBLE or a FLOAT equals every decimal that narrows to it: the keys around it are read and the comparison keeps the equal
-        // ones (#15794). An index with no key order, one created again under the name of the one planned on, cannot read them
-        final boolean aroundDecimal = FloatingKeyBound.hasLossyDecimal(keyTypes, key);
-        if (aroundDecimal && !index.supportsOrderedIterations())
+        // A DOUBLE or a FLOAT equals every decimal that narrows to it, and a FLOAT every double (#15884): the keys around it are read and
+        // the comparison keeps the equal ones (#15794). An index with no key order, one created again under the name of the one planned on,
+        // cannot read them
+        final boolean aroundKey = FloatingKeyBound.hasLossyDecimal(keyTypes, key);
+        if (aroundKey && !index.supportsOrderedIterations())
           return null;
-        if (wholeKey && !aroundDecimal)
+        if (wholeKey && !aroundKey)
           return ConsistentKeyLookup.getForQuery(context.getDatabase(), index, key);
-        final IndexCursor range = aroundDecimal ?
+        final IndexCursor range = aroundKey ?
             index.rangeForQuery(true, FloatingKeyBound.widenedDecimals(keyTypes, key, false), true,
                 FloatingKeyBound.widenedDecimals(keyTypes, key, true), true) :
             index.rangeForQuery(true, key, true, key, true);

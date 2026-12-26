@@ -206,8 +206,8 @@ public class WhereClause extends SimpleNode {
     final Object[] key = new Object[nMatchingKeys];
     for (int i = 0; i < nMatchingKeys; i++)
       key[i] = conditions.get(definitionFields.get(i));
-    // A DOUBLE OR FLOAT EQUALS EVERY DECIMAL THAT NARROWS TO IT: THE ENTRIES OF THE ONE IT CONVERTS TO ARE NO BOUND, AND A BOUND OF 0 EMPTIES
-    // A MATCH (ISSUE #15853)
+    // A DOUBLE OR FLOAT EQUALS EVERY DECIMAL THAT NARROWS TO IT, A FLOAT EVERY DOUBLE: THE ENTRIES OF THE KEY IT CONVERTS TO ARE NO BOUND,
+    // AND A BOUND OF 0 EMPTIES A MATCH (ISSUES #15853 AND #15884)
     if (FloatingKeyBound.hasLossyDecimal(keyTypes, key))
       return Long.MAX_VALUE;
     for (int i = 0; i < nMatchingKeys; i++) {

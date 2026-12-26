@@ -71,8 +71,9 @@ import java.util.stream.Collectors;
  * the conditions the index does not answer, see {@link ParallelAggregationSource}. The threshold falls with the
  * workers the scan would run on, since the index entries are read by one thread whatever the parallelism.
  * <p>
- * A lookup of a hash index with a DECIMAL key has a {@link ScanFallback} of another kind ({@code decimalLookup}): the type is scanned
- * when, and only when, the value looked up is a DOUBLE or a FLOAT, whose equal decimals such an index cannot find (issue #15853).
+ * A lookup of a hash index with a DECIMAL or DOUBLE key has a {@link ScanFallback} of another kind ({@code looseLookup}): the type is scanned
+ * when, and only when, the value looked up is one that equals several keys (a DOUBLE or a FLOAT on a DECIMAL key, a FLOAT on a DOUBLE
+ * one), which such an index cannot find (issues #15853 and #15884).
  *
  * Created by luigidellaquila on 16/03/17.
  */
@@ -83,12 +84,12 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
    * @param typeName    the type the planner targets (scanned polymorphically, like the index buckets are)
    * @param bucketNames the buckets the planner narrowed the target to, or null for all the type's buckets
    * @param keyFilter   the conditions the index search answers, to evaluate on every scanned record instead
-   * @param decimalLookup whether the scan is for the values the index cannot answer ({@link FetchFromIndexStep#missesEqualDecimals}),
+   * @param looseLookup whether the scan is for the values the index cannot answer ({@link FetchFromIndexStep#missesEqualKeys}),
    *                    rather than for a range that holds a large share of the type
    */
-  public record ScanFallback(String typeName, Set<String> bucketNames, WhereClause keyFilter, boolean decimalLookup) {
+  public record ScanFallback(String typeName, Set<String> bucketNames, WhereClause keyFilter, boolean looseLookup) {
     ScanFallback copy() {
-      return new ScanFallback(typeName, bucketNames, keyFilter.copy(), decimalLookup);
+      return new ScanFallback(typeName, bucketNames, keyFilter.copy(), looseLookup);
     }
   }
 
@@ -887,8 +888,8 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
    * the scan threshold. See the class comment.
    */
   private void chooseStrategy(final CommandContext context, final ExecutionStepInternal prevStep) {
-    if (scanFallback != null && scanFallback.decimalLookup() && prevStep instanceof FetchFromIndexStep indexStep
-        && indexStep.missesEqualDecimals(context)) {
+    if (scanFallback != null && scanFallback.looseLookup() && prevStep instanceof FetchFromIndexStep indexStep
+        && indexStep.missesEqualKeys(context)) {
       startScan(context);
       return;
     }
@@ -907,7 +908,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
 
     // The threshold is a share of the records the target buckets hold, so it needs them named: the planner always does
     // when it builds a fallback, and a step without buckets keeps the index order
-    if (scanFallback == null || scanFallback.decimalLookup() || !(prevStep instanceof FetchFromIndexStep indexStep)
+    if (scanFallback == null || scanFallback.looseLookup() || !(prevStep instanceof FetchFromIndexStep indexStep)
         || filterBucketIds == null) {
       strategy = Strategy.INDEX_ORDER;
       return;
@@ -1418,9 +1419,9 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
     if (intersection != null)
       intersection.prettyPrint(result, spaces, context.isProfiling());
 
-    if (scanFallback != null && scanFallback.decimalLookup()) {
+    if (scanFallback != null && scanFallback.looseLookup()) {
       result.append("\n").append(spaces).append("  or by a full scan of ").append(scanFallback.typeName())
-          .append(" when a DOUBLE or FLOAT is looked up: a hash index cannot find every DECIMAL it equals");
+          .append(" when a DOUBLE or FLOAT is looked up: a hash index cannot find every key it equals");
       if (strategy != null)
         result.append("\n").append(spaces).append("  served by ").append(strategy == Strategy.SCAN ? "full scan" : "the index");
       if (scanStep != null)

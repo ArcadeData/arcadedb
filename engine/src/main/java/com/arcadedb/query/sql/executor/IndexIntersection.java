@@ -102,8 +102,8 @@ public final class IndexIntersection {
     try {
       for (int i = 0; i < searches.size(); i++) {
         final FetchFromIndexStep other = searches.get(i);
-        // A hash index names one of the DECIMAL keys a DOUBLE or a FLOAT equals: the records of the others would be dropped (issue #15853)
-        if (other.missesEqualDecimals(context)) {
+        // A hash index names one of the keys a DOUBLE or a FLOAT equals: the records of the others would be dropped (issue #15853)
+        if (other.missesEqualKeys(context)) {
           entriesRead[i] = NOT_READ;
           givenUp[i] = true;
           continue;
@@ -198,7 +198,7 @@ public final class IndexIntersection {
       result.append("\n").append(spaces).append("  intersected with index ").append(searches.get(i).describeSearch());
       if (profiling && entriesRead != null) {
         if (entriesRead[i] == NOT_READ)
-          result.append(" (not read: a hash index cannot find every DECIMAL a DOUBLE or FLOAT equals)");
+          result.append(" (not read: a hash index cannot find every key a DOUBLE or FLOAT equals)");
         else if (givenUp[i])
           result.append(" (given up after ").append(entriesRead[i]).append(" entries: ")
               .append(entriesRead[i] > MAX_RIDS ? "too many to hold)" : "more than the search holds)");
