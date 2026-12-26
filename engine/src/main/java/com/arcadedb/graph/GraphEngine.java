@@ -4167,7 +4167,7 @@ public class GraphEngine {
   private RID moveTo(final Vertex vertex, final MutableVertex replacement, final String typeName, final String bucketName) {
     final Database db = vertex.getDatabase();
     boolean moveTx = !db.isTransactionActive();
-    boolean deleted = false;
+    boolean deletes = false;
     try {
       if (moveTx)
         db.begin();
@@ -4202,9 +4202,9 @@ public class GraphEngine {
 
       // DELETE THE OLD RECORD FIRST TO AVOID ISSUES WITH UNIQUE CONSTRAINTS. A STEP A LISTENER OR A TRIGGER REFUSES FAILS THE MOVE
       // (ISSUE #14975): A REFUSED DELETE WOULD OTHERWISE LEAVE THE ORIGINAL BESIDE ITS COPY, A REFUSED CREATE WOULD LOSE THE VERTEX
+      deletes = oldIdentity != null && !((DatabaseInternal) db).getTransaction().isDeletedInTransaction(oldIdentity);
       if (!((DatabaseInternal) db).deleteRecordReportingVeto(vertex))
         throw RecordVetoedException.ofDelete(oldIdentity);
-      deleted = true;
 
       if (!newVertex.saveReportingVeto(bucketName))
         throw RecordVetoedException.ofCreate(typeName);
@@ -4251,7 +4251,8 @@ public class GraphEngine {
     } catch (final RuntimeException | Error ex) {
       if (moveTx)
         db.rollback();
-      else if (deleted)
+      else if (deletes && ((DatabaseInternal) db).getTransaction().isDeletedInTransaction(vertex.getIdentity()))
+        // asked from the transaction: a listener that throws after the delete leaves it done, and the call did not return
         failedHalfway((DatabaseInternal) db, "moving a vertex to type '" + typeName + "'", ex);
 
       throw ex;

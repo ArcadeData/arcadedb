@@ -23,6 +23,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.event.AfterRecordCreateListener;
+import com.arcadedb.event.AfterRecordDeleteListener;
 import com.arcadedb.event.BeforeRecordCreateListener;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordVetoedException;
@@ -214,6 +215,23 @@ class HalfAppliedGraphWriteTest extends TestHelper {
       functions.unregister(function.getName());
     }
     counts(2, 1);
+  }
+
+  @Test
+  void aListenerFailsAfterTheVertexThatMovesWasDeleted() {
+    final AfterRecordDeleteListener failing = record -> {
+      if (record instanceof Vertex)
+        throw new IllegalStateException("no deletes");
+    };
+    database.getEvents().registerListener(failing);
+    try {
+      database.begin();
+      assertThatThrownBy(() -> vertex(b).moveToType("Other")).isInstanceOf(IllegalStateException.class);
+      commitIsRefused();
+    } finally {
+      database.getEvents().unregisterListener(failing);
+    }
+    counts(3, 1);
   }
 
   /** What failed before its first write, or took it back itself, leaves the transaction as it was. */
