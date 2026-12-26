@@ -157,6 +157,13 @@ public final class PostgresCopyStatement {
    *                       way PostgreSQL itself refuses
    */
   public static PostgresCopyStatement parse(final String text) {
+    return parse(text, PostgresQueryLanguages.SQL, true);
+  }
+
+  /**
+   * {@link #parse(String)} for a query in {@code language}, whose own tokens decide where the query between the parentheses ends.
+   */
+  static PostgresCopyStatement parse(final String text, final String language, final boolean standardConformingStrings) {
     if (!isCopy(text))
       return null;
 
@@ -173,7 +180,11 @@ public final class PostgresCopyStatement {
     final String query;
     final String tail;
     if (statement.charAt(pos) == '(') {
-      final int close = matchingParenthesis(statement, pos);
+      final int close = PostgresLanguageLiterals.handles(language) ?
+          PostgresLanguageLiterals.closingParenthesis(language, statement, pos, standardConformingStrings) :
+          matchingParenthesis(statement, pos);
+      if (close < 0)
+        throw neverClosed();
       query = statement.substring(pos + 1, close).trim();
       if (query.isEmpty())
         throw new CopyException("COPY query must not be empty", SQLSTATE_SYNTAX_ERROR);
@@ -448,7 +459,11 @@ public final class PostgresCopyStatement {
       }
       i++;
     }
-    throw new CopyException("syntax error in COPY: the query's opening '(' is never closed", SQLSTATE_SYNTAX_ERROR);
+    throw neverClosed();
+  }
+
+  private static CopyException neverClosed() {
+    return new CopyException("syntax error in COPY: the query's opening '(' is never closed", SQLSTATE_SYNTAX_ERROR);
   }
 
   /**
