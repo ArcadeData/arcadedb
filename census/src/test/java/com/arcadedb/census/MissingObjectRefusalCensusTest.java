@@ -173,6 +173,8 @@ class MissingObjectRefusalCensusTest {
       Map.entry("server/http/ws/insert/WebSocketInsertSessionManager#resolveExternalTransaction", SESSION),
       Map.entry("postgres/PostgresNetworkExecutor#applySessionCommand", SESSION),
       Map.entry("postgres/PostgresNetworkExecutor#parseKeywordSetCommand", SESSION),
+      Map.entry("schema/CreatorScope#open", "the user who created a view is gone: a permission refusal of its refresh, not an object "
+          + "of the database the caller looked up"),
       Map.entry("server/ServerControlPlane#dropUser", SERVER),
       Map.entry("server/security/ServerSecurity#addDatabaseToUser", SERVER),
       Map.entry("server/security/ServerSecurity#setUserPassword", SERVER),
