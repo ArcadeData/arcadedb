@@ -3829,6 +3829,12 @@ public enum GlobalConfiguration {
   GRPC_MAX_METADATA_SIZE("arcadedb.grpc.maxMetadataSize", SCOPE.SERVER,
       "Maximum inbound gRPC metadata (headers) size, in kilobytes (minimum 1). Default is 16", Integer.class, 16),
 
+  GRPC_MAX_CONCURRENT_CALLS_PER_CONNECTION("arcadedb.grpc.maxConcurrentCallsPerConnection", SCOPE.SERVER, """
+      Maximum number of gRPC calls one connection may have open at the same time, each stream counting as one call until it \
+      ends. The server announces it when the connection opens, and a client with more to do keeps the rest waiting on its side \
+      until one ends, rather than have them refused, so it matters to an application that sends all its calls over one channel. \
+      Read when the server starts. A non-positive value disables the bound. Default is 1000""", Integer.class, 1000),
+
   GRPC_MAX_CONCURRENT_TRANSACTIONS("arcadedb.grpc.maxConcurrentTransactions", SCOPE.SERVER,
       "Maximum number of gRPC transactions open at the same time. A non-positive value disables the bound. Default is 1000",
       Integer.class, 1000),

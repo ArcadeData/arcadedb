@@ -151,6 +151,11 @@ class GrpcAuthInterceptor implements ServerInterceptor {
     return methodName.startsWith("grpc.health.") || methodName.startsWith("grpc.reflection.");
   }
 
+  /** Whether the method of the administrative service is one of the container probes, which ask for no credentials. */
+  static boolean isUnauthenticatedAdminMethod(final String methodName) {
+    return UNAUTHENTICATED_ADMIN_METHODS.contains(methodName);
+  }
+
   @Override
   public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
       ServerCall<ReqT, RespT> call,
@@ -171,7 +176,7 @@ class GrpcAuthInterceptor implements ServerInterceptor {
     // Neither answer discloses anything an unauthenticated caller could not already establish by
     // opening the port: Health is constant, and Ready reports only whether this node is serving and,
     // when it is not, which of the three published readiness gates it is behind.
-    if (UNAUTHENTICATED_ADMIN_METHODS.contains(methodName))
+    if (isUnauthenticatedAdminMethod(methodName))
       return next.startCall(call, headers);
 
     // Admin service: enforce authentication centrally from the request-body credentials instead of
