@@ -6971,7 +6971,7 @@ public class LocalSchema implements Schema {
   private void warnAboutMissingCreator(final String kind, final String name, final String creator) {
     if (!CreatorScope.isRecorded(creator) && database.getSecurity() != null && reportedWithoutCreator.add(kind + " " + name))
       LogManager.instance().log(this, Level.WARNING,
-          "%s '%s' of database '%s' was created by a version that did not record its creator, so its refreshes do not run with the "
+          "%s '%s' of database '%s' has no creator recorded (created by an earlier version, or by the server itself), so its refreshes do not run with the "
               + "permissions of a user. Drop it and create it again to record one", null, kind, name, database.getName());
   }
 
@@ -7112,8 +7112,7 @@ public class LocalSchema implements Schema {
           if (!replaceExisting)
             // Whoever imports a file creates what is in it: the name in the file is of a user of another server
             view.setCreator(CreatorScope.current(database));
-          else
-            warnAboutMissingCreator("Materialized view", viewName, view.getCreator());
+          warnAboutMissingCreator("Materialized view", viewName, view.getCreator());
           adoptEveryReadType(view);
 
           // Same replacement rule as the trigger above, and the same merge-path hole: a same-named view already
@@ -7194,8 +7193,7 @@ public class LocalSchema implements Schema {
           final ContinuousAggregateImpl ca = ContinuousAggregateImpl.fromJSON(database, caDef);
           if (!replaceExisting)
             ca.setCreator(CreatorScope.current(database));
-          else
-            warnAboutMissingCreator("Continuous aggregate", caName, ca.getCreator());
+          warnAboutMissingCreator("Continuous aggregate", caName, ca.getCreator());
           aggregateTarget.put(caName, ca);
 
           // Crash recovery: if status is BUILDING, it was interrupted

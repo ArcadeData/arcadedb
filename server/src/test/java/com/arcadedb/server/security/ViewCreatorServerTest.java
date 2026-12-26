@@ -301,7 +301,7 @@ class ViewCreatorServerTest extends BaseGraphServerTest {
   }
 
   private long count(final String type) {
-    try (final ResultSet rs = database.query("sql", "SELECT count(*) AS n FROM " + type)) {
+    try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS n FROM " + type)) {
       final Result row = rs.next();
       return ((Number) row.getProperty("n")).longValue();
     }
