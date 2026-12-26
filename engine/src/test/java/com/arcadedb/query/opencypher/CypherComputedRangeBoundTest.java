@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.function.CypherFunctionRegistry;
+import com.arcadedb.function.FunctionRegistry;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -29,6 +30,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
@@ -180,7 +182,7 @@ class CypherComputedRangeBoundTest extends TestHelper {
   @Test
   void aValueThatCanDifferBetweenTwoReadsIsLeftToTheFilter() {
     createTypes("NOTUNIQUE");
-    CypherFunctionRegistry.register(new CountingFunction());
+    CypherFunctionRegistry.register(new CountingFunction("test.counting", 1, 1));
     try {
       for (final String condition : new String[] { "n.p > datetime()", "n.p > localdatetime()", "n.p > datetime() - duration($iso)",
           "n.p > datetime.realtime()", "n.p > datetime({epochMillis: timestamp()})", "n.p > datetime({epochMillis: toInteger(rand() * 1000)})",
@@ -233,6 +235,75 @@ class CypherComputedRangeBoundTest extends TestHelper {
       GlobalConfiguration.DATE_TIME_IMPLEMENTATION.setValue(before);
       // with Date and Calendar the keys of DATETIME_MICROS and DATETIME_NANOS are cut, which the check reports (issue #16039)
       checkIntegrity = false;
+    }
+  }
+
+  /**
+   * A bound the key type rounds, as a parameter, a computed value and a literal: the comparison reads a DOUBLE as the FLOAT it rounds to,
+   * a finite DOUBLE past the greatest FLOAT is below an infinite key, and an infinite one equals the decimals past the greatest double.
+   */
+  @Test
+  void aBoundTheKeyTypeRoundsAnswersAsWithoutTheIndex() {
+    final Map<String, List<Object>> stored = new LinkedHashMap<>();
+    stored.put("FLOAT", List.of(0.1f, Math.nextUp(0.1f), Math.nextDown(0.1f), 16777216f, Float.MAX_VALUE, -Float.MAX_VALUE,
+        Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY));
+    stored.put("DOUBLE", List.of(0.1d, 9007199254740992d, Double.MAX_VALUE, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY));
+    stored.put("DECIMAL", List.of(new BigDecimal("0.1"), new BigDecimal("0.0999999999"), new BigDecimal("1e400"), new BigDecimal("-1e400")));
+    stored.put("INTEGER", List.of(0, 1, 16777216, Integer.MAX_VALUE, Integer.MIN_VALUE));
+    stored.put("LONG", List.of(0L, 1L, 9007199254740992L, 9007199254740993L, Long.MAX_VALUE, Long.MIN_VALUE));
+    final List<Object> bounds = List.of(0.0999999999d, 0.1000000001d, 0.1d, 0.1f, 0.5d, 16777217L, 1e39d, -1e39d, 9007199254740993L, 1e300d,
+        Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, new BigDecimal("1e39"), new BigDecimal("-1e39"), new BigDecimal("0.0999999999"));
+    final List<String> differences = new ArrayList<>();
+    for (final Map.Entry<String, List<Object>> entry : stored.entrySet()) {
+      for (final String type : new String[] { "RI_" + entry.getKey(), "RN_" + entry.getKey() }) {
+        database.command("sql", "CREATE VERTEX TYPE " + type).close();
+        database.command("sql", "CREATE PROPERTY " + type + ".p " + entry.getKey()).close();
+        if (type.startsWith("RI_"))
+          database.command("sql", "CREATE INDEX ON " + type + " (p) NOTUNIQUE").close();
+        database.transaction(() -> {
+          for (int i = 0; i < entry.getValue().size(); i++)
+            database.newVertex(type).set("id", i).set("p", entry.getValue().get(i)).save();
+        });
+      }
+      for (final Object bound : bounds) {
+        PARAMETERS.put("bound", bound);
+        final List<String> forms = new ArrayList<>(List.of("$bound", "$bound * 1.0", "coalesce($null, $bound)"));
+        if (bound instanceof Long || bound instanceof Double d && Double.isFinite(d))
+          forms.add(bound.toString());
+        for (final String form : forms)
+          for (final String operator : new String[] { "<", "<=", ">", ">=" })
+            for (final String before : new String[] { "", "UNWIND [1] AS i " }) {
+              final String statement = before + "MATCH (n:%s) WHERE n.p " + operator + " " + form + " RETURN n.id AS id ORDER BY id";
+              final String indexed = run(String.format(statement, "RI_" + entry.getKey()));
+              final String scanned = run(String.format(statement, "RN_" + entry.getKey()));
+              if (!indexed.equals(scanned))
+                differences.add(entry.getKey() + " | " + statement + " | " + bound + " | " + indexed + " | " + scanned);
+            }
+      }
+    }
+    assertThat(differences).as("property | statement | bound | with the index | without it").isEmpty();
+    PARAMETERS.put("bound", 1e39d);
+    assertThat(run("MATCH (n:RI_FLOAT) WHERE n.p > $bound RETURN n.id AS id")).isEqualTo("rows [6]");
+    assertThat(explain("MATCH (n:RI_FLOAT) WHERE n.p > $bound * 1.0 RETURN n.id AS id")).contains("NodeIndexRangeScan");
+  }
+
+  /** The plan is cached before the application registers its own function under the name of a built-in one the bound calls. */
+  @Test
+  void aFunctionRegisteredOverABuiltInAfterThePlanIsLeftToTheFilter() {
+    createTypes("NOTUNIQUE");
+    final String statement = "MATCH (n:I_INTEGER) WHERE n.p > coalesce($first, toIntegerOrNull($digits)) RETURN n.id AS id ORDER BY id LIMIT 2";
+    PARAMETERS.put("first", 18);
+    assertThat(run(statement)).isEqualTo("rows [19, 20]");
+    PARAMETERS.put("first", null);
+    // the first call answers past every key, a later one below them
+    final CountingFunction function = new CountingFunction("tointegerornull", 1_000_000, -1_000_000);
+    CypherFunctionRegistry.register(function);
+    try {
+      assertThat(run(statement)).isEqualTo("rows [1, 2]");
+      assertThat(function.calls).as("calls of the registered function").isGreaterThan(1);
+    } finally {
+      CypherFunctionRegistry.unregister(function.getName());
+      FunctionRegistry.unregister(function.getName());
     }
   }
 
@@ -333,11 +404,20 @@ class CypherComputedRangeBoundTest extends TestHelper {
   }
 
   private static class CountingFunction implements StatelessFunction {
-    private long calls;
+    private final String name;
+    private final long   first;
+    private final long   step;
+    private long         calls;
+
+    private CountingFunction(final String name, final long first, final long step) {
+      this.name = name;
+      this.first = first;
+      this.step = step;
+    }
 
     @Override
     public String getName() {
-      return "test.counting";
+      return name;
     }
 
     @Override
@@ -357,7 +437,7 @@ class CypherComputedRangeBoundTest extends TestHelper {
 
     @Override
     public Object execute(final Object[] args, final CommandContext context) {
-      return ((Number) args[0]).longValue() + ++calls;
+      return first + step * calls++;
     }
   }
 }

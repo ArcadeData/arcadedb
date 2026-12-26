@@ -59,6 +59,7 @@ import com.arcadedb.schema.VertexType;
 import com.arcadedb.serializer.BinaryTypes;
 import com.arcadedb.utility.ScanPressureReporter;
 
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
@@ -87,6 +88,8 @@ import java.util.function.Consumer;
  * Cardinality: Estimated based on range selectivity (typically 10-30%)
  */
 public class NodeIndexRangeScan extends AbstractPhysicalOperator {
+  private static final BigDecimal GREATEST_DOUBLE = BigDecimal.valueOf(Double.MAX_VALUE);
+
   private final String variable;
   private final String label;
   private final String propertyName;
@@ -928,6 +931,10 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
           } catch (final RuntimeException e) {
             continue;
           }
+          // The plan can be older than a function an application registered over a built-in one, which need not answer the same twice.
+          // Asked after the evaluation, which keeps the function it looked up for the comparison too
+          if (!RowIndependentValues.isRangeBound(expression))
+            continue;
           // A bound the caller passed on the same side is kept: which of the two is tighter is not known here
           if (key == null || (predicate.isLowerBound() ? lowerBound : upperBound) != null)
             continue;
@@ -1033,18 +1040,18 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
     final Type[] keyTypes = typeIndex.getKeyTypes();
     // An infinite or NaN DOUBLE (FLOAT) bound has no DECIMAL key: the index would refuse to convert it and match nothing, where the
     // comparison of the query orders it against every decimal (issue #13368). Negative infinity below and positive infinity above
-    // hold for every decimal and bound nothing, the opposite ones and NaN hold for none. A dropped bound reads the null keys no more
-    // than an absent one does
+    // hold for every decimal and bound nothing, and NaN holds for none. The opposite infinities are equal to the decimals past the
+    // greatest double, which narrow to them. A dropped bound reads the null keys no more than an absent one does
     if (keyTypes != null && keyTypes.length > 0 && keyTypes[0] == Type.DECIMAL) {
       if (lowerBound instanceof Number lower && !Type.isFinite(lower)) {
-        if (lower.doubleValue() != Double.NEGATIVE_INFINITY)
+        if (Double.isNaN(lower.doubleValue()))
           return null;
-        lowerBound = null;
+        lowerBound = lower.doubleValue() > 0 ? GREATEST_DOUBLE : null;
       }
       if (upperBound instanceof Number upper && !Type.isFinite(upper)) {
-        if (upper.doubleValue() != Double.POSITIVE_INFINITY)
+        if (Double.isNaN(upper.doubleValue()))
           return null;
-        upperBound = null;
+        upperBound = upper.doubleValue() < 0 ? GREATEST_DOUBLE.negate() : null;
       }
     }
     final byte leadingKeyType = IntegralKeyBound.binaryTypeOf(keyTypes != null && keyTypes.length > 0 ? keyTypes[0] : null);
@@ -1086,6 +1093,18 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
       }
       if (upperBound instanceof Float upper && Float.isFinite(upper)) {
         upperBound = (double) Math.nextUp(upper);
+        upperInclusive = true;
+      }
+    }
+    // A finite bound past the greatest FLOAT rounds to an infinite key, which the comparison orders after the bound: n.f > 1e39 holds for
+    // an infinite n.f. Any other DOUBLE bound needs no such step, the comparison reads it as the float it rounds to as well (issue #8882)
+    if (keyTypes != null && keyTypes.length > 0 && keyTypes[0] == Type.FLOAT) {
+      if (lowerBound instanceof Number lower && Type.isFinite(lower) && lower.floatValue() == Float.POSITIVE_INFINITY) {
+        lowerBound = Float.MAX_VALUE;
+        lowerInclusive = true;
+      }
+      if (upperBound instanceof Number upper && Type.isFinite(upper) && upper.floatValue() == Float.NEGATIVE_INFINITY) {
+        upperBound = -Float.MAX_VALUE;
         upperInclusive = true;
       }
     }
