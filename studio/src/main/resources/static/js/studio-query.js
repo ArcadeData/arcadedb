@@ -101,13 +101,17 @@ function initQuery() {
 
   $('a[data-toggle="tab"]').on("shown.bs.tab", function (e) {
     let activeTab = $("#tabs-command .active").attr("id");
-    if (activeTab == "tab-table-sel") renderTable();
-    else if (activeTab == "tab-graph-sel" && globalCy == null) renderGraph();
+    let keepTable = splitViewConsumeKeepTable();
+    if (activeTab == "tab-table-sel") {
+      if (!keepTable) renderTable();
+    } else if (activeTab == "tab-graph-sel" && globalCy == null) renderGraph();
     else if (activeTab == "tab-chart-sel") renderQueryChart();
 
     if ($(e.target).closest("#tabs-command").length > 0 && activeTab != null)
       globalStorageSave("query.tab", activeTab);
   });
+
+  $('#tabs-command a[data-toggle="tab"]').on("click.splitView", splitViewTabClicked);
 
   $("#inputLanguage").change(function () {
     editor.setOption("mode", getEditorMode());
