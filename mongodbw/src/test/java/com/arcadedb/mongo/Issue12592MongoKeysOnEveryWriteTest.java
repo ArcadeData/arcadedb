@@ -246,7 +246,7 @@ class Issue12592MongoKeysOnEveryWriteTest {
     // an update is enough, and finds it
     assertThat(update("Earlier", new Document("_id", 2), new Document("$set", new Document("z", 1))).get("n")).isEqualTo(1);
 
-    assertThat(database.getSchema().getType("Earlier").getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+    assertThat(MongoDBCollectionWrapper.areKeysMarked(database.getSchema().getType("Earlier"))).isTrue();
     assertThat(ks("Earlier", new Document("_id", 4))).containsExactly("moved");
     assertThat(ks("Earlier", new Document("_id", 5))).containsExactly("last");
     insert("Earlier", new Document("_id", 3).append("a", 3));
@@ -332,7 +332,7 @@ class Issue12592MongoKeysOnEveryWriteTest {
 
     update("Sealed", new Document("_id", 100), new Document("$set", new Document("z", 1)));
 
-    assertThat(type.getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+    assertThat(MongoDBCollectionWrapper.areKeysMarked(type)).isTrue();
     assertThat(database.iterateType("Sealed", true).next().asDocument().getString("secret")).isEqualTo("plain");
     type.getEvents().unregisterListener(decrypt);
     final com.arcadedb.database.Document stored = database.iterateType("Sealed", true).next().asDocument();
@@ -362,7 +362,7 @@ class Issue12592MongoKeysOnEveryWriteTest {
 
     type.getEvents().unregisterListener(hideBefore);
     type.getEvents().unregisterListener(hideAfter);
-    assertThat(type.getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+    assertThat(MongoDBCollectionWrapper.areKeysMarked(type)).isTrue();
     assertThat(ks("Hidden", new Document("_id", 1))).containsExactly("hidden");
   }
 
@@ -379,7 +379,7 @@ class Issue12592MongoKeysOnEveryWriteTest {
 
     final List<String> warnings = warningsOf(() -> insert("Partial", new Document("_id", 4).append("a", 4).append("b", 4).append("c", 4)), null);
 
-    assertThat(database.getSchema().getType("Partial").getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+    assertThat(MongoDBCollectionWrapper.areKeysMarked(database.getSchema().getType("Partial"))).isTrue();
     assertThat(ks("Partial", new Document("_id", 2))).containsExactly("parallel");
     assertThat(ks("Partial", new Document("_id", 3))).containsExactly("duplicate");
     assertThatThrownBy(() -> sql("INSERT INTO Partial SET _id = 5, a = 5, b = 5, c = 2")).isInstanceOf(DuplicatedKeyException.class);
@@ -414,7 +414,7 @@ class Issue12592MongoKeysOnEveryWriteTest {
   void aNewUniqueIndexIsNotTakenForCorrected() {
     insert("Stopped", new Document("_id", 1).append("a", 1));
     final DocumentType type = database.getSchema().getType("Stopped");
-    assertThat(type.getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+    assertThat(MongoDBCollectionWrapper.areKeysMarked(type)).isTrue();
 
     MongoDBCollectionWrapper.backfillKeys(database, "Stopped", A_KEYS, new String[] { "a" });
     // written between the backfill and the index, by a protocol that finds no index to keep the key of
@@ -422,7 +422,7 @@ class Issue12592MongoKeysOnEveryWriteTest {
     MongoDBCollectionWrapper.createKeyIndex(database, "Stopped", MongoKeys.multikeyIndexPropertyOf(new String[] { "a" }));
 
     insert("Stopped", new Document("_id", 3).append("a", 3));
-    assertThat(type.getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+    assertThat(MongoDBCollectionWrapper.areKeysMarked(type)).isTrue();
     assertThatThrownBy(() -> insert("Stopped", new Document("_id", 4).append("a", 2))).isInstanceOf(DuplicatedKeyException.class);
   }
 
@@ -450,11 +450,41 @@ class Issue12592MongoKeysOnEveryWriteTest {
 
     insert("Upper", new Document("_id", 3));
 
-    assertThat(database.getSchema().getType("Upper").getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+    assertThat(MongoDBCollectionWrapper.areKeysMarked(database.getSchema().getType("Upper"))).isTrue();
     assertThat(database.getSchema().getType("Lower").getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isNull();
     assertThatThrownBy(() -> insert("Upper", new Document("_id", 2))).isInstanceOf(DuplicatedKeyException.class);
     insert("Lower", new Document("_id", 4));
-    assertThat(database.getSchema().getType("Lower").getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+    assertThat(MongoDBCollectionWrapper.areKeysMarked(database.getSchema().getType("Lower"))).isTrue();
+  }
+
+  /** An index the parent gets while a subtype is corrected is on the records of the subtype, and not in what the correction looked at. */
+  @Test
+  void anIndexBuiltDuringTheCorrectionIsNotTakenForCorrected() {
+    insert("Above", new Document("_id", 1).append("a", 1));
+    database.command("sql", "CREATE DOCUMENT TYPE Below EXTENDS Above");
+    asAnEarlierRelease("Below", () -> database.newDocument("Below").set("_id", 1).set("a", 2).set("k", "duplicate").save());
+
+    // the duplicate is reported once the records have been read, before the subtype is marked
+    assertThat(warningsOf(() -> MongoDBCollectionWrapper.reconcileKeysIfNeeded(database, "Below"),
+        () -> MongoDBCollectionWrapper.createKeyIndex(database, "Above", MongoKeys.multikeyIndexPropertyOf(new String[] { "a" })))).hasSize(1);
+
+    assertThat(MongoDBCollectionWrapper.areKeysMarked(database.getSchema().getType("Below"))).isFalse();
+    insert("Below", new Document("_id", 3).append("a", 3));
+    assertThat(MongoDBCollectionWrapper.areKeysMarked(database.getSchema().getType("Below"))).isTrue();
+    assertThatThrownBy(() -> insert("Below", new Document("_id", 4).append("a", 2))).isInstanceOf(DuplicatedKeyException.class);
+  }
+
+  /** The mark is read back from the schema: the records are not read again after a restart. */
+  @Test
+  void theMarkIsKeptInTheSchema() {
+    createUniqueIndex("Marked", new Document("a", 1));
+    insert("Marked", new Document("_id", 1).append("a", 1));
+    assertThat(MongoDBCollectionWrapper.areKeysMarked(database.getSchema().getType("Marked"))).isTrue();
+
+    database.close();
+    database = new DatabaseFactory(DB_PATH).open();
+
+    assertThat(MongoDBCollectionWrapper.areKeysMarked(database.getSchema().getType("Marked"))).isTrue();
   }
 
   /** The unique index on the plain _id of a subtype, built before #12073, goes also when the subtype inherits the one on the key. */
@@ -503,13 +533,13 @@ class Issue12592MongoKeysOnEveryWriteTest {
     database.command("sql", "CREATE DOCUMENT TYPE Derived EXTENDS Base");
     insert("Derived", new Document("_id", 2).append("a", 2));
     final DocumentType derived = database.getSchema().getType("Derived");
-    assertThat(derived.getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+    assertThat(MongoDBCollectionWrapper.areKeysMarked(derived)).isTrue();
 
     sql("INSERT INTO Derived SET _id = 3, a = 3");
     MongoDBCollectionWrapper.createKeyIndex(database, "Base", MongoKeys.multikeyIndexPropertyOf(new String[] { "a" }));
 
     insert("Derived", new Document("_id", 4).append("a", 4));
-    assertThat(derived.getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+    assertThat(MongoDBCollectionWrapper.areKeysMarked(derived)).isTrue();
     assertThatThrownBy(() -> insert("Derived", new Document("_id", 5).append("a", 3))).isInstanceOf(DuplicatedKeyException.class);
   }
 
@@ -519,7 +549,7 @@ class Issue12592MongoKeysOnEveryWriteTest {
     insert("Failed", new Document("_id", 1).append("a", 1), new Document("_id", 2).append("a", 1));
     assertThatThrownBy(() -> createUniqueIndex("Failed", new Document("a", 1))).isInstanceOf(RuntimeException.class);
     assertThat(MongoKeys.uniquePaths(database.getSchema().getType("Failed"))).isEmpty();
-    assertThat(database.getSchema().getType("Failed").getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+    assertThat(MongoDBCollectionWrapper.areKeysMarked(database.getSchema().getType("Failed"))).isTrue();
   }
 
   /** A failure that passes (a write conflict, a lock) puts the correction off, and does not give it up until the next restart. */
@@ -539,7 +569,7 @@ class Issue12592MongoKeysOnEveryWriteTest {
 
       MongoDBCollectionWrapper.keysReconcileRetryMs = 0;
       insert("Again", new Document("_id", 4));
-      assertThat(type.getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+      assertThat(MongoDBCollectionWrapper.areKeysMarked(type)).isTrue();
     } finally {
       MongoDBCollectionWrapper.keysReconcileRetryMs = delay;
     }

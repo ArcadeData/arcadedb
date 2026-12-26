@@ -163,11 +163,12 @@ class Issue12592DerivedPropertiesTest extends TestHelper {
   /** The properties are computed with the indexes the write then feeds: no index can be registered in between. */
   @Test
   @Timeout(60)
-  void anIndexIsNotRegisteredWhileARecordIsUpdated() {
+  void anIndexIsNotRegisteredWhileARecordIsUpdated() throws Exception {
     final DocumentType type = database.getSchema().createDocumentType("Doc");
     final RID rid = create("one");
     final ExecutorService other = Executors.newSingleThreadExecutor();
     final AtomicInteger changedMeanwhile = new AtomicInteger();
+    final AtomicReference<Future<?>> submitted = new AtomicReference<>();
     final AtomicInteger applied = new AtomicInteger();
     try {
       database.getSchema().getEmbedded().setDerivedPropertiesProvider(of -> of != type ? null : record -> {
@@ -178,6 +179,7 @@ class Issue12592DerivedPropertiesTest extends TestHelper {
           changing.set(Thread.currentThread());
           type.createProperty("added", Type.STRING);
         });
+        submitted.set(change);
         // the change ends, or waits for the update to
         while (!change.isDone() && !isWaitingForTheDatabase(changing.get()))
           Thread.onSpinWait();
@@ -185,10 +187,13 @@ class Issue12592DerivedPropertiesTest extends TestHelper {
           changedMeanwhile.incrementAndGet();
       });
       database.transaction(() -> rid.asDocument().modify().set("name", "two").save());
+      // it goes on once the update has ended
+      assertThat(submitted.get()).isNotNull();
+      submitted.get().get();
     } finally {
       other.shutdown();
     }
-    assertThat(applied.get()).isPositive();
+    assertThat(type.existsProperty("added")).isTrue();
     assertThat(changedMeanwhile.get()).isZero();
   }
 

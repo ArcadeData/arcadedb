@@ -95,7 +95,7 @@ class Issue12592MongoKeysRepairAccessTest {
 
     insert(4);
 
-    assertThat(parent.getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+    assertThat(MongoDBCollectionWrapper.areKeysMarked(parent)).isTrue();
     try (final ResultSet rs = database.query("sql", "SELECT FROM Child")) {
       assertThat(rs.next().<String>getProperty(MongoKeys.ID_KEY)).isEqualTo(MongoKeys.key(2));
     }

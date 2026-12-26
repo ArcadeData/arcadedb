@@ -42,12 +42,14 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collection;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 
 /**
@@ -368,6 +370,26 @@ final class MongoKeys {
       return new UniqueKey(property, pathsOf(property), true);
     }
     return new UniqueKey(indexed, pathsOf(indexed), false);
+  }
+
+  /** The properties of the indexes on derived keys that are on the records of a type, its own and the ones it inherits. */
+  static List<String> keyIndexProperties(final DocumentType type) {
+    final Set<String> properties = new TreeSet<>();
+    for (final TypeIndex index : type.getAllIndexes(true))
+      if (isIdKeyIndex(index) || uniqueKeyOf(index) != null)
+        properties.add(index.getPropertyNames().getFirst());
+    return new ArrayList<>(properties);
+  }
+
+  /** Whether {@code properties} has the {@link #keyIndexProperties} of a type: asked by every write command. */
+  static boolean areKeyIndexesIn(final DocumentType type, final Collection<?> properties) {
+    for (final TypeIndex index : type.getAllIndexes(true))
+      if (index.isUniqueIfPresent() && index.getPropertyNames().size() == 1) {
+        final String property = index.getPropertyNames().getFirst();
+        if (isKeyProperty(property) && !properties.contains(property))
+          return false;
+      }
+    return true;
   }
 
   /** Whether the {@code _id} of the records of a type is unique by an index on its key, its own or one it inherits. */
