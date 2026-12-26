@@ -23,6 +23,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.SchemaException;
@@ -32,6 +33,7 @@ import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.IndexKeyCheck;
 import com.arcadedb.index.IntegralKeyBound;
 import com.arcadedb.index.IntegralKeyBound.RangeBound;
 import com.arcadedb.index.RangeIndex;
@@ -118,6 +120,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
    */
   final           List<IndexCursor>                              customCursors = new ArrayList<>();
   private         long                                           entriesSequence;
+  /** Whether the transaction held pages from before this step read its first entry, see {@link #readsOlderPins}. */
+  private         boolean                                        olderPins;
   // Answered once per run of the step: asked for every row the step loads
   private         Boolean                                        pointLookup;
   protected       RangeIndex                                     index;
@@ -361,6 +365,16 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   }
 
   /**
+   * {@link #isKeyOf} for a row that is dropped, not looked for again, when the answer is no (issue #15998): true as well when the key
+   * cannot be checked on the record, see {@link IndexKeyCheck}.
+   */
+  boolean mayBeKeyOf(final Document record, final Object key) {
+    // only the search of a property index hands out keys made of the values of the properties, see canVerifyKeys()
+    return !(condition instanceof AndBlock) || IndexKeyCheck.mayBeIndexedUnder((DatabaseInternal) context.getDatabase(), index, record,
+        key instanceof Object[] array ? array : new Object[] { key });
+  }
+
+  /**
    * Whether a record a range entry names, loaded after a commit overlapped the scan, still belongs to the range (issue #11790):
    * it is still indexed under the entry's key, or, where the index keys are the plain property values ({@link #canVerifyKeys}),
    * it still satisfies the condition of the seek. A record a commit moved out of the range is not a row of the statement; one it
@@ -368,7 +382,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
    * by-item index) the record is served as loaded, as before.
    */
   boolean isStillInRange(final Document record, final Object entryKey) {
-    if (isKeyOf(record, entryKey) || !canVerifyKeys())
+    if (isKeyOf(record, entryKey) || !canVerifyKeys() || mayBeKeyOf(record, entryKey))
       return true;
     return new SeekCheck(condition, additionalRangeCondition).matches(record, context);
   }
@@ -386,6 +400,14 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   /** The condition of a seek, evaluated on a record. */
   record SeekCheck(BooleanExpression condition, BinaryCondition additionalRangeCondition) {
     boolean matches(final Document record, final CommandContext context) {
+      if (satisfiedBy(record, context))
+        return true;
+      // a record that answers other values than the ones it is indexed under belongs to the range by those
+      final Document indexed = ((DatabaseInternal) context.getDatabase()).getIndexer().getIndexedStateIfDifferent(record);
+      return indexed != null && satisfiedBy(indexed, context);
+    }
+
+    private boolean satisfiedBy(final Document record, final CommandContext context) {
       if (!Boolean.TRUE.equals(condition.evaluate(record, context)))
         return false;
       return additionalRangeCondition == null || Boolean.TRUE.equals(additionalRangeCondition.evaluate(record, context));
@@ -642,6 +664,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     inited = true;
     // Sampled before the first entry is read, so no commit that published after it can have been seen (#9369)
     entriesSequence = ((DatabaseInternal) db).getPageManager().getPublicationSequence();
+    final TransactionContext tx = ((DatabaseInternal) db).getTransactionIfExists();
+    olderPins = tx != null && tx.isRepeatableRead() && tx.holdsPages();
     init(condition, db);
   }
 
@@ -651,6 +675,15 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
    */
   long entriesSequence() {
     return entriesSequence;
+  }
+
+  /**
+   * Whether the entries and the records they name can be of two committed states although no commit was published since
+   * {@link #entriesSequence()} (issue #15998): a REPEATABLE_READ transaction that held pages when this step started may read an entry from
+   * an index page it pinned long before and the record from a page it reads now, or the other way round.
+   */
+  boolean readsOlderPins() {
+    return olderPins;
   }
 
   /**
