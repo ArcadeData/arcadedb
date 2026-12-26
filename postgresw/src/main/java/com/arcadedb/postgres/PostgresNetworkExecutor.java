@@ -4475,10 +4475,14 @@ public class PostgresNetworkExecutor extends Thread {
       try {
         query = getLanguageAndQuery(statementText);
       } catch (final PostgresQueryLanguages.Refusal refusal) {
-        // A pipeline that already failed, or an aborted block, discards this Parse unanswered, as it discards every
+        // A pipeline that already failed discards this Parse unanswered, and an aborted block refuses it, as they do every
         // other statement below: a refused marker is no transaction-end statement, the one thing still accepted there
-        if (skipUntilSync || errorInTransaction)
+        if (skipUntilSync)
           return;
+        if (errorInTransaction) {
+          refuseParseInAbortedTransaction(portalName);
+          return;
+        }
         throw refusal;
       }
 
@@ -4521,16 +4525,14 @@ public class PostgresNetworkExecutor extends Thread {
 
       if (errorInTransaction) {
         // Only a COMMIT/END/ROLLBACK is parsed in an aborted block, the statement a client ends the block with
-        // (issue #6548). Its Execute ends the block, not this Parse. Every other statement falls through to the silent return;
-        // bindCommand()'s own errorInTransaction check (issue #6545) is what turns an attempt to Bind one
-        // of those into an ErrorResponse.
+        // (issue #6548). Its Execute ends the block, not this Parse. Every other statement is refused below.
         // Unlike the non-aborted BEGIN/COMMIT/ROLLBACK recognition below (gated inside the "sql" case of the
         // portal.language switch), this check runs regardless of portal.language - intentionally, matching
         // queryCommand()'s own aborted-transaction branch, which has no language gate either. No real client
         // sends a transaction-control statement under a non-"sql" language mid-session.
         // portal.query is already trimmed and stripped of a trailing ';' at the top of this method (issue #8245),
         // which is what isTransactionEndStatement()'s token matching needs here too - a
-        // client that sends "ROLLBACK;" must not fall through to the silent return below (issue #6548 review
+        // client that sends "ROLLBACK;" must not fall through to the refusal below (issue #6548 review
         // follow-up).
         final String abortedUpperCaseText = portal.query.toUpperCase(Locale.ENGLISH);
         final PostgresTransactionStatement endStatement = PostgresTransactionStatement.parse(abortedUpperCaseText);
@@ -4551,7 +4553,8 @@ public class PostgresNetworkExecutor extends Thread {
           portal.ignoreExecution = true;
           registerPreparedStatement(portalName, portal);
           writeMessage("parse complete", null, '1', 4);
-        }
+        } else if (!skipUntilSync)
+          refuseParseInAbortedTransaction(portalName);
         return;
       }
 
@@ -6764,6 +6767,17 @@ public class PostgresNetworkExecutor extends Thread {
   private void refuseInAbortedTransaction() {
     setExtendedProtocolError();
     writeError(ERROR_SEVERITY.ERROR, ABORTED_TRANSACTION_MESSAGE, "25P02");
+  }
+
+  /**
+   * Refuses the Parse of a statement that does not end the aborted block. Answered, not swallowed (issue #16029): the unnamed statement
+   * is dropped first, as {@code exec_parse_message()} does, or the Bind that follows would run the one parsed before it, such as the
+   * COMMIT a client prepared in this block and never executed. A named one that is live keeps its text.
+   */
+  private void refuseParseInAbortedTransaction(final String statementName) {
+    if (statementName.isEmpty())
+      dropPreparedStatement(statementName);
+    refuseInAbortedTransaction();
   }
 
   /**

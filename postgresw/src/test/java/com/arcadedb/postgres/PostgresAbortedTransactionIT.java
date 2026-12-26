@@ -1004,7 +1004,7 @@ class PostgresAbortedTransactionIT extends PostgresWireProtocolTestBase {
    * {@code Describe('P')} would answer {@code NoData} (issue #7905) - but never set
    * {@code portal.transactionControl}, which the healthy Parse branch sets for the same three keywords.
    * <p>
-   * The recovery itself worked, because that branch rolled the engine transaction back on the spot (now Execute does). The
+   * The recovery itself worked, because that branch rolled the engine transaction back on the spot at Parse, as Execute does now. The
    * PREPARED STATEMENT it left behind did not: every later Bind of it produced a portal carrying no
    * transaction-control marker, so {@code applyTransactionControl()} returned false, {@code executeCommand()}'s
    * {@code ignoreExecution} arm answered {@code CommandComplete ROLLBACK} anyway, and the open transaction was
@@ -1198,6 +1198,48 @@ class PostgresAbortedTransactionIT extends PostgresWireProtocolTestBase {
     }
 
     assertThat(getServerDatabase(0, getDatabaseName()).countType(ONLY_PREPARED_TYPE, true)).isZero();
+  }
+
+  /**
+   * The Parse of a statement that does not end the aborted block is refused, and takes the unnamed statement with it, as in PostgreSQL:
+   * unanswered, the Bind behind it found the COMMIT prepared before under that name, and ended the block in its place.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = { "SELECT 1", "{nolanguage} SELECT 1" })
+  @DisplayName("a Parse refused in an aborted block does not leave the COMMIT parsed before it to be run")
+  void aRefusedParseDoesNotRunTheUnnamedCommit(final String statement) throws Exception {
+    try (final Socket socket = connect()) {
+      final DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+      final DataInputStream in = new DataInputStream(socket.getInputStream());
+      authenticate(out, in);
+
+      assertTimeoutPreemptively(Duration.ofSeconds(30), () -> {
+        createType(out, in, ONLY_PREPARED_TYPE);
+        abortAnExplicitTransactionWithAWrite(out, in, ONLY_PREPARED_TYPE, 1);
+
+        sendParse(out, "", "COMMIT");
+        sendSync(out);
+        assertThat(messageTypesOf(readUntilReadyForQuery(in))).containsExactly('1', 'Z');
+
+        // on its own, and with the Bind and the Execute behind it
+        for (final boolean pipelined : new boolean[] { false, true }) {
+          sendParse(out, "", statement);
+          if (pipelined) {
+            sendBind(out, "", "");
+            sendExecute(out, "");
+          }
+          sendSync(out);
+          final List<WireMessage> refused = readUntilReadyForQuery(in);
+          assertThat(messageTypesOf(refused)).containsExactly('E', 'Z');
+          assertThat(sqlStateOf(refused)).isEqualTo("25P02");
+          assertThat(readyForQueryStatusOf(refused)).isEqualTo('E');
+        }
+
+        // the unnamed COMMIT is gone
+        assertThat(messageTypesOf(bindExecuteSync(out, in, ""))).containsExactly('E', 'Z');
+        assertThat(readyForQueryStatusOf(runAndRead(out, in, "", "ROLLBACK"))).isEqualTo('I');
+      });
+    }
   }
 
   /** pgjdbc prepares its COMMIT once, on the first commit() of the connection, and that may be the one of a failed block. */
