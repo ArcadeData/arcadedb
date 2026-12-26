@@ -48,6 +48,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.columnar.ColumnarIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
@@ -3280,11 +3281,41 @@ public class LocalDocumentType implements DocumentType {
    */
   private TypeIndex ownIndexOfFamily(final List<String> properties, final Schema.INDEX_TYPE family) {
     final boolean fullText = family == Schema.INDEX_TYPE.FULL_TEXT;
-    final TypeIndex inKeyMap = indexesByProperties.get(properties);
-    if (inKeyMap != null && (inKeyMap.getType() == Schema.INDEX_TYPE.FULL_TEXT) == fullText)
-      return inKeyMap;
-    final TypeIndex inFullTextMap = fullTextIndexesByProperties.get(properties);
-    return inFullTextMap != null && fullText ? inFullTextMap : null;
+    // No lock is held: a drop can take what was just read, and it moves a FULL_TEXT index from its own map back to the key map, so
+    // both are read again when that happened. Bounded, so a wrapper a failed drop left behind cannot hold the caller
+    for (int attempt = 0; attempt < 3; attempt++) {
+      final TypeIndex inKeyMap = indexesByProperties.get(properties);
+      boolean goingAway = false;
+      if (inKeyMap != null)
+        try {
+          // read once: a drop can take the last bucket index away between two reads
+          final Schema.INDEX_TYPE type = inKeyMap.getType();
+          if (type == null && inKeyMap.isDropping())
+            goingAway = true;
+          else if ((type == Schema.INDEX_TYPE.FULL_TEXT) == fullText)
+            return inKeyMap;
+        } catch (final StaleIndexException e) {
+          goingAway = true;
+        }
+      final TypeIndex inFullTextMap = fullText ? fullTextIndexesByProperties.get(properties) : null;
+      if (inFullTextMap != null && !isGoingAway(inFullTextMap))
+        return inFullTextMap;
+      if (!goingAway && indexesByProperties.get(properties) == inKeyMap)
+        break;
+    }
+    return null;
+  }
+
+  /**
+   * Whether {@code index} is dropped, or is being dropped and has no bucket index left, so that it cannot say what it is. A new index
+   * has no bucket index either until the first one is added: it is not dropping, and is there.
+   */
+  private static boolean isGoingAway(final TypeIndex index) {
+    try {
+      return index.getType() == null && index.isDropping();
+    } catch (final StaleIndexException e) {
+      return true;
+    }
   }
 
   @Override
@@ -3319,8 +3350,9 @@ public class LocalDocumentType implements DocumentType {
     if (family == Schema.INDEX_TYPE.FULL_TEXT)
       return fullTextIndexesByProperties;
     // a key index next to a FULL_TEXT index that came first: the key index is the one every reader of the key map expects
-    indexesByProperties.remove(properties, inKeyMap);
+    // in its new map before it leaves the old one: a lookup takes no lock and must find it in one of the two
     fullTextIndexesByProperties.put(properties, inKeyMap);
+    indexesByProperties.remove(properties, inKeyMap);
     refreshOwnIndexes();
     return indexesByProperties;
   }
@@ -3344,9 +3376,17 @@ public class LocalDocumentType implements DocumentType {
   public static String defaultIndexName(final Schema schema, final String typeName, final List<String> propertyNames,
       final Schema.INDEX_TYPE family) {
     final String derived = defaultIndexName(typeName, propertyNames, family);
-    if (family == Schema.INDEX_TYPE.COLUMNAR || !schema.existsIndex(derived))
+    if (family == Schema.INDEX_TYPE.COLUMNAR)
       return derived;
-    final Schema.INDEX_TYPE takenBy = schema.getIndexByName(derived).getType();
+    final Schema.INDEX_TYPE takenBy;
+    try {
+      if (!schema.existsIndex(derived))
+        return derived;
+      takenBy = schema.getIndexByName(derived).getType();
+    } catch (final SchemaException | StaleIndexException e) {
+      // dropped by another session while it was looked up, which no lock prevents: the name is free
+      return derived;
+    }
     if (takenBy == Schema.INDEX_TYPE.COLUMNAR || (takenBy == Schema.INDEX_TYPE.FULL_TEXT) == (family == Schema.INDEX_TYPE.FULL_TEXT))
       return derived;
     return derived + "_" + (family == Schema.INDEX_TYPE.FULL_TEXT ? "fulltext" : family.name().toLowerCase(Locale.ROOT));
@@ -3619,8 +3659,9 @@ public class LocalDocumentType implements DocumentType {
     // Treat a stale entry as if it weren't there: mint a fresh wrapper so the new bucket index
     // can attach.
     // isDropped(), not isValid(): an index this call is completing bucket by bucket lacks the bucket indexes not attached yet,
-    // which isValid() reports, and must not be thrown away for it
-    if (propIndex != null && propIndex.isDropped()) {
+    // which isValid() reports, and must not be thrown away for it. A wrapper a failed drop left with no bucket index is not found by
+    // the lookups, so it must not take the new bucket indexes: its dropping flag would keep them from answering queries
+    if (propIndex != null && (propIndex.isDropped() || propIndex.isDropping() && propIndex.getIndexesOnBuckets().length == 0)) {
       indexes.remove(propertyList);
       refreshOwnIndexes();
       schema.removeIndexDuringLoad(propIndex.getName());
@@ -3661,9 +3702,12 @@ public class LocalDocumentType implements DocumentType {
     final List<String> keyOfRemoved = removeByIdentityFromKeyMap(index);
     if (keyOfRemoved != null) {
       // the FULL_TEXT index that sat next to the dropped key index takes the key map back, where it is found when it is alone
-      final TypeIndex fullText = fullTextIndexesByProperties.remove(keyOfRemoved);
-      if (fullText != null)
+      // in its new map before it leaves the old one: a lookup takes no lock and must find it in one of the two
+      final TypeIndex fullText = fullTextIndexesByProperties.get(keyOfRemoved);
+      if (fullText != null) {
         indexesByProperties.putIfAbsent(keyOfRemoved, fullText);
+        fullTextIndexesByProperties.remove(keyOfRemoved, fullText);
+      }
       refreshOwnIndexes();
     } else if (removeByIdentity(columnarIndexesByProperties, index) || removeByIdentity(fullTextIndexesByProperties, index))
       refreshOwnIndexes();
