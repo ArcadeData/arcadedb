@@ -1499,7 +1499,7 @@ public class SelectExecutionPlanner {
       info.projectionAfterOrderBy.setItems(new ArrayList<>());
       boolean keepsAll = false;
       for (final ProjectionItem item : info.projection.getItems()) {
-        final ProjectionItem after = projectionFromAlias(new Identifier(item.getProjectionAliasAsString()));
+        final ProjectionItem after = readBackColumn(item, info);
         // an excluded column stays excluded, rather than coming back as a null column (#12453)
         after.exclude = item.exclude;
         keepsAll |= item.isAll();
@@ -1546,6 +1546,38 @@ public class SelectExecutionPlanner {
           info.projection.getItems().add(item);
         }
       }
+    }
+  }
+
+  /**
+   * The item by which a projection that runs after {@code info.projection} (after the ORDER BY or the UNWIND) reads the column of
+   * {@code item} back. By its name, except a {@code $} column of a GROUP BY: a {@code $} name resolves to the context variable before the
+   * column of the row, so a LET key answered the last record's value for every group. That one is read off the row.
+   */
+  private static ProjectionItem readBackColumn(final ProjectionItem item, final QueryPlanningInfo info) {
+    final String name = item.getProjectionAliasAsString();
+    if (info.groupBy == null || item.exclude || !name.startsWith("$"))
+      return projectionFromAlias(new Identifier(name));
+    return new RowColumn(new Identifier(name));
+  }
+
+  /**
+   * A column taken from the row as it is, whatever its name. Computing it a second time under another alias instead would give an ORDER BY
+   * and the result two different values of a nondeterministic item.
+   */
+  private static final class RowColumn extends ProjectionItem {
+    private RowColumn(final Identifier name) {
+      super(new Expression(name), name, null);
+    }
+
+    @Override
+    public Object execute(final Result row, final CommandContext context) {
+      return row.getProperty(getProjectionAliasAsString());
+    }
+
+    @Override
+    public ProjectionItem copy() {
+      return new RowColumn(getAlias().copy());
     }
   }
 
@@ -1653,7 +1685,7 @@ public class SelectExecutionPlanner {
       info.projectionAfterUnwind.setItems(new ArrayList<>());
       boolean keepsAll = false;
       for (final ProjectionItem item : info.projection.getItems()) {
-        final ProjectionItem after = projectionFromAlias(new Identifier(item.getProjectionAliasAsString()));
+        final ProjectionItem after = readBackColumn(item, info);
         // an excluded column stays excluded, rather than coming back as a null column
         after.exclude = item.exclude;
         keepsAll |= item.isAll();

@@ -336,6 +336,71 @@ class GroupByProjectionTest {
       assertThat(column("SELECT $x AS key, count(*) AS c FROM P LET $x = g GROUP BY $x ORDER BY key", "key")).containsExactly("a", "b");
     }
 
+    // Regression: #15990
+    @Test
+    void letKeyKeepsItsValueUnderAnOrderByThatIsNotProjected() {
+      // THE COUNT KEEPS THE SORT ITSELF OUT OF THE TEST
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x ORDER BY k", "$x")).containsExactly("a", "b");
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x ORDER BY k DESC", "$x")).containsExactly("b", "a");
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x ORDER BY k DESC LIMIT 1", "$x")).containsExactly("b");
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x ORDER BY $x DESC, k", "$x")).containsExactly("b", "a");
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x ORDER BY max(k) DESC", "$x")).containsExactly("b", "a");
+      assertThat(column("SELECT $x FROM P LET $x = g GROUP BY $x ORDER BY k", "$x")).containsExactlyInAnyOrder("a", "b");
+    }
+
+    // Regression: #15990
+    @Test
+    void letKeyKeepsItsValueThroughAnUnwind() {
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x UNWIND [1, 2] AS u", "$x"))
+          .containsExactly("a", "a", "b", "b");
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x UNWIND k", "$x")).containsExactly("a", "b");
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x ORDER BY k DESC UNWIND [1, 2] AS u", "$x"))
+          .containsExactly("b", "b", "a", "a");
+    }
+
+    // Regression: #15990
+    @Test
+    void dollarColumnIsEvaluatedOncePerGroup() {
+      database.command("sql", "CREATE DOCUMENT TYPE M");
+      database.transaction(() -> {
+        for (int i = 0; i < 100; i++)
+          database.command("sql", "INSERT INTO M SET k = ?", i);
+      });
+      // A SECOND EVALUATION DRAWS OTHER NUMBERS, SO THE ROWS WOULD SORT ON ONE VALUE AND RETURN ANOTHER
+      for (final String clause : List.of("ORDER BY $x, k", "ORDER BY $x, k UNWIND [1] AS u"))
+        assertThat(column("SELECT count(*) + randomInt(1000000) AS $x FROM M GROUP BY k " + clause, "$x").stream()
+            .map(v -> ((Number) v).longValue()).toList()).as(clause).hasSize(100).isSorted();
+    }
+
+    // Regression: #15990
+    @Test
+    void letKeyThatIsUnwoundKeepsTheValueOfItsGroup() {
+      database.command("sql", "CREATE DOCUMENT TYPE U");
+      database.transaction(() -> {
+        for (int i = 1; i <= 3; i++)
+          database.command("sql", "INSERT INTO U SET k = ?", i);
+      });
+      assertThat(column("SELECT $x, count(*) AS c FROM U LET $x = [k, k] GROUP BY $x ORDER BY k UNWIND $x", "$x"))
+          .containsExactly(1, 1, 2, 2, 3, 3);
+    }
+
+    // Regression: #15990
+    @Test
+    void dollarColumnNamedAsALetVariableKeepsItsOwnValue() {
+      for (final String clause : List.of("ORDER BY k", "UNWIND [1] AS u", "ORDER BY k UNWIND [1] AS u"))
+        assertThat(column("SELECT count(*) + 100 AS $x FROM P LET $x = g GROUP BY g " + clause, "$x")).as(clause)
+            .containsExactlyInAnyOrder(102L, 101L);
+    }
+
+    @Test
+    void theCarriedLetKeyIsNotReturned() {
+      for (final String clause : List.of("ORDER BY k", "UNWIND k", "ORDER BY k UNWIND [1] AS c"))
+        try (final ResultSet rs = database.query("sql", "SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x " + clause)) {
+          while (rs.hasNext())
+            assertThat(rs.next().getPropertyNames()).as(clause).containsExactlyInAnyOrder("$x", "c");
+        }
+    }
+
     // Regression: #14875
     @Test
     void twoLetKeysKeepTheirOwnValues() {
