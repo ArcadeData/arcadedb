@@ -407,6 +407,59 @@ class GroupByProjectionTest {
       }
     }
 
+    // Regression: #15986
+    @Test
+    void renamedLetKeyWithoutAggregate() {
+      assertThat(column("SELECT $x AS s FROM P LET $x = g GROUP BY $x", "s")).containsExactlyInAnyOrder("a", "b");
+    }
+
+    @Test
+    void renamedLetKeyBesideAPropertyKeyWithoutAggregate() {
+      assertThat(rows("SELECT k, $x AS s FROM P LET $x = g GROUP BY k, $x", "k", "s")).containsExactlyInAnyOrder("1/a", "2/a", "3/b");
+      assertThat(rows("SELECT $x AS s, k FROM P LET $x = g GROUP BY $x, k", "s", "k")).containsExactlyInAnyOrder("a/1", "a/2", "b/3");
+    }
+
+    @Test
+    void twoRenamedLetKeysWithoutAggregate() {
+      assertThat(rows("SELECT $x AS s, $y AS t FROM P LET $x = g, $y = k % 2 GROUP BY $x, $y", "s", "t"))
+          .containsExactlyInAnyOrder("a/1", "a/0", "b/1");
+    }
+
+    @Test
+    void renamedLetSubQueryKeyWithoutAggregate() {
+      database.command("sql", "CREATE DOCUMENT TYPE Q");
+      database.transaction(() -> database.command("sql", "INSERT INTO Q CONTENT [{\"g\":\"a\",\"n\":10},{\"g\":\"b\",\"n\":20}]"));
+
+      final List<Object> values = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql",
+          "SELECT $x AS s FROM P LET $x = (SELECT n FROM Q WHERE g = $parent.$current.g) GROUP BY $x")) {
+        while (rs.hasNext()) {
+          final List<Result> subQueryRows = rs.next().getProperty("s");
+          assertThat(subQueryRows).hasSize(1);
+          values.add(subQueryRows.getFirst().getProperty("n"));
+        }
+      }
+      assertThat(values).containsExactlyInAnyOrder(10, 20);
+    }
+
+    @Test
+    void orderByTheNewNameOfALetKeyWithoutAggregate() {
+      assertThat(column("SELECT $x AS s FROM P LET $x = g GROUP BY $x ORDER BY s", "s")).containsExactly("a", "b");
+      assertThat(column("SELECT $x AS s FROM P LET $x = g GROUP BY $x ORDER BY s DESC", "s")).containsExactly("b", "a");
+      assertThat(column("SELECT $x AS s FROM P LET $x = g GROUP BY $x ORDER BY s LIMIT 1", "s")).containsExactly("a");
+    }
+
+    private List<String> rows(final String sql, final String first, final String second) {
+      final List<String> values = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql", sql)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          values.add(row.getProperty(first) + "/" + row.getProperty(second));
+        }
+      }
+      return values;
+    }
+
     private List<Object> column(final String sql, final String name) {
       final List<Object> values = new ArrayList<>();
       try (final ResultSet rs = database.query("sql", sql)) {
