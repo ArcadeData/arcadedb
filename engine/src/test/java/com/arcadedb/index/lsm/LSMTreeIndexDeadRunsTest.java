@@ -33,6 +33,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -73,7 +74,11 @@ class LSMTreeIndexDeadRunsTest extends TestHelper {
   /** The first id of the lane, -1 for none. */
   private int first(final int lane, final boolean ascending) {
     final IndexCursor cursor = index().range(ascending, new Object[] { lane }, true, new Object[] { lane }, true);
-    return cursor.hasNext() ? cursor.next().asDocument().getInteger("id") : -1;
+    try {
+      return cursor.hasNext() ? cursor.next().asDocument().getInteger("id") : -1;
+    } finally {
+      cursor.close();
+    }
   }
 
   /** How many deleted keys the scans of the action passed. */
@@ -309,6 +314,113 @@ class LSMTreeIndexDeadRunsTest extends TestHelper {
       ids.add((Integer) cursor.getKeys()[1]);
     }
     return ids;
+  }
+
+  /**
+   * The live keys are in the compacted series, which the entry counts of a run do not cover: a run that shared its key with the
+   * cursor would let a scan start wherever a caller of the cursor moved it.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void aCallerThatChangesTheKeysOfItsCursorChangesNoLaterScan(final boolean ascending) throws Exception {
+    createQueue(true, 4 * 1024);
+    database.transaction(() -> add(1, 0, 3_000));
+    // the last page is not compacted: with another lane in it, all keys of this lane go to the compacted series
+    database.transaction(() -> add(0, 0, 1_000));
+    assertThat(index().scheduleCompaction()).isTrue();
+    assertThat(index().compact()).isTrue();
+    database.transaction(() -> database.command("sql", "DELETE FROM Queue WHERE lane = 1 AND " + (ascending ? "id < 100" : "id >= 2900")));
+    final int expected = ascending ? 100 : 2_899;
+
+    // the first scan finds the run, the second one starts at it: both hand out the key they got to
+    for (int i = 0; i < 2; i++) {
+      final IndexCursor cursor = index().range(ascending, new Object[] { 1 }, true, new Object[] { 1 }, true);
+      cursor.next();
+      assertThat(cursor.getKeys()).containsExactly(1, expected);
+      cursor.getKeys()[1] = ascending ? 2_000 : 500;
+      cursor.close();
+      assertThat(first(1, ascending)).isEqualTo(expected);
+    }
+  }
+
+  /** A key value that can be changed in place, as a BINARY one, is copied too. */
+  @Test
+  void aCallerThatChangesTheBytesOfAKeyChangesNoLaterScan() throws Exception {
+    database.command("sql", "CREATE DOCUMENT TYPE Blob BUCKETS 1");
+    database.command("sql", "CREATE PROPERTY Blob.lane INTEGER");
+    database.command("sql", "CREATE PROPERTY Blob.id BINARY");
+    database.getSchema().buildTypeIndex("Blob", new String[] { "lane", "id" }).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true)
+        .withPageSize(4 * 1024).create();
+    final LSMTreeIndex index = (LSMTreeIndex) ((TypeIndex) database.getSchema().getIndexByName("Blob[lane,id]")).getIndexesOnBuckets()[0];
+    database.transaction(() -> {
+      for (int id = 0; id < 3_000; id++)
+        database.newDocument("Blob").set("lane", 1).set("id", bytes(id)).save();
+    });
+    assertThat(index.scheduleCompaction()).isTrue();
+    assertThat(index.compact()).isTrue();
+    database.transaction(() -> {
+      for (int id = 0; id < 100; id++)
+        database.command("sql", "DELETE FROM Blob WHERE lane = 1 AND id = ?", (Object) bytes(id));
+    });
+
+    for (int i = 0; i < 2; i++) {
+      final IndexCursor cursor = index.range(true, new Object[] { 1 }, true, new Object[] { 1 }, true);
+      cursor.next();
+      final byte[] key = (byte[]) cursor.getKeys()[1];
+      assertThat(key).isEqualTo(bytes(100));
+      System.arraycopy(bytes(2_000), 0, key, 0, key.length);
+      cursor.close();
+
+      final IndexCursor next = index.range(true, new Object[] { 1 }, true, new Object[] { 1 }, true);
+      assertThat(next.next().asDocument().getBinary("id")).isEqualTo(bytes(100));
+      next.close();
+    }
+
+    // an equal bound of new arrays finds the run of the one before
+    final LSMTreeIndexDeadRuns runs = index.getMutableIndex().getDeadRuns();
+    for (int i = 0; i < 2; i++) {
+      final long before = runs.getKeysPassedForTesting();
+      final IndexCursor cursor = index.range(true, new Object[] { 1, bytes(0) }, true, new Object[] { 1 }, true);
+      assertThat(cursor.next().asDocument().getBinary("id")).isEqualTo(bytes(100));
+      cursor.close();
+      if (i > 0)
+        assertThat(runs.getKeysPassedForTesting()).isEqualTo(before);
+    }
+  }
+
+  /** A bound that the caller changes once it has the cursor: the run is of the bound the scan started at. */
+  @Test
+  void aCallerThatReusesTheBytesOfItsBoundChangesNoLaterScan() throws Exception {
+    database.command("sql", "CREATE DOCUMENT TYPE Blob BUCKETS 1");
+    database.command("sql", "CREATE PROPERTY Blob.lane INTEGER");
+    database.command("sql", "CREATE PROPERTY Blob.id BINARY");
+    database.getSchema().buildTypeIndex("Blob", new String[] { "lane", "id" }).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true)
+        .withPageSize(4 * 1024).create();
+    final LSMTreeIndex index = (LSMTreeIndex) ((TypeIndex) database.getSchema().getIndexByName("Blob[lane,id]")).getIndexesOnBuckets()[0];
+    database.transaction(() -> {
+      for (int id = 0; id < 3_000; id++)
+        database.newDocument("Blob").set("lane", 1).set("id", bytes(id)).save();
+    });
+    assertThat(index.scheduleCompaction()).isTrue();
+    assertThat(index.compact()).isTrue();
+    database.transaction(() -> {
+      for (int id = 50; id < 100; id++)
+        database.command("sql", "DELETE FROM Blob WHERE lane = 1 AND id = ?", (Object) bytes(id));
+    });
+
+    final byte[] bound = bytes(50);
+    final IndexCursor cursor = index.range(true, new Object[] { 1, bound }, true, new Object[] { 1 }, true);
+    System.arraycopy(bytes(0), 0, bound, 0, bound.length);
+    cursor.next();
+    cursor.close();
+
+    final IndexCursor later = index.range(true, new Object[] { 1, bytes(0) }, true, new Object[] { 1 }, true);
+    assertThat(later.next().asDocument().getBinary("id")).isEqualTo(bytes(0));
+    later.close();
+  }
+
+  private static byte[] bytes(final int id) {
+    return ByteBuffer.allocate(Integer.BYTES).putInt(id).array();
   }
 
   @Test

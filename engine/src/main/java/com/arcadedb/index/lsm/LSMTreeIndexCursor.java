@@ -88,7 +88,8 @@ public class LSMTreeIndexCursor implements IndexCursor {
   /** The pages this scan reads, until it is known where its first live key is (see {@link LSMTreeIndexDeadRuns}). */
   private       BasePage[]                             deadRunPages;
   private final LSMTreeIndexDeadRuns                   deadRuns;
-  private final boolean                                beginKeysInclusive;
+  /** Null when the bound cannot be kept. */
+  private final LSMTreeIndexDeadRuns.Start             deadRunStart;
   private       int                                    deadKeysPassed;
   /** The furthest of the keys passed so far. */
   private       Object[]                               lastDeadKeys;
@@ -145,8 +146,8 @@ public class LSMTreeIndexCursor implements IndexCursor {
           .getPageForAbsoluteReads(new PageId(database, index.getFileId(), pageId), index.getPageSize());
 
     // BEHIND THE DELETED KEYS THAT AN EARLIER SCAN FROM THE SAME BOUND PASSED
-    this.beginKeysInclusive = beginKeysInclusive;
-    final Object[] reached = deadRuns.find(pages, ascendingOrder, typedFromKeys, beginKeysInclusive);
+    this.deadRunStart = LSMTreeIndexDeadRuns.Start.of(ascendingOrder, beginKeysInclusive, typedFromKeys);
+    final Object[] reached = deadRunStart == null ? null : deadRuns.find(pages, deadRunStart);
     final Object[] startKeys = reached != null ? reached : typedFromKeys;
     final boolean startInclusive = reached != null || beginKeysInclusive;
     this.deadRunPages = pages;
@@ -363,8 +364,8 @@ public class LSMTreeIndexCursor implements IndexCursor {
       return;
     if (deadKeysPassed > 0)
       deadRuns.addKeysPassed(deadKeysPassed);
-    if (deadKeysPassed >= LSMTreeIndexDeadRuns.MIN_DEAD_KEYS)
-      deadRuns.remember(deadRunPages, ascendingOrder, typedFromKeys, beginKeysInclusive, keys);
+    if (deadKeysPassed >= LSMTreeIndexDeadRuns.MIN_DEAD_KEYS && deadRunStart != null)
+      deadRuns.remember(deadRunPages, deadRunStart, keys);
     deadRunPages = null;
     lastDeadKeys = null;
   }
