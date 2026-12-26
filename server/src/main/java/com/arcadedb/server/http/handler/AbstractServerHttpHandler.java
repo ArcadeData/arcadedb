@@ -169,6 +169,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * {@link LeaderForwardContext#FORWARDED_QUERY_HEADER} under a valid cluster token (issue #9689).
    */
   private static final AttachmentKey<String> FORWARDED_QUERY_ID = AttachmentKey.create(String.class);
+  /** Set for a peer's forward that carries {@link LeaderForwardContext#FORWARDED_NO_DEFAULT_LIMIT_HEADER}. */
+  static final AttachmentKey<Boolean>      FORWARDED_NO_DEFAULT_LIMIT = AttachmentKey.create(Boolean.class);
   /**
    * Set when the principal of this request was resolved from the forwarded-user header under a valid cluster token, rather than
    * from an {@code Authorization} header (issue #15642). Such a caller has no credential another node could check, so a node that
@@ -905,6 +907,9 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
             exchange.getRequestHeaders().getFirst(ForwardedRequestIdContext.FORWARD_ORDINAL_HEADER));
         trustedClientKey = ForwardedRequestIdContext.parseClientKey(
             exchange.getRequestHeaders().getFirst(ForwardedRequestIdContext.CLIENT_KEY_HEADER));
+        // The HTTP default limit is not for a peer's forward whose caller stated none (issue #15996)
+        if (exchange.getRequestHeaders().contains(LeaderForwardContext.FORWARDED_NO_DEFAULT_LIMIT_HEADER))
+          exchange.putAttachment(FORWARDED_NO_DEFAULT_LIMIT, Boolean.TRUE);
         // Which statement of the peer's this request is, so a terminate there reaches the work here (issue #9689). Under
         // the same gate: from a client it would let a request pass itself off as another node's statement
         final String forwardedQuery = exchange.getRequestHeaders().getFirst(LeaderForwardContext.FORWARDED_QUERY_HEADER);

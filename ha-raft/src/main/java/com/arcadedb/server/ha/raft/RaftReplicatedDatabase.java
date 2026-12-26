@@ -349,6 +349,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   private static final long                                              CORPUS_DELTAS_WITHHELD_LOG_THROTTLE_MS = 5 * 60_000L;
   private volatile long                                                  lastCorpusDeltasWithheldLog;
 
+  private static final long                                              FORWARDED_ANSWER_CUT_LOG_THROTTLE_MS = 5 * 60_000L;
+  private volatile long                                                  lastForwardedAnswerCutLog;
+
   /**
    * Throttle window for the "releasing entry unpublished" warning (issue #9411): during a prolonged in-place restart
    * every in-flight commit reaches it, so it is said once per window, with the count of the commits it stood for.
@@ -6868,6 +6871,12 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       }
     }
 
+    // The leader's default row limit is for HTTP clients, and this node's caller is none (one that is gets that limit here as
+    // well): said in a header, so the body, and with it the leader's replay key, does not depend on this node (issue #15996)
+    final boolean noDefaultLimit = wholeRequest == null && !"http".equals(ProtocolContext.get());
+    if (noDefaultLimit)
+      builder.header(LeaderForwardContext.FORWARDED_NO_DEFAULT_LIMIT_HEADER, "true");
+
     // The statement this forward is the work of, on this node (issue #9689). The leader records this node's id for it,
     // so a terminate here reaches the work there: relayed as "terminate query <this id>", which the leader resolves to
     // its own entry. Listed meanwhile as forwarded to the leader, and the client's tag travels with it. Under the cluster
@@ -6931,7 +6940,13 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           }
         });
 
-      final ResultSet resultSet = parseResultSetFromJson(response.body());
+      final JSONObject answer = new JSONObject(response.body());
+      // Cut by the leader's ceiling (by its default limit on a leader that does not read the header), and the write may be
+      // committed: said in the log, not thrown (issue #15996)
+      if (noDefaultLimit && answer.getBoolean("truncated", false))
+        logForwardedAnswerCut(answer.getInt("returned", -1));
+
+      final ResultSet resultSet = parseResultSetFromJson(answer);
       // The answer to the client's own body, in the rendering it asked for (issue #8359): the handler sends it as it is.
       // Parsed as well, for a caller that reads the result set, but only a 'record'-shaped body parses to its rows.
       if (wholeRequest != null)
@@ -7037,6 +7052,18 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       LogManager.instance().log(this, Level.WARNING, "Cannot relay the termination of query %s to the leader at %s", e,
           runningQuery.getId(), leaderServerUrl);
     }
+  }
+
+  private void logForwardedAnswerCut(final int returned) {
+    final long now = System.currentTimeMillis();
+    if (now - lastForwardedAnswerCutLog < FORWARDED_ANSWER_CUT_LOG_THROTTLE_MS)
+      return;
+    lastForwardedAnswerCutLog = now;
+    LogManager.instance().log(this, Level.WARNING,
+        "The leader cut the answer to a command forwarded on database '%s' at %d rows, the command itself being applied in full"
+            + " (see '%s'; a leader older than this node cuts at '%s')", getName(), returned,
+        GlobalConfiguration.SERVER_HTTP_QUERY_MAX_RESULT_ROWS.getKey(),
+        GlobalConfiguration.SERVER_HTTP_QUERY_DEFAULT_LIMIT.getKey());
   }
 
   /**
@@ -7148,7 +7175,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * from a local projection with a column of that name, which the gRPC service needs (issues #4688, #12519).
    */
   static ResultSet parseResultSetFromJson(final String json) {
-    final JSONObject responseJson = new JSONObject(json);
+    return parseResultSetFromJson(new JSONObject(json));
+  }
+
+  private static ResultSet parseResultSetFromJson(final JSONObject responseJson) {
     final InternalResultSet resultSet = new InternalResultSet();
 
     if (responseJson.has("result")) {
