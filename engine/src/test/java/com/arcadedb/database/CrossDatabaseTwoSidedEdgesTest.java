@@ -18,7 +18,6 @@
  */
 package com.arcadedb.database;
 
-import com.arcadedb.event.AfterRecordUpdateListener;
 import com.arcadedb.event.BeforeRecordCreateListener;
 import com.arcadedb.event.BeforeRecordDeleteListener;
 import com.arcadedb.exception.ConcurrentModificationException;
@@ -708,18 +707,13 @@ class CrossDatabaseTwoSidedEdgesTest {
   void aCallbackDoesNotJoinTheTransactionOfTheCaller() {
     products.getSchema().createDocumentType("Refreshed");
     final AtomicInteger runs = new AtomicInteger();
-    final AfterRecordUpdateListener listener = record -> ((DatabaseInternal) products).getTransaction()
-        .addAfterCommitCallbackIfAbsent("issue15819", () -> {
-          products.transaction(() -> products.newDocument("Refreshed").save());
-          runs.incrementAndGet();
-        });
+    owedAfterTheCommitOf(new Database[] { products }, () -> {
+      products.transaction(() -> products.newDocument("Refreshed").save());
+      runs.incrementAndGet();
+    });
     products.begin();
-    products.getEvents().registerListener(listener);
-    try {
-      connect();
-    } finally {
-      products.getEvents().unregisterListener(listener);
-    }
+    connect();
+    FailPoints.disarmAll();
     assertThat(products.isTransactionActive()).isTrue();
     products.rollback();
     assertThat(runs.get()).isEqualTo(1);
@@ -864,21 +858,14 @@ class CrossDatabaseTwoSidedEdgesTest {
   @Test
   void anErrorOfACallbackStopsNoOtherDatabase() {
     withMakers((makers, maker) -> {
-      final AfterRecordUpdateListener listener = record -> {
-        for (final Database db : new Database[] { products, makers })
-          if (((DatabaseInternal) db).isTransactionActive())
-            ((DatabaseInternal) db).getTransaction().addAfterCommitCallbackIfAbsent("issue15819", () -> {
-              throw new AssertionError("callback");
-            });
-      };
-      products.getEvents().registerListener(listener);
-      makers.getEvents().registerListener(listener);
-      try {
-        assertThatThrownBy(() -> connectBoth(maker)).hasRootCauseInstanceOf(AssertionError.class).hasRootCauseMessage("callback");
-      } finally {
-        products.getEvents().unregisterListener(listener);
-        makers.getEvents().unregisterListener(listener);
-      }
+      final AtomicInteger runs = new AtomicInteger();
+      owedAfterTheCommitOf(new Database[] { products, makers }, () -> {
+        runs.incrementAndGet();
+        throw new AssertionError("callback");
+      });
+      assertThatThrownBy(() -> connectBoth(maker)).hasRootCauseInstanceOf(AssertionError.class).hasRootCauseMessage("callback");
+      FailPoints.disarmAll();
+      assertThat(runs.get()).isEqualTo(2);
       assertThat(orders.countType("Contains", true)).isEqualTo(2);
       assertThat(pendingNotes(orders)).as("nothing is left to complete").isLessThanOrEqualTo(2);
       products.transaction(() -> assertThat(bike.asVertex().countEdges(Vertex.DIRECTION.IN)).isEqualTo(1));
@@ -946,6 +933,9 @@ class CrossDatabaseTwoSidedEdgesTest {
         DatabaseLinks.createUnidirectional(parts, "orders");
         final RID[] part = new RID[1];
         parts.transaction(() -> part[0] = parts.newVertex("Part").save().getIdentity());
+        // WITH NO EDGE YET: THE FIRST ONE CHANGES THE RECORD OF THE VERTEX TOO, WHICH THE ROLLBACK READS AGAIN
+        products.transaction(() -> bike = products.newVertex("Product").save().getIdentity());
+        orders.transaction(() -> order = orders.newVertex("Order").save().getIdentity());
 
         // THE COMMITS REACH THE POINT ONE DATABASE AFTER THE OTHER, THE SOURCE FIRST. ITS OWN ROLLBACK IS LEFT TO THE LINKED COMMIT WHEN A
         // TARGET FAILS BEFORE THAT, AS ITS CHANGES ARE WRITTEN
@@ -988,6 +978,15 @@ class CrossDatabaseTwoSidedEdgesTest {
         failing.getEvents().unregisterListener(listener);
         parts.drop();
       }
+    });
+  }
+
+  /** Has the transactions a linked commit opens on {@code databases} owe {@code task}: registered as they store the list of the first edge of a vertex. */
+  private static void owedAfterTheCommitOf(final Database[] databases, final Runnable task) {
+    FailPoints.arm(FailPoints.BUCKET_CREATE_RECORD, name -> {
+      for (final Database database : databases)
+        if (((DatabaseInternal) database).getTransactionIfExists() instanceof TransactionContext tx && tx.isActive() && tx.isApplyingLinkedChanges())
+          tx.addAfterCommitCallbackIfAbsent("issue15819", task);
     });
   }
 
@@ -1287,6 +1286,53 @@ class CrossDatabaseTwoSidedEdgesTest {
     orders.transaction(() -> linkedBike().asVertex());
     assertConnected(orders, products, edge);
     assertThat(pendingNotes(orders)).isZero();
+  }
+
+  /** What a commit left cannot be completed now: the records are read all the same, and the edge is completed when the database is opened again. */
+  @Test
+  void aFailureWhileCompletingDoesNotStopTheReads() {
+    registerPropertyNames();
+    failAt(FailPoints.COMMIT_BEFORE_WAL, 2);
+    final RID edge = connect();
+    FailPoints.arm(FailPoints.COMMIT_BEFORE_WAL, FailPoints.THROW);
+    try {
+      assertThat(linkedBike().asVertex().getString("name")).isEqualTo("bike");
+    } finally {
+      FailPoints.disarmAll();
+    }
+    assertThat(pointers(products)).isEmpty();
+    assertThat(pendingNotes(orders)).isEqualTo(1);
+
+    products.close();
+    products = new DatabaseFactory(ROOT + "/live/products").open();
+    assertConnected(orders, products, edge);
+    assertThat(pendingNotes(orders)).isZero();
+  }
+
+  @Test
+  void aLinkBackDroppedBeforeTheCommitRefusesTheEdge() throws Exception {
+    orders.begin();
+    order.asVertex().newEdge("Contains", linkedBike());
+    final Thread other = new Thread(() -> products.command("sql", "DROP DATABASE LINK TO orders").close());
+    other.start();
+    other.join();
+    assertThatThrownBy(() -> orders.commit()).isInstanceOf(DatabaseLinkException.class).hasMessageContaining("has no link to 'orders'");
+    assertThat(orders.countType("Contains", true)).isZero();
+    assertThat(pointers(products)).isEmpty();
+    assertThat(pendingNotes(orders)).isZero();
+  }
+
+  @Test
+  void aDatabaseClosedBeforeTheCommitRefusesTheEdge() {
+    orders.begin();
+    order.asVertex().newEdge("Contains", linkedBike());
+    products.close();
+    assertThatThrownBy(() -> orders.commit()).isInstanceOf(DatabaseLinkException.class).hasMessageContaining("is not available");
+    if (orders.isTransactionActive())
+      orders.rollback();
+    assertThat(orders.countType("Contains", true)).isZero();
+    products = new DatabaseFactory(ROOT + "/live/products").open();
+    assertThat(pointers(products)).isEmpty();
   }
 
   @Test

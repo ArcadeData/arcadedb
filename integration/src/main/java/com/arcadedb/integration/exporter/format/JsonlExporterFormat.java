@@ -22,6 +22,7 @@ import com.arcadedb.Constants;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.DatabaseLinkTable;
 import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
@@ -549,8 +550,8 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
 
   /**
    * The schema as the database holds it, without what is internal to it: the definitions of the indexes one of its truncates owes
-   * (issue #14339), which the database the export is imported into does not owe, and the type of the notes of the commits over linked
-   * databases (issue #15819).
+   * (issue #14339), which the database the export is imported into does not owe, its links to other databases and the type of the notes of the
+   * commits over them (issue #15819).
    */
   static JSONObject exportedSchema(final LocalSchema schema) {
     final JSONObject json = schema.toJSON();
@@ -561,6 +562,7 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
     final JSONObject extensions = json.getJSONObject("extensions", null);
     if (extensions != null) {
       extensions.remove(LocalSchema.PENDING_INDEX_REBUILD);
+      extensions.remove(DatabaseLinkTable.EXTENSION);
       if (extensions.length() == 0)
         json.remove("extensions");
     }

@@ -7297,7 +7297,9 @@ public class LocalSchema implements Schema {
       final JSONObject extJSON = root.getJSONObject("extensions");
       for (final String extName : extJSON.keySet()) {
         // INTERNAL TO THE DATABASE THAT WROTE IT (issue #14339): THE INDEXES ONE OF ITS TRUNCATES OWES, WHICH AN IMPORT DOES NOT OWE
-        if (source == SchemaMemberSource.IMPORTED_FILE && PENDING_INDEX_REBUILD.equals(extName))
+        // SO ARE ITS LINKS (issue #15819): THE FILE HOLDS NO RID THAT GOES THROUGH THEM, AND THEY WOULD REPLACE THE ONES THIS DATABASE HAS,
+        // WHOSE RIDS WOULD THEN LEAD TO ANOTHER DATABASE
+        if (source == SchemaMemberSource.IMPORTED_FILE && (PENDING_INDEX_REBUILD.equals(extName) || DatabaseLinkTable.EXTENSION.equals(extName)))
           continue;
         try {
           extensionTarget.put(extName, extJSON.getJSONObject(extName));

@@ -26,6 +26,8 @@ import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.integration.TestHelper;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -97,6 +99,61 @@ class ExportOfALinkedDatabaseTest extends TestHelper {
           target.drop();
         }
       }
+    }
+  }
+
+  /** The links of the exported database are its own: the ones of the database that imports keep their numbers, which its RIDs hold. */
+  @Test
+  void theLinksAreNotExportedAndTheOnesOfTheImportingDatabaseStay() throws Exception {
+    try (final Database products = new DatabaseFactory(ROOT + "products").create();
+        final Database parts = new DatabaseFactory(ROOT + "parts").create();
+        final Database orders = new DatabaseFactory(ROOT + "orders").create();
+        final Database target = new DatabaseFactory(ROOT + "target").create();
+        final Database empty = new DatabaseFactory(ROOT + "empty").create()) {
+      for (final Database linked : new Database[] { products, parts })
+        linked.command("sql", "CREATE VERTEX TYPE Product");
+      orders.command("sql", "CREATE VERTEX TYPE Order");
+      orders.command("sql", "CREATE PROPERTY Order.favorite LINK");
+      orders.command("sql", "CREATE DATABASE LINK TO products");
+      final RID[] rids = new RID[2];
+      products.transaction(() -> rids[0] = products.newVertex("Product").set("name", "bike").save().getIdentity());
+      parts.transaction(() -> rids[1] = parts.newVertex("Product").set("name", "wheel").save().getIdentity());
+      orders.transaction(() -> orders.newVertex("Order").set("name", "o1", "favorite", DatabaseLinks.newRID(orders, "products", rids[0])).save());
+
+      target.command("sql", "CREATE DATABASE LINK TO parts");
+      target.command("sql", "CREATE VERTEX TYPE Mine");
+      target.transaction(() -> target.newVertex("Mine").set("favorite", DatabaseLinks.newRID(target, "parts", rids[1])).save());
+
+      orders.command("sql", "EXPORT DATABASE file://" + FILE + " WITH overwrite = true").close();
+      for (final Database database : new Database[] { target, empty }) {
+        database.command("sql", "IMPORT DATABASE file://" + new File("exports/" + FILE).getAbsolutePath()).close();
+        try (final ResultSet rs = database.query("sql", "SELECT name, favorite FROM Order")) {
+          final Result order = rs.next();
+          assertThat(order.<String>getProperty("name")).isEqualTo("o1");
+          assertThat(order.<Object>getProperty("favorite")).isNull();
+        }
+      }
+      try (final ResultSet rs = target.query("sql", "SELECT FROM schema:databaseLinks")) {
+        final Result link = rs.next();
+        assertThat(link.<String>getProperty("database")).isEqualTo("parts");
+        assertThat(link.<Integer>getProperty("id")).isEqualTo(1);
+        assertThat(rs.hasNext()).isFalse();
+      }
+      assertThat(DatabaseLinks.hasLinks(empty)).isFalse();
+      try (final ResultSet rs = target.query("sql", "SELECT favorite.name AS name FROM Mine")) {
+        assertThat(rs.next().<String>getProperty("name")).isEqualTo("wheel");
+      }
+    }
+  }
+
+  /** A file written before the links were left out of the export, or by hand. */
+  @Test
+  void theLinksOfAnImportedFileAreIgnored() {
+    try (final Database target = new DatabaseFactory(ROOT + "target").create()) {
+      final JSONObject schema = new JSONObject().put("extensions",
+          new JSONObject().put("databaseLinks", new JSONObject().put("links", new JSONObject().put("products", 1)).put("lastId", 1)));
+      ((LocalSchema) target.getSchema()).restoreSchemaMembersFromJSON(schema, LocalSchema.SchemaMemberSource.IMPORTED_FILE);
+      assertThat(DatabaseLinks.hasLinks(target)).isFalse();
     }
   }
 }
