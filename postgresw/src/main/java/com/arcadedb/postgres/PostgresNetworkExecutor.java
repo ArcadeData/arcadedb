@@ -1196,10 +1196,10 @@ public class PostgresNetworkExecutor extends Thread {
       if (errorInTransaction) {
         final PostgresPortal abortedPortal = getPortal(portalName, false);
         if (endsTransactionBlock(abortedPortal)) {
-          // A portal bound from a prepared COMMIT/ROLLBACK/END with no Parse in front of it (issue #8029): what a
+          // A portal bound from a COMMIT/ROLLBACK/END, parsed in this block or long before it (issue #8029): the latter is what a
           // client statement cache sends - pgjdbc once prepareThreshold promotes ROLLBACK, libpq's PQexecPrepared -
           // and the one statement class PostgreSQL still runs in an aborted block. Refusing it wedged the session
-          // in 'E' for good. Ended exactly as queryCommand() and parseCommand() end an aborted block: a COMMIT of
+          // in 'E' for good. Ended exactly as queryCommand() ends an aborted block: a COMMIT of
           // it is a ROLLBACK, tagged ROLLBACK. The tag is written here rather than rewritten into portal.query so
           // the prepared statement the portal came from keeps answering COMMIT once the session is healthy again.
           portal = abortedPortal;
@@ -4475,10 +4475,14 @@ public class PostgresNetworkExecutor extends Thread {
       try {
         query = getLanguageAndQuery(statementText);
       } catch (final PostgresQueryLanguages.Refusal refusal) {
-        // A pipeline that already failed, or an aborted block, discards this Parse unanswered, as it discards every
+        // A pipeline that already failed discards this Parse unanswered, and an aborted block refuses it, as they do every
         // other statement below: a refused marker is no transaction-end statement, the one thing still accepted there
-        if (skipUntilSync || errorInTransaction)
+        if (skipUntilSync)
           return;
+        if (errorInTransaction) {
+          refuseParseInAbortedTransaction(portalName);
+          return;
+        }
         throw refusal;
       }
 
@@ -4520,62 +4524,37 @@ public class PostgresNetworkExecutor extends Thread {
                 portalName, portal.query, paramCount, actualParamCount, errorInTransaction, Thread.currentThread().threadId());
 
       if (errorInTransaction) {
-        // Mirror queryCommand()'s aborted-transaction dispatch (issue #6457/#6542): a client recovering
-        // from an aborted transaction over the extended protocol sends its COMMIT/END/ROLLBACK through its
-        // own Parse/Bind/Execute round trip rather than a single Query message, and the unconditional
-        // return below dropped it silently - Sync's own errorInTransaction branch clears errorInTransaction
-        // but never explicitTransactionStarted, so the client was reported status 'T' forever after
-        // "recovering" (issue #6548). Every other statement still falls through to the silent return;
-        // bindCommand()'s own errorInTransaction check (issue #6545) is what turns an attempt to Bind one
-        // of those into an ErrorResponse.
+        // Only a COMMIT/END/ROLLBACK is parsed in an aborted block, the statement a client ends the block with
+        // (issue #6548). Its Execute ends the block, not this Parse. Every other statement is refused below.
         // Unlike the non-aborted BEGIN/COMMIT/ROLLBACK recognition below (gated inside the "sql" case of the
         // portal.language switch), this check runs regardless of portal.language - intentionally, matching
         // queryCommand()'s own aborted-transaction branch, which has no language gate either. No real client
         // sends a transaction-control statement under a non-"sql" language mid-session.
         // portal.query is already trimmed and stripped of a trailing ';' at the top of this method (issue #8245),
         // which is what isTransactionEndStatement()'s token matching needs here too - a
-        // client that sends "ROLLBACK;" must not fall through to the silent return below (issue #6548 review
+        // client that sends "ROLLBACK;" must not fall through to the refusal below (issue #6548 review
         // follow-up).
         final String abortedUpperCaseText = portal.query.toUpperCase(Locale.ENGLISH);
-        if (isTransactionEndStatement(abortedUpperCaseText) || endsTransactionBlock(parsedTransactionControl(portal))) {
+        final PostgresTransactionStatement endStatement = PostgresTransactionStatement.parse(abortedUpperCaseText);
+        final PostgresPortal.TransactionControl endControl =
+            endStatement != null && endStatement.endsBlock() ? endStatement.control : parsedTransactionControl(portal);
+        if (endsTransactionBlock(endControl)) {
           if (refuseLiveNamedStatement(portalName))
-            // Refused like any other redefinition of a live statement, before it recovers anything
             return;
-          rollbackActiveTransaction();
-          sessionSettings.rollback();
-          // Clears skipUntilSync as well, so the Bind/Execute the client pipelines behind this Parse (that is
-          // how it sends the recovering statement, and there is no Sync in between - see the #6548 tests) are
-          // not discarded by the state the failure left behind. Accepting the recovery here rather than only
-          // after a Sync is a deliberate leniency of this server over real PostgreSQL, and clearing all three
-          // flags is what makes it complete: half-clearing it answered the Parse and then swallowed its Bind.
-          endTransactionBlockState();
-          // Real Postgres treats a COMMIT/END of an aborted transaction the same as ROLLBACK - there is
-          // nothing left to commit - so the command tag executeCommand() later writes must read ROLLBACK
-          // regardless of which of the three keywords the client actually sent (see queryCommand()).
-          portal.query = "ROLLBACK";
-          // Same reasoning as the BEGIN/COMMIT/ROLLBACK branches below (issue #7905): this portal is a
-          // transaction-control statement too, so its Describe('P') owes NoData rather than a zero-field
-          // RowDescription. The rollback itself already happened, just above.
+          // The Bind and the Execute the client pipelines behind this Parse are not discarded by the state the failure left
+          // behind (see the #6548 tests). A deliberate leniency of this server over PostgreSQL, which waits for the Sync.
+          skipUntilSync = false;
+          // Registered as the statement the client sent, exactly as in a healthy session: a prepared statement outlives the
+          // block it was parsed in, and pgjdbc runs the COMMIT it prepared here again for every later commit. Registered as
+          // a ROLLBACK, it discarded each of those transactions while commit() reported success. That a COMMIT ends an
+          // aborted block as a rollback, with the tag ROLLBACK, is decided at Execute, by the state it finds then.
+          portal.transactionControl = endControl;
+          portal.query = endControl.name();
           portal.ignoreExecution = true;
-          // MARKED ROLLBACK for the same reason the healthy branch below marks its three, and this is what the
-          // recovery branch used to leave out (issue #8030). What is registered here is a PREPARED STATEMENT,
-          // and it outlives the round trip that recovered the block: PostgresPortal.bindFrom() copies it for
-          // every later Bind, which is what a pgjdbc/psycopg3 statement cache sends once the statement is
-          // promoted - Bind+Execute of the same name, with no Parse in between. Without the marker every one of
-          // those Binds produced a portal applyTransactionControl() had nothing to act on, while the
-          // ignoreExecution arm of executeCommand() answered "CommandComplete ROLLBACK" regardless: the client
-          // was told its rollback succeeded, the open transaction stayed open with explicitTransactionStarted
-          // still set (ReadyForQuery kept reporting 'T'), and the writes it had discarded were persisted by
-          // whatever COMMIT came next. ROLLBACK and not COMMIT even when the client sent COMMIT/END, for the
-          // same reason portal.query is rewritten just above: that is the tag this statement answers with from
-          // now on, and a reuse that committed instead would contradict it.
-          // The immediate database.rollback() above stays - it is what makes the Parse itself recover the block -
-          // and neither it nor issue #7851's "applies only once" boundary is disturbed by the marker; see
-          // applyTransactionControl(), whose guard and whose clearing of the marker are what make both hold.
-          portal.transactionControl = PostgresPortal.TransactionControl.ROLLBACK;
           registerPreparedStatement(portalName, portal);
           writeMessage("parse complete", null, '1', 4);
-        }
+        } else if (!skipUntilSync)
+          refuseParseInAbortedTransaction(portalName);
         return;
       }
 
@@ -6627,9 +6606,8 @@ public class PostgresNetworkExecutor extends Thread {
    * there is one rule for ending a block on both protocols. The other two flags it clears are already false
    * here: {@code executeCommand()} is the only caller and returns on {@code skipUntilSync} before reaching
    * this method, and handles {@code errorInTransaction} before reaching it - an aborted block's own
-   * COMMIT/ROLLBACK is ended either by {@code parseCommand()}'s recovery branch, when the client re-parses it, or
-   * by {@code executeCommand()}'s aborted branch, when it binds an already-prepared one (issue #8029); every other
-   * portal is answered with {@link #refuseInAbortedTransaction()}.
+   * COMMIT/ROLLBACK is run by {@code executeCommand()}'s aborted branch (issue #8029); every other portal is answered
+   * with {@link #refuseInAbortedTransaction()}.
    * <p>
    * The marker is cleared once applied. Portals outlive their Execute on purpose (a limit-hit Execute suspends and
    * the client fetches the rest through the same portal, issue #6458), so without this a second Execute of a
@@ -6789,6 +6767,17 @@ public class PostgresNetworkExecutor extends Thread {
   private void refuseInAbortedTransaction() {
     setExtendedProtocolError();
     writeError(ERROR_SEVERITY.ERROR, ABORTED_TRANSACTION_MESSAGE, "25P02");
+  }
+
+  /**
+   * Refuses the Parse of a statement that does not end the aborted block. Answered, not swallowed (issue #16029): the unnamed statement
+   * is dropped first, as {@code exec_parse_message()} does, or the Bind that follows would run the one parsed before it, such as the
+   * COMMIT a client prepared in this block and never executed. A named one that is live keeps its text.
+   */
+  private void refuseParseInAbortedTransaction(final String statementName) {
+    if (statementName.isEmpty())
+      dropPreparedStatement(statementName);
+    refuseInAbortedTransaction();
   }
 
   /**

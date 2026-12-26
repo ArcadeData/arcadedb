@@ -1372,4 +1372,102 @@ class CypherForeachTest {
       return ((Number) resultSet.next().getProperty("nodes")).longValue();
     }
   }
+  /**
+   * Regression test for https://github.com/ArcadeData/arcadedb/issues/16032
+   * <p>
+   * The loop variable is a variable of the loop: an outer one of the same name keeps its value after it, as in Neo4j.
+   */
+  @Nested
+  class Issue16032LoopVariableShadowsAnOuterOne {
+    private Database database;
+
+    @BeforeEach
+    void setUp() {
+      final DatabaseFactory factory = new DatabaseFactory("./target/databases/testopencypher-16032");
+      if (factory.exists())
+        factory.open().drop();
+      database = factory.create();
+      database.transaction(() -> database.command("opencypher", "CREATE (:A {id: 1})-[:LINK]->(:B {id: 2})").close());
+    }
+
+    @AfterEach
+    void tearDown() {
+      if (database != null) {
+        database.drop();
+        database = null;
+      }
+    }
+
+    @Test
+    void theOuterNodeIsBoundAgainAfterTheLoop() {
+      assertThat(run("""
+          MATCH (n:A)-[:LINK]->(b:B)
+          FOREACH (n IN [b] | SET n:TmpReview)
+          FOREACH (n IN [b] | REMOVE n:TmpReview)
+          RETURN n.id AS src, b.id AS dst""")).containsExactly(Map.of("src", 1L, "dst", 2L));
+    }
+
+    @Test
+    void aLaterWriteReachesTheOuterNode() {
+      run("""
+          MATCH (n:A)-[:LINK]->(b:B)
+          FOREACH (n IN [b] | SET n.seen = true)
+          SET n.mark = 'outer'""");
+      assertThat(run("MATCH (n) RETURN n.id AS id, coalesce(n.mark, '-') AS mark, coalesce(n.seen, false) AS seen ORDER BY id"))
+          .containsExactly(Map.of("id", 1L, "mark", "outer", "seen", false), Map.of("id", 2L, "mark", "-", "seen", true));
+    }
+
+    @Test
+    void whatTheBodyWroteToTheOuterNodeIsRead() {
+      for (final boolean eager : new boolean[] { true, false }) {
+        database.getConfiguration().setValue(GlobalConfiguration.OPENCYPHER_FOREACH_EAGER_READ, eager);
+        // through the loop variable, through another alias, through a nested loop that hides it again, and with a label
+        assertThat(run("MATCH (n:A) SET n.v = 0 WITH n FOREACH (n IN [n] | SET n.v = 1) RETURN n.v AS v")).containsExactly(Map.of("v", 1L));
+        assertThat(run("MATCH (n:A), (b:B) WITH n, n AS m, b FOREACH (n IN [b] | SET m.v = 2) RETURN n.id AS id, n.v AS v, m.v AS w"))
+            .containsExactly(Map.of("id", 1L, "v", 2L, "w", 2L));
+        assertThat(run("MATCH (n:A), (b:B) FOREACH (n IN [b, n] | FOREACH (n IN [n] | SET n.v = n.id + 2)) RETURN n.id AS id, n.v AS v, b.v AS w"))
+            .containsExactly(Map.of("id", 1L, "v", 3L, "w", 4L));
+        assertThat(run("MATCH (n:A)-[r:LINK]->(b:B) FOREACH (n IN [b] | FOREACH (k IN [startNode(r)] | SET k.v = 5)) RETURN n.id AS id, n.v AS v"))
+            .containsExactly(Map.of("id", 1L, "v", 5L));
+        assertThat(run("MATCH (n:A), (b:B) FOREACH (n IN [n, b] | SET n:Seen) RETURN n.id AS id, n:Seen AS seen, b:Seen AS other"))
+            .containsExactly(Map.of("id", 1L, "seen", true, "other", true));
+        run("MATCH (n:Seen) REMOVE n:Seen");
+      }
+    }
+
+    /** A quoted name can start with a space, so the name the outer variable travels under cannot be built with one. */
+    @Test
+    void aQuotedNameOfTheBodyIsNotTakenForTheOuterVariable() {
+      assertThat(run("MATCH (n:A) FOREACH (n IN [1] | CREATE (` n`:C {id: 3})) RETURN n.id AS id")).containsExactly(Map.of("id", 1L));
+    }
+
+    @Test
+    void anOuterListIsKeptAsWell() {
+      assertThat(run("WITH [[1, 2], [3]] AS n FOREACH (n IN n | CREATE (:C {size: size(n)})) RETURN n AS n")).containsExactly(
+          Map.of("n", List.of(List.of(1L, 2L), List.of(3L))));
+    }
+
+    @Test
+    void aDeleteThroughTheLoopVariableLeavesTheOuterNode() {
+      assertThat(run("MATCH (n:A)-[:LINK]->(b:B) FOREACH (n IN [b] | DETACH DELETE n) RETURN n.id AS id")).containsExactly(Map.of("id", 1L));
+      assertThat(run("MATCH (n) RETURN n.id AS id")).containsExactly(Map.of("id", 1L));
+    }
+
+    private List<Map<String, Object>> run(final String cypher) {
+      final List<Map<String, Object>> rows = new ArrayList<>();
+      database.transaction(() -> {
+        try (final ResultSet resultSet = database.command("opencypher", cypher)) {
+          while (resultSet.hasNext())
+            rows.add(normalized(resultSet.next().toMap()));
+        }
+      });
+      return rows;
+    }
+
+    /** The numbers as long: a stored integer and a computed one differ in class only. */
+    private Map<String, Object> normalized(final Map<String, Object> row) {
+      row.replaceAll((name, value) -> value instanceof Integer number ? (Object) number.longValue() : value);
+      return row;
+    }
+  }
 }
