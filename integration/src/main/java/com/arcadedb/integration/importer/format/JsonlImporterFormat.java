@@ -34,6 +34,7 @@ import com.arcadedb.database.TransactionContext;
 import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
 import com.arcadedb.engine.timeseries.DownsamplingTier;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
@@ -41,6 +42,7 @@ import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.engine.timeseries.TimeSeriesStorableRows;
 import com.arcadedb.engine.timeseries.codec.TimeSeriesCodec;
 import com.arcadedb.exception.RecordVetoedException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TypeAlreadyExistsException;
 import com.arcadedb.index.CompressedRID2RIDIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract.NULL_STRATEGY;
@@ -380,9 +382,124 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     context.lastLapOn = System.currentTimeMillis();
   }
 
-  /** At most what one creation takes: the buckets past it are added after the type exists. */
-  private static <T> TypeBuilder<T> withExportedBuckets(final TypeBuilder<T> builder, final int exportedBuckets) {
-    return exportedBuckets >= 0 ? builder.withTotalBuckets(Math.min(exportedBuckets, MAX_BUCKETS_PER_CREATION)) : builder;
+  /**
+   * Creates the type on the buckets of the export: as many (issue #10201) and under the same names (issue #14643). An export
+   * that lists no bucket at all (written before #10201) leaves the count to the builder; a type exported with no bucket still
+   * gets none.
+   * <p>
+   * Buckets named as a creation names them, {@code <type>_<n>}, are left to the builder, which makes them with the type in one
+   * schema change and takes them back when the type is refused. Only a type on buckets of other names is built on bucket
+   * instances, see {@link #createTypeOnNamedBuckets}.
+   * <p>
+   * A bucket a type of the database owns is not found out here: {@link #checkExportedBucketsAreFree} refused it before the first
+   * type of the schema line was made.
+   */
+  private static <T extends DocumentType> T createTypeOnExportedBuckets(final Schema schema, final TypeBuilder<T> builder,
+      final String typeName, final JSONArray bucketNames) {
+    if (bucketNames == null)
+      return builder.create();
+
+    final int exportedBuckets = bucketNames.length();
+    final String autoNamePrefix = FileUtils.encode(typeName, schema.getEncoding()) + "_";
+    for (int i = 0; i < exportedBuckets; ++i)
+      if (!(autoNamePrefix + i).equals(bucketNames.getString(i)))
+        return createTypeOnNamedBuckets(schema, builder, typeName, bucketNames);
+
+    // At most what one creation takes: the buckets past it are added after the type exists
+    final T created = builder.withTotalBuckets(Math.min(exportedBuckets, MAX_BUCKETS_PER_CREATION)).create();
+    for (int i = created.getBuckets(false).size(); i < exportedBuckets; ++i)
+      created.addBucket(exportedBucket(schema, typeName, bucketNames.getString(i), null));
+    return created;
+  }
+
+  /**
+   * Creates the type on buckets found or made by the names of the export. ONE schema change for the buckets and the type, as
+   * the builder gives a type that makes its own buckets (issue #10537): each bucket made on its own would be a schema
+   * publication of its own, and under HA a Raft entry of its own. Nothing in the frame waits for the async workers: the type
+   * is created with no super type and no UNIQUE constraint, which the passes after this one add.
+   * <p>
+   * The builder is given EVERY bucket, however many: the limit of one creation is on the buckets the builder makes itself, not on
+   * the ones it is handed. It then asks whether each of them is free before it registers the type, and takes the type back when
+   * something refuses after that, so a refusal never leaves a type on some of its buckets. What it does not take back is the
+   * buckets it was given, so the ones made here are dropped here.
+   */
+  private static <T extends DocumentType> T createTypeOnNamedBuckets(final Schema schema, final TypeBuilder<T> builder,
+      final String typeName, final JSONArray bucketNames) {
+    final int exportedBuckets = bucketNames.length();
+    final List<String> madeHere = new ArrayList<>(exportedBuckets);
+    final List<T> created = new ArrayList<>(1);
+
+    schema.bulkChange(() -> {
+      try {
+        final List<Bucket> buckets = new ArrayList<>(exportedBuckets);
+        for (int i = 0; i < exportedBuckets; ++i)
+          buckets.add(exportedBucket(schema, typeName, bucketNames.getString(i), madeHere));
+
+        created.add(builder.withBuckets(buckets).create());
+      } catch (final RuntimeException e) {
+        dropBucketsMadeForARefusedType(schema, madeHere, e);
+        throw e;
+      }
+    });
+    return created.getFirst();
+  }
+
+  /**
+   * The bucket the export names: found when the database has it, made otherwise and then recorded in {@code madeHere}, when the
+   * caller wants to know. A found one is logged as the builder logs the {@code <type>_<n>} bucket it finds: the records already
+   * in it become records of the imported type.
+   */
+  private static Bucket exportedBucket(final Schema schema, final String typeName, final String name, final List<String> madeHere) {
+    final Bucket found = schema.getBucketByNameIfExists(name);
+    if (found != null) {
+      LogManager.instance().log(JsonlImporterFormat.class, Level.WARNING, "Reusing found bucket '%s' for type '%s'", null, name, typeName);
+      return found;
+    }
+    final Bucket made = schema.createBucket(name);
+    if (madeHere != null)
+      madeHere.add(name);
+    return made;
+  }
+
+  /**
+   * Drops the buckets made for a type whose creation was refused: the builder has taken the type back and left the buckets it was
+   * given where they were. A failure of the drop is added to the refusal as suppressed, which stays the exception the caller sees.
+   */
+  private static void dropBucketsMadeForARefusedType(final Schema schema, final List<String> madeHere, final RuntimeException refusal) {
+    for (final String name : madeHere.reversed())
+      try {
+        if (schema.existsBucket(name))
+          schema.dropBucket(name);
+      } catch (final RuntimeException dropFailure) {
+        refusal.addSuppressed(dropFailure);
+        LogManager.instance().log(JsonlImporterFormat.class, Level.WARNING,
+            "Cannot drop the bucket '%s' after the creation of its type was refused (%s): %s", dropFailure, name,
+            refusal.getMessage(), dropFailure.getMessage());
+      }
+  }
+
+  /**
+   * Refuses, before the schema line changes anything, a bucket of an exported type that the database cannot give it (issue
+   * #14643): one a type of the database owns or uses internally, and a name no bucket can have. Found while the types are
+   * created, the refusal would leave the settings and the types listed before this one behind (issue #14644).
+   */
+  private static void checkExportedBucketsAreFree(final Schema schema, final String typeName, final JSONArray bucketNames) {
+    for (int i = 0; i < bucketNames.length(); ++i) {
+      final String name = bucketNames.getString(i);
+      final Bucket found = schema.getBucketByNameIfExists(name);
+      if (found == null) {
+        LocalSchema.checkValidBucketName(name);
+        continue;
+      }
+
+      DocumentType taker = schema.getTypeByBucketId(found.getFileId());
+      if (taker == null)
+        taker = schema.getInvolvedTypeByBucketId(found.getFileId());
+      if (taker != null)
+        throw new SchemaException(
+            "Cannot import the type '" + typeName + "' on its bucket '" + name + "', because the bucket belongs to the type '"
+                + taker.getName() + "' of the database");
+    }
   }
 
   /** Whether loadSchema() creates a type of this exported kind: a case added to its creation switch is added here too. */
@@ -413,6 +530,9 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       final String typeType = types.getJSONObject(typeName).getString("type");
       if (!isTypeKind(typeType))
         throw new IllegalStateException("Unexpected value: " + typeType);
+      // The buckets of a TIMESERIES type are its engine's own, never the names of the export
+      if (!"t".equals(typeType) && types.getJSONObject(typeName).has("buckets"))
+        checkExportedBucketsAreFree(databaseSchema, typeName, types.getJSONObject(typeName).getJSONArray("buckets"));
     }
 
     databaseSchema.setDateFormat(importedSettings.getString("dateFormat"));
@@ -427,33 +547,27 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
           var typeType = type.getString("type");
 
           // The bucket count is the export's too (issue #10201): recreated with the default, a type spread over several
-          // buckets to take concurrent writers came back on one
-          final int exportedBuckets = type.has("buckets") ? type.getJSONArray("buckets").length() : -1;
-          var docType = switch (typeType) {
-            case "v" -> withExportedBuckets(databaseSchema.buildVertexType().withName(typeName), exportedBuckets).create();
+          // buckets to take concurrent writers came back on one. And so are the bucket names (issue #14643): a query or an
+          // insert that names a bucket of the type fails on a bucket renamed <type>_<n>
+          final JSONArray exportedBucketNames = type.has("buckets") ? type.getJSONArray("buckets") : null;
+
+          switch (typeType) {
+            case "v" -> createTypeOnExportedBuckets(databaseSchema, databaseSchema.buildVertexType().withName(typeName), typeName,
+                exportedBucketNames);
             // An edge type's declarations are part of the schema, not decoration: recreating it with
             // createEdgeType() alone silently turned a unidirectional type bidirectional, and would turn a
             // LIGHTWEIGHT type into a record-backed one, changing the storage shape of every imported edge.
             // UNIQUE is deliberately NOT set here - see the pass after the indexes below.
-            case "e" -> withExportedBuckets(databaseSchema.buildEdgeType().withName(typeName)
+            case "e" -> createTypeOnExportedBuckets(databaseSchema, databaseSchema.buildEdgeType().withName(typeName)
                 .withBidirectional(!type.has("bidirectional") || type.getBoolean("bidirectional"))
-                .withLightweight(type.getBoolean("lightweight", false)), exportedBuckets)
-                .create();
-            case "d" -> withExportedBuckets(databaseSchema.buildDocumentType().withName(typeName), exportedBuckets).create();
+                .withLightweight(type.getBoolean("lightweight", false)), typeName, exportedBucketNames);
+            case "d" -> createTypeOnExportedBuckets(databaseSchema, databaseSchema.buildDocumentType().withName(typeName), typeName,
+                exportedBucketNames);
             // A TIMESERIES type is exported as "t" and had no case here at all, so the switch's default threw and
             // the whole import aborted at the schema line - not a partial restore, no restore (issue #7032).
             case "t" -> createTimeSeriesType(databaseSchema, typeName, type);
             // Not reached: the check before the first change refused it (see isTypeKind, which lists the same cases)
             default -> throw new IllegalStateException("Unexpected value: " + typeType);
-          };
-
-          // A type the export spread over more buckets than a creation takes gets the rest one by one, named as a creation
-          // names them
-          for (int i = docType.getBuckets(false).size(); !"t".equals(typeType) && i < exportedBuckets; ++i) {
-            final String bucketName = FileUtils.encode(typeName, databaseSchema.getEncoding()) + "_" + i;
-            docType.addBucket(databaseSchema.existsBucket(bucketName) ?
-                databaseSchema.getBucketByName(bucketName) :
-                databaseSchema.createBucket(bucketName));
           }
         });
     // add properties
