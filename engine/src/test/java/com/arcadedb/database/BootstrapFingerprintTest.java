@@ -18,6 +18,7 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.engine.PageManager;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.StallAwareStopwatch;
 import org.junit.jupiter.api.AfterEach;
@@ -27,6 +28,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -36,6 +38,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -297,6 +300,135 @@ class BootstrapFingerprintTest {
       }
       if (!future.isDone())
         fail("the sampler neither parked on the flush drain nor answered within 60 s");
+    }
+  }
+
+  /**
+   * Regression tests for issue #15924: the settled fingerprint was computed over files that missed a committed page - its
+   * write had failed, or the wait for the flush had given up - and nothing told the caller, who paired it with the current
+   * transaction id. {@link BootstrapFingerprint#sample} says whether the files were complete.
+   */
+  @Nested
+  class UnsettledBootstrapFingerprint {
+
+    private static final String DB_PATH = "./target/databases/test-15924-unsettled-fingerprint";
+
+    private final AtomicBoolean diskBroken = new AtomicBoolean();
+    private       LocalDatabase database;
+    private       ExecutorService executor;
+
+    @BeforeEach
+    void setUp() {
+      FileUtils.deleteRecursively(new File(DB_PATH));
+      database = (LocalDatabase) new DatabaseFactory(DB_PATH).create();
+      database.getSchema().createDocumentType("Seed");
+      database.transaction(() -> database.newDocument("Seed").set("k", 0).save());
+      assertThat(database.getPageManager().waitAllPagesOfDatabaseAreFlushed(database)).isTrue();
+      executor = Executors.newSingleThreadExecutor();
+    }
+
+    @AfterEach
+    void tearDown() throws InterruptedException {
+      PageManager.setPageWriteFaultInjector(null);
+      executor.shutdownNow();
+      executor.awaitTermination(30, TimeUnit.SECONDS);
+      if (database != null && database.isOpen())
+        database.drop();
+      FileUtils.deleteRecursively(new File(DB_PATH));
+    }
+
+    @Test
+    void aSettledCopyIsReportedSettled() {
+      final BootstrapFingerprint.Sample sample = BootstrapFingerprint.sample(database, 60_000L, false);
+
+      assertThat(sample.settled()).isTrue();
+      assertThat(sample.fingerprint()).isEqualTo(BootstrapFingerprint.compute(new File(DB_PATH)));
+    }
+
+    /** The page is not pending any more, so the wait ends at once: only the sample says the files miss it. */
+    @Test
+    void aPageTheDiskRefusedMakesTheSampleUnsettled() {
+      final String before = BootstrapFingerprint.compute(new File(DB_PATH));
+      commitAPageTheDiskRefuses();
+
+      final BootstrapFingerprint.Sample sample = BootstrapFingerprint.sample(database, 60_000L, false);
+
+      assertThat(sample.settled()).as("the files miss a committed page").isFalse();
+      assertThat(sample.fingerprint()).as("control: the digest is the one of the files without the commit").isEqualTo(before);
+      assertThat(BootstrapFingerprint.computeSettled(database, 60_000L)).as("the digest is answered anyway, nothing is thrown")
+          .isEqualTo(before);
+    }
+
+    /** A sweep passes its shared budget: a page the disk keeps refusing must not spend it for the databases that follow. */
+    @Test
+    void aSweepDoesNotWaitForTheRetryOfAFailedWrite() {
+      commitAPageTheDiskRefuses();
+
+      final StallAwareStopwatch stopwatch = StallAwareStopwatch.start();
+      final BootstrapFingerprint.Sample sample = BootstrapFingerprint.sample(database, 120_000L, false);
+      stopwatch.assertGaveUpWithin(60_000L, "a sample that only checks for a failed write from one that waits out its 120 s bound");
+
+      assertThat(sample.settled()).isFalse();
+    }
+
+    /** A caller that reads one database gives the retry the rest of its bound, and no more. */
+    @Test
+    void theWaitForTheRetryOfAFailedWriteIsBounded() {
+      commitAPageTheDiskRefuses();
+
+      final StallAwareStopwatch stopwatch = StallAwareStopwatch.start();
+      final BootstrapFingerprint.Sample sample = BootstrapFingerprint.sample(database, 300L, true);
+      stopwatch.assertGaveUpWithin(60_000L, "a 300 ms bound on the wait for a retry from a wait on a disk that never recovers");
+
+      assertThat(sample.settled()).isFalse();
+    }
+
+    /** A failure that heals is not a reason to distrust the copy: the retry writes the page, and the files are complete. */
+    @Test
+    void aSampleThatWaitsForTheRetryIsSettledOnceTheDiskRecovers() {
+      final String before = BootstrapFingerprint.compute(new File(DB_PATH));
+      commitAPageTheDiskRefuses();
+      diskBroken.set(false);
+
+      final BootstrapFingerprint.Sample sample = BootstrapFingerprint.sample(database, 60_000L, true);
+
+      assertThat(sample.settled()).isTrue();
+      assertThat(sample.fingerprint()).isNotEqualTo(before).isEqualTo(BootstrapFingerprint.compute(new File(DB_PATH)));
+    }
+
+    /** The other way a committed page is left out: the flush is held and the bounded wait gives up. */
+    @Test
+    void aWaitThatGaveUpMakesTheSampleUnsettled() throws Exception {
+      final CountDownLatch committed = new CountDownLatch(1);
+      final CountDownLatch release = new CountDownLatch(1);
+      final Future<?> hold = executor.submit(() -> {
+        database.getPageManager().suspendFlushAndExecute(database, () -> {
+          database.transaction(() -> database.newDocument("Seed").set("k", 1).save());
+          committed.countDown();
+          assertThat(release.await(60, TimeUnit.SECONDS)).isTrue();
+        });
+        return null;
+      });
+      assertThat(committed.await(60, TimeUnit.SECONDS)).isTrue();
+
+      try {
+        assertThat(BootstrapFingerprint.sample(database, 200L, true).settled()).isFalse();
+      } finally {
+        release.countDown();
+        hold.get(60, TimeUnit.SECONDS);
+      }
+      assertThat(BootstrapFingerprint.sample(database, 60_000L, false).settled()).as("settled once the hold is over").isTrue();
+    }
+
+    private void commitAPageTheDiskRefuses() {
+      diskBroken.set(true);
+      PageManager.setPageWriteFaultInjector(id -> {
+        if (diskBroken.get() && database.equals(id.getDatabase()))
+          throw new IOException("simulated disk failure");
+      });
+      database.transaction(() -> database.newDocument("Seed").set("k", 1).save());
+      database.getPageManager().waitAllPagesOfDatabaseAreFlushed(database);
+      assertThat(database.getPageManager().hasFailedFlushOf(database)).as("the write of the page must have failed").isTrue();
     }
   }
 }

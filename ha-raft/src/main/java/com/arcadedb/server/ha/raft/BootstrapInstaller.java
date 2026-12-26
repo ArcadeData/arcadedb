@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server.ha.raft;
 
+import com.arcadedb.database.BootstrapFingerprint;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.log.LogManager;
@@ -44,6 +45,11 @@ import java.util.logging.Level;
  */
 final class BootstrapInstaller {
   private final ArcadeStateMachine sm;
+
+  // What the verification of a committed baseline gives the local copy to settle before it is fingerprinted: the pages
+  // pending at the call, then the retry of one whose write failed (issue #15924). Spent on the Raft apply thread, and
+  // only by a copy that is not settled. Package-private and non-final so tests can shorten it.
+  long localSampleSettleMaxWaitMs = BootstrapFingerprint.SETTLE_MAX_WAIT_MILLIS;
 
   /**
    * Databases whose directory {@link #installFromLeaderForBootstrap} is replacing from the leader's snapshot
@@ -427,7 +433,8 @@ final class BootstrapInstaller {
     // Compute local state.
     final BootstrapBaseline local;
     try {
-      local = sm.readLocalBootstrapState(dbName);
+      // One database, decided on at once: the retry of a failed page write gets what is left of the bound (issue #15924)
+      local = sm.readLocalBootstrapState(dbName, localSampleSettleMaxWaitMs, true);
     } catch (final Exception e) {
       // Closed under the apply thread after the check above (issue #9568): a closed copy on a node going away is not a
       // reason to download the leader's one. Left for the replay on restart, which verifies it then.
@@ -447,6 +454,27 @@ final class BootstrapInstaller {
     }
     final String localFingerprint = local.fingerprint();
     final long localLastTxId = local.lastTxId();
+
+    // Issue #15924: the files that were hashed may miss a committed page - its write failed, or the flush did not drain -
+    // while localLastTxId counts it, so the fingerprint is the one of an older image and says nothing about this copy:
+    // not that it matches the baseline, and not that it differs from it. With the same lastTxId as the baseline the
+    // fingerprint is all there is to decide on, and replacing a copy that may well be the baseline's because its disk
+    // refused one write is the outcome an unreadable copy must not have. It is kept, and marked: the mark survives the
+    // replay skip above, and the periodic check compares the copy with the leader's until a settled sample answers.
+    // The source keeps its own arm, and a lastTxId on either side of the baseline's decides by itself, below.
+    if (!local.settled() && !originatedLocally && localLastTxId == chosenLastTxId) {
+      sm.baselines.markBootstrapUnreconciled(dbName);
+      LogManager.instance().log(sm, Level.WARNING,
+          """
+          Database '%s' could not be verified against the cluster bootstrap baseline (lastTxId=%d): at least one \
+          committed page of the local copy is not in its file yet (a page write failed, or the page flush did not \
+          drain; see the warnings logged before), so its fingerprint describes older files. Keeping the local copy \
+          rather than replacing it on that evidence. It is compared with the leader's copy at the next \
+          bootstrap-divergence check and reported as unreconciled until the two match. To adopt the leader's copy \
+          now, run POST /api/v1/cluster/resync/%s on this node.""",
+          dbName, chosenLastTxId, dbName);
+      return;
+    }
 
     // Match: bootstrap locally, no bytes move.
     if (localLastTxId == chosenLastTxId && chosenFingerprint.equals(localFingerprint)) {

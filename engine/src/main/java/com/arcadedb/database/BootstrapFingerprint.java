@@ -19,6 +19,7 @@
 package com.arcadedb.database;
 
 import com.arcadedb.engine.Dictionary;
+import com.arcadedb.engine.PageManager;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.LocalSchema;
 
@@ -120,16 +121,73 @@ public final class BootstrapFingerprint {
    * cannot drain is either under writes - its fingerprint drifts with every commit, settled or not - or held by
    * something else (a wedged disk, a suspended flush), and in both cases a caller blocked indefinitely is worse than a
    * digest the bootstrap protocol already treats as a mismatch.
+   * <p>
+   * The digest alone does not say whether the files were complete: a caller that decides something on it takes
+   * {@link #sample(LocalDatabase, long, boolean)} instead (issue #15924).
    */
   public static String computeSettled(final LocalDatabase database, final long maxWaitMillis) {
-    if (!database.getPageManager().waitPagesPendingNowOfDatabaseAreFlushed(database, maxWaitMillis))
+    return sample(database, maxWaitMillis, false).fingerprint();
+  }
+
+  /**
+   * A fingerprint of an open database, with whether the files it was computed over held every page committed before the
+   * call (issue #15924).
+   *
+   * @param fingerprint the digest of the files as they stood, always computed
+   * @param settled     {@code false} when the files may miss a committed page: the wait for the pending pages gave up, or
+   *                    the write of a page failed and it has not been written since. The digest is then the one of an
+   *                    older image, and is evidence of nothing: neither that this copy matches another one, nor that it
+   *                    differs from it
+   */
+  public record Sample(String fingerprint, boolean settled) {
+  }
+
+  /**
+   * {@link #computeSettled(LocalDatabase, long)}, with the answer to "were the files complete?" (issue #15924). Two cases
+   * leave a committed page out of the files that are hashed, and the digest alone cannot be told from a settled one:
+   * <ul>
+   *   <li>the wait for the pending pages gave up at {@code maxWaitMillis};</li>
+   *   <li>the write of a page failed. Such a page waits for its retry outside the backlog the wait looks at (issue
+   *       #15918), so the wait ends at once.</li>
+   * </ul>
+   * Nothing is thrown for either: a caller that cannot read its own state may replace the copy with another node's, which
+   * is worse than keeping it. The caller decides what an unsettled sample means for it.
+   *
+   * @param maxWaitMillis       upper bound of the whole wait
+   * @param waitForFailedWrites {@code true} to give the retry of a failed write what is left of {@code maxWaitMillis}
+   *                            once the pending pages have landed. {@code false} only checks, which is what a sweep over
+   *                            several databases wants: {@code maxWaitMillis} is then its shared budget, and a page the
+   *                            disk keeps refusing would spend it for the databases that follow
+   */
+  public static Sample sample(final LocalDatabase database, final long maxWaitMillis, final boolean waitForFailedWrites) {
+    final PageManager pageManager = database.getPageManager();
+    final long deadline = System.currentTimeMillis() + Math.max(0L, maxWaitMillis);
+
+    boolean settled = pageManager.waitPagesPendingNowOfDatabaseAreFlushed(database, maxWaitMillis);
+    if (!settled)
       // A zero bound is a sweep whose shared budget an earlier database already spent, and that one was logged at
       // WARNING: the rest of the sweep is reported at FINE so one wedged flush does not log once per database.
       LogManager.instance().log(BootstrapFingerprint.class, maxWaitMillis > 0 ? Level.WARNING : Level.FINE,
           "Bootstrap fingerprint of database '%s': the pending page flushes did not reach the disk within %d ms, "
               + "hashing the files as they stand (the fingerprint may not match a settled copy of the same data)",
           database.getName(), maxWaitMillis);
-    return compute(new File(database.getDatabasePath()));
+    else if (waitForFailedWrites)
+      // Its outcome is read below, with the pages that fail from here on
+      pageManager.waitFailedFlushesOfDatabase(database, deadline - System.currentTimeMillis());
+
+    // Asked before AND after the hash: a page written by its retry while the files were read leaves a digest of neither
+    // image, and one that fails meanwhile is missing from what was read
+    final boolean missingBefore = pageManager.hasFailedFlushOf(database);
+    final String fingerprint = compute(new File(database.getDatabasePath()));
+    if (missingBefore || pageManager.hasFailedFlushOf(database)) {
+      if (settled)
+        LogManager.instance().log(BootstrapFingerprint.class, Level.WARNING,
+            "Bootstrap fingerprint of database '%s': at least one committed page could not be written to its file (see the "
+                + "errors logged before), so the fingerprint is the one of files that miss it",
+            database.getName());
+      settled = false;
+    }
+    return new Sample(fingerprint, settled);
   }
 
   /**

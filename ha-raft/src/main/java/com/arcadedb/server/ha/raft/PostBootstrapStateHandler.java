@@ -212,6 +212,8 @@ public class PostBootstrapStateHandler extends AbstractServerHttpHandler {
   /**
    * This node's {@code (fingerprint, lastTxId)} for every operator-visible database, as the {@code databases} array of
    * the answer. A database whose state cannot be read is reported with an empty fingerprint and {@code lastTxId -1}.
+   * One whose fingerprint was computed over files that may miss a committed page carries
+   * {@link BootstrapElection#STATE_SETTLED} {@code false} beside the pair (issue #15924).
    */
   static JSONArray localDatabaseStates(final ArcadeDBServer server) {
     final JSONArray dbs = new JSONArray();
@@ -236,6 +238,10 @@ public class PostBootstrapStateHandler extends AbstractServerHttpHandler {
         dbJson.put("name", dbName);
         dbJson.put("fingerprint", local.fingerprint());
         dbJson.put("lastTxId", local.lastTxId());
+        // Only when it is not (issue #15924): a node that predates the member never sends it, which reads as settled, and
+        // one that predates it ignores it. The two existing members keep their meaning, so no capability gates it
+        if (!local.settled())
+          dbJson.put(BootstrapElection.STATE_SETTLED, false);
         dbs.put(dbJson);
       } catch (final Exception e) {
         // A single broken database must not poison the whole RPC: report it with -1 so the
