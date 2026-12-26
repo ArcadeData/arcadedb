@@ -110,6 +110,9 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
 
   public static final String ARCADEDB_SESSION_ID = "arcadedb-session-id";
 
+  /** The longest an interrupted thread waits for the answer of the rollback it still sends, see {@link #rollback()}. */
+  private static final long INTERRUPTED_ROLLBACK_TIMEOUT_MS = 5_000L;
+
   /**
    * Response header the server sets when the session transaction a request ran in published a COMMIT while that
    * request was executing (issue #8062). Deliberately duplicated as
@@ -517,6 +520,9 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       if (provablyNeverSent(e))
         throw new NeedRetryException("Error on transaction begin: the server could not be reached", e);
       throw new TransactionException("Error on transaction begin", e);
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new TransactionException("Error on transaction begin", e);
     } catch (final Exception e) {
       throw new TransactionException("Error on transaction begin", e);
     } finally {
@@ -618,6 +624,15 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
     boolean committed = false;
     boolean provenNotApplied = false;
     try {
+      // An interrupted thread sends no commit (issue #16002), which proves it was not applied. The session is still open on the
+      // server, and this method forgets it on its way out: released here, or it would hold its locks until its timeout
+      if (Thread.currentThread().isInterrupted()) {
+        provenNotApplied = true;
+        rollbackQuietly();
+        throw new TransactionException("Error on transaction commit: the thread is interrupted, the commit was not sent",
+            new InterruptedException("Interrupted before sending the commit"));
+      }
+
       HttpRequest request =
           createRequestBuilder("POST", getDatabaseUrl("commit")).POST(HttpRequest.BodyPublishers.noBody())
               .build();
@@ -662,6 +677,10 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       committed = true;
     } catch (final NeedRetryException | DuplicatedKeyException | TransactionException e) {
       throw e;
+    } catch (final InterruptedException e) {
+      // INTERRUPTED WHILE WAITING FOR THE ANSWER: THE COMMIT MAY HAVE BEEN APPLIED
+      Thread.currentThread().interrupt();
+      throw new TransactionException("Error on transaction commit", e);
     } catch (final Exception e) {
       // A CONNECTION THAT COULD NOT BE ESTABLISHED PROVES THE COMMIT NEVER REACHED THE SERVER; ANY OTHER TRANSPORT FAILURE MAY
       // HAVE BEEN RAISED AFTER THE SERVER APPLIED IT
@@ -705,6 +724,13 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       txCreatedRecords.clear();
   }
 
+  /**
+   * Rolls back the server-side transaction.
+   * <p>
+   * The one request an interrupted thread still sends (issue #16002): it releases the session and its locks, which would
+   * otherwise stay on the server until its timeout. The interrupt is put aside for the exchange, waited on for at most
+   * {@link #INTERRUPTED_ROLLBACK_TIMEOUT_MS}, and set again on the way out.
+   */
   public void rollback() {
     checkDatabaseIsOpen();
     stats.txRollbacks.incrementAndGet();
@@ -715,12 +741,15 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
     if (getSessionId() == null)
       return;
 
+    final boolean interrupted = Thread.interrupted();
     try {
       HttpRequest request =
           createRequestBuilder("POST", getDatabaseUrl("rollback")).POST(HttpRequest.BodyPublishers.noBody())
               .build();
 
-      HttpResponse<String> response = sendWithWatchdog(request);
+      HttpResponse<String> response = interrupted ?
+          sendWithWatchdog(request, INTERRUPTED_ROLLBACK_TIMEOUT_MS) :
+          sendWithWatchdog(request);
 
       if (response.statusCode() != 204) {
         final Exception detail = manageException(response, "rollback transaction");
@@ -730,9 +759,14 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
     } catch (final TransactionException e) {
       // THE ONE THROWN ABOVE, WITH THE MAPPED FAILURE AS ITS CAUSE: NOT WRAPPED A SECOND TIME BY THE GENERIC CLAUSE (ISSUE #11387)
       throw e;
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new TransactionException("Error on transaction rollback", e);
     } catch (final Exception e) {
       throw new TransactionException("Error on transaction rollback", e);
     } finally {
+      if (interrupted)
+        Thread.currentThread().interrupt();
       resetCreatedRecordsIdentity();
       setSessionId(null);
     }
@@ -1426,6 +1460,9 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       return operations;
     } catch (final RemoteException | SecurityException e) {
       throw e;
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new RemoteException("Request interrupted", e);
     } catch (final Exception e) {
       throw new RemoteException("Error on requesting operation progress", e);
     }
@@ -1836,6 +1873,9 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       return new JSONObject(response.body());
     } catch (final DatabaseOperationException e) {
       throw e;
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new DatabaseOperationException("Error on batch import", e);
     } catch (final Exception e) {
       throw new DatabaseOperationException("Error on batch import", e);
     }

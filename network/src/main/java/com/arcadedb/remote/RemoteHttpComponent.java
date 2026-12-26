@@ -246,7 +246,8 @@ public class RemoteHttpComponent extends RWLockContext {
    * The budget covers the whole exchange, body included, on every JDK: the request's own timeout does not (issue
    * #8473), since on JDK 21-25 it stops once the response headers arrive. On a timeout the exchange is cancelled
    * rather than abandoned, so the connection and its buffers are released instead of draining unbounded in the
-   * background (see issue #5847), and the same happens when the waiting thread is interrupted.
+   * background (see issue #5847), and the same happens when the waiting thread is interrupted. A thread interrupted before
+   * the call sends nothing (issue #16002).
    */
   HttpResponse<String> sendWithWatchdog(final HttpRequest request, final long watchdogMs) throws IOException, InterruptedException {
     return BoundedHttpExchange.send(httpClient, request, HttpResponse.BodyHandlers.ofString(), watchdogMs,
