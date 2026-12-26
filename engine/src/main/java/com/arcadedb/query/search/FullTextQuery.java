@@ -28,6 +28,7 @@ import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.FullTextQueryParseException;
 import com.arcadedb.index.fulltext.FullTextSearch;
+import com.arcadedb.serializer.JsonEncodingBudget;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
@@ -112,6 +113,14 @@ public final class FullTextQuery {
    * @throws IllegalArgumentException when any argument is missing, malformed or outside its bound
    */
   public static JSONObject search(final Database database, final JSONObject args) {
+    return search(database, args, null);
+  }
+
+  /**
+   * {@link #search(Database, JSONObject)}, the properties of its hits counted against {@code budget} while they are serialized: the
+   * search stops when they do not fit the heap it charges.
+   */
+  public static JSONObject search(final Database database, final JSONObject args, final JsonEncodingBudget budget) {
     validateArguments(args);
     final String queryText = args.getString("queryText");
     final int limit = args.getInt("limit", DEFAULT_LIMIT);
@@ -170,7 +179,7 @@ public final class FullTextQuery {
       results.put(new JSONObject()
           .put("rid", hit.getKey().toString())
           .put("score", hit.getValue())
-          .put("properties", serializer.serializeDocument(document)));
+          .put("properties", serializer.serializeDocument(document, budget)));
     }
 
     return new JSONObject()

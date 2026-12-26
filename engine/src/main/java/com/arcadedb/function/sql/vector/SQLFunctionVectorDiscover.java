@@ -67,7 +67,8 @@ import java.util.Set;
  * </pre>
  * Options: {@code efSearch} (forwarded to the candidate-generation HNSW search),
  * {@code overfetch} (multiplier on {@code k} for the candidate pool, default 5).
- * Example RIDs are excluded from the result automatically.
+ * Example RIDs are excluded from the result automatically, and do not count against the candidate pool.
+ * A candidate whose score is not a number (its vector holds a NaN or an infinite element) is dropped.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -105,9 +106,8 @@ public class SQLFunctionVectorDiscover extends SQLFunctionVectorAbstract {
       throw new CommandSQLParsingException(NAME + " requires at least one (positive, negative) pair");
 
     final int k = parseNeighborCount(params[2]);
-    if (k == 0)
-      return new ArrayList<>(0);
 
+    // The options are read and checked before the k = 0 answer, so an invalid one is refused whatever k is (#14489)
     Map<?, ?> rawOpts = null;
     if (params.length == 4 && params[3] != null) {
       if (!(params[3] instanceof Map<?, ?> m))
@@ -115,7 +115,8 @@ public class SQLFunctionVectorDiscover extends SQLFunctionVectorAbstract {
       rawOpts = m;
     }
     final FunctionOptions opts = new FunctionOptions(NAME, rawOpts, OPTIONS);
-    final int efSearch = opts.getInt("efSearch", -1);
+    // -1 is the internal "unset" sentinel, so an explicit value below 1 is refused rather than read as the default (#14489)
+    final int efSearch = readEfSearch(opts, NAME);
     final int overfetchFactor = opts.getInt("overfetch", DEFAULT_OVERFETCH);
     if (overfetchFactor < 1)
       throw new CommandSQLParsingException(NAME + " overfetch must be >= 1, got " + overfetchFactor);
@@ -137,6 +138,8 @@ public class SQLFunctionVectorDiscover extends SQLFunctionVectorAbstract {
       throw new CommandSQLParsingException(NAME + " candidate pool size " + candidatePoolL
           + " exceeds Integer.MAX_VALUE; reduce k or overfetch");
     final int candidatePool = (int) candidatePoolL;
+    if (k == 0)
+      return new ArrayList<>(0);
 
     final int bracketStart = indexSpec.indexOf('[');
     if (bracketStart < 0 || !indexSpec.endsWith("]"))
@@ -189,8 +192,10 @@ public class SQLFunctionVectorDiscover extends SQLFunctionVectorAbstract {
     final LinkedHashMap<String, Object> innerOpts = new LinkedHashMap<>();
     if (efSearch > 0) innerOpts.put("efSearch", efSearch);
 
+    // The examples are dropped from the pool below, so it is widened by their count: they would take its places otherwise, and
+    // a small pool came back short or empty although other records exist (issue #14911)
     final Object rawResult = neighbors.execute(self, currentRecord, currentResult,
-        new Object[] { indexSpec, seedVector, candidatePool, innerOpts },
+        new Object[] { indexSpec, seedVector, candidatePool + embeddingCache.size(), innerOpts },
         context);
     if (!(rawResult instanceof List<?> rawList))
       return rawResult;
@@ -216,6 +221,10 @@ public class SQLFunctionVectorDiscover extends SQLFunctionVectorAbstract {
       float score = 0.0f;
       for (final float[][] pair : resolvedPairs)
         score += VectorUtils.cosineSimilarity(cVec, pair[0]) - VectorUtils.cosineSimilarity(cVec, pair[1]);
+      // Float.compare orders NaN above every number, so a NaN score would rank first. The index refuses such a vector when it is
+      // saved, but the transaction's own copy read here can have been changed since that save (issue #15786)
+      if (Float.isNaN(score))
+        continue;
       rescored.add(new Scored(row, score));
     }
     rescored.sort((a, b) -> Float.compare(b.score(), a.score()));

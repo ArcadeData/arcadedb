@@ -145,6 +145,10 @@ class ServerRoutesIoThreadDispatchTest extends BaseGraphServerTest {
     put("POST /api/v1/server/groups", Dispatch.ALWAYS);
     put("DELETE /api/v1/server/groups", Dispatch.ALWAYS);
 
+    // Reads and deletes files of the backup directory, and streams archives of any size (issue #15629).
+    put("GET /api/v1/server/backups/{database}/{archive}", Dispatch.ALWAYS);
+    put("DELETE /api/v1/server/backups/{database}/{archive}", Dispatch.ALWAYS);
+
     // Server-wide administration that spends the installation's credentials against the portal, a peer or the staging area.
     put("GET /api/v1/server/support", Dispatch.ALWAYS);
     put("POST /api/v1/server/support/register", Dispatch.ALWAYS);

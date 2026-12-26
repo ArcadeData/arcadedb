@@ -97,7 +97,8 @@ class SecurityEntryCapabilityGateTest {
         PeerCapabilities.SECURITY_GROUPS_ENTRY, PeerCapabilities.SECURITY_API_TOKENS_ENTRY,
         PeerCapabilities.SECURITY_PRECONDITION, PeerCapabilities.TX_PREPARED_AT_INDEX,
         PeerCapabilities.SCHEMA_FILE_RENAMES, PeerCapabilities.DATABASE_CONFIGURATION_ENTRY,
-        PeerCapabilities.TX_FULLTEXT_CORPUS_DELTAS, PeerCapabilities.FIXED_WIDTH_FLOAT_ARRAYS, PeerCapabilities.RESTORE_FENCE);
+        PeerCapabilities.TX_FULLTEXT_CORPUS_DELTAS, PeerCapabilities.FIXED_WIDTH_FLOAT_ARRAYS, PeerCapabilities.RESTORE_FENCE,
+        PeerCapabilities.TS_DOWNSAMPLED_GRANULARITY, PeerCapabilities.SECURITY_BACKUP_PERMISSION);
   }
 
   // -------------------------------------------------------------------------------------------------------
@@ -438,6 +439,179 @@ class SecurityEntryCapabilityGateTest {
 
     assertThat(broker.calls("replicateSecurityGroups")).containsOnlyOnce(Arrays.asList("{\"databases\":{}}", null));
     assertThat(broker.calls("replicateSecurityApiTokens")).containsOnlyOnce(Arrays.asList("{\"version\":1,\"tokens\":[]}", null));
+  }
+
+  // Regression for #11334: a document that grants backupDatabase waits for every peer to know the permission
+  @Test
+  void aDocumentGrantingTheBackupPermissionIsRefusedWhileAPeerDoesNotKnowIt() {
+    assertThat(PeerCapabilities.SECURITY_BACKUP_PERMISSION).isEqualTo("security-backup-permission");
+
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+    final FakeRaftHAServer raft = FakeRaftHAServer.detached();
+    raft.transactionBroker(broker);
+    raft.on("peersMissingCapabilityNow",
+        a -> Objects.equals(a[0], PeerCapabilities.SECURITY_BACKUP_PERMISSION) ? List.of(LAGGING_PEER) : List.of());
+
+    final String groups = "{\"databases\":{\"*\":{\"groups\":{\"ops\":{\"access\":[\"backupDatabase\"]}}}}}";
+    final String tokens = "{\"version\":1,\"tokens\":[{\"permissions\":{\"database\":[\"backupDatabase\"]}}]}";
+    final RaftHAPlugin plugin = pluginOn(raft, true);
+
+    assertThatThrownBy(() -> plugin.replicateSecurityGroups(groups)).isInstanceOf(ClusterCapabilityNotReadyException.class)
+        .hasMessageContaining(LAGGING_PEER).hasMessageContaining("backupDatabase");
+    assertThatThrownBy(() -> plugin.replicateSecurityApiTokens(tokens)).isInstanceOf(ClusterCapabilityNotReadyException.class)
+        .hasMessageContaining(LAGGING_PEER).hasMessageContaining("backupDatabase");
+    assertThat(broker.calls("replicateSecurityGroups")).isEmpty();
+    assertThat(broker.calls("replicateSecurityApiTokens")).isEmpty();
+
+    // A document that does not grant it is not held back by that peer
+    plugin.replicateSecurityGroups("{\"databases\":{}}");
+    plugin.replicateSecurityApiTokens("{\"version\":1,\"tokens\":[]}");
+    assertThat(broker.calls("replicateSecurityGroups")).hasSize(1);
+    assertThat(broker.calls("replicateSecurityApiTokens")).hasSize(1);
+
+    // The operator override of the security entries covers it, and so does the end of the upgrade
+    pluginOn(raft, false).replicateSecurityGroups(groups);
+    raft.returns("peersMissingCapabilityNow", List.of());
+    plugin.replicateSecurityGroups(groups);
+    assertThat(broker.calls("replicateSecurityGroups")).hasSize(3);
+  }
+
+  // Regression for #15977: a grant the document in force already holds does not refuse an unrelated change
+  /**
+   * Both documents are replicated whole, so a grant made while every node knew the permission is in every later change. Only
+   * the change that ADDS a grant waits for the lagging peer.
+   */
+  @Test
+  void anExistingBackupGrantDoesNotRefuseAChangeThatAddsNone() {
+    final FakeRaftHAServer raft = FakeRaftHAServer.detached();
+    raft.on("peersMissingCapabilityNow",
+        a -> Objects.equals(a[0], PeerCapabilities.SECURITY_BACKUP_PERMISSION) ? List.of(LAGGING_PEER) : List.of());
+    final ArcadeDBServer server = serverWithGate(true);
+
+    final String ops = "\"ops\":{\"access\":[\"backupDatabase\"]}";
+    final String current = groupsDocument("*", ops + ",\"reader\":{\"access\":[\"updateSchema\"]}");
+
+    // Access removed from ANOTHER group, a group added without the grant, and the grant itself removed
+    for (final String change : List.of(groupsDocument("*", ops + ",\"reader\":{\"access\":[]}"),
+        groupsDocument("*", ops + ",\"reader\":{\"access\":[\"updateSchema\"]},\"plain\":{\"access\":[]}"),
+        groupsDocument("*", "\"reader\":{\"access\":[\"updateSchema\"]}"), current))
+      assertThatCode(() -> SecurityEntryCapabilityGate.requireEveryPeerKnowsThePermissions(server, raft, current, change,
+          "group document")).as(change).doesNotThrowAnyException();
+
+    // The grant given to another group, to a new group, and the same group granted it on another database
+    for (final String change : List.of(groupsDocument("*", ops + ",\"reader\":{\"access\":[\"updateSchema\",\"backupDatabase\"]}"),
+        groupsDocument("*", ops + ",\"second\":{\"access\":[\"backupDatabase\"]}"),
+        "{\"version\":2,\"databases\":{\"*\":{\"groups\":{" + ops + "}},\"sales\":{\"groups\":{" + ops + "}}}}"))
+      assertThatThrownBy(() -> SecurityEntryCapabilityGate.requireEveryPeerKnowsThePermissions(server, raft, current, change,
+          "group document")).as(change).isInstanceOf(ClusterCapabilityNotReadyException.class).hasMessageContaining(LAGGING_PEER)
+          .hasMessageContaining("backupDatabase");
+
+    // The same for tokens: a revocation goes through while another token holds the grant, a mint with the grant does not
+    final String holder = "{\"tokenHash\":\"aaaa\",\"name\":\"backup\",\"database\":\"sales\",\"permissions\":{\"database\":[\"backupDatabase\"]}}";
+    final String other = "{\"tokenHash\":\"bbbb\",\"name\":\"app\",\"database\":\"sales\",\"permissions\":{\"database\":[]}}";
+    final String tokens = tokensDocument(holder + "," + other);
+    assertThatCode(() -> SecurityEntryCapabilityGate.requireEveryPeerKnowsThePermissions(server, raft, tokens,
+        tokensDocument(holder), "API-token document")).doesNotThrowAnyException();
+    assertThatCode(() -> SecurityEntryCapabilityGate.requireEveryPeerKnowsThePermissions(server, raft, tokens,
+        tokensDocument(other), "API-token document")).doesNotThrowAnyException();
+    for (final String change : List.of(
+        tokensDocument(holder + "," + other + "," + holder.replace("aaaa", "cccc")),
+        // The same token, valid for every database instead of one
+        tokensDocument(holder.replace("\"sales\"", "\"*\"") + "," + other)))
+      assertThatThrownBy(() -> SecurityEntryCapabilityGate.requireEveryPeerKnowsThePermissions(server, raft, tokens, change,
+          "API-token document")).as(change).isInstanceOf(ClusterCapabilityNotReadyException.class);
+
+    // With every peer capable, or the interlock off, an added grant goes through
+    final String added = groupsDocument("*", ops + ",\"second\":{\"access\":[\"backupDatabase\"]}");
+    assertThatCode(() -> SecurityEntryCapabilityGate.requireEveryPeerKnowsThePermissions(serverWithGate(false), raft, current,
+        added, "group document")).doesNotThrowAnyException();
+    raft.returns("peersMissingCapabilityNow", List.of());
+    assertThatCode(() -> SecurityEntryCapabilityGate.requireEveryPeerKnowsThePermissions(server, raft, current, added,
+        "group document")).doesNotThrowAnyException();
+  }
+
+  // Regression for #15977: a database, a group or a token that is merely NAMED backupDatabase grants nothing
+  @Test
+  void aNameThatIsNotAGrantDoesNotRefuseTheDocument() {
+    final FakeRaftHAServer raft = FakeRaftHAServer.detached();
+    raft.returns("peersMissingCapabilityNow", List.of(LAGGING_PEER));
+    final ArcadeDBServer server = serverWithGate(true);
+
+    final String groups = groupsDocument("backupDatabase",
+        "\"backupDatabase\":{\"access\":[\"updateSchema\"],\"types\":{\"backupDatabase\":{\"access\":[\"backupDatabase\"]}}}");
+    final String tokens = tokensDocument(
+        "{\"tokenHash\":\"aaaa\",\"name\":\"backupDatabase\",\"database\":\"backupDatabase\",\"permissions\":{\"database\":[],"
+            + "\"types\":{\"backupDatabase\":{\"access\":[\"backupDatabase\"]}}}}");
+
+    assertThat(SecurityEntryCapabilityGate.backupGrants(groups)).isEmpty();
+    assertThat(SecurityEntryCapabilityGate.backupGrants(tokens)).isEmpty();
+    // Compared with nothing, the way a seed is
+    assertThatCode(() -> SecurityEntryCapabilityGate.requireEveryPeerKnowsThePermissions(server, raft, null, groups,
+        "group document")).doesNotThrowAnyException();
+    assertThatCode(() -> SecurityEntryCapabilityGate.requireEveryPeerKnowsThePermissions(server, raft, null, tokens,
+        "API-token document")).doesNotThrowAnyException();
+
+    assertThat(raft.calls("peersMissingCapabilityNow")).as("a document that grants nothing asks no peer").isEmpty();
+  }
+
+  // Regression for #15977: the walk reads the grant where the evaluator reads it, whatever else the document holds
+  @Test
+  void theGrantsAreReadWhereTheEvaluatorReadsThem() {
+    assertThat(SecurityEntryCapabilityGate.backupGrants(groupsDocument("*",
+        "\"ops\":{\"access\":[7,null,{\"a\":1},\"backupDatabase\"]},\"odd\":{\"access\":\"backupDatabase\"},\"text\":\"backupDatabase\"")))
+        .as("elements of another type are skipped, an access that is not a list grants nothing").hasSize(1)
+        .containsValue("group 'ops' of database '*'");
+    assertThat(SecurityEntryCapabilityGate.backupGrants(tokensDocument(
+        "\"backupDatabase\",{\"permissions\":\"backupDatabase\"},{\"tokenHash\":\"aaaa\",\"name\":\"n\",\"database\":\"d\","
+            + "\"permissions\":{\"database\":[\"backupDatabase\"]}}"))).hasSize(1).containsValue("API token 'n' of database 'd'");
+    assertThat(SecurityEntryCapabilityGate.backupGrants(null)).isEmpty();
+    assertThat(SecurityEntryCapabilityGate.backupGrants("{\"databases\":{}}")).isEmpty();
+  }
+
+  // Regression for #15977: a document that names the permission and cannot be read is refused, whatever is in force
+  @Test
+  void aDocumentThatCannotBeReadIsRefusedWhateverIsInForce() {
+    final FakeRaftHAServer raft = FakeRaftHAServer.detached();
+    raft.returns("peersMissingCapabilityNow", List.of(LAGGING_PEER));
+    final String broken = "{\"databases\":{\"*\":{\"groups\":{\"ops\":{\"access\":[\"backupDatabase\"";
+
+    for (final String current : Arrays.asList(null, broken, groupsDocument("*", "\"ops\":{\"access\":[\"backupDatabase\"]}")))
+      assertThatThrownBy(() -> SecurityEntryCapabilityGate.requireEveryPeerKnowsThePermissions(serverWithGate(true), raft,
+          current, broken, "group document")).as(String.valueOf(current)).isInstanceOf(ClusterCapabilityNotReadyException.class);
+
+    // An unreadable document in force vouches for no grant of a readable change
+    assertThatThrownBy(() -> SecurityEntryCapabilityGate.requireEveryPeerKnowsThePermissions(serverWithGate(true), raft, broken,
+        groupsDocument("*", "\"ops\":{\"access\":[\"backupDatabase\"]}"), "group document"))
+        .isInstanceOf(ClusterCapabilityNotReadyException.class);
+  }
+
+  // Regression for #15977: a seed, and a node with no security to compare with, keep the rule "any grant is refused"
+  /**
+   * A seed submits the document in force, so compared with it it adds nothing, while it is exactly what delivers the grant to
+   * the peer that joined. The plugin tells it by the absent fingerprint; here the server has no security either way.
+   */
+  @Test
+  void aSeedCarryingTheGrantIsRefusedThroughThePlugin() {
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+    final FakeRaftHAServer raft = FakeRaftHAServer.detached();
+    raft.transactionBroker(broker);
+    raft.on("peersMissingCapabilityNow",
+        a -> Objects.equals(a[0], PeerCapabilities.SECURITY_BACKUP_PERMISSION) ? List.of(LAGGING_PEER) : List.of());
+    final RaftHAPlugin plugin = pluginOn(raft, true);
+
+    final String groups = groupsDocument("*", "\"ops\":{\"access\":[\"backupDatabase\"]}");
+    assertThatThrownBy(() -> plugin.replicateSecurityGroups(groups)).isInstanceOf(ClusterCapabilityNotReadyException.class);
+    assertThatThrownBy(() -> plugin.replicateSecurityGroups(groups, "fingerprint")).as("no security to read the grants in force from")
+        .isInstanceOf(ClusterCapabilityNotReadyException.class);
+    assertThat(broker.calls("replicateSecurityGroups")).isEmpty();
+  }
+
+  private static String groupsDocument(final String database, final String groups) {
+    return "{\"version\":2,\"databases\":{\"" + database + "\":{\"groups\":{" + groups + "}}}}";
+  }
+
+  private static String tokensDocument(final String tokens) {
+    return "{\"version\":1,\"tokens\":[" + tokens + "]}";
   }
 
   // Regression for #7511: the users entry is not gated and still replicates on a mixed cluster

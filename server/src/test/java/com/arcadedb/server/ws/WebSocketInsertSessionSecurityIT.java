@@ -20,6 +20,7 @@ package com.arcadedb.server.ws;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.exception.DatabaseNotAvailableException;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
@@ -36,8 +37,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * What a {@code /ws} insert session lets through about its caller and about the database: the principal is
- * re-validated on every frame, and the engine's error text is concealed in production mode. Each fixture creates
- * its own types or users, so each is kept as a nested class.
+ * re-validated on every frame, the engine's error text is concealed in production mode, and a database that is
+ * missing or held is answered as such and not as a server fault. Each fixture creates its own types or users, so
+ * each is kept as a nested class.
  */
 class WebSocketInsertSessionSecurityIT {
 
@@ -317,6 +319,103 @@ class WebSocketInsertSessionSecurityIT {
 
     private static String control(final String action, final String sessionId) {
       return new JSONObject().put("action", action).put("sessionId", sessionId).toString();
+    }
+  }
+
+  /**
+   * Issue #14120: a {@code start} frame naming a database the server does not have, or one it cannot serve now, reached the
+   * catch-all of the protocol and was answered "Internal error", so the client was told the server broke. The SUBSCRIBE frame
+   * of the same connection answers the same database as a "Database error", and HTTP as a 404 or a 503. Production mode
+   * conceals the engine's text and names the state in its place, as the label of the HTTP answer does.
+   */
+  @Nested
+  class DatabaseNotAvailable extends BaseGraphServerTest {
+    private static final String UNKNOWN = "nosuchdb_14120";
+
+    @Test
+    void aStartOnAnUnknownDatabaseIsADatabaseErrorNotAnInternalOne() throws Exception {
+      final JSONObject refused = withMode("development", () -> {
+        try (final WebSocketClientHelper client = newClient()) {
+          final JSONObject answer = new JSONObject(client.send(start(UNKNOWN)));
+
+          // The refusal released the connection's claim: the same connection opens a session on a database that exists
+          final JSONObject started = new JSONObject(client.send(start(getDatabaseName())));
+          assertThat(started.getString("result", "")).isEqualTo("ok");
+          client.send(new JSONObject().put("action", "rollback").put("sessionId", started.getString("sessionId")).toString());
+          return answer;
+        }
+      });
+
+      assertThat(refused.getString("result", "")).isEqualTo("error");
+      assertThat(refused.getString("error", "")).as("the name is the caller's to correct, the server did not break")
+          .isEqualTo("Database error");
+      assertThat(refused.getString("exception", "")).endsWith("DatabaseNotFoundException");
+      assertThat(refused.getString("detail", "")).contains(UNKNOWN).contains("does not exist");
+    }
+
+    @Test
+    void anUnknownDatabaseIsNamedAsSuchInProductionMode() throws Exception {
+      final JSONObject refused = withMode("production", () -> {
+        try (final WebSocketClientHelper client = newClient()) {
+          return new JSONObject(client.send(start(UNKNOWN)));
+        }
+      });
+
+      assertThat(refused.getString("error", "")).isEqualTo("Database error");
+      assertThat(refused.getString("exception", "")).endsWith("DatabaseNotFoundException");
+      assertThat(refused.getString("detail", "")).isEqualTo("Database not found");
+    }
+
+    @Test
+    void aDatabaseClosedByCommandIsADatabaseErrorThatNamesTheState() throws Exception {
+      final ArcadeDBServer server = getServer(0);
+      // What 'close database' leaves: on disk, not open, and marked so that no request reopens it
+      server.getDatabaseForOperator(getDatabaseName()).getEmbedded().close();
+      server.removeDatabase(getDatabaseName());
+      server.markClosedByCommand(getDatabaseName());
+      final JSONObject concealed;
+      final JSONObject plain;
+      try {
+        concealed = withMode("production", this::startOnTheFixtureDatabase);
+        plain = withMode("development", this::startOnTheFixtureDatabase);
+      } finally {
+        server.unmarkClosedByCommand(getDatabaseName());
+        // Open again for the teardown of the fixture
+        server.getDatabaseForRequest(getDatabaseName());
+      }
+
+      for (final JSONObject refused : new JSONObject[] { concealed, plain }) {
+        assertThat(refused.getString("result", "")).isEqualTo("error");
+        assertThat(refused.getString("error", "")).as("closed by an operator, the server did not break").isEqualTo("Database error");
+        assertThat(refused.getString("exception", "")).endsWith("DatabaseNotAvailableException");
+      }
+      assertThat(concealed.getString("detail", "")).as("the state, which a missing database must not be mistaken for")
+          .isEqualTo(DatabaseNotAvailableException.Reason.CLOSED.label());
+      assertThat(plain.getString("detail", "")).contains("close database");
+    }
+
+    private JSONObject startOnTheFixtureDatabase() throws Exception {
+      try (final WebSocketClientHelper client = newClient()) {
+        return new JSONObject(client.send(start(getDatabaseName())));
+      }
+    }
+
+    private <T> T withMode(final String mode, final Callable<T> work) throws Exception {
+      final Object previous = getServer(0).getConfiguration().getValue(GlobalConfiguration.SERVER_MODE);
+      getServer(0).getConfiguration().setValue(GlobalConfiguration.SERVER_MODE, mode);
+      try {
+        return work.call();
+      } finally {
+        getServer(0).getConfiguration().setValue(GlobalConfiguration.SERVER_MODE, previous);
+      }
+    }
+
+    private WebSocketClientHelper newClient() throws Exception {
+      return new WebSocketClientHelper(getServerWsUrl("/ws"), "root", BaseGraphServerTest.DEFAULT_PASSWORD_FOR_TESTS);
+    }
+
+    private static String start(final String database) {
+      return new JSONObject().put("action", "start").put("database", database).toString();
     }
   }
 }

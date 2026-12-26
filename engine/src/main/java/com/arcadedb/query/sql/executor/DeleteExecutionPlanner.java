@@ -19,7 +19,8 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.exception.CommandExecutionException;
-import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.query.sql.parser.AndBlock;
 import com.arcadedb.query.sql.parser.BooleanExpression;
@@ -51,8 +52,10 @@ public class DeleteExecutionPlanner {
   private final boolean     unsafe;
   private final boolean     deleteVertex;
   private final DmlSourcePlanKey sourcePlanKey;
+  private final boolean     answerCappedAtProfiledQuota;
 
   public DeleteExecutionPlanner(final DeleteStatement stm) {
+    this.answerCappedAtProfiledQuota = stm.isAnswerCappedAtProfiledQuota();
     this.sourcePlanKey = stm.getSourcePlanKey();
     this.fromClause = stm.getFromClause() == null ? null : stm.getFromClause().copy();
     this.whereClause = stm.getWhereClause() == null ? null : stm.getWhereClause().copy();
@@ -66,6 +69,9 @@ public class DeleteExecutionPlanner {
 
   public DeleteExecutionPlan createExecutionPlan(final CommandContext context) {
     final DeleteExecutionPlan result = new DeleteExecutionPlan(context, 0);
+    // A statement of a script: the quota of the user caps the rows it answers, not the records it deletes (issue #12888)
+    if (answerCappedAtProfiledQuota)
+      result.capAnswerAtQuota(context);
 
     if (deleteVertex)
       checkVertexTarget(context);
@@ -79,20 +85,22 @@ public class DeleteExecutionPlanner {
 
     if (handleIndexAsTarget(result, fromClause.getItem().getIndex(), whereClause, context)) {
       if (limit != null)
-        throw new CommandExecutionException("Cannot apply a LIMIT on a delete from index");
+        throw new InvalidArgumentException("Cannot apply a LIMIT on a delete from index");
 
       if (unsafe)
-        throw new CommandExecutionException("Cannot apply a UNSAFE on a delete from index");
+        throw new InvalidArgumentException("Cannot apply a UNSAFE on a delete from index");
 
       if (returnBefore)
-        throw new CommandExecutionException("Cannot apply a RETURN BEFORE or a RETURNING on a delete from index");
+        throw new InvalidArgumentException("Cannot apply a RETURN BEFORE or a RETURNING on a delete from index");
 
       handleReturn(result, context, this.returnBefore);
     } else {
+      // Taken from the statement as written, before the source plan is built from it (issue #12593)
+      final SubquerySourceSelection sourceSelection = SubquerySourceSelection.of(fromClause, whereClause, context);
       handleTarget(result, context, this.fromClause, this.whereClause);
       handleUnsafe(result, context, this.unsafe);
       handleLimit(result, context, this.limit);
-      handleDelete(result, context);
+      handleDelete(result, context, sourceSelection);
       handleBatch(result, context, this.batch);
       handleReturn(result, context, this.returnBefore);
     }
@@ -105,13 +113,13 @@ public class DeleteExecutionPlanner {
    */
   private void checkVertexTarget(final CommandContext context) {
     if (fromClause.getItem().getIndex() != null)
-      throw new CommandExecutionException("Cannot apply VERTEX on a delete from index: it removes index entries, not vertices");
+      throw new CommandSemanticException("Cannot apply VERTEX on a delete from index: it removes index entries, not vertices");
     final Identifier identifier = fromClause.getItem().getIdentifier();
     if (identifier == null)
       return;
     final DocumentType type = context.getDatabase().getSchema().getTypeOrNull(identifier.getStringValue());
     if (type != null && !(type instanceof VertexType))
-      throw new CommandExecutionException(
+      throw new CommandSemanticException(
           "DELETE VERTEX cannot delete from the type '" + type.getName() + "': it is not a vertex type. Use DELETE FROM to delete its records");
   }
 
@@ -130,17 +138,17 @@ public class DeleteExecutionPlanner {
    */
   private void handleTimeSeriesTarget(final DeleteExecutionPlan result, final LocalTimeSeriesType tsType, final CommandContext context) {
     if (limit != null)
-      throw new CommandExecutionException("Cannot apply a LIMIT to a DELETE on the TIMESERIES type '" + tsType.getName()
+      throw new InvalidArgumentException("Cannot apply a LIMIT to a DELETE on the TIMESERIES type '" + tsType.getName()
           + "': it removes every sample the time range and the tags name");
     if (batch != null)
-      throw new CommandExecutionException("Cannot apply a BATCH to a DELETE on the TIMESERIES type '" + tsType.getName() + "'");
+      throw new InvalidArgumentException("Cannot apply a BATCH to a DELETE on the TIMESERIES type '" + tsType.getName() + "'");
     if (returnBefore)
-      throw new CommandExecutionException("Cannot apply a RETURN BEFORE or a RETURNING to a DELETE on the TIMESERIES type '" + tsType.getName()
+      throw new InvalidArgumentException("Cannot apply a RETURN BEFORE or a RETURNING to a DELETE on the TIMESERIES type '" + tsType.getName()
           + "': a sample is not a record");
 
     final SelectExecutionPlanner.TimeSeriesDeleteScope scope = SelectExecutionPlanner.timeSeriesDeleteScope(tsType, whereClause, context);
     if (scope == null)
-      throw new CommandExecutionException("Cannot DELETE from the TIMESERIES type '" + tsType.getName() + "' with this WHERE: it removes "
+      throw new InvalidArgumentException("Cannot DELETE from the TIMESERIES type '" + tsType.getName() + "' with this WHERE: it removes "
           + "the samples in a time range of the timestamp column '" + tsType.getTimestampColumn() + "' with the given values of the TAG "
           + "columns, joined by AND (for example WHERE " + tsType.getTimestampColumn() + " < '2024-01-01' AND <tag> = 'x'). A "
           + "predicate on a FIELD column, an OR, or any other expression is not supported: a sample is never updated, and the "
@@ -149,17 +157,14 @@ public class DeleteExecutionPlanner {
   }
 
   private boolean handleIndexAsTarget(final DeleteExecutionPlan result, final IndexIdentifier indexIdentifier,
-      WhereClause whereClause,
+      final WhereClause whereClause,
       final CommandContext context) {
     if (indexIdentifier == null) {
       return false;
     }
     final String indexName = indexIdentifier.getIndexName();
-    final RangeIndex index = (RangeIndex) context.getDatabase().getSchema().getIndexByName(indexName);
-    if (index == null) {
-      throw new SchemaException("Index not found: " + indexName);
-    }
-    List<AndBlock> flattenedWhereClause = whereClause == null ? null : whereClause.flatten();
+    final RangeIndex index = SelectExecutionPlanner.indexTarget(indexName, context);
+    final List<AndBlock> flattenedWhereClause = whereClause == null ? null : whereClause.flatten();
 
     switch (indexIdentifier.getType()) {
     case INDEX:
@@ -168,63 +173,48 @@ public class DeleteExecutionPlanner {
       if (flattenedWhereClause == null || flattenedWhereClause.size() == 0) {
         //TODO
 //        if (!index.supportsOrderedIterations()) {
-        throw new CommandExecutionException("Index " + indexName + " does not allow iteration without a condition");
+        throw new CommandSemanticException("Index " + indexName + " does not allow iteration without a condition");
 //        }
       } else if (flattenedWhereClause.size() > 1) {
-        throw new CommandExecutionException("Index queries with this kind of condition are not supported yet: " + whereClause);
+        throw new CommandSemanticException("Index queries with this kind of condition are not supported yet: " + whereClause);
       } else {
         final AndBlock andBlock = flattenedWhereClause.getFirst();
+        // the index does all the filtering and this branch returns: the WHERE clause is kept only to name it in a refusal
         if (andBlock.getSubBlocks().size() == 1) {
-
-          whereClause = null;//The WHERE clause won't be used anymore, the index does all the filtering
-          flattenedWhereClause = null;
           keyCondition = getKeyCondition(andBlock);
           if (keyCondition == null) {
-            throw new CommandExecutionException("Index queries with this kind of condition are not supported yet: " + whereClause);
+            throw new CommandSemanticException("Index queries with this kind of condition are not supported yet: " + whereClause);
           }
         } else if (andBlock.getSubBlocks().size() == 2) {
-          whereClause = null;//The WHERE clause won't be used anymore, the index does all the filtering
-          flattenedWhereClause = null;
           keyCondition = getKeyCondition(andBlock);
           ridCondition = getRidCondition(andBlock);
           if (keyCondition == null || ridCondition == null) {
-            throw new CommandExecutionException("Index queries with this kind of condition are not supported yet: " + whereClause);
+            throw new CommandSemanticException("Index queries with this kind of condition are not supported yet: " + whereClause);
           }
         } else {
-          throw new CommandExecutionException("Index queries with this kind of condition are not supported yet: " + whereClause);
+          throw new CommandSemanticException("Index queries with this kind of condition are not supported yet: " + whereClause);
         }
       }
+      // The rid condition is applied by the step itself, to the entries it removes: its rows carry no "rid", so a filter after it
+      // would drop every one of them and the statement would answer a count of 0 for entries it removed
       result.chain(new DeleteFromIndexStep(index, keyCondition, null, ridCondition, context));
-      if (ridCondition != null) {
-        final WhereClause where = new WhereClause();
-        where.setBaseExpression(ridCondition);
-        result.chain(new FilterStep(where, context));
-      }
       return true;
     case VALUES:
-      result.chain(new FetchFromIndexValuesStep(index, true, context));
-      result.chain(new GetValueFromIndexEntryStep(context, null));
-      break;
     case VALUESASC:
-//      if (!index.supportsOrderedIterations()) {
-      throw new CommandExecutionException("Index " + indexName + " does not allow iteration on values");
-//      }
-//      result.chain(new FetchFromIndexValuesStep(index, true, context));
-//      result.chain(new GetValueFromIndexEntryStep(context, null));
-//      break;
     case VALUESDESC:
-//      if (!index.supportsOrderedIterations()) {
-      throw new CommandExecutionException("Index " + indexName + " does not allow iteration on values");
-//      }
-//      result.chain(new FetchFromIndexValuesStep(index, false, context));
-//      result.chain(new GetValueFromIndexEntryStep(context, null));
-//      break;
+      // The records are deleted, not the index entries: the statement goes on as a delete of the records of a SELECT from the
+      // same target, whose source plan walks the index and applies the WHERE. Nothing is chained here: a fetch of the index in
+      // front of that plan would open a cursor nobody reads, since the SubQueryStep answers from its own plan (issue #15030).
+      // The index is checked now, so an index that cannot be walked is refused the same way by every statement
+      SelectExecutionPlanner.checkIteratesOnValues(index, indexName);
+      break;
     }
     return false;
   }
 
-  private void handleDelete(final DeleteExecutionPlan result, final CommandContext context) {
-    result.chain(new DeleteStep(context, returnProjection, returnBefore, deleteVertex, sourceMayRepeatARecord()));
+  private void handleDelete(final DeleteExecutionPlan result, final CommandContext context,
+      final SubquerySourceSelection sourceSelection) {
+    result.chain(new DeleteStep(context, returnProjection, returnBefore, deleteVertex, sourceMayRepeatARecord(), sourceSelection));
   }
 
   /**
@@ -269,6 +259,10 @@ public class DeleteExecutionPlanner {
       final FromClause fromClause,
       final WhereClause whereClause) {
     result.chain(new SubQueryStep(SelectExecutionPlanner.createSourcePlan(fromClause, whereClause, null, sourcePlanKey, context), context, context));
+    // #14870: a $parent sub-query of the WHERE reads the target: the records are chosen before the first one is deleted, or it
+    // sees the deletes of the statement itself
+    if (UpdateExecutionPlanner.holdsCorrelatedSubQuery(whereClause))
+      result.chain(new MaterializeRecordsStep(context, limit != null ? limit.getPlanningValue(context) : 0));
   }
 
   private BooleanExpression getKeyCondition(final AndBlock andBlock) {

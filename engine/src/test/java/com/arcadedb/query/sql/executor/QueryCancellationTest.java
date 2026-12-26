@@ -799,6 +799,61 @@ class QueryCancellationTest extends TestHelper {
   }
 
   /**
+   * Regression test for issue #14558.
+   * <p>
+   * Under REPEATABLE_READ the page of every entry a commit took from the key is released before the key is read again, so the lookup
+   * remembers those records. It remembers them up to the bound the served records are: past it the key is flagged as too large to
+   * track, not read again, and no more records are remembered, however many the commit took.
+   */
+  @Test
+  void pastTheTrackedRecordsAKeyOfARepeatableReadTransactionRemembersNoMoreLostEntries() throws Exception {
+    createReplayEntityType();
+    // records of about 30 KB, two to a page: the first rows the transaction reads pin the first pages of the key only, so the records
+    // a commit deletes right after them are on pages it never pinned, and are lost before the key has served as many as it tracks
+    database.command("sql", "CREATE PROPERTY Entity.pad STRING");
+    final String pad = "x".repeat(30_000);
+    database.transaction(() -> {
+      for (int i = 0; i < 300; i++)
+        database.newDocument("Entity").set("graph", "g").set("score", i % 10).set("pad", pad).save();
+    });
+    final Set<RID> served = new HashSet<>();
+    final Set<RID> deleted = new HashSet<>();
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    try (final ResultSet rs = database.query("sql", "SELECT FROM Entity WHERE graph = 'g'")) {
+      final GetValueFromIndexEntryStep step = findStep(rs.getExecutionPlan().orElseThrow());
+      step.trackedRidsPerKey = 10;
+      for (int i = 0; i < 5; i++)
+        served.add(rs.next().getIdentity().orElseThrow());
+
+      inAnotherThread(() -> database.transaction(() -> {
+        int skipped = 0;
+        try (final ResultSet all = database.query("sql", "SELECT FROM Entity WHERE graph = 'g'")) {
+          while (all.hasNext() && deleted.size() < 40) {
+            final RID rid = all.next().getIdentity().orElseThrow();
+            if (++skipped > 5) {
+              rid.asDocument().delete();
+              deleted.add(rid);
+            }
+          }
+        }
+      }));
+
+      int mostRemembered = 0;
+      while (rs.hasNext()) {
+        assertThat(served.add(rs.next().getIdentity().orElseThrow())).as("a row served twice").isTrue();
+        mostRemembered = Math.max(mostRemembered, step.getTrackedStaleRids());
+      }
+      assertThat(deleted).hasSize(40);
+      assertThat(step.getLostEntries()).as("entries the commit took, more than the key tracks").isGreaterThan(10);
+      assertThat(step.getUnsettledEntries()).as("the key was too large to track, so the entries the commit took are counted").isPositive();
+      assertThat(step.getKeyRereads()).as("and it was not read again").isZero();
+      assertThat(mostRemembered).as("lost entries remembered").isPositive().isLessThanOrEqualTo(10);
+    } finally {
+      database.rollback();
+    }
+  }
+
+  /**
    * Regression test for issue #9902.
    * <p>
    * A prefix of a composite UNIQUE index is one key with many entries: a read of it again for the entries a commit took must not
