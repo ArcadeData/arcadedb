@@ -28,6 +28,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -309,6 +310,67 @@ class CommitOrderGateTest {
 
       secondDelivery.get(1, TimeUnit.MINUTES);
     } finally {
+      executor.shutdownNow();
+    }
+
+    assertThat(delivered).containsExactly(second);
+    assertThat(gate.pending()).isZero();
+  }
+
+  @Test
+  @Timeout(20)
+  void anErrorDeliveredByTheWaitingThreadDoesNotStrandItsOwnChange() throws Exception {
+    // Issue #16088: the waiting thread takes the line over and delivers the change ahead of its own; if the view raises an
+    // Error on that change, the waiting thread's own change must still be delivered before the Error is thrown to it, because
+    // the caller ahead has already seen its place handled and left
+    final AtomicLong waitMs = new AtomicLong(30_000L);
+    final CommitOrderGate gate = new CommitOrderGate(waitMs::get);
+    final TxDelta blocker = new TxDelta();
+    final TxDelta first = new TxDelta();
+    final TxDelta second = new TxDelta();
+    final CommitOrderGate.Place blockerPlace = gate.takePlace();
+    final CommitOrderGate.Place firstPlace = gate.takePlace();
+    final CommitOrderGate.Place secondPlace = gate.takePlace();
+    final CountDownLatch inSink = new CountDownLatch(1);
+    final CountDownLatch releaseSink = new CountDownLatch(1);
+    final Consumer<TxDelta> view = delta -> {
+      if (delta == blocker) {
+        inSink.countDown();
+        try {
+          releaseSink.await(1, TimeUnit.MINUTES);
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+        throw new StackOverflowError("the blocker fails with an error");
+      }
+      if (delta == first)
+        throw new StackOverflowError("an error, not an exception");
+      delivered.add(delta);
+    };
+
+    final ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      // A delivery is in progress and held in the view, so the places behind it cannot be delivered by their own callers
+      final Future<?> blockerDelivery = executor.submit(() -> gate.deliver(blockerPlace, blocker, view));
+      assertThat(inSink.await(1, TimeUnit.MINUTES)).as("the blocker is being delivered").isTrue();
+
+      // The first change is ready, but its caller does not wait: it leaves its place to whoever delivers next
+      waitMs.set(0L);
+      gate.deliver(firstPlace, first, view);
+
+      // The second caller waits behind the first place
+      waitMs.set(30_000L);
+      final Future<?> secondDelivery = executor.submit(() -> gate.deliver(secondPlace, second, view));
+      Thread.sleep(100);
+      assertThat(secondDelivery.isDone()).isFalse();
+
+      // The blocker ends in an Error: the waiting thread takes the line over, meets the Error on the first change, and must
+      // still deliver its own change before that Error reaches it
+      releaseSink.countDown();
+      assertThatThrownBy(() -> blockerDelivery.get(1, TimeUnit.MINUTES)).hasCauseInstanceOf(StackOverflowError.class);
+      assertThatThrownBy(() -> secondDelivery.get(1, TimeUnit.MINUTES)).hasCauseInstanceOf(StackOverflowError.class);
+    } finally {
+      releaseSink.countDown();
       executor.shutdownNow();
     }
 
