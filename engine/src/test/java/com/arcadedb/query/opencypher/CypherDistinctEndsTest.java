@@ -478,6 +478,18 @@ class CypherDistinctEndsTest extends TestHelper {
       GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(64L);
       assertThat(single(query, Map.of("age", 5))).isEqualTo(200);
       assertThat(QueryHeapBudget.getReservedBytes()).isZero();
+
+      // The same for a predicate that reads another vertex of the row too
+      final String refusing = "MATCH (p:P)-[:W*2]->(x) WHERE p.id = 30000 AND x.age = p.age RETURN count(DISTINCT x) AS n";
+      final String accepting = "MATCH (p:P)-[:W*2]->(x) WHERE p.id = 30000 AND x.age > p.age RETURN count(DISTINCT x) AS n";
+      assertThat(plan(refusing)).contains("ExpandToDistinctEnds");
+      assertThat(plan(accepting)).contains("ExpandToDistinctEnds");
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(3L);
+      assertThat(single(refusing, Map.of())).isZero();
+      assertThatThrownBy(() -> single(accepting, Map.of())).hasStackTraceContaining(HeapLimitExceededException.class.getName());
+      assertThat(QueryHeapBudget.getReservedBytes()).isZero();
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(64L);
+      assertThat(single(accepting, Map.of())).isEqualTo(200);
     } finally {
       GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(budget);
     }

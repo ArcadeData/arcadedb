@@ -280,7 +280,9 @@ public class ExpandToDistinctEnds extends AbstractPhysicalOperator {
         final int id = layer.vertexId(slot);
         final ResultInternal row = ResultInternal.copyBindings(level == 0 ? input : rows[level - 1], 1);
         row.setProperty(hops[hop].target(), graph.vertex(id));
-        if (!satisfies(row, hops[hop].rowPredicates()))
+        final boolean satisfied = satisfies(row, hops[hop].rowPredicates());
+        graph.predicateRead(id, satisfied);
+        if (!satisfied)
           continue;
         if (level == bindingHops.length - 1)
           return row;

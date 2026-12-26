@@ -245,6 +245,19 @@ final class DistinctEndsGraph {
     }
   }
 
+  /**
+   * Called when a predicate that may have read the vertex was evaluated for a row. A refused vertex keeps its content while there
+   * is room, because the same vertex is asked for again by the next row.
+   */
+  void predicateRead(final int id, final boolean satisfied) {
+    final long loaded = contentToCharge(id);
+    if (loaded > 0)
+      if (satisfied || chargedBytes + loaded <= maxBytes)
+        chargeContent(id);
+      else
+        dropContent(id);
+  }
+
   /** Replaces a vertex a predicate read only to refuse it with one that holds no content. */
   private void dropContent(final int id) {
     if (contentToCharge(id) == 0)
@@ -252,7 +265,7 @@ final class DistinctEndsGraph {
     try {
       vertices[id] = (Vertex) ((DatabaseInternal) context.getDatabase()).lookupThroughGraph(vertices[id].getIdentity());
     } catch (final RecordNotFoundException | ConcurrentModificationException e) {
-      // Deleted since it was read: what was read stays
+      // Deleted since it was read. It is refused either way, so what was read is as good as nothing, and stays
     }
     chargeContent(id);
   }
