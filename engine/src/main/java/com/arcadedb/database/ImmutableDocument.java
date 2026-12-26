@@ -730,6 +730,9 @@ public class ImmutableDocument extends BaseDocument {
    * serializer {@code clear()}s and reuses on every call, so the buffer has to be copied out before this record can
    * keep it - otherwise the next unrelated save on the same thread rewrites this record's content underneath it, and
    * the record starts answering with another record's values.
+   * <p>
+   * A listener that returns this same record can break it too: reading a property moves the position of the buffer, and
+   * {@link #reload()} replaces the buffer (issue #15894).
    *
    * @return {@code true} if the record was materialised by this call, {@code false} if it was already loaded or was
    * filtered away by an after-read event
@@ -767,6 +770,11 @@ public class ImmutableDocument extends BaseDocument {
         // THE SERIALIZER HANDS THE BUFFER BACK AT 0 OR AT 1 DEPENDING ON THE BRANCH IT TOOK: NORMALISE IT SO THE
         // POSTCONDITION OF THIS METHOD HOLDS ON EVERY PATH
         content.position(propertiesStartingPosition);
+      } else {
+        // THE LISTENER MAY HAVE MOVED THE POSITION BY READING A PROPERTY, OR REPLACED THE BUFFER BY RELOADING (ISSUE #15894)
+        content = buffer;
+        if (content != null)
+          content.position(propertiesStartingPosition);
       }
 
       return true;
