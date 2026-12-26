@@ -70,11 +70,13 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.SerializationException;
 import com.arcadedb.exception.TransactionException;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphBatch;
 import com.arcadedb.graph.GraphEngine;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.ImmutableVertex;
+import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableEdgeSegment;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.StripeDirectory;
@@ -1792,6 +1794,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     // INVOKE EVENT CALLBACKS
     final boolean beforeListened = events.hasBeforeCreateListeners()
         || record instanceof Document typed && ((LocalDocumentType) typed.getType()).hasBeforeCreateListeners();
+    final MutableEdge edge = beforeListened && record instanceof MutableEdge e ? e : null;
+    final RID originalIn = edge != null ? edge.getIn() : null;
+    final RID originalOut = edge != null ? edge.getOut() : null;
     final int edgeAppend = suspendEdgeAppendForListeners(beforeListened);
     try {
       if (!events.onBeforeCreate(record))
@@ -1802,6 +1807,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     } finally {
       resumeEdgeAppendAfterListeners(edgeAppend);
     }
+
+    // The adjacency lists are built from the original endpoints, so persisting a redirected edge would corrupt the graph.
+    if (edge != null && (!Objects.equals(originalIn, edge.getIn()) || !Objects.equals(originalOut, edge.getOut())))
+      throw new ValidationException("A before-create listener cannot change an edge endpoint");
 
     // #14976: WHAT A BEFORE CREATE LISTENER OR TRIGGER WROTE IS VALIDATED TOO. The validation above stays first, so an invalid record
     // never reaches the listeners
