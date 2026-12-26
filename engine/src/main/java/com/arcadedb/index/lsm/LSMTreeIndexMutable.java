@@ -58,6 +58,7 @@ public class LSMTreeIndexMutable extends LSMTreeIndexAbstract {
   private             int                   minPagesToScheduleACompaction;
   private             int                   currentMutablePages = 0;
   private final       PageIdCache           pageIds             = new PageIdCache(this);
+  private volatile    LSMTreeIndexDeadRuns  deadRuns            = new LSMTreeIndexDeadRuns(this);
   // how many single values the removals of this index read to decide whether to skip a repeated marker: lets a test pin that
   // removing one (key, RID) does not read the other values of the key (#11935). A plain long on purpose: it is bumped on every
   // removal, and only a single-threaded test reads it, so an increment lost to a concurrent removal costs nothing
@@ -139,6 +140,8 @@ public class LSMTreeIndexMutable extends LSMTreeIndexAbstract {
   @Override
   public void onAfterLoad() {
     // RELOAD THE PAGE. THIS CAN BE CALLED AT CREATION OF THE OBJECT (CONSTRUCTOR) OR IN A TX WHEN DATABASE STRUCTURE CHANGES
+    // A NEW OBJECT: A SCAN THAT STARTED BEFORE KEEPS WHAT IT FOUND TO ITSELF
+    deadRuns = new LSMTreeIndexDeadRuns(this);
     subIndexLoadError = null;
     detachedSubIndex = null;
     int headerSubIndexFileId = 0;
@@ -350,6 +353,10 @@ public class LSMTreeIndexMutable extends LSMTreeIndexAbstract {
       final boolean ascendingOrder) {
     return new LSMTreeIndexUnderlyingPageCursor(this, page, currentEntryInPage, getHeaderSize(page.getPageId().getPageNumber()),
         storageKeyTypes, getCount(page), ascendingOrder);
+  }
+
+  LSMTreeIndexDeadRuns getDeadRuns() {
+    return deadRuns;
   }
 
   void setAfterRangeSeekForTest(final Runnable hook) {
