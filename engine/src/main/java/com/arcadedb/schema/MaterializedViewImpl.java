@@ -113,7 +113,7 @@ public class MaterializedViewImpl implements MaterializedView, TypeNameDependant
 
   // Who created it: its refreshes run with the permissions of this user. Null when no user was bound, or for one stored by a version
   // that did not record it
-  private          String                         creator;
+  private String creator;
 
   public MaterializedViewImpl(final Database database, final String name, final String query,
       final String backingTypeName, final List<String> sourceTypeNames,

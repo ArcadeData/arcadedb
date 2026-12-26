@@ -123,7 +123,7 @@ public class ContinuousAggregateImpl implements ContinuousAggregate, TypeNameDep
 
   // Who created it: its refreshes run with the permissions of this user. Null when no user was bound, or for one stored by a version
   // that did not record it
-  private          String                         creator;
+  private String creator;
 
   public ContinuousAggregateImpl(final Database database, final String name, final String query,
       final String backingTypeName, final String sourceTypeName,

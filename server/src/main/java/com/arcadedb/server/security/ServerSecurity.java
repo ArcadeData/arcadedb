@@ -147,7 +147,6 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
   private final        Object                          usersFileLock = new Object();
   private volatile     Runnable                        afterLocalUsersSave;
   private volatile     Runnable                        beforeReplicatedUsersSwap;
-  private static final String                          API_TOKEN_USER_PREFIX      = "apitoken:";
   private final        ApiTokenConfiguration           apiTokenConfig;
   private static final int                                MAX_TOKEN_FAILURES   = 5;
   private static final long                               TOKEN_LOCKOUT_MS     = 30_000;
@@ -2898,8 +2897,8 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
   @Override
   public SecurityDatabaseUser getDatabaseUser(final DatabaseInternal database, final String name) {
     ServerSecurityUser user = getUser(name);
-    if (user == null && name.startsWith(API_TOKEN_USER_PREFIX)) {
-      final JSONObject tokenJson = apiTokenConfig.getTokenByName(name.substring(API_TOKEN_USER_PREFIX.length()));
+    if (user == null && name.startsWith(UserNameCheck.RESERVED_NAME_PREFIX)) {
+      final JSONObject tokenJson = apiTokenConfig.getTokenByName(name.substring(UserNameCheck.RESERVED_NAME_PREFIX.length()));
       if (tokenJson != null)
         user = userOfApiToken(tokenJson);
     }
@@ -2936,7 +2935,7 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
 
     // Build synthetic user configuration
     final JSONObject userConfig = new JSONObject();
-    userConfig.put("name", API_TOKEN_USER_PREFIX + tokenName);
+    userConfig.put("name", UserNameCheck.RESERVED_NAME_PREFIX + tokenName);
     userConfig.put("databases", new JSONObject().put(database, new JSONArray().put(syntheticGroupName)));
 
     final ServerSecurityUser user = new ServerSecurityUser(server, userConfig);

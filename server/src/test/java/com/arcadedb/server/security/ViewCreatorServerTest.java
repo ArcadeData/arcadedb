@@ -193,6 +193,26 @@ class ViewCreatorServerTest extends BaseGraphServerTest {
   }
 
   @Test
+  void theResultSetLimitOfTheCreatorDoesNotCutTheRowsOfAView() {
+    ServerSecurityTestAccess.databaseGroups(security, getDatabaseName()).getJSONObject(GROUP).put("resultSetLimit", 2L);
+    security.saveGroups();
+    security.updateSchema(database);
+    asCreator("CREATE MATERIALIZED VIEW V AS SELECT name, amount FROM " + SOURCE);
+    for (int i = 0; i < 9; i++)
+      insert("n" + i, i);
+
+    bind(security.getUser(USER));
+    try {
+      assertThat(database.getResultSetLimit()).isEqualTo(2);
+      database.command("sql", "REFRESH MATERIALIZED VIEW V").close();
+      assertThat(database.getResultSetLimit()).isEqualTo(2);
+    } finally {
+      bind(null);
+    }
+    assertThat(count("V")).isEqualTo(10);
+  }
+
+  @Test
   void aViewWithNoCreatorKeepsRefreshing() {
     database.command("sql", "CREATE MATERIALIZED VIEW V AS SELECT name, amount FROM " + SOURCE).close();
     assertThat(definition("materializedViews", "V").has("creator")).isFalse();

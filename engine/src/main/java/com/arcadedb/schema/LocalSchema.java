@@ -544,6 +544,7 @@ public class LocalSchema implements Schema {
   private final       Set<String>                           reportedPendingIndexRebuildProblems = new HashSet<>();
   // Concurrent: its emptiness is read on every record write, to skip the trigger walk on a database without triggers
   private final       Map<String, TriggerListenerAdapter> triggerAdapters = new ConcurrentHashMap<>();
+  // The views and aggregates with no creator the log has named already, so a schema reload does not repeat them
   private final       Set<String>                         reportedWithoutCreator = ConcurrentHashMap.newKeySet();
   // INCREMENTAL MATERIALIZED VIEWS LISTENING ON THE POLYMORPHIC (TRIGGER) REGISTRIES OF THEIR SOURCE TYPES (issue #10205)
   private final       AtomicInteger                       polymorphicViewListeners = new AtomicInteger();
