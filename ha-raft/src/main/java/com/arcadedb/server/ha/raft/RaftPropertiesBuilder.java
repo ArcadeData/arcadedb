@@ -57,7 +57,8 @@ class RaftPropertiesBuilder {
   }
 
   /**
-   * Maximum size, in bytes, of a SINGLE replicated Raft log entry.
+   * Maximum size, in bytes, of the payload of a SINGLE replicated Raft log entry, with the room Ratis needs to wrap it
+   * already taken out ({@link GlobalConfiguration#REPLICATED_ENTRY_FRAMING_BYTES}).
    * <p>
    * Two independent Ratis limits bound one entry and the SMALLER of the two wins:
    * <ul>
@@ -247,6 +248,10 @@ class RaftPropertiesBuilder {
    * decoded entries on its heap before it applied a single one, which on a 1GB heap left no room for the page cache and
    * the catch-up itself. Once running, the cache holds the open segment plus this many closed ones, which is what the
    * budget is divided by.
+   * <p>
+   * That eviction only drops a closed segment Ratis deems safe to evict, and after a restart Ratis 3.3.1 deems none past
+   * the snapshot safe until the open segment rolls: the replay of the log tail decoded every one of them and kept it
+   * (issue #15490). {@link RaftLogReplayCacheRelease} lifts that once the server has started.
    */
   static int cachedClosedSegmentsMax(final long cacheBytes, final long segmentBytes) {
     final long segments = cacheBytes / Math.max(1L, segmentBytes) - 1; // the open segment is always cached
@@ -383,12 +388,12 @@ class RaftPropertiesBuilder {
     if (grpcMessageSizeMax > appendBuffer.getSize())
       LogManager.instance().log(RaftPropertiesBuilder.class, Level.INFO,
           """
-          Maximum replicated Raft entry size is %d bytes (arcadedb.ha.appendBufferSize), NOT the %d bytes \
-          of arcadedb.ha.grpcMessageSizeMax: Ratis rejects a single log entry above the appender byte limit \
-          and the leader steps down. Raise arcadedb.ha.appendBufferSize (and arcadedb.ha.writeBufferSize, \
-          which must stay >= appendBufferSize + 8 bytes) if transactions or records bigger than that must \
-          replicate.""",
-          appendBuffer.getSize(), grpcMessageSizeMax);
+          Maximum replicated Raft entry size is %d bytes (arcadedb.ha.appendBufferSize less the framing Ratis \
+          adds to every entry), NOT the %d bytes of arcadedb.ha.grpcMessageSizeMax: Ratis rejects a single log \
+          entry above the appender byte limit and the leader steps down. Raise arcadedb.ha.appendBufferSize \
+          (and arcadedb.ha.writeBufferSize, which must stay >= appendBufferSize + 8 bytes) if transactions or \
+          records bigger than that must replicate.""",
+          maxEntrySize, grpcMessageSizeMax);
 
     // Issue #8898: Ratis closes the whole division on a long JVM pause, and the in-place restart that followed did
     // not recover the follower. 0 (default) puts that close out of reach; a leader still steps down on a pause.

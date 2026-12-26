@@ -23,10 +23,15 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.database.RefusedBeforePublishingException;
+import com.arcadedb.engine.timeseries.DownsamplingTier;
+import com.arcadedb.engine.timeseries.TimeSeriesEngine;
+import com.arcadedb.engine.timeseries.TimeSeriesShard;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.network.binary.QuorumNotReachedException;
 import com.arcadedb.network.binary.ReplicatedEntryTooLargeException;
+import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.FakeArcadeDBServer;
 import com.arcadedb.server.TestServerHelper;
@@ -37,6 +42,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -209,6 +215,10 @@ class UnpublishedSchemaChangeQuarantineTest {
   /**
    * An instalment carries pages the session already committed here (#6136), so its refusal leaves the same divergence
    * as a refused final entry, even though the exception reaches the session through the engine's commit path.
+   * <p>
+   * The block's transaction committed here before its instalment was refused, and the retry loop reports a partially committed
+   * block as not retryable (#13251). Not this one: the refused instalment is the first entry of the session, so nothing of the
+   * block reached another node and the resync drops its commit here. The refusal stays retryable (issue #13437).
    */
   // Regression for #9555: a schema session runs on its proposer FIRST and ships afterwards.
   @Test
@@ -228,9 +238,123 @@ class UnpublishedSchemaChangeQuarantineTest {
     assertThatThrownBy(() -> replicated.recordFileChanges(() -> {
       replicated.transaction(() -> replicated.newDocument("Filled").set("value", 1L).save());
       return null;
-    })).isInstanceOf(NeedRetryException.class);
+    })).isInstanceOf(RefusedBeforePublishingException.class).hasCauseInstanceOf(NeedRetryException.class);
 
     assertThat(broker.calls("replicateSchemaInstalment")).as("the refusal came from an instalment").isNotEmpty();
+    assertThat(stateMachine.quarantineCause(db.getName())).isEqualTo(DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE);
+  }
+
+  /** An earlier instalment of the session is on the followers, and stays in the cluster after the resync: not replayable. */
+  // Regression for #13437: a refused FIRST instalment stays retryable, a later one does not.
+  @Test
+  void aSchemaChangeWhoseSecondInstalmentIsRefusedIsNotReplayable() {
+    final AtomicInteger instalments = new AtomicInteger();
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker() {
+      @Override
+      long walChunkBudget() {
+        return 1L;
+      }
+    }.on("replicateSchemaInstalment", args -> {
+      if (instalments.incrementAndGet() == 2)
+        throw new NeedRetryException("Refused a schema change on database 'issue13437' allocated in Raft term 7");
+      return null;
+    });
+    db.getSchema().createDocumentType("Filled", 1);
+    final RaftReplicatedDatabase replicated = replicated(leader(broker));
+
+    assertThatThrownBy(() -> replicated.recordFileChanges(() -> {
+      replicated.transaction(() -> {
+        replicated.newDocument("Filled").set("value", 1L).save();
+        replicated.commit();
+        replicated.begin();
+        replicated.newDocument("Filled").set("value", 2L).save();
+      });
+      return null;
+    })).isInstanceOf(TransactionException.class)
+        .satisfies(e -> assertThat(e.getSuppressed()).singleElement().isExactlyInstanceOf(NeedRetryException.class));
+
+    assertThat(broker.calls("replicateSchemaInstalment")).hasSize(2);
+    assertThat(stateMachine.quarantineCause(db.getName())).isEqualTo(DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE);
+  }
+
+  /** A first instalment split over the entry cap whose first chunk committed left pages on the followers: not replayable. */
+  // Regression for #13437: a refused FIRST instalment stays retryable, a later one does not.
+  @Test
+  void aSchemaChangeWhoseSplitFirstInstalmentIsRefusedAfterItsFirstChunkIsNotReplayable() {
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker() {
+      @Override
+      long walChunkBudget() {
+        return 1L;
+      }
+    }.on("replicateSchemaInstalment", args -> {
+      // The first chunk committed, the second was refused
+      ((Runnable) args[4]).run();
+      throw new NeedRetryException("Refused a schema change on database 'issue13437' allocated in Raft term 7");
+    });
+    db.getSchema().createDocumentType("Filled", 1);
+    final RaftReplicatedDatabase replicated = replicated(leader(broker));
+
+    assertThatThrownBy(() -> replicated.recordFileChanges(() -> {
+      replicated.transaction(() -> replicated.newDocument("Filled").set("value", 1L).save());
+      return null;
+    })).isInstanceOf(TransactionException.class)
+        .satisfies(e -> assertThat(e.getSuppressed()).singleElement().isExactlyInstanceOf(NeedRetryException.class));
+
+    assertThat(stateMachine.quarantineCause(db.getName())).isEqualTo(DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE);
+  }
+
+  /** A block that published a commit before the session opened cannot be replayed, whatever the session published. */
+  // Regression for #13437: a refused FIRST instalment stays retryable, a later one does not.
+  @Test
+  void aBlockThatPublishedACommitBeforeTheSessionIsNotReplayable() {
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker() {
+      @Override
+      long walChunkBudget() {
+        return 1L;
+      }
+    }.fails("replicateSchemaInstalment",
+        new NeedRetryException("Refused a schema change on database 'issue13437' allocated in Raft term 7"));
+    db.getSchema().createDocumentType("Filled", 1);
+    final RaftReplicatedDatabase replicated = replicated(leader(broker));
+
+    assertThatThrownBy(() -> replicated.transaction(() -> {
+      replicated.newDocument("Filled").set("value", 1L).save();
+      // Replicated as a transaction of its own, before the session opens
+      replicated.commit();
+      replicated.recordFileChanges(() -> {
+        replicated.transaction(() -> replicated.newDocument("Filled").set("value", 2L).save());
+        return null;
+      });
+    })).isInstanceOf(TransactionException.class)
+        .satisfies(e -> assertThat(e.getSuppressed()).singleElement().isInstanceOf(RefusedBeforePublishingException.class));
+
+    assertThat(stateMachine.quarantineCause(db.getName())).isEqualTo(DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE);
+  }
+
+  /**
+   * The session's final entry is its first, and was refused: the commit the session made inside a block around it reached no
+   * other node, so that block stays retryable as well.
+   */
+  // Regression for #13437: a refused FIRST instalment stays retryable, a later one does not.
+  @Test
+  void aBlockAroundASessionWhoseOnlyEntryIsRefusedStaysRetryable() {
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker().fails("replicateSchema",
+        new NeedRetryException("Refused a schema change on database 'issue13437' allocated in Raft term 7"));
+    db.getSchema().createDocumentType("Filled", 1);
+    final RaftReplicatedDatabase replicated = replicated(leader(broker));
+    final AtomicInteger attempts = new AtomicInteger();
+
+    assertThatThrownBy(() -> replicated.transaction(() -> {
+      attempts.incrementAndGet();
+      // The session commits on the transaction this block began, which moves its commit count
+      replicated.rollback();
+      replicated.recordFileChanges(() -> {
+        replicated.transaction(() -> replicated.newDocument("Filled").set("value", 1L).save());
+        return null;
+      });
+    })).isInstanceOf(RefusedBeforePublishingException.class).hasCauseInstanceOf(NeedRetryException.class);
+
+    assertThat(attempts.get()).as("not replayed on this node, which is quarantined").isEqualTo(1);
     assertThat(stateMachine.quarantineCause(db.getName())).isEqualTo(DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE);
   }
 
@@ -624,6 +748,67 @@ class UnpublishedSchemaChangeQuarantineTest {
     })).isInstanceOf(IllegalStateException.class);
 
     assertThat(stateMachine.quarantineCause(db.getName())).isEqualTo(DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE);
+  }
+
+  /**
+   * A TimeSeries compaction whose file a peer no longer confirms it can read is dropped after it committed the crash-recovery flag
+   * into the session. It is not a failure: the session publishes the flag set and cleared, without the file, and the next compaction
+   * goes through.
+   */
+  // Regression for #12669: the compaction threw over that commit, which quarantined the database of the leader.
+  @Test
+  void aTimeSeriesCompactionThePeersRefuseIsPublishedWithoutItsFileAndNotQuarantined() throws Exception {
+    db.command("sql", "CREATE TIMESERIES TYPE Reading TIMESTAMP ts TAGS (id STRING) FIELDS (value DOUBLE) SHARDS 1").close();
+    final TimeSeriesEngine engine = ((LocalTimeSeriesType) db.getSchema().getType("Reading")).getEngine();
+    appendReadings(engine, 0L);
+    engine.compactAll();
+    engine.applyDownsampling(List.of(new DownsamplingTier(1L, 60_000L)), Long.MAX_VALUE / 2);
+    appendReadings(engine, 1_000_000L);
+    final TimeSeriesShard shard = engine.getShard(0);
+    final int sealedBlocks = shard.getSealedStore().getBlockCount();
+
+    // yes while the compaction copies the downsampled block, no when it asks again before the install
+    final AtomicInteger yes = new AtomicInteger(1);
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+    final RaftReplicatedDatabase replicated = new RaftReplicatedDatabase(TestServerHelper.unstartedServer(), db, leader(broker)) {
+      @Override
+      public boolean canWriteDownsampledGranularity() {
+        return yes.getAndDecrement() > 0;
+      }
+    };
+    db.setWrappedDatabaseInstance(replicated);
+
+    shard.compact();
+
+    assertThat(yes.get()).as("the peers were asked again and refused").isEqualTo(-1);
+    assertThat(stateMachine.isDatabaseDiverged(db.getName())).isFalse();
+    assertThat(shard.getSealedStore().getBlockCount()).isEqualTo(sealedBlocks);
+    assertThat(shard.getMutableBucket().isCompactionInProgress()).isFalse();
+    assertThat(broker.calls("replicateSchema")).hasSize(1);
+    assertThat((List<?>) broker.calls("replicateSchema").getFirst().get(4)).as("the flag set, then cleared").hasSize(2);
+    assertThat((List<?>) broker.calls("replicateSchema").getFirst().get(6)).as("no sealed file").isEmpty();
+
+    yes.set(Integer.MAX_VALUE);
+    shard.compact();
+
+    assertThat(shard.getSealedStore().getBlockCount()).isEqualTo(sealedBlocks + 1);
+    assertThat(broker.calls("replicateSchema")).hasSize(2);
+    assertThat((List<?>) broker.calls("replicateSchema").getLast().get(6)).as("the sealed file").hasSize(1);
+    assertThat(stateMachine.isDatabaseDiverged(db.getName())).isFalse();
+  }
+
+  private void appendReadings(final TimeSeriesEngine engine, final long from) throws Exception {
+    final long[] timestamps = new long[100];
+    final Object[] ids = new Object[timestamps.length];
+    final Object[] values = new Object[timestamps.length];
+    for (int i = 0; i < timestamps.length; i++) {
+      timestamps[i] = from + i * 1_000L;
+      ids[i] = "a";
+      values[i] = (double) i;
+    }
+    db.begin();
+    engine.appendSamples(timestamps, ids, values);
+    db.commit();
   }
 
   /**

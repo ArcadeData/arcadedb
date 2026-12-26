@@ -89,8 +89,9 @@ class CypherMetaProceduresPerTypeAclTest extends TestHelper {
     });
 
     // control: unbound, the secret label is named by every procedure that walks the relationships
-    for (final String procedure : List.of("meta.stats", "meta.graph", "meta.relTypeProperties"))
+    for (final String procedure : List.of("meta.schema", "meta.stats", "meta.graph", "meta.relTypeProperties"))
       assertThat(render(procedure)).as(procedure).contains("SecretNode");
+    assertThat(schemaLabelsReachedBy("PublicNode", "LINK")).containsExactly("PublicNode", "SecretNode");
 
     bindUserDenying(Set.of("SecretNode"));
 
@@ -100,6 +101,13 @@ class CypherMetaProceduresPerTypeAclTest extends TestHelper {
     assertThat(render("meta.stats")).contains("PublicNode", "LINK");
     assertThat(render("meta.graph")).contains("PublicNode", "LINK");
     assertThat(render("meta.relTypeProperties")).contains("LINK", "since", "PublicNode");
+    // meta.schema (issue #13805): the entries are the readable label and relationship type, and the labels a relationship
+    // reaches are the readable ones
+    assertThat(render("meta.schema")).contains("PublicNode", "LINK", "since");
+    try (final ResultSet rs = database.query("cypher", "CALL meta.schema() YIELD value RETURN keys(value) AS k")) {
+      assertThat(rs.next().<List<String>>getProperty("k")).containsExactlyInAnyOrder("PublicNode", "LINK");
+    }
+    assertThat(schemaLabelsReachedBy("PublicNode", "LINK")).containsExactly("PublicNode");
   }
 
   /**
@@ -139,6 +147,7 @@ class CypherMetaProceduresPerTypeAclTest extends TestHelper {
     for (final String procedure : PROCEDURES)
       assertThat(render(procedure)).as(procedure).doesNotContain("SECRET_LINK", "secretWeight");
     assertThat(render("meta.stats")).contains("LINK");
+    assertThat(render("meta.schema")).contains("PublicNode", "LINK", "since");
 
     // six unreadable relationships leaving the same node: what the principal is refused does not grow with them, because none
     // of their records is read. The refusals that remain are the type's own, one per check of which types are readable
@@ -151,6 +160,16 @@ class CypherMetaProceduresPerTypeAclTest extends TestHelper {
     assertThat(render("meta.relTypeProperties")).isEqualTo(described);
     assertThat(refused.get()).as("READ_RECORD refusals on the buckets of the unreadable type").isPositive()
         .isEqualTo(refusedWithOneSecretRelationship);
+  }
+
+  /**
+   * The labels {@code meta.schema} says the relationships of {@code relType} leaving {@code label} reach.
+   */
+  private List<String> schemaLabelsReachedBy(final String label, final String relType) {
+    try (final ResultSet rs = database.query("cypher",
+        "CALL meta.schema() YIELD value RETURN value." + label + ".relationships." + relType + ".labels AS labels")) {
+      return rs.next().getProperty("labels");
+    }
   }
 
   private String render(final String procedure) {

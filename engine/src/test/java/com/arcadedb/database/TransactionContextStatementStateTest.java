@@ -18,6 +18,7 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.engine.TransactionManager.VertexChange;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
@@ -27,6 +28,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #10346: a statement that fails is taken back by putting the state of its transaction back, and a field a later change adds to
@@ -82,6 +84,9 @@ class TransactionContextStatementStateTest {
     CLASSIFICATION.put("immutableRecordsCache", REBUILT);
     CLASSIFICATION.put("newRecordRIDs", REBUILT);
     CLASSIFICATION.put("unidirectionalEdgeChanges", REBUILT);
+    // Issue #13490: where the removal walks found the entries of long edge lists, a cache checked at every use. It is dropped when
+    // a statement is taken back: a chunk it names may be one the statement created, whose RID can be handed out again
+    CLASSIFICATION.put("edgeEntryLocator", REBUILT);
     CLASSIFICATION.put("edgeAppendsBySegment", POISONED);
     CLASSIFICATION.put("edgeAppendPoisonedPages", POISONED);
     CLASSIFICATION.put("slotRebaseByPage", POISONED);
@@ -101,13 +106,32 @@ class TransactionContextStatementStateTest {
     // taken back recorded stays recorded, as the slot reads of #11590 do, which costs at most a retry
     CLASSIFICATION.put("outHeadsReadFromOwnImage", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("inHeadsReadFromOwnImage", NOT_STATEMENT_STATE);
+    // Issue #15007 and #15840: the vertices a label write named by a RID it read, and the ones an edge was appended to. The commit
+    // refuses, retryably, when one was deleted since the transaction began, so one only a statement taken back named must go with it
+    CLASSIFICATION.put("verticesReadByRid", JOURNALED);
+    CLASSIFICATION.put("edgeListOwners", JOURNALED);
     // Issue #12472: the records written to their page at once, filled only by the immediate writes of the asynchronous executor,
     // which run in the worker's transaction and in no statement. A note a taken-back statement left could only exempt from the delete
     // refusal a record whose slot the page restore put back as it was
     CLASSIFICATION.put("immediateWrites", NOT_STATEMENT_STATE);
+    // Issue #15389: the instant the transaction began, its openCypher transaction clock. Set by begin() only, never by a statement, so a
+    // statement taken back has nothing of it to put back
+    CLASSIFICATION.put("beginInstant", NOT_STATEMENT_STATE);
     // Issue #12483: the type of the last new relationship asked whether it has an exact-key index, a cache of that answer. The commit
     // reads the relationships it marks from newRecords, which a statement taken back truncates
     CLASSIFICATION.put("lastNewEdgeType", NOT_STATEMENT_STATE);
+    // Issue #13490: where the removal walks of long edge lists found the entries, a cache of candidate chunks. Nothing in it is trusted:
+    // the caller reads the chunk it names and checks it holds the entry before taking it out, and walks as before otherwise, so what a
+    // statement taken back did to a list cannot make an answer wrong
+    CLASSIFICATION.put("edgeEntryLocator", NOT_STATEMENT_STATE);
+    // Issue #12612: the values the second write of a record a restore creates gave its READONLY properties, filled only inside a
+    // readonly deferral, which the restore opens around its own saves and no statement opens. A value a write taken back left could only
+    // allow the value that write completed the record with, never a value nobody was allowed to write
+    CLASSIFICATION.put("readonlyValuesOfDeferredWrites", NOT_STATEMENT_STATE);
+    // Issue #14558: the pages an index lookup pinned during the attempt that may have to release them, journaled only while that lookup
+    // runs (opened and closed in a finally around its attempt) and gone with the last recording. It holds no state of a statement: a
+    // statement taken back finds it empty or null, and a page it lists that was released already is a no-op to release again
+    CLASSIFICATION.put("pinJournal", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("attachments", DELEGATED);
     // Issue #10687: work owed by a change made BESIDE the transaction (a TIMESERIES write commits its own), which a statement taken
     // back does not undo either: the callback has to stay, as it stays through a rollback of the whole transaction
@@ -131,10 +155,13 @@ class TransactionContextStatementStateTest {
     CLASSIFICATION.put("snapshotBucketCounts", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("lockedFiles", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("explicitLockedFiles", NOT_STATEMENT_STATE);
-    CLASSIFICATION.put("explicitLock", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("requester", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("statement", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("pooledStatement", NOT_STATEMENT_STATE);
+    // The array of the page image a commit-time rebase just dropped, set and cleared inside that rebase: it exists only while the commit
+    // runs, when no statement is open (a rebase with one open leaves it null), so a statement taken back never meets it
+    CLASSIFICATION.put("spareBuffer", NOT_STATEMENT_STATE);
+    CLASSIFICATION.put("spareBufferPageId", NOT_STATEMENT_STATE);
     // Issue #10768: a final callback of the context the page manager calls when the commit starts publishing, holding no state
     CLASSIFICATION.put("markPublicationStarted", NOT_STATEMENT_STATE);
     // Issue #10588. bucketFirstWriteSequences: when the transaction first wrote to a bucket, to know which indexes bound since owe
@@ -162,6 +189,11 @@ class TransactionContextStatementStateTest {
     // the 2nd phase; a statement taken back poisons its pages for the merge, which marks them whole
     CLASSIFICATION.put("columnarRecordKeys", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("columnarRecordBuffer", NOT_STATEMENT_STATE);
+    // Issue #15287: the free room the commit measured on the pages it packed, stated once they are published. Filled in the first
+    // phase of the commit only, when no statement is open, and dropped on every teardown, so a statement taken back never meets it
+    CLASSIFICATION.put("measuredPageBuckets", NOT_STATEMENT_STATE);
+    CLASSIFICATION.put("measuredPages", NOT_STATEMENT_STATE);
+    CLASSIFICATION.put("measuredPageFreeSpace", NOT_STATEMENT_STATE);
   }
 
   @Test
@@ -185,5 +217,42 @@ class TransactionContextStatementStateTest {
   private static boolean isScalar(final Class<?> type) {
     return type.isPrimitive() || type.isEnum() || type == String.class || type == Boolean.class || type == Integer.class
         || type == Long.class || Number.class.isAssignableFrom(type);
+  }
+
+  /*
+   * Issue #12123: a follower commit refused because a replicated apply wrote the page of a vertex it links to said the vertex "was
+   * deleted by a concurrent transaction" although nothing deleted it. Each cause of the refusal has its own wording; the exception and
+   * its retry are unchanged (the commit paths are covered by {@code ReplicatedApplyEdgeListHeadMergeTest} and
+   * {@code EdgeListConcurrentCommitTest}).
+   */
+  private static final RID RID = new RID(1, 0);
+
+  // Regression: #12123
+  @Test
+  void aDeletedVertexIsReportedAsDeleted() {
+    assertThat(TransactionContext.vertexChangedSinceBeginMessage(RID, VertexChange.DELETED))
+        .isEqualTo("Record #1:0 was deleted by a concurrent transaction. Please retry the operation");
+  }
+
+  // Regression: #12123
+  @Test
+  void aReplicatedPageWriteIsNotReportedAsADelete() {
+    assertThat(TransactionContext.vertexChangedSinceBeginMessage(RID, VertexChange.PAGE_REPLICATED))
+        .isEqualTo("The page of record #1:0 was written by a replicated transaction after this transaction began. Please retry the operation")
+        .doesNotContain("deleted");
+  }
+
+  // Regression: #12123
+  @Test
+  void aDroppedBucketIsReportedAsDropped() {
+    assertThat(TransactionContext.vertexChangedSinceBeginMessage(RID, VertexChange.BUCKET_DROPPED))
+        .isEqualTo("The bucket of record #1:0 was dropped after this transaction began. Please retry the operation");
+  }
+
+  // Regression: #12123
+  @Test
+  void anUnchangedVertexHasNoRefusal() {
+    assertThatThrownBy(() -> TransactionContext.vertexChangedSinceBeginMessage(RID, VertexChange.NONE))
+        .isInstanceOf(IllegalArgumentException.class);
   }
 }

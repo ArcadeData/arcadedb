@@ -86,9 +86,10 @@ public interface PhysicalOperator {
   PhysicalOperator getChild();
 
   /**
-   * Returns every operator that provides input to this one: the child, and the second input of a join or a product. A
-   * walk over the plan that must reach every operator - one that marks the index reads of a write statement
-   * (issue #10251) - goes through this rather than {@link #getChild()}, which names one input only.
+   * Returns every operator that provides input to this one: the child, the second input of a join or a product, the seeks an
+   * operator runs itself. A walk over the plan that must reach every operator - one that marks the index reads of a write
+   * statement (issue #10251) - goes through this rather than {@link #getChild()}, which names one input only: an operator that
+   * holds another one overrides it, or the index reads under it are left unmarked.
    *
    * @return the inputs, empty for a leaf operator; an input not set is null
    */

@@ -698,6 +698,7 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
 
   public synchronized ServerSecurityUser createUser(final JSONObject userConfiguration) {
     final String name = userConfiguration.getString("name");
+    UserNameCheck.requireStorableName(name);
     if (users.containsKey(name))
       // A conflict, not a security failure (issue #10073): UserAlreadyExistsException does not extend
       // ServerSecurityException, so it is answered 409 and not the 403 a non-root caller gets. The same type
@@ -859,6 +860,7 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
    * every caller that is not that method wants the cluster-aware {@link #dropUser} instead.
    */
   public boolean dropUserLocally(final String userName) {
+    refuseDroppingRoot(userName);
     synchronized (this) {
       if (!users.containsKey(userName))
         return false;
@@ -901,13 +903,17 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
    * which the caller is told the request changed nothing rather than that it succeeded.
    */
   public void createUserClusterWide(final JSONObject userConfiguration) {
+    final String name = userConfiguration.getString("name");
+    // Before the replication below: the entry it submits is applied by every peer, which does not check the name again
+    UserNameCheck.requireStorableName(name);
+    requireReadableDatabases(userConfiguration);
+
     final HAServerPlugin ha = server != null ? server.getHA() : null;
     if (ha == null) {
       createUser(userConfiguration);
       return;
     }
 
-    final String name = userConfiguration.getString("name");
     for (int attempt = 1; ; attempt++) {
       final boolean applied;
       synchronized (this) {
@@ -1006,6 +1012,23 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
   }
 
   /**
+   * Refuses a new user whose per-database group lists the permission evaluator cannot read (see {@link SecurityDefinitionCheck}).
+   * Stored as it came, such a user answered every request that reached a database with an internal error, and an HA cluster
+   * replicated it. Before the replication, like the name check: the entry is applied by every peer, which does not check it again.
+   * <p>
+   * Only for a user being created, whose whole document is the caller's. An update is checked where the caller's part of it
+   * is still apart from the stored one ({@code ServerControlPlane.updateUser}): checked here, on the merged document, a
+   * password change of a user whose stored grants predate the check would be refused for something the request did not send.
+   */
+  private static void requireReadableDatabases(final JSONObject userConfiguration) {
+    if (!userConfiguration.has("databases"))
+      return;
+    final String problem = SecurityDefinitionCheck.userDatabasesProblem(userConfiguration.get("databases"));
+    if (problem != null)
+      throw new IllegalArgumentException(problem);
+  }
+
+  /**
    * Cluster-aware {@link #updateUser}. See {@link #createUserClusterWide} for why this exists; the payload is
    * built by replacing the named user in the current list rather than appending, so the replicated snapshot
    * carries exactly one entry per user.
@@ -1055,6 +1078,8 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
    * @return true if the user existed and the removal was applied/replicated, false if there was no such user
    */
   public boolean dropUserClusterWide(final String userName) {
+    refuseDroppingRoot(userName);
+
     final HAServerPlugin ha = server != null ? server.getHA() : null;
     if (ha == null)
       return dropUserLocally(userName);
@@ -1080,6 +1105,22 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     // apply the replicated user list on their state machine thread, which must never block on a session lock.
     invalidateHttpSessions(userName);
     return true;
+  }
+
+  /**
+   * Refuses the drop of {@value ServerSecurityUser#ROOT_USER}, on every route that drops a user (issue #12813).
+   * <p>
+   * The server administrator is defined by that name ({@link ServerSecurityUser#isServerAdministrator(String)}): no other user
+   * can run a server command, whatever its grants. So a server whose root is gone cannot be administered any more, and one where
+   * root was the only user (the default) answers 401 on every protocol until the users file is edited by hand. {@code DELETE
+   * /api/v1/server/users} always refused it; the {@code drop user} server command (HTTP and gRPC) and the openCypher
+   * {@code DROP USER} did not, because the rule lived in that one handler instead of here, where they all meet.
+   * <p>
+   * An {@link IllegalArgumentException}, the caller's mistake on every protocol (HTTP 400), as the handler answered it.
+   */
+  private static void refuseDroppingRoot(final String userName) {
+    if (ServerSecurityUser.ROOT_USER.equals(userName))
+      throw new IllegalArgumentException("Cannot delete the root user");
   }
 
   /**
@@ -1182,9 +1223,9 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
    * {@code POST /api/v1/server} forward, the gRPC admin RPCs refuse off-leader, and openCypher
    * {@code CREATE/ALTER/DROP USER} reach these entry points only after {@code RaftReplicatedDatabase.command} has
    * forwarded the non-idempotent statement. What remained was host code running with the engine's privileges: a
-   * JavaScript/Java trigger or a {@code LANGUAGE js} function gets the real {@code database} object, so it can call
-   * {@code database.getSecurity().createUser(...)}, and a function called from an idempotent {@code SELECT} runs on
-   * a follower without any forward. There the mutation was built from the follower's own, possibly lagging, view of
+   * Java trigger gets the real {@code database} object, so it can call {@code database.getSecurity().createUser(...)}, and
+   * what an idempotent {@code SELECT} calls runs on a follower without any forward (a script reaches no member of the
+   * {@link SecurityManager}, on any node). There the mutation was built from the follower's own, possibly lagging, view of
    * the user list and decided off the leader. The compare-and-set of #7509 kept that safe but not cheap: the stale
    * payload could be refused and retried, and deciding whether to attach the precondition could dial every peer
    * synchronously ({@code RaftHAPlugin.preconditionEveryPeerCanRead}) while this node's security monitor was held.

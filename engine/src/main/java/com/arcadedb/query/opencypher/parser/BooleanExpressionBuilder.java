@@ -132,16 +132,45 @@ final class BooleanExpressionBuilder {
   }
 
   /**
-   * Returns true when the given pattern expression is the argument of a function-style
-   * {@code exists(pattern)} predicate. Such a pattern is a boolean existence check, not a projected
-   * path, so it is permitted in contexts (e.g. RETURN) where a bare pattern would be rejected.
+   * The function-style {@code exists()} call the given pattern expression is the whole single argument of, wrapping
+   * parentheses aside, or null when there is none. Such a pattern is a boolean existence check, not a projected path. A
+   * pattern that is only a part of the argument ({@code exists([(n)-->()])}, {@code exists(coalesce((n)-->()))}) is not:
+   * {@code exists()} then tests the value of the surrounding expression, and lowering the call to the pattern predicate
+   * would silently drop that expression (issue #13466).
    */
-  boolean isArgumentOfExistsFunction(final ParseTree node) {
-    for (ParseTree p = node.getParent(); p != null; p = p.getParent()) {
-      if (p instanceof Cypher25Parser.FunctionInvocationContext funcCtx)
-        return "exists".equalsIgnoreCase(functionName(funcCtx));
+  static Cypher25Parser.FunctionInvocationContext existsFunctionOf(final Cypher25Parser.PatternExpressionContext pattern) {
+    ParserRuleContext node = pattern;
+    for (ParserRuleContext parent = node.getParent(); !isBooleanOperator(parent) && isBooleanPassThrough(parent);
+        parent = node.getParent())
+      node = parent;
+    if (!(node.getParent() instanceof Cypher25Parser.FunctionArgumentContext argument))
+      return null;
+    final Cypher25Parser.FunctionInvocationContext function = functionOf(argument);
+    return function != null && function.DISTINCT() == null && function.functionArgument().size() == 1
+        && "exists".equalsIgnoreCase(functionName(function)) ? function : null;
+  }
+
+  /**
+   * Recursively finds a pattern expression that does not stand in a boolean position: a bare pattern that would project a
+   * path. A pattern that is the whole argument of a function-style {@code exists(pattern)}, an operand of NOT, AND, OR or
+   * XOR, a CASE WHEN condition or the WHERE of a comprehension or list predicate tests whether the pattern exists (the
+   * positions of {@link #rejectNonBooleanPatternExpressions}, issue #13616), so it is skipped and the search goes on: every
+   * pattern of the expression is looked at, not only the first.
+   * The subquery expressions {@code EXISTS}, {@code COUNT} and {@code COLLECT} are skipped, as
+   * {@link #rejectNonBooleanPatternExpressions} does: the patterns of their body are checked when the body is built.
+   */
+  static Cypher25Parser.PatternExpressionContext findBarePatternExpression(final ParseTree node) {
+    if (node instanceof Cypher25Parser.ExistsExpressionContext || node instanceof Cypher25Parser.CountExpressionContext
+        || node instanceof Cypher25Parser.CollectExpressionContext)
+      return null;
+    if (node instanceof Cypher25Parser.PatternExpressionContext pattern)
+      return nonBooleanHolderOf(pattern) == null ? null : pattern;
+    for (int i = 0; i < node.getChildCount(); i++) {
+      final Cypher25Parser.PatternExpressionContext found = findBarePatternExpression(node.getChild(i));
+      if (found != null)
+        return found;
     }
-    return false;
+    return null;
   }
 
   /**
@@ -170,7 +199,12 @@ final class BooleanExpressionBuilder {
    */
   BooleanExpression parsePredicate(final Cypher25Parser.ExpressionContext ctx) {
     rejectNonBooleanPatternExpressions(ctx);
-    return parseBooleanExpression(ctx);
+    final BooleanExpression parsed = parseBooleanExpression(ctx);
+    // A list literal cannot be coerced to a boolean: the reference implementation refuses it, and the engine refuses the
+    // same literal under AND/OR/NOT/XOR since issue #11760. Without this the same literal was true here and refused there
+    // (issue #12975)
+    BooleanOperandValidator.refuseListPredicate(parsed);
+    return parsed;
   }
 
   /**
@@ -195,18 +229,28 @@ final class BooleanExpressionBuilder {
       rejectNonBooleanPatternExpressions(node.getChild(i));
   }
 
-  private static void rejectUnlessBoolean(final Cypher25Parser.PatternExpressionContext pattern) {
+  /**
+   * Null when {@code pattern} stands in a boolean position (see {@link #rejectNonBooleanPatternExpressions}); otherwise the
+   * outermost node the pattern passes its value through unchanged, whose parent is what uses the pattern as a value.
+   */
+  private static ParserRuleContext nonBooleanHolderOf(final Cypher25Parser.PatternExpressionContext pattern) {
     ParserRuleContext node = pattern;
     while (true) {
       final ParserRuleContext parent = node.getParent();
       if (node instanceof Cypher25Parser.ExpressionContext expression && isBooleanSlot(parent, expression))
-        return;
+        return null;
       if (isBooleanOperator(parent))
-        return;
+        return null;
       if (!isBooleanPassThrough(parent))
-        break;
+        return node;
       node = parent;
     }
+  }
+
+  private static void rejectUnlessBoolean(final Cypher25Parser.PatternExpressionContext pattern) {
+    final ParserRuleContext node = nonBooleanHolderOf(pattern);
+    if (node == null)
+      return;
     final String text = CypherASTBuilder.getOriginalText(pattern);
     final Cypher25Parser.FunctionInvocationContext function =
         node.getParent() instanceof Cypher25Parser.FunctionArgumentContext argument ? functionOf(argument) : null;
@@ -524,7 +568,9 @@ final class BooleanExpressionBuilder {
       if (compCtx instanceof Cypher25Parser.LabelComparisonContext) {
         final Cypher25Parser.LabelComparisonContext labelCtx = (Cypher25Parser.LabelComparisonContext) compCtx;
         TypePredicateBuilder.rejectDirectedPredicate(labelCtx.labelExpression());
-        return parseLabelCheckExpression(leftExpr, labelCtx.labelExpression(), ctx.getText());
+        // c:Chunk IS NULL, c:Chunk IN [true]: the label predicate is the left operand of a second predicate (issue #13452)
+        return expressionBuilder.applyLabelPredicateComparison(parseLabelCheckExpression(leftExpr, labelCtx.labelExpression(),
+            CypherExpressionBuilder.labelPredicateText(ctx.expression6(), labelCtx)), labelCtx);
       }
 
       // TypeComparison: <expr> IS [NOT] TYPED <type>  or  <expr> :: <type>  (issue #3365 section 3.3)

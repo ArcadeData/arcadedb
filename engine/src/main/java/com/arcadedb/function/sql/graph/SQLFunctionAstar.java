@@ -36,8 +36,6 @@ import com.arcadedb.graph.RelationshipPattern;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.function.sql.FunctionOptions;
 import com.arcadedb.query.sql.executor.CommandContext;
-import com.arcadedb.query.sql.executor.MultiValue;
-import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.utility.FileUtils;
 
@@ -118,51 +116,8 @@ public class SQLFunctionAstar extends SQLFunctionHeuristicPathFinderAbstract {
 
     final Document record = currentRecord != null ? (Document) currentRecord.getRecord() : null;
 
-    Object source = params[0];
-    if (MultiValue.isMultiValue(source)) {
-      if (MultiValue.getSize(source) > 1)
-        throw new IllegalArgumentException("Only one sourceVertex is allowed");
-      source = MultiValue.getFirstValue(source);
-      if (source instanceof Result && ((Result) source).isElement()) {
-        source = ((Result) source).getElement().get();
-      }
-    }
-
-    if (record != null && source instanceof String)
-      source = record.get((String) source);
-
-    if (source instanceof Identifiable) {
-      final Document elem = (Document) ((Identifiable) source).getRecord();
-      if (!(elem instanceof Vertex))
-        throw new IllegalArgumentException("The sourceVertex must be a vertex record");
-
-      paramSourceVertex = (Vertex) elem;
-    } else {
-      throw new IllegalArgumentException("The sourceVertex must be a vertex record");
-    }
-
-    Object dest = params[1];
-    if (MultiValue.isMultiValue(dest)) {
-      if (MultiValue.getSize(dest) > 1)
-        throw new IllegalArgumentException("Only one destinationVertex is allowed");
-      dest = MultiValue.getFirstValue(dest);
-      if (dest instanceof Result result && result.isElement()) {
-        dest = result.getElement().get();
-      }
-    }
-
-    if (record != null && dest instanceof String)
-      dest = record.get((String) dest);
-
-    if (dest instanceof Identifiable identifiable) {
-      final Document elem = (Document) identifiable.getRecord();
-      if (!(elem instanceof Vertex vertex)) {
-        throw new IllegalArgumentException("The destinationVertex must be a vertex record");
-      }
-      paramDestinationVertex = vertex;
-    } else {
-      throw new IllegalArgumentException("The destinationVertex must be a vertex record");
-    }
+    paramSourceVertex = SQLFunctionPathFinder.toVertex(params[0], record, "sourceVertex");
+    paramDestinationVertex = SQLFunctionPathFinder.toVertex(params[1], record, "destinationVertex");
 
     paramWeightFieldName = FileUtils.getStringContent(params[2]);
 
@@ -416,13 +371,12 @@ public class SQLFunctionAstar extends SQLFunctionHeuristicPathFinderAbstract {
     if (opts.containsKey(PARAM_VERTEX_AXIS_NAMES))
       astar.paramVertexAxisNames = stringArray(opts.get(PARAM_VERTEX_AXIS_NAMES));
 
-    if (opts.containsKey(PARAM_DIRECTION)) {
-      final Object raw = opts.get(PARAM_DIRECTION);
-      if (raw instanceof Vertex.DIRECTION direction)
-        astar.paramDirection = direction;
-      else
-        astar.paramDirection = Vertex.DIRECTION.valueOf(raw.toString().toUpperCase(Locale.ENGLISH));
-    }
+    // A null option is no option, as it is for every other one (FunctionOptions answers the default for it)
+    final Object rawDirection = opts.get(PARAM_DIRECTION);
+    if (rawDirection instanceof Vertex.DIRECTION direction)
+      astar.paramDirection = direction;
+    else if (rawDirection != null)
+      astar.paramDirection = Vertex.DIRECTION.valueOf(rawDirection.toString().toUpperCase(Locale.ENGLISH));
 
     astar.paramParallel = opts.getBoolean(PARAM_PARALLEL, astar.paramParallel);
     astar.paramMaxDepth = opts.getNonNegativeLong(PARAM_MAX_DEPTH, astar.paramMaxDepth);
@@ -430,19 +384,18 @@ public class SQLFunctionAstar extends SQLFunctionHeuristicPathFinderAbstract {
     astar.paramTieBreaker = opts.getBoolean(PARAM_TIE_BREAKER, astar.paramTieBreaker);
     astar.paramDFactor = opts.getDouble(PARAM_D_FACTOR, astar.paramDFactor);
 
-    if (opts.containsKey(PARAM_HEURISTIC_FORMULA)) {
-      final Object raw = opts.get(PARAM_HEURISTIC_FORMULA);
-      if (raw instanceof SQLHeuristicFormula formula)
-        astar.paramHeuristicFormula = formula;
-      else
-        astar.paramHeuristicFormula = SQLHeuristicFormula.valueOf(raw.toString().toUpperCase(Locale.ENGLISH));
-    }
+    final Object rawFormula = opts.get(PARAM_HEURISTIC_FORMULA);
+    final boolean formulaGiven = rawFormula != null;
+    if (rawFormula instanceof SQLHeuristicFormula formula)
+      astar.paramHeuristicFormula = formula;
+    else if (formulaGiven)
+      astar.paramHeuristicFormula = SQLHeuristicFormula.valueOf(rawFormula.toString().toUpperCase(Locale.ENGLISH));
 
     // The option the syntax advertises is now applied instead of being read into a field nothing consulted (issue
     // #6414). Supplying it selects CUSTOM, so a caller does not have to write the formula name twice; naming a
     // different formula alongside it is a contradiction rather than a precedence question, and says so.
     if (opts.containsKey(PARAM_CUSTOM_HEURISTIC_FORMULA)) {
-      if (opts.containsKey(PARAM_HEURISTIC_FORMULA) && astar.paramHeuristicFormula != SQLHeuristicFormula.CUSTOM)
+      if (formulaGiven && astar.paramHeuristicFormula != SQLHeuristicFormula.CUSTOM)
         throw new CommandSQLParsingException(
             "Options '" + PARAM_HEURISTIC_FORMULA + "' (" + astar.paramHeuristicFormula + ") and '"
                 + PARAM_CUSTOM_HEURISTIC_FORMULA + "' conflict for function '" + NAME

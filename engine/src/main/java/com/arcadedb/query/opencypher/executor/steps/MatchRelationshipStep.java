@@ -50,6 +50,7 @@ import com.arcadedb.graph.EdgeIdentitySet;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -218,6 +219,9 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
     return new ResultSet() {
       private ResultSet prevResults = null;
       private Result lastResult = null;
+      // The edge `lastResult` already binds the relationship variable to, resolved once per source row by
+      // resolveRelationshipBinding(): the only definition of "bound" this step has (#12621)
+      private Edge boundRelationshipEdge = null;
       private Iterator<Edge> currentEdges = null;
       private Iterator<Vertex> currentVertices = null;
       // GAV reference path: iterate int[] neighbor IDs directly, zero OLTP
@@ -299,7 +303,10 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
               }
 
               lastResult = prevResults.next();
-              final Object sourceObj = lastResult.getProperty(sourceVariable);
+              // A target an earlier clause bound to null (an OPTIONAL MATCH that found nothing) or to a value that is not a
+              // node (a link or a string a WITH projected) is bound, and no vertex is it: the row has no source for this hop
+              // (#12728, #13534)
+              final Object sourceObj = isUnmatchableBoundTarget(lastResult) ? null : lastResult.getProperty(sourceVariable);
 
               // Resolve source: accept both GAVVertex and Vertex
               int sourceNodeId = -1;
@@ -312,7 +319,9 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
               } else if (sourceObj instanceof Vertex)
                 sourceVertex = (Vertex) sourceObj;
 
-              if (sourceVertex != null || sourceNodeId >= 0) {
+              // A relationship variable an earlier clause bound to no edge (null, as an OPTIONAL MATCH that found nothing
+              // leaves it) matches no edge from this source either (#12621)
+              if ((sourceVertex != null || sourceNodeId >= 0) && resolveRelationshipBinding(lastResult)) {
 
                 // Determine if we can use fast path for this vertex
                 useFastPath = canUseFastPath(lastResult);
@@ -358,7 +367,7 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
                   // Standard path: load edges (needs full Vertex)
                   if (sourceVertex == null)
                     sourceVertex = (Vertex) sourceObj;
-                  currentEdges = getEdges(sourceVertex, lastResult);
+                  currentEdges = getEdges(sourceVertex, lastResult, boundRelationshipEdge);
                   currentVertices = null;
                   currentGavNeighborIds = null;
                   seenEdges = getEffectiveDirection() == Direction.BOTH ? new EdgeIdentitySet() : null;
@@ -376,6 +385,26 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
             }
           }
         }
+      }
+
+      /**
+       * Resolves, once per source row, what the row already binds the relationship variable to, and answers whether the hop
+       * can match any edge from this source at all. The row holding the NAME is what makes the variable bound, never its value
+       * and never the plan-time {@code boundVariableNames}: that set also lists the name this hop is about to bind, and it is
+       * empty for a body seeded directly from an outer row (EXISTS/COUNT/COLLECT with no leading WITH, #5696). Bound to an
+       * edge, the hop is constrained to that edge ({@code boundRelationshipEdge}); bound to anything else - null, as an
+       * OPTIONAL MATCH that found nothing leaves it - it matches nothing (#12621). An internal name is never bound by an
+       * earlier clause, so a non-edge value under one (a GAV edge reference) leaves the hop free.
+       */
+      private boolean resolveRelationshipBinding(final Result row) {
+        boundRelationshipEdge = null;
+        if (relationshipVariable == null || relationshipVariable.isEmpty() || !row.hasProperty(relationshipVariable))
+          return true;
+        if (row.getProperty(relationshipVariable) instanceof Edge edge) {
+          boundRelationshipEdge = edge;
+          return true;
+        }
+        return relationshipVariable.startsWith("  ");
       }
 
       /**
@@ -506,20 +535,8 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
         } else
           whereEvalResult = null;
 
-        // Resolve the pre-bound relationship edge (if any) once per source vertex: `lastResult` and
-        // `relationshipVariable` are loop-invariant across the candidate-edge iteration below.
-        // `boundVariableNames` is a plan-time set and can be empty for a body seeded directly from an
-        // outer row (EXISTS/COUNT/COLLECT with no leading WITH), so also check the incoming row itself -
-        // mirroring MatchNodeStep's runtime check for a pre-bound node variable (see #5696).
-        final Edge boundRelationshipEdge;
-        if (relationshipVariable != null
-            && ((boundVariableNames != null && boundVariableNames.contains(relationshipVariable))
-                || lastResult.listsProperty(relationshipVariable))
-            && lastResult.getProperty(relationshipVariable) instanceof Edge)
-          boundRelationshipEdge = (Edge) lastResult.getProperty(relationshipVariable);
-        else
-          boundRelationshipEdge = null;
-
+        // The pre-bound relationship edge (if any) is `boundRelationshipEdge`, resolved once per source row in
+        // fetchMore() by resolveRelationshipBinding()
         while (currentEdges.hasNext() && buffer.size() < n) {
           guard.check();
           final long begin = context.isProfiling() ? System.nanoTime() : 0;
@@ -754,8 +771,17 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
   /**
    * Gets edges from a vertex based on the relationship pattern.
    */
-  private Iterator<Edge> getEdges(final Vertex vertex, final Result lastResult) {
+  private Iterator<Edge> getEdges(final Vertex vertex, final Result lastResult, final Edge boundEdge) {
     final Direction direction = getEffectiveDirection();
+
+    // A relationship an earlier clause bound is the only edge the hop can match: it is checked from here on as any edge of the
+    // source's list is, instead of walking every edge of the source to find it (issue #14347). Only an edge with a record of its
+    // own, whose presence the bucket answers without reading it: one deleted since it was bound left the source's list too
+    if (boundEdge != null && boundEdge.getIdentity().getPosition() >= 0)
+      return leavesFrom(boundEdge, vertex.getIdentity(), direction) && context.getDatabase().existsRecord(boundEdge.getIdentity()) ?
+          List.of(boundEdge).iterator() :
+          Collections.emptyIterator();
+
     final String[] types = pattern.hasTypes() ?
         pattern.getTypes().toArray(new String[0]) :
         null;
@@ -795,6 +821,15 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
     }
   }
 
+  /** Whether {@code edge} is one the source's edge list holds in {@code direction}: an edge out of it, into it, or either. */
+  private static boolean leavesFrom(final Edge edge, final RID source, final Direction direction) {
+    return switch (direction) {
+      case OUT -> edge.getOut().equals(source);
+      case IN -> edge.getIn().equals(source);
+      default -> edge.getOut().equals(source) || edge.getIn().equals(source);
+    };
+  }
+
   /**
    * True when the edges this step walks are never read, only told apart: the relationship is anonymous or bound
    * under an internal name, no path is built from it, it carries no inline property map or WHERE, and it is not
@@ -818,6 +853,19 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
       return null;
     final Object boundValue = lastResult.getProperty(targetVariable);
     return boundValue instanceof Vertex boundVertex ? boundVertex.getIdentity() : null;
+  }
+
+  /**
+   * Whether the target variable is bound by an earlier clause to something no vertex can be: null, as an OPTIONAL MATCH that found
+   * nothing leaves it (#12728), or a value that is not a node, such as a link or a string a WITH projected (#13534). Either way the
+   * hop matches nothing for the row, as a bare {@code (m)} over the same binding does ({@link BoundNodeCheckStep}). The plan-time
+   * name set also holds the names this MATCH is about to bind, so the row must hold the name for it to count. Asked once per
+   * source row, so the walk of the edges never pays for it.
+   */
+  private boolean isUnmatchableBoundTarget(final Result lastResult) {
+    if (boundVariableNames == null || !boundVariableNames.contains(targetVariable))
+      return false;
+    return BoundNodeCheckStep.isUnmatchableNodeBinding(lastResult, targetVariable, lastResult.getProperty(targetVariable));
   }
 
   /**

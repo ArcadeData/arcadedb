@@ -32,6 +32,7 @@ import com.arcadedb.engine.timeseries.TimeSeriesTagDictionary;
 import com.arcadedb.engine.timeseries.codec.TimeSeriesCodec;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.DatabaseOperationException;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -41,6 +42,7 @@ import com.arcadedb.serializer.json.JSONObject;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -103,6 +105,35 @@ public class LocalTimeSeriesType extends LocalDocumentType implements TimeSeries
 
   public LocalTimeSeriesType(final LocalSchema schema, final String name) {
     super(schema, name);
+  }
+
+  /**
+   * The name of a TIMESERIES type is not encoded the way the name of a document type is: it is the first part of the names of the files of
+   * its engine ({@code <name>_shard_<n>}, the sealed file beside each, {@code <name>_tags}), written as given into the database directory.
+   * It has to address files of that directory and nothing else, so a path separator and the control characters, which no file name holds,
+   * are refused. Every other character keeps working, as it always did.
+   *
+   * @throws SchemaException when {@code typeName} is not a valid name for the files of the type
+   */
+  public static void checkValidName(final String typeName) {
+    final String refusal = nameRefusal(typeName);
+    if (refusal != null)
+      throw new SchemaException(refusal);
+  }
+
+  /** Why {@code typeName} cannot name the files of a TIMESERIES type, or {@code null} when it can. See {@link #checkValidName}. */
+  public static String nameRefusal(final String typeName) {
+    if (typeName == null || typeName.isEmpty())
+      return "Invalid TIMESERIES type name '" + typeName + "'";
+
+    for (int i = 0; i < typeName.length(); ++i) {
+      final char c = typeName.charAt(i);
+      if (c == '/' || c == '\\')
+        return "Invalid TIMESERIES type name '" + typeName + "': it cannot contain the character '" + c + "'";
+      if (c < 0x20)
+        return String.format("Invalid TIMESERIES type name: it cannot contain the control character \\u%04x", (int) c);
+    }
+    return null;
   }
 
   /**
@@ -312,16 +343,44 @@ public class LocalTimeSeriesType extends LocalDocumentType implements TimeSeries
         }
       }
 
-    // the type's own name, which the schema validated when the type was created, names the files exactly as the engine names them
-    // (TimeSeriesSealedStore.sealedFileNameFor): nothing outside the database directory can be reached through it
+    // the type's own name names the files exactly as the engine names them (TimeSeriesSealedStore.sealedFileNameFor), which holds for a
+    // name checkValidName accepts: a type read from a schema that stored another one never had an engine, and has no file to delete
+    if (nameRefusal(name) != null)
+      return;
+
     final String directory = database.getDatabasePath() + File.separator;
     for (int i = 0; i < engineShardCount(); i++)
       try {
-        TimeSeriesSealedStore.deleteFiles(directory + name + "_shard_" + i);
+        TimeSeriesSealedStore.deleteFiles(database.getFileManager(), directory + name + "_shard_" + i);
       } catch (final IOException e) {
         LogManager.instance().log(this, Level.WARNING, "Error dropping the sealed file of shard %d of TIMESERIES type '%s': %s", e, i,
             name, e.getMessage());
       }
+  }
+
+  /**
+   * A TIMESERIES type is created under the rules of {@link #checkValidName}, not under those of a document type (a ',' is a name it
+   * can be created with), so those are the rules its rename asks of the new name (issue #14465).
+   */
+  @Override
+  protected void checkRenameTargetName(final String oldName, final String newName) {
+    checkValidName(newName);
+  }
+
+  /**
+   * The rename moves the files inside the session that publishes it, under the database write lock (issue #15037), and a shard's
+   * files move under that shard's rewrite mutex ({@link TimeSeriesEngine#renameFiles}). A compaction, a merge or a downsample holds
+   * that mutex while it takes a database lock, so a rename that took the mutex under the write lock would wait for a compaction
+   * that waits for it. The mutex of every shard is therefore owned first, before the session, the order every rewrite of the sealed
+   * files already follows (issue #13344); the moves inside the session then take it again at no cost.
+   */
+  @Override
+  protected void runRenameHoldingFileRewrites(final Runnable rename) {
+    final TimeSeriesEngine current = engine;
+    if (current == null)
+      rename.run();
+    else
+      current.runOwningEveryShardRewrite(rename);
   }
 
   /**
@@ -334,6 +393,9 @@ public class LocalTimeSeriesType extends LocalDocumentType implements TimeSeries
   @Override
   protected void renameFiles(final String newName) {
     final String oldName = name;
+    // both names go into the names of the files the engine moves: judged before any of them is looked at
+    checkValidName(newName);
+    checkValidName(oldName);
     // a target name taken by a type is refused by the document part, as a collision of names, before any file is looked at
     if (!schema.existsType(newName))
       checkEngineFilesCanMove(oldName, newName);
@@ -399,8 +461,11 @@ public class LocalTimeSeriesType extends LocalDocumentType implements TimeSeries
    * A component is a schema object of its own, whose name the caller's choice of type name collides with (a bucket created as
    * {@code <newName>_shard_0}, the bucket of a document type named {@code <newName>_shard}), so it is refused as a taken name, which
    * every wire answers as a conflict (issue #10796). A sealed file is not one: no schema object holds it.
+   * <p>
+   * The files of a type of that name dropped in the same schema change are no reason to refuse: they go first (issue #14339).
    */
   private void checkEngineFilesCanMove(final String oldName, final String newName) {
+    publishDropsInTheWayOf(newName);
     for (final String componentName : engineComponentNames(newName)) {
       final Component holder = schema.getFileByName(componentName);
       if (holder != null)
@@ -422,9 +487,48 @@ public class LocalTimeSeriesType extends LocalDocumentType implements TimeSeries
    */
   void checkNoSealedFileInTheWay() {
     final File sealed = findSealedFile(name);
-    if (sealed != null)
+    // One of a dropped type is left to publishDropsInTheWay(), which deletes it first or refuses as long as it cannot
+    if (sealed != null && !schema.isDroppedFile(sealed.toPath()))
       throw new SchemaException("Cannot create the TIMESERIES type '" + name + "': the sealed file '" + sealed.getName()
           + "' already exists and its samples would be adopted by the new type. Remove or move the file and retry");
+  }
+
+  /**
+   * Publishes the drop of a former type of this name that is not published yet, before the store of this one takes the names of its
+   * files (issue #14339). The sealed files carry no file id, so one that is still on disk after that refuses the creation.
+   *
+   * @throws NeedRetryException when a file of the former type could not be deleted yet
+   */
+  void publishDropsInTheWay() {
+    publishDropsInTheWayOf(name);
+    // The sealed files are named after the components, so the names of those cover them
+    for (final String componentName : engineComponentNames(name))
+      schema.publishRenamesThatLeft(componentName);
+    checkNoSealedFileInTheWay();
+  }
+
+  /** Publishes, and so deletes, the queued files that carry a name the engine of a type named {@code typeName} would use. */
+  private void publishDropsInTheWayOf(final String typeName) {
+    for (final String componentName : engineComponentNames(typeName))
+      schema.publishDropsInTheWayOf(componentName);
+
+    for (int i = 0; i < engineShardCount(); i++)
+      schema.publishDropsInTheWayOf(sealedFilePath(typeName, i));
+  }
+
+  /**
+   * For a type a schema load brings: the creation that a follower applies did not go through {@link #publishDropsInTheWay()} here, so
+   * a sealed file of a former type of this name that this node dropped can still be listed, or on disk (issue #14339).
+   *
+   * @throws IOException when one could not be deleted: the engine must not open it
+   */
+  void releaseDroppedSealedFiles() throws IOException {
+    for (int i = 0; i < engineShardCount(); i++)
+      schema.releaseDroppedSealedFile(sealedFilePath(name, i), true);
+  }
+
+  private Path sealedFilePath(final String typeName, final int shardIndex) {
+    return Path.of(schema.getDatabase().getDatabasePath(), TimeSeriesSealedStore.sealedFileNameFor(typeName, shardIndex));
   }
 
   /** The first sealed file of a type named {@code typeName} already on disk, or {@code null} when there is none. */
@@ -467,6 +571,10 @@ public class LocalTimeSeriesType extends LocalDocumentType implements TimeSeries
           moved.add(i);
         } else if (i < engineShardCount()) {
           // a shard with no bucket component left can still have a sealed file; the last name, the tag dictionary, has none
+          final File sealedFile = new File(directory + oldNames.get(i) + TimeSeriesSealedStore.FILE_EXTENSION);
+          // listed before it moves, as a component is by its own rename (issue #15775)
+          if (sealedFile.exists())
+            schema.journalFileRename(sealedFile.toPath(), Path.of(directory + newNames.get(i) + TimeSeriesSealedStore.FILE_EXTENSION));
           TimeSeriesSealedStore.renameFile(directory + oldNames.get(i), directory + newNames.get(i));
           moved.add(i);
         }

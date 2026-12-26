@@ -209,6 +209,14 @@ public class BaseExpression extends MathExpression {
   }
 
   public Object execute(final Identifiable currentRecord, final CommandContext context) {
+    return execute(currentRecord, context, false);
+  }
+
+  /**
+   * @param answerIsRead whether the caller reads the records this answers ({@code @in:{name}}, {@code outE().in:{name}}), so an edge
+   *                     endpoint is answered as its vertex: see {@link Modifier#readsVertex(boolean)}
+   */
+  Object execute(final Identifiable currentRecord, final CommandContext context, final boolean answerIsRead) {
     Object result = null;
     if (isNull)
       result = null;
@@ -229,12 +237,22 @@ public class BaseExpression extends MathExpression {
       result = inputParam.getValue(context.getInputParameters());
 
     if (modifier != null)
-      result = modifier.execute(currentRecord, result, context);
+      result = modifier.execute(currentRecord, identifier, result, context, answerIsRead);
+    else if (answerIsRead && identifier != null)
+      result = identifier.endpointVertex(currentRecord, result);
 
     return result;
   }
 
   public Object execute(final Result currentRecord, final CommandContext context) {
+    return execute(currentRecord, context, false);
+  }
+
+  /**
+   * @param answerIsRead whether the caller reads the records this answers ({@code @in:{name}}, {@code outE().in:{name}}), so an edge
+   *                     endpoint is answered as its vertex: see {@link Modifier#readsVertex(boolean)}
+   */
+  Object execute(final Result currentRecord, final CommandContext context, final boolean answerIsRead) {
     Object result = null;
     if (isNull)
       result = null;
@@ -261,7 +279,9 @@ public class BaseExpression extends MathExpression {
     }
 
     if (modifier != null)
-      result = modifier.execute(currentRecord, result, context);
+      result = modifier.execute(currentRecord, identifier, result, context, answerIsRead);
+    else if (answerIsRead && identifier != null)
+      result = identifier.endpointVertex(currentRecord, result);
 
     return result;
   }
@@ -382,6 +402,15 @@ public class BaseExpression extends MathExpression {
   }
 
   /**
+   * @see Expression#isPlainMemberRead()
+   */
+  @Override
+  public boolean isPlainMemberRead() {
+    return identifier != null && modifier == null && identifier.levelZero == null && identifier.suffix != null
+        && identifier.suffix.isMemberAccess();
+  }
+
+  /**
    * @see Expression#isEarlyCalculated(CommandContext) for what "early calculated" does and does not promise.
    */
   @Override
@@ -404,6 +433,28 @@ public class BaseExpression extends MathExpression {
       return true;
 
     return identifier != null && identifier.isEarlyCalculated(context);
+  }
+
+  /**
+   * @see Expression#isIndexKeyResolvable(CommandContext) for what an index key is and what it is not.
+   */
+  @Override
+  public boolean isIndexKeyResolvable(final CommandContext context) {
+    // the modifier is part of the expression: `'Mr.'.append(surname)` is a literal only up to the dot, and
+    // evaluating the whole of it without a record silently resolves `surname` to null (issue #6179)
+    if (modifier != null && !modifier.isEarlyCalculated(context))
+      return false;
+
+    if (number != null || inputParam != null || string != null)
+      return true;
+
+    if (expression != null)
+      return expression.isIndexKeyResolvable(context);
+
+    if (isPostgresPositionalParameter(context))
+      return true;
+
+    return identifier != null && identifier.isIndexKeyResolvable(context);
   }
 
   /**
@@ -644,6 +695,11 @@ public class BaseExpression extends MathExpression {
   public void extractSubQueries(final SubQueryCollector collector) {
     if (this.identifier != null)
       this.identifier.extractSubQueries(collector);
+    // A PARENTHESIZED EXPRESSION ((SELECT max(x) FROM U)[0].m + 1) OR A MAP LITERAL: ITS
+    // SUB-QUERIES RAN ONCE PER ROW, UNSEEN BY THE PLANNER (ISSUE #12714). CASE BRANCHES AND ARRAY ITEMS ARE NOT REACHED
+    // THROUGH HERE: THEIR NODES DO NOT LIFT, SO A BRANCH NOT TAKEN STILL RUNS NOTHING
+    if (this.expression != null)
+      this.expression.extractSubQueries(collector);
   }
 
   /**
@@ -754,8 +810,9 @@ public class BaseExpression extends MathExpression {
           buffer.append('\t');
         else if (c == 'r')
           buffer.append('\r');
-        else if (c == '%')
-          buffer.append("\\%");
+        else if (c == '%' || c == '?')
+          // KEPT AS WRITTEN: THE BACKSLASH IS THE ESCAPE OF THE LIKE WILDCARDS % AND ?, WHICH THE OPERATOR RESOLVES ITSELF
+          buffer.append('\\').append(c);
         else if (c == 'u' && i + 4 < textSize) {
           // Unicode escape sequence (backslash-u followed by 4 hex digits)
           final String hex = iText.substring(i + 1, i + 5);

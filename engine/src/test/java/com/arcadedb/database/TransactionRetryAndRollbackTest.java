@@ -32,12 +32,14 @@ import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseNotAvailableException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.exception.LockTimeoutException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.olap.GraphAnalyticalViewCommands;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -85,6 +87,17 @@ import static org.assertj.core.api.Assertions.catchThrowable;
  * Javadoc of each).
  */
 public class TransactionRetryAndRollbackTest {
+  /**
+   * Issue #13251: the conflict a retry loop refuses to replay reaches the caller as a failure no layer retries, with the conflict
+   * suppressed under it, and not as the retryable conflict, which a client or a load balancer would retry anyway.
+   */
+  public static void assertNotReplayable(final Throwable failure) {
+    assertThat(failure).isInstanceOf(TransactionException.class).isNotInstanceOf(NeedRetryException.class);
+    assertThat(failure.getCause()).as("a cause would be looked through to the retryable conflict").isNull();
+    assertThat(failure.getSuppressed()).hasAtLeastOneElementOfType(ConcurrentModificationException.class);
+    assertThat(ErrorCategory.of(failure)).isNotEqualTo(ErrorCategory.RETRY);
+  }
+
   /**
    * Regression test for #5587: before this fix, every {@code database.transaction(...)} retry slept a flat
    * {@code U(1, TX_RETRY_DELAY)} interval no matter how many times the transaction had already lost, so a
@@ -1524,7 +1537,7 @@ public class TransactionRetryAndRollbackTest {
         database.command("sql", "UPDATE " + ROWS + " SET seq = seq + 1 BATCH 10");
         // ... and then the block fails, the way a genuine MVCC conflict on a later statement would.
         throw new ConcurrentModificationException("simulated conflict after the batch boundary");
-      }, true, 3, okCalls::incrementAndGet, null)).isInstanceOf(NeedRetryException.class);
+      }, true, 3, okCalls::incrementAndGet, null)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
 
       assertThat(attempts.get()).as("the block must be run ONCE: its durable half cannot be replayed").isEqualTo(1);
       assertThat(okCalls.get()).as("and a block that failed must not report success").isZero();
@@ -1532,6 +1545,44 @@ public class TransactionRetryAndRollbackTest {
       // The 20 rows the batch published are incremented exactly once; the remaining 5 were rolled back.
       assertThat(countRowsWithSeq(1)).isEqualTo(20);
       assertThat(countRowsWithSeq(0)).isEqualTo(5);
+      assertThat(countRowsWithSeq(2)).as("no row may be incremented twice").isZero();
+    }
+
+    /** Issue #13251: the error callback is told the failure the caller gets, not the retryable conflict under it. */
+    @Test
+    void theErrorCallbackIsToldTheBlockIsNotReplayable() {
+      final AtomicReference<Throwable> told = new AtomicReference<>();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        database.command("sql", "UPDATE " + ROWS + " SET seq = seq + 1 BATCH 10");
+        throw new ConcurrentModificationException("simulated conflict after the batch boundary");
+      }, true, 3, null, told::set)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
+
+      assertNotReplayable(told.get());
+    }
+
+    /**
+     * Issue #13251: a block that joined the caller's transaction is not retried by this call, and its conflict goes to the caller
+     * as it is - unless the block committed part of its work, which the caller must not replay either.
+     */
+    @Test
+    void aJoinedBlockThatCommittedPartOfItsWorkReachesTheCallerAsNotReplayable() {
+      database.begin();
+      try {
+        assertThatThrownBy(() -> database.transaction(() -> {
+          database.command("sql", "UPDATE " + ROWS + " SET seq = seq + 1 BATCH 10");
+          throw new ConcurrentModificationException("simulated conflict after the batch boundary");
+        }, true, 3, null, null)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
+
+        assertThatThrownBy(() -> database.transaction(() -> {
+          throw new ConcurrentModificationException("simulated conflict with nothing published");
+        }, true, 3, null, null)).as("nothing committed: the conflict reaches the caller as it is")
+            .isInstanceOf(ConcurrentModificationException.class);
+      } finally {
+        if (database.isTransactionActive())
+          database.rollback();
+      }
+
       assertThat(countRowsWithSeq(2)).as("no row may be incremented twice").isZero();
     }
 
@@ -1569,7 +1620,7 @@ public class TransactionRetryAndRollbackTest {
         attempts.incrementAndGet();
         database.command("sql", "DELETE FROM " + ROWS + " BATCH 10");
         throw new ConcurrentModificationException("simulated conflict after the batch boundary");
-      }, true, 3, null, null)).isInstanceOf(NeedRetryException.class);
+      }, true, 3, null, null)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
 
       assertThat(attempts.get()).isEqualTo(1);
       // 20 rows are durably gone, the last 5 deletes were rolled back.
@@ -1636,7 +1687,7 @@ public class TransactionRetryAndRollbackTest {
       database.async().waitCompletion();
 
       assertThat(attempts.get()).as("the block must be run ONCE: its durable half cannot be replayed").isEqualTo(1);
-      assertThat(failure.get()).isInstanceOf(NeedRetryException.class);
+      assertNotReplayable(failure.get());
 
       assertThat(countRowsWithSeq(1)).isEqualTo(20);
       assertThat(countRowsWithSeq(0)).isEqualTo(5);
@@ -1932,7 +1983,7 @@ public class TransactionRetryAndRollbackTest {
         attempts.incrementAndGet();
         reportForwardedWrite();
         throw new ConcurrentModificationException("a conflict after the forward (issue #12635 test)");
-      }, false, 3)).isInstanceOf(ConcurrentModificationException.class);
+      }, false, 3)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
 
       assertThat(attempts.get()).isEqualTo(1);
     }
@@ -1948,7 +1999,7 @@ public class TransactionRetryAndRollbackTest {
         reportForwardedWrite();
         database.commit();
         throw new ConcurrentModificationException("a conflict after the nested commit (issue #12635 test)");
-      }, false, 3)).isInstanceOf(ConcurrentModificationException.class);
+      }, false, 3)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
 
       assertThat(attempts.get()).isEqualTo(1);
     }
@@ -1967,6 +2018,319 @@ public class TransactionRetryAndRollbackTest {
 
     private void reportForwardedWrite() {
       DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath()).reportWriteCommittedByAnotherNode();
+    }
+  }
+
+  /**
+   * Regression for issue #14550: a schema statement is not part of the transaction, so the rollback between two attempts does not
+   * undo it, and a script that changed the schema and then failed on a duplicated key was run again by the retry loop. The second
+   * attempt failed on the schema statement ("Type already exists") and the caller was told that instead of the duplicated key.
+   * The loop already refuses to replay a block that published part of its work (#7916, #13251); a schema change is such a part.
+   */
+  @Nested
+  class RetryDoesNotReplayASchemaChange extends TestHelper {
+
+    private static final String SCRIPT_TAIL = " INSERT INTO Keyed SET k = 1; INSERT INTO Keyed SET k = 1;";
+
+    @Override
+    protected void beginTest() {
+      database.getSchema().createDocumentType("Keyed").createProperty("k", Type.INTEGER);
+      database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "Keyed", "k");
+    }
+
+    /** The reported shape: the schema statement runs, the duplicate fails, and the caller is told about the duplicate. */
+    @Test
+    void aScriptThatCreatedATypeIsNotReplayedAfterADuplicatedKey() {
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("sqlscript", "CREATE DOCUMENT TYPE Created;" + SCRIPT_TAIL);
+      }, false, 3)).isInstanceOf(DuplicatedKeyException.class);
+
+      assertThat(attempts.get()).as("a block that changed the schema cannot be run again").isEqualTo(1);
+      assertThat(database.getSchema().existsType("Created")).as("the schema change is not transactional, it stays").isTrue();
+      assertThat(database.countType("Keyed", true)).isZero();
+    }
+
+    @Test
+    void aScriptThatCreatedAPropertyIsNotReplayedAfterADuplicatedKey() {
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("sqlscript", "CREATE PROPERTY Keyed.z STRING;" + SCRIPT_TAIL);
+      }, false, 3)).isInstanceOf(DuplicatedKeyException.class);
+
+      assertThat(attempts.get()).isEqualTo(1);
+      assertThat(database.getSchema().getType("Keyed").existsProperty("z")).isTrue();
+    }
+
+    /** The statement alone is enough, it does not have to come from a script. */
+    @Test
+    void aSchemaStatementOfASingleCommandIsNotReplayedEither() {
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("sql", "CREATE DOCUMENT TYPE CreatedByCommand");
+        throw new ConcurrentModificationException("a conflict after the schema change");
+      }, false, 3)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
+
+      assertThat(attempts.get()).isEqualTo(1);
+    }
+
+    /** A script of nothing but schema statements runs in one schema frame that publishes when it ends: the frame has to report it. */
+    @Test
+    void aBatchedScriptOfSchemaStatementsIsNotReplayedEither() {
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("sqlscript", "CREATE DOCUMENT TYPE Batched; CREATE PROPERTY Batched.x STRING; CREATE PROPERTY Batched.y STRING;");
+        throw new ConcurrentModificationException("a conflict after the schema script");
+      }, false, 3)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
+
+      assertThat(attempts.get()).isEqualTo(1);
+      assertThat(database.getSchema().getType("Batched").existsProperty("y")).isTrue();
+    }
+
+    /**
+     * Issue #15233: DEFINE FUNCTION is a SQL statement that saves the schema without being a DDL statement, so the report of #14550
+     * did not reach it, and the second attempt failed on "Function 'f' already defined" instead of the duplicated key.
+     */
+    @Test
+    void aScriptThatDefinedAFunctionIsNotReplayedAfterADuplicatedKey() {
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("sqlscript", "DEFINE FUNCTION my.f \"select 1\" LANGUAGE sql;" + SCRIPT_TAIL);
+      }, false, 3)).isInstanceOf(DuplicatedKeyException.class);
+
+      assertThat(attempts.get()).as("a block that defined a function cannot be run again").isEqualTo(1);
+      assertThat(database.getSchema().hasFunctionLibrary("my")).as("the definition is not transactional, it stays").isTrue();
+      assertThat(database.countType("Keyed", true)).isZero();
+    }
+
+    // Regression: #15233
+    @Test
+    void aDefineFunctionOfASingleCommandIsNotReplayedEither() {
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("sql", "DEFINE FUNCTION my2.g \"select 1\" LANGUAGE sql");
+        throw new ConcurrentModificationException("a conflict after the function definition");
+      }, false, 3)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
+
+      assertThat(attempts.get()).isEqualTo(1);
+      assertThat(database.getSchema().hasFunctionLibrary("my2")).isTrue();
+    }
+
+    // Regression: #15233
+    @Test
+    void aDeleteFunctionIsNotReplayedEither() {
+      database.command("sql", "DEFINE FUNCTION my3.h \"select 1\" LANGUAGE sql");
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("sql", "DELETE FUNCTION my3.h");
+        throw new ConcurrentModificationException("a conflict after the function was deleted");
+      }, false, 3)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
+
+      assertThat(attempts.get()).isEqualTo(1);
+      assertThat(database.getSchema().hasFunctionLibrary("my3") && database.getSchema().getFunctionLibrary("my3").hasFunction("h"))
+          .as("the deletion is not transactional, it stays").isFalse();
+    }
+
+    // Regression: #15233
+    @Test
+    void anOpenCypherCreateIndexIsNotReplayedEither() {
+      database.getSchema().createVertexType("Person");
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("opencypher", "CREATE INDEX person_name FOR (n:Person) ON (n.name)");
+        throw new ConcurrentModificationException("a conflict after the index was created");
+      }, false, 3)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
+
+      assertThat(attempts.get()).isEqualTo(1);
+      assertThat(database.getSchema().existsIndex("person_name")).isTrue();
+    }
+
+    // Regression: #15233
+    @Test
+    void anOpenCypherCreateConstraintIsNotReplayedEither() {
+      database.getSchema().createVertexType("Person");
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("opencypher", "CREATE CONSTRAINT person_u FOR (n:Person) REQUIRE n.name IS UNIQUE");
+        throw new ConcurrentModificationException("a conflict after the constraint was created");
+      }, false, 3)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
+
+      assertThat(attempts.get()).isEqualTo(1);
+    }
+
+    // Regression: #15233
+    @Test
+    void anOpenCypherDropIndexIsNotReplayedEither() {
+      database.getSchema().createVertexType("Person");
+      database.command("opencypher", "CREATE INDEX person_name FOR (n:Person) ON (n.name)");
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("opencypher", "DROP INDEX person_name");
+        throw new ConcurrentModificationException("a conflict after the index was dropped");
+      }, false, 3)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
+
+      assertThat(attempts.get()).isEqualTo(1);
+      assertThat(database.getSchema().existsIndex("person_name")).isFalse();
+    }
+
+    /**
+     * Issue #15388: the openCypher procedures db.analyticalView.create / drop persist the view definition in the schema, which no
+     * rollback takes back, but they are procedure calls, not schema statements, so the second attempt failed on "already exists"
+     * ("does not exist" after a drop) instead of the duplicated key or the conflict.
+     */
+    // Regression: #15388
+    @Test
+    void anOpenCypherAnalyticalViewCreateIsNotReplayedAfterADuplicatedKey() {
+      createGraphTypes();
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("opencypher", "CALL db.analyticalView.create('gavCy', ['N'], ['R']) YIELD name RETURN name").close();
+        database.command("sqlscript", SCRIPT_TAIL);
+      }, false, 3)).isInstanceOf(DuplicatedKeyException.class);
+
+      assertThat(attempts.get()).as("a block that created a view cannot be run again").isEqualTo(1);
+      assertThat(GraphAnalyticalViewCommands.exists(database, "gavCy")).as("the definition is not transactional, it stays").isTrue();
+      // a record scan, not the cached bucket counter: the rolled back inserts left no record behind
+      try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS c FROM Keyed")) {
+        assertThat(rs.next().<Number>getProperty("c").longValue()).isZero();
+      }
+    }
+
+    // Regression: #15388
+    @Test
+    void anOpenCypherAnalyticalViewCreateIsNotReplayedAfterAConflict() {
+      createGraphTypes();
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("opencypher", "CALL db.analyticalView.create('gavCy2', ['N'], ['R']) YIELD name RETURN name").close();
+        throw new ConcurrentModificationException("a conflict after the view was created");
+      }, false, 3)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
+
+      assertThat(attempts.get()).isEqualTo(1);
+    }
+
+    // Regression: #15388
+    @Test
+    void anOpenCypherAnalyticalViewDropIsNotReplayedEither() {
+      createGraphTypes();
+      database.command("sql", "CREATE GRAPH ANALYTICAL VIEW gavSql VERTEX TYPES (N) EDGE TYPES (R)");
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("opencypher", "CALL db.analyticalView.drop('gavSql') YIELD name RETURN name").close();
+        database.command("sqlscript", SCRIPT_TAIL);
+      }, false, 3)).isInstanceOf(DuplicatedKeyException.class);
+
+      assertThat(attempts.get()).as("a block that dropped a view cannot be run again").isEqualTo(1);
+      assertThat(GraphAnalyticalViewCommands.exists(database, "gavSql")).as("the drop is not transactional, it stays").isFalse();
+    }
+
+    /** A create that finds the view there already (ifNotExists) changes nothing, so its block keeps the retry. */
+    // Regression: #15388
+    @Test
+    void anOpenCypherAnalyticalViewCreateThatChangedNothingIsStillRetried() {
+      createGraphTypes();
+      database.command("sql", "CREATE GRAPH ANALYTICAL VIEW gavThere VERTEX TYPES (N) EDGE TYPES (R)");
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("opencypher",
+            "CALL db.analyticalView.create('gavThere', ['N'], ['R'], {ifNotExists: true}) YIELD name RETURN name").close();
+        throw new ConcurrentModificationException("a conflict after a create that changed nothing");
+      }, false, 3)).isInstanceOf(ConcurrentModificationException.class);
+
+      assertThat(attempts.get()).as("nothing was changed, so the block is retried").isEqualTo(3);
+    }
+
+    private void createGraphTypes() {
+      database.getSchema().createVertexType("N");
+      database.getSchema().createEdgeType("R");
+    }
+
+    // Regression: #15233
+    /** An openCypher statement that finds the schema as it wants it saves nothing, so its block keeps the retry. */
+    @Test
+    void anOpenCypherCreateIndexThatChangedNothingIsStillRetried() {
+      database.getSchema().createVertexType("Person");
+      database.command("opencypher", "CREATE INDEX person_name FOR (n:Person) ON (n.name)");
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("opencypher", "CREATE INDEX person_name IF NOT EXISTS FOR (n:Person) ON (n.name)");
+        throw new ConcurrentModificationException("a conflict after an index statement that did nothing");
+      }, false, 3)).isInstanceOf(NeedRetryException.class);
+
+      assertThat(attempts.get()).isEqualTo(3);
+    }
+
+    /** A statement that finds the schema as it wants it changes nothing, so a replay is as safe as before and stays available. */
+    @Test
+    void aSchemaStatementThatChangedNothingIsStillRetried() {
+      database.command("sql", "CREATE DOCUMENT TYPE Existing");
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("sqlscript", "CREATE DOCUMENT TYPE Existing IF NOT EXISTS; INSERT INTO Existing SET a = 1;");
+        throw new ConcurrentModificationException("a conflict after a schema statement that did nothing");
+      }, false, 3)).isInstanceOf(NeedRetryException.class);
+
+      assertThat(attempts.get()).isEqualTo(3);
+      assertThat(database.countType("Existing", true)).isZero();
+    }
+
+    @Test
+    void aBlockWithoutAnySchemaStatementIsStillRetried() {
+      final AtomicInteger attempts = new AtomicInteger();
+
+      database.transaction(() -> {
+        if (attempts.incrementAndGet() < 3)
+          throw new ConcurrentModificationException("forced retry");
+        database.command("sql", "INSERT INTO Keyed SET k = 7");
+      }, false, 3);
+
+      assertThat(attempts.get()).isEqualTo(3);
+      assertThat(database.countType("Keyed", true)).isEqualTo(1);
+    }
+
+    /** A duplicate that a retry cures (a racing commit between two attempts) is still retried when the script touched no schema. */
+    @Test
+    void aDuplicatedKeyOfAScriptWithoutSchemaStatementsGetsItsRetry() {
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("sqlscript", SCRIPT_TAIL);
+      }, false, 3)).isInstanceOf(DuplicatedKeyException.class);
+
+      assertThat(attempts.get()).as("a duplicated key is retried once").isEqualTo(2);
     }
   }
 }

@@ -21,6 +21,7 @@ package com.arcadedb.server.http.handler;
 import com.arcadedb.database.Database;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.server.http.HttpServer;
+import com.arcadedb.server.http.RequestRefusedBeforeExecutionException;
 
 import java.util.Map;
 
@@ -71,9 +72,23 @@ public class PostQueryHandler extends PostCommandHandler {
     return true;
   }
 
+  /**
+   * Refused: the asynchronous path runs {@code database.async().command()}, which accepts a write, so it would bypass the check of
+   * {@code database.query} (issue #14680). An asynchronous query has no use either, because nobody receives its rows.
+   * <p>
+   * Thrown as a {@link RequestRefusedBeforeExecutionException}: nothing was handed to the asynchronous executor, so the refusal
+   * is one made before the statement reached the engine and the session's transaction is left as it was, whatever
+   * {@link #rollsBackSessionTransactionOnFailure()} answers.
+   */
+  @Override
+  protected void executeCommandAsync(final Database database, final String language, final String command,
+      final Map<String, Object> paramMap) {
+    throw new RequestRefusedBeforeExecutionException("The query endpoint does not accept 'awaitResponse': false. Use /api/v1/command");
+  }
+
   @Override
   protected ResultSet executeCommand(final Database database, final String language, final String command, final Map<String, Object> paramMap) {
-    final Object params = mapParams(paramMap);
+    final Object params = mapParams(language, paramMap);
     if (params instanceof Object[] objects)
       return database.query(language, command, objects);
     return database.query(language, command, (Map<String, Object>) params);

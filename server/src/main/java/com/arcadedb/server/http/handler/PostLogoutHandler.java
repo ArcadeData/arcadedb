@@ -35,7 +35,6 @@ import io.undertow.util.HeaderValues;
  * @see <a href="https://github.com/ArcadeData/arcadedb/issues/1691">GitHub Issue #1691</a>
  */
 public class PostLogoutHandler extends AbstractServerHttpHandler {
-  private static final String AUTHORIZATION_BEARER = "Bearer";
 
   public PostLogoutHandler(final HttpServer httpServer) {
     super(httpServer);
@@ -58,7 +57,7 @@ public class PostLogoutHandler extends AbstractServerHttpHandler {
     final HeaderValues authorization = exchange.getRequestHeaders().get("Authorization");
     if (authorization != null && !authorization.isEmpty()) {
       final String auth = authorization.getFirst();
-      if (auth.startsWith(AUTHORIZATION_BEARER)) {
+      if (hasAuthorizationScheme(auth, AUTHORIZATION_BEARER)) {
         final String token = auth.substring(AUTHORIZATION_BEARER.length()).trim();
         httpServer.getAuthSessionManager().removeSession(token);
         // The other nodes of a cluster may hold a copy of this session (issue #7424): drop those too, so a
