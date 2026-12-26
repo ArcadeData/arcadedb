@@ -32,6 +32,7 @@ import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexCursor;
@@ -5350,7 +5351,7 @@ public class SelectExecutionPlanner {
           else
             filterClusterIds = typez.getBucketIds(true);
 
-          subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds, decimalScanFor(bestIndex, typez, filterClusters)));
+          subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds, looseScanFor(bestIndex, typez, filterClusters)));
           if (bestIndex.requiresDistinctStep()) {
             subPlan.chain(new DistinctExecutionStep(context));
           }
@@ -6737,7 +6738,7 @@ public class SelectExecutionPlanner {
     if (sortKey == null)
       return null;
     try {
-      if (chosen.keyCondition instanceof AndBlock key && fullySorted(info, key, chosen.getIndex()))
+      if (chosen.keyCondition instanceof AndBlock key && fullySorted(info, key, chosen.getIndex(), context))
         return null;
     } catch (final IndexException e) {
       logSkippedIndex(chosen.getIndex(), e);
@@ -6775,7 +6776,7 @@ public class SelectExecutionPlanner {
           nullsIndexed = false;
         final IndexSearchDescriptor candidate = buildIndexSearchDescriptor(context, index, block, type);
         if (candidate == null || !(candidate.keyCondition instanceof AndBlock key) || key.getSubBlocks().size() != 1
-            || candidate.requiresMultipleIndexLookups() || !fullySorted(info, key, index))
+            || candidate.requiresMultipleIndexLookups() || !fullySorted(info, key, index, context))
           continue;
         // the fewer properties the index holds, the more entries a page fits in
         if (walk == null || properties.size() < walkProperties) {
@@ -7072,10 +7073,10 @@ public class SelectExecutionPlanner {
         filterClusterIds = clazz.getBucketIds(true);
       }
       final boolean indexOrderApplied = orderAsc != null && info.orderBy != null && !info.subTypesConcatenated
-          && fullySorted(info, (AndBlock) desc.keyCondition, desc.getIndex());
-      final GetValueFromIndexEntryStep.ScanFallback decimalScan = decimalScanFor(desc, clazz, filterClusters);
+          && fullySorted(info, (AndBlock) desc.keyCondition, desc.getIndex(), context);
+      final GetValueFromIndexEntryStep.ScanFallback looseScan = looseScanFor(desc, clazz, filterClusters);
       result.add(new GetValueFromIndexEntryStep(context, filterClusterIds,
-          decimalScan != null || indexOrderApplied ? decimalScan : scanFallbackFor(desc, clazz, filterClusters, info, context),
+          looseScan != null || indexOrderApplied ? looseScan : scanFallbackFor(desc, clazz, filterClusters, info, context),
           readsEveryEntry(info, indexOrderApplied) ? planIndexIntersection(desc, clazz, info, context) : null));
       if (desc.requiresDistinctStep()) {
         result.add(new DistinctExecutionStep(context));
@@ -7215,7 +7216,7 @@ public class SelectExecutionPlanner {
     return item.getAlias() != null ? resolveOrderByProperty(item, info) : item.getName();
   }
 
-  private boolean fullySorted(final QueryPlanningInfo info, final AndBlock conditions, final Index idx) {
+  private boolean fullySorted(final QueryPlanningInfo info, final AndBlock conditions, final Index idx, final CommandContext context) {
     if (!idx.supportsOrderedIterations() || keysOrderOtherThanValues(idx))
       return false;
 
@@ -7270,7 +7271,9 @@ public class SelectExecutionPlanner {
         overlapping = true; //start overlapping
       } else if (overlapping) {
         return false; //overlapping, but next order item does not match...
-      }
+      } else if (equalsSeveralKeys((BinaryCondition) conditions.getSubBlocks().get(orderedFields.size()), idx, orderedFields.size(), context))
+        // the rows are in the order of the rest of the key within each of the keys the value equals, not across them (#15884)
+        return false;
       orderedFields.add(s);
     }
     orderedFields.addAll(orderItems);
@@ -7289,6 +7292,24 @@ public class SelectExecutionPlanner {
     }
 
     return true;
+  }
+
+  /**
+   * Whether an equality on the key slot {@code slot} of an index can read several keys, see {@link FloatingKeyBound#isLoose}. The value
+   * of a parameter decides, so the plan holds for that value only; any other expression is not evaluated here and is taken for one that
+   * does. Asked for a DOUBLE or DECIMAL slot alone: the plans over the other types stay in the cache.
+   */
+  private boolean equalsSeveralKeys(final BinaryCondition equality, final Index index, final int slot, final CommandContext context) {
+    final Type[] keyTypes = index instanceof IndexInternal internal ? internal.getKeyTypes() : null;
+    if (keyTypes == null || slot >= keyTypes.length || !FloatingKeyBound.canBeLoose(keyTypes[slot]))
+      return false;
+    final Expression value = equality.getRight();
+    if (!value.isLiteral()) {
+      if (!isBareInputParameter(value))
+        return true;
+      planDependsOnInputParameters = true;
+    }
+    return FloatingKeyBound.isLoose(keyTypes[slot].getBinaryType(), value.execute((Result) null, context));
   }
 
   /**
@@ -7325,7 +7346,7 @@ public class SelectExecutionPlanner {
       if (filterClusters != null)
         filterClusterIds = BucketIdSet.idsOf(filterClusters, context.getDatabase().getSchema());
 
-      subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds, decimalScanFor(desc, type, filterClusters)));
+      subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds, looseScanFor(desc, type, filterClusters)));
       if (desc.requiresMultipleIndexLookups()) {
         subPlan.chain(new DistinctExecutionStep(context));
       }
@@ -7423,14 +7444,15 @@ public class SelectExecutionPlanner {
 
   /**
    * The scan that answers a lookup of a hash index with a DECIMAL key when the value looked up turns out to be a DOUBLE or a FLOAT (issue
-   * #15853), or null for any other index. Such a value is equal to every decimal that narrows to it, and an index with no key order finds
+   * #15853), or with a DOUBLE key when it is a FLOAT (issue #15884), null for any other index. Such a value is equal to every key that
+   * narrows to it, and an index with no key order finds
    * only the one it converts to. The value can be a parameter of a cached plan, so the step decides when it runs. A scan filtered by the
    * key conditions answers what a key index does, see {@link #withoutKeyIndexes()}, and a hash index serves no order to keep.
    */
-  private static GetValueFromIndexEntryStep.ScanFallback decimalScanFor(final IndexSearchDescriptor desc, final DocumentType type,
+  private static GetValueFromIndexEntryStep.ScanFallback looseScanFor(final IndexSearchDescriptor desc, final DocumentType type,
       final Set<String> filterBuckets) {
     if (!(desc.getIndex() instanceof IndexInternal index) || index.getType() != Schema.INDEX_TYPE.HASH
-        || !FetchFromIndexStep.holdsDecimal(index.getKeyTypes()))
+        || !FetchFromIndexStep.holdsLooseKeyType(index.getKeyTypes()))
       return null;
     final AndBlock keyFilter = new AndBlock();
     for (final BooleanExpression block : desc.getSubBlocks())

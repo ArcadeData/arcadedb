@@ -1238,7 +1238,7 @@ final class MatchStepBuilder {
    * The vertex a node pattern pins by an equality on every column of a UNIQUE index, as a key to look up when the count runs
    * (issue #11594), or null when there is no such index or a value of the key is not a literal or a parameter given a scalar
    * value. A null key is not a key: the index holds an entry per record whose key is null, while the equality matches none. Nor is a
-   * DOUBLE or FLOAT value of a DECIMAL column, which can equal several keys.
+   * DOUBLE or FLOAT value of a DECIMAL column, or a FLOAT one of a DOUBLE column, which can equal several keys.
    *
    * @param node    the pattern node, with the equalities of the {@code WHERE} clause added to its property map
    * @param written the node as the pattern writes it, whose own property map is compared through {@link InlineProperties}
@@ -1266,7 +1266,7 @@ final class MatchStepBuilder {
       final boolean fromWrittenMap = written.hasProperties() && written.getProperties().get(keys.get(i)) == declared;
       key[i] = fromWrittenMap ? indexKey : RidTextKeys.keyFor(indexKey, index.getKeyTypes(), i);
     }
-    // A DOUBLE or a FLOAT is equal to every decimal that narrows to it, each under a key of its own even in a UNIQUE index: the key pins no
+    // A DOUBLE or a FLOAT is equal to every decimal that narrows to it, and a FLOAT to every double, each under a key of its own even in a UNIQUE index: the key pins no
     // single vertex, and the label walk applies the equality (issue #15849)
     if (FloatingKeyBound.hasLossyDecimal(index.getKeyTypes(), key))
       return null;

@@ -360,8 +360,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
 
       /**
        * A key covering every index column identifies at most one entry per RID; a shorter one matches a contiguous range of the
-       * ordered index, which only the range cursor can walk. A DOUBLE or FLOAT value of a DECIMAL column is equal to every decimal
-       * that narrows to it, each held under a key of its own, so the keys from the decimal below to the one above are read, and the
+       * ordered index, which only the range cursor can walk. A DOUBLE or FLOAT value of a DECIMAL column, or a FLOAT one of a DOUBLE
+       * column, is equal to every key that narrows to it, so the keys from the one below to the one above are read, and the
        * inline map and the WHERE filter keep the equal ones (issue #14700). The index of a relationship seek is always an ordered one.
        */
       private IndexCursor openKeyCursor(final TypeIndex guardable, final Object[] key) {

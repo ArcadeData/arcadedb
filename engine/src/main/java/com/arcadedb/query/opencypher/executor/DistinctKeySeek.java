@@ -50,8 +50,8 @@ import java.util.function.LongSupplier;
  * Streams the records of a list of single-column index keys, opening the next key's cursor only when the current one is
  * drained and returning each RID once. The RIDs remembered are charged to the heap budget all queries share, as in
  * {@code NodeIndexSeek}. Shared by the IN-list seek of {@code MatchNodeStep} and the seeded start of a pattern comprehension
- * (issue #13622), so both read an index the same way. A DOUBLE or FLOAT key of a DECIMAL index is read as the range of the keys around
- * it, which holds every decimal it is equal to: the caller evaluates its predicate on each record (#15794).
+ * (issue #13622), so both read an index the same way. A DOUBLE or FLOAT key of a DECIMAL index, or a FLOAT one of a DOUBLE index, is read
+ * as the range of the keys around it, which holds every key it is equal to: the caller evaluates its predicate on each record (#15794).
  *
  * @author robfrank (ro.franchini@gmail.com)
  */
@@ -85,7 +85,7 @@ public final class DistinctKeySeek implements Iterator<Identifiable> {
    * one committed state; past that the keys are sought one at a time as the caller pulls, so a LIMIT stops the seek early,
    * as in {@code NodeIndexSeek}. Null when a concurrent DDL dropped or rebuilt the index before the first cursor opened,
    * for the scan to answer; once records have been returned, such a failure surfaces as it does on the optimizer path. Null too for
-   * a DOUBLE or FLOAT key of a DECIMAL index with no key order (a hash index), which cannot read the keys around it (#15794).
+   * a DOUBLE or FLOAT key of a DECIMAL index, or a FLOAT one of a DOUBLE index, with no key order (a hash index), which cannot read the keys around it (#15794).
    * A list holding such a key on an ordered index is not read against one committed state: each key is sought as the caller pulls, as
    * {@code NodeIndexSeek} reads a widened seek.
    *
@@ -99,11 +99,11 @@ public final class DistinctKeySeek implements Iterator<Identifiable> {
     try {
       // through the guarded readers: an index a concurrent CREATE, REBUILD or DROP INDEX is changing answers short with no error
       // otherwise (issue #14062)
-      final boolean aroundDecimals = holdsLossyDecimal(index, keys);
-      if (aroundDecimals && !index.supportsOrderedIterations())
+      final boolean aroundKey = holdsLooseBound(index, keys);
+      if (aroundKey && !index.supportsOrderedIterations())
         return null;
       final IndexCursor consistent =
-          aroundDecimals ? null : ConsistentKeyLookup.lookupCursorForQuery(context.getDatabase(), index, keys);
+          aroundKey ? null : ConsistentKeyLookup.lookupCursorForQuery(context.getDatabase(), index, keys);
       first = consistent != null ? consistent : openKey(index, keys.getFirst());
       nextKey = consistent != null ? keys.size() : 1;
       if (!index.isUnchangedSince(subIndexes)) {
@@ -120,9 +120,9 @@ public final class DistinctKeySeek implements Iterator<Identifiable> {
     return new DistinctKeySeek(context, operation, index, keys, first, nextKey, true);
   }
 
-  private static boolean holdsLossyDecimal(final TypeIndex index, final List<Object[]> keys) {
+  private static boolean holdsLooseBound(final TypeIndex index, final List<Object[]> keys) {
     final Type[] keyTypes = index.getKeyTypes();
-    if (keyTypes == null || keyTypes.length == 0 || keyTypes[0] != Type.DECIMAL)
+    if (keyTypes == null || keyTypes.length == 0 || !FloatingKeyBound.canBeLoose(keyTypes[0]))
       return false;
     for (int i = 0; i < keys.size(); i++)
       if (FloatingKeyBound.hasLossyDecimal(keyTypes, keys.get(i)))
@@ -130,7 +130,7 @@ public final class DistinctKeySeek implements Iterator<Identifiable> {
     return false;
   }
 
-  /** The entries of one key, or of the keys around it when it is a DOUBLE or a FLOAT sought in a DECIMAL index. */
+  /** The entries of one key, or of the keys around it when it is equal to several of them, see {@link FloatingKeyBound#isLoose}. */
   private static IndexCursor openKey(final TypeIndex index, final Object[] key) {
     final Type[] keyTypes = index.getKeyTypes();
     return FloatingKeyBound.hasLossyDecimal(keyTypes, key) ?

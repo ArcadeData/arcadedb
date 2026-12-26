@@ -166,4 +166,50 @@ class FloatingKeyBoundTest {
     assertThat(widened).containsExactly(new BigDecimal(Math.nextUp(0.3d)), 7, new BigDecimal("0.5"));
     assertThat(key[0]).as("a copy").isEqualTo(0.3d);
   }
+
+  // Regression: #15884
+  @Test
+  void aFiniteFloatBoundIsLooseForADoubleKey() {
+    assertThat(FloatingKeyBound.isLoose(BinaryTypes.TYPE_DOUBLE, 0.1f)).isTrue();
+    assertThat(FloatingKeyBound.isLossy(BinaryTypes.TYPE_DOUBLE, 0.1f)).isTrue();
+    // a float that is the double of its text is equal to the doubles around it all the same
+    assertThat(FloatingKeyBound.isLoose(BinaryTypes.TYPE_DOUBLE, 0.5f)).isTrue();
+    assertThat(FloatingKeyBound.isLoose(BinaryTypes.TYPE_DOUBLE, 0f)).isTrue();
+    assertThat(FloatingKeyBound.isLoose(BinaryTypes.TYPE_DOUBLE, Float.NaN)).isFalse();
+    assertThat(FloatingKeyBound.isLoose(BinaryTypes.TYPE_DOUBLE, Float.POSITIVE_INFINITY)).isFalse();
+    // the point lookups stay point lookups
+    assertThat(FloatingKeyBound.isLoose(BinaryTypes.TYPE_DOUBLE, 0.1d)).isFalse();
+    assertThat(FloatingKeyBound.isLoose(BinaryTypes.TYPE_FLOAT, 0.1f)).isFalse();
+    assertThat(FloatingKeyBound.isLoose(BinaryTypes.TYPE_FLOAT, 0.1d)).isFalse();
+    // rounded, but equal to no more than one key
+    assertThat(FloatingKeyBound.isLoose(BinaryTypes.TYPE_DOUBLE, TWO_53 + 1)).isFalse();
+    assertThat(FloatingKeyBound.isLoose(BinaryTypes.TYPE_DOUBLE, null)).isFalse();
+  }
+
+  // Regression: #15884
+  @Test
+  void theWidenedBoundsOfAFloatOnADoubleKeyHoldEveryDoubleThatNarrowsToIt() {
+    assertThat(FloatingKeyBound.rounded(BinaryTypes.TYPE_DOUBLE, 0.1f)).isEqualTo(0.1d);
+    for (final float bound : new float[] { 0.1f, -0.1f, 0.5f, 1f, 0f, -0f, Float.MIN_VALUE, Float.MIN_NORMAL, 16777216f, Float.MAX_VALUE,
+        -Float.MAX_VALUE }) {
+      final double below = (Double) FloatingKeyBound.below(BinaryTypes.TYPE_DOUBLE, bound);
+      final double above = (Double) FloatingKeyBound.above(BinaryTypes.TYPE_DOUBLE, bound);
+      assertThat(below).as("below %s", bound).isFinite().isLessThan(bound);
+      assertThat(above).as("above %s", bound).isFinite().isGreaterThan(bound);
+      assertThat(Type.widenFloat(bound)).as("the decimal reading of %s", bound).isBetween(below, above);
+      // the ends narrow to other floats, so nothing beyond them is equal to the bound
+      assertThat(Type.numbersEqual(bound, below)).as("below %s", bound).isFalse();
+      assertThat(Type.numbersEqual(bound, above)).as("above %s", bound).isFalse();
+    }
+  }
+
+  // Regression: #15884
+  @Test
+  void aKeyIsWidenedInTheDoubleSlotsThatHoldAFloat() {
+    final Type[] keyTypes = { Type.DOUBLE, Type.FLOAT, Type.DOUBLE, null };
+    final Object[] key = { 0.1f, 0.1f, 0.1d, 0.1f };
+    assertThat(FloatingKeyBound.hasLossyDecimal(keyTypes, key)).isTrue();
+    assertThat(FloatingKeyBound.widenedDecimals(keyTypes, key, false)).containsExactly((double) Math.nextDown(0.1f), 0.1f, 0.1d, 0.1f);
+    assertThat(FloatingKeyBound.widenedDecimals(keyTypes, key, true)).containsExactly((double) Math.nextUp(0.1f), 0.1f, 0.1d, 0.1f);
+  }
 }

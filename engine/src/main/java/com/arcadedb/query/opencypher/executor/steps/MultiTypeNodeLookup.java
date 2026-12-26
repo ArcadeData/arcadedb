@@ -238,7 +238,7 @@ public final class MultiTypeNodeLookup implements AutoCloseable {
 
   /**
    * The records whose key lies between {@code from} and {@code to}, both inclusive, read as {@link #prefixSeek} reads them: the
-   * range of a prefix, or the keys around a DOUBLE or FLOAT value that a DECIMAL key is read loosely against (issue #14700).
+   * range of a prefix, or the keys around a value that equals several of them ({@link FloatingKeyBound#isLoose}).
    *
    * @param readWhole true to read every entry before returning, as {@link #lookupByKey} does for the entries of one key: a
    *                  statement that writes a column of the index must not be left to walk the range, as an entry it moves is read
@@ -317,22 +317,22 @@ public final class MultiTypeNodeLookup implements AutoCloseable {
    * index does not do (issue #7021).
    * <p>
    * Null when the index cannot answer and the caller has to scan: a concurrent DDL dropped or rebuilt it, or the key holds a DOUBLE or
-   * FLOAT value in a DECIMAL slot of an index with no key order (a hash index), which cannot read the keys around it (issue #15849).
+   * FLOAT value in a DECIMAL slot, or a FLOAT one in a DOUBLE slot, of an index with no key order (a hash index), which cannot read the keys around it (issue #15849).
    */
   Iterator<Identifiable> lookupByKey(final TypeIndex index, final String label, final String[] propertyNames,
       final Object[] propertyValues) {
-    // A DOUBLE or FLOAT value is equal to every decimal that narrows to it, where the index holds each under a key of its own: the keys
+    // A DOUBLE or FLOAT value is equal to every decimal that narrows to it, and a FLOAT to every double, where the index holds each under a key of its own: the keys
     // around it are read, and the properties of the pattern and the WHERE filter, evaluated on each candidate, keep the equal ones
-    final boolean lossyDecimalKey;
+    final boolean looseKey;
     try {
-      lossyDecimalKey = FloatingKeyBound.hasLossyDecimal(index.getKeyTypes(), propertyValues);
-      if (lossyDecimalKey && !index.supportsOrderedIterations())
+      looseKey = FloatingKeyBound.hasLossyDecimal(index.getKeyTypes(), propertyValues);
+      if (looseKey && !index.supportsOrderedIterations())
         return null;
     } catch (final IndexException e) {
       // dropped or rebuilt since the plan named it (a plan kept for every row of an execution, #15778): the caller scans the type
       return null;
     }
-    if (lossyDecimalKey)
+    if (looseKey)
       return rangeSeek(index, label, FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, false),
           FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, true), true);
     final Iterator<Identifiable> cursor;

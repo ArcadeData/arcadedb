@@ -35,7 +35,6 @@ import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.Schema;
-import com.arcadedb.schema.Type;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -277,8 +276,8 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
             leftValues[i] = value;
       if (value == null)
         return null; // a null equals nothing
-      // Cypher reads a float through its decimal form: the index would widen its bits instead
-      values.put(key.getKey(), value instanceof Float f ? Type.widenFloat(f) : value);
+      // A FLOAT is sought as it is: the lookup reads the keys of a DOUBLE index around it (#15884)
+      values.put(key.getKey(), value);
     }
 
     final MultiTypeNodeIndexPlan forAnyValue = executionPlan.forAnyValue(context);

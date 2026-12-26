@@ -512,7 +512,7 @@ class DecimalDoubleBoundTest extends TestHelper {
   @Test
   void aHashIndexIsStillSoughtByAnExactKeyAndTheProfileSaysWhenTheLabelIsScanned() {
     createHashTypes();
-    final String scanned = "read by NodeByLabelScan: a hash index cannot find every DECIMAL a DOUBLE or FLOAT equals";
+    final String scanned = "read by NodeByLabelScan: a hash index cannot find every key a DOUBLE or FLOAT equals";
     final String query = "MATCH (n:HU {m: $p}) RETURN n.id AS id";
     assertThat(cypherProfile(query, "p", new BigDecimal("0.3"))).contains("NodeIndexSeek(n:HU)").doesNotContain("NodeByLabelScan");
     assertThat(cypherIds(query, "p", new BigDecimal("0.3"))).containsExactly(2);
@@ -740,6 +740,49 @@ class DecimalDoubleBoundTest extends TestHelper {
       assertThat(ids(type, "l CONTAINSANY [0.3, 0.5]")).as(type).containsExactly(1, 2, 4, 7);
       assertThat(ids(type, "l CONTAINSALL [0.3, 8]")).as(type).containsExactly(1, 2, 7);
     }
+  }
+
+  // Regression: #15884
+  @Test
+  void aTreeIndexByItemFindsEveryDecimalItemADoubleEquals() {
+    for (final String type : new String[] { "TN", "TI" }) {
+      database.command("sql", "CREATE VERTEX TYPE " + type);
+      database.command("sql", "CREATE PROPERTY " + type + ".l LIST OF DECIMAL");
+    }
+    database.command("sql", "CREATE INDEX ON TI (l BY ITEM) NOTUNIQUE");
+    database.transaction(() -> {
+      for (final String type : new String[] { "TN", "TI" })
+        for (int i = 0; i < DECIMALS.length; i++)
+          database.newVertex(type).set("id", i + 1, "l", List.of(new BigDecimal("8"), DECIMALS[i])).save();
+    });
+    for (final String type : new String[] { "TN", "TI" }) {
+      assertThat(ids(type, "l CONTAINS 0.3")).as(type).containsExactly(1, 2, 7);
+      assertThat(ids(type, "l CONTAINSANY [0.3, 0.5]")).as(type).containsExactly(1, 2, 4, 7);
+      assertThat(ids(type, "l CONTAINSALL [0.3, 8]")).as(type).containsExactly(1, 2, 7);
+    }
+  }
+
+  // Regression: #15884
+  @Test
+  void theRowsOfADoublePrefixAreInTheOrderAsked() {
+    database.command("sql", "CREATE VERTEX TYPE OI");
+    database.command("sql", "CREATE PROPERTY OI.m DECIMAL");
+    database.command("sql", "CREATE PROPERTY OI.id INTEGER");
+    database.command("sql", "CREATE INDEX ON OI (m, id) NOTUNIQUE");
+    database.transaction(() -> {
+      for (int i = 0; i < DECIMALS.length; i++)
+        database.newVertex("OI").set("id", i + 1, "m", DECIMALS[i]).save();
+    });
+    final String plan;
+    try (final ResultSet rs = database.query("sql", "EXPLAIN SELECT id FROM OI WHERE m = ? ORDER BY id", new BigDecimal("0.3"))) {
+      plan = rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+    }
+    assertThat(plan).as("one key, whose rows are in order").contains("FETCH FROM INDEX").doesNotContain("ORDER BY");
+    assertThat(ids("OI", "m = ?", new BigDecimal("0.3"))).containsExactly(2);
+    // the same statement, run with a value that equals several keys: 0.29999999999999999 (7), 0.3 (2) and 0.30000000000000001 (1)
+    assertThat(ids("OI", "m = ?", 0.3d)).containsExactly(1, 2, 7);
+    assertThat(ids("OI", "m = 0.3")).containsExactly(1, 2, 7);
+    assertThat(cypherIds("MATCH (n:OI) WHERE n.m = 0.3 RETURN n.id AS id ORDER BY n.id")).containsExactly(1, 2, 7);
   }
 
   private int affected(final String command, final Object... parameters) {

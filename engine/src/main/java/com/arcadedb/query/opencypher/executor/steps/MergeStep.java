@@ -1685,12 +1685,12 @@ public class MergeStep extends AbstractExecutionStep {
 
     final Iterator<Identifiable> cursor;
     try {
-      // A DOUBLE or a FLOAT is equal to every decimal that narrows to it, each under a key of its own: the keys around it are read as a
+      // A DOUBLE or a FLOAT is equal to every decimal that narrows to it, and a FLOAT to every double, each under a key of its own: the keys around it are read as a
       // prefix is, and the caller keeps the equal ones. A hash index cannot read them, so the scan answers (issue #15849)
-      final boolean lossyDecimalKey = FloatingKeyBound.hasLossyDecimal(bestIndex.getKeyTypes(), propertyValues);
-      if (lossyDecimalKey && !bestIndex.supportsOrderedIterations())
+      final boolean looseKey = FloatingKeyBound.hasLossyDecimal(bestIndex.getKeyTypes(), propertyValues);
+      if (looseKey && !bestIndex.supportsOrderedIterations())
         return null;
-      cursor = bestWholeKey && !lossyDecimalKey ?
+      cursor = bestWholeKey && !looseKey ?
           context.getDatabase().lookupByKey(label, propertyNames, propertyValues) :
           ConsistentKeyLookup.prefixForQuery(context.getDatabase(), bestIndex, propertyValues);
     } catch (final IndexException e) {
