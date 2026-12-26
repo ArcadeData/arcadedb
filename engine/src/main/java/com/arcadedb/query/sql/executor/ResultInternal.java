@@ -29,9 +29,13 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
+import com.arcadedb.utility.DateUtils;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.serializer.json.JSONObject;
 
+import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
+import java.time.temporal.Temporal;
 import java.util.*;
 import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
@@ -567,6 +571,33 @@ public class ResultInternal implements Result {
   }
 
   /**
+   * A column of a row as JSON: a DATE column is epoch days whatever class the database's date implementation gives it
+   * ({@code LocalDate}, {@code LocalDateTime}, {@code Date}, {@code Calendar}), as {@code JsonSerializer} writes a DATE column of a
+   * record row (issue #13129); anything else is {@link Result#valueToJSON(Object)}. The declared type is asked only for a value
+   * that could be a date.
+   */
+  static Object columnToJSON(final Result row, final String name, final Object val) {
+    if (val instanceof Date || val instanceof Calendar || val instanceof Temporal) {
+      final Type type = val instanceof LocalDate ? Type.DATE : row.getPropertyType(name);
+      if (type == Type.DATE)
+        return DateUtils.dateToEpochDays(val);
+      // a DATETIME is epoch milliseconds whatever class holds it, as JsonSerializer writes it
+      if (type == Type.DATETIME)
+        return DateUtils.dateTimeToTimestamp(val, ChronoUnit.MILLIS);
+    }
+    return row.valueToJSON(val);
+  }
+
+  /** The type and the source column of each column of this projection row, or null: see {@link #setProjectionSource}. */
+  public DocumentType getProjectionSourceType() {
+    return projectionSourceType;
+  }
+
+  public Map<String, String> getProjectionSourceColumns() {
+    return projectionSourceColumns;
+  }
+
+  /**
    * Falls back to the element when content lacks the key, so the same caveat as
    * {@link #getProperty(String, Object)} applies: it can resolve a name {@link #getPropertyNames()} omits.
    */
@@ -810,7 +841,7 @@ public class ResultInternal implements Result {
       putStructuralAttributes(result::put);
 
     for (final String prop : getPropertyNames())
-      result.put(prop, valueToJSON(getProperty(prop)));
+      result.put(prop, columnToJSON(this, prop, getProperty(prop)));
 
     return result;
   }
