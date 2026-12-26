@@ -382,7 +382,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
    * by-item index) the record is served as loaded, as before.
    */
   boolean isStillInRange(final Document record, final Object entryKey) {
-    if (isKeyOf(record, entryKey) || !canVerifyKeys() || mayBeKeyOf(record, entryKey))
+    if (isKeyOf(record, entryKey) || !canVerifyKeys() || index.getType().isExactKeyLookup() && mayBeKeyOf(record, entryKey))
       return true;
     return new SeekCheck(condition, additionalRangeCondition).matches(record, context);
   }
