@@ -3303,6 +3303,8 @@ public enum Type {
     else if (value instanceof ZonedDateTime time)
       return new Date(TimeUnit.MILLISECONDS.convert(time.toEpochSecond(), TimeUnit.SECONDS) +//
           time.getLong(ChronoField.MILLI_OF_SECOND));
+    else if (value instanceof OffsetDateTime offset)
+      return new Date(offset.toInstant().toEpochMilli());
     else if (value instanceof LocalDate date)
       return new Date(date.toEpochDay() * DateUtils.MS_IN_A_DAY);
     else if (value instanceof String valueAsString) {
