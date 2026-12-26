@@ -1207,6 +1207,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         final DocumentType type = schema.getType(typeName);
 
         final AtomicBoolean continueScan = new AtomicBoolean(true);
+        final DatabaseContext.DatabaseContextTL context = checkDatabaseIsOpenAndGetContext(false, null);
 
         for (final Bucket b : type.getBuckets(polymorphic)) {
           // A record is of the type that owns its bucket, not of the type the scan was asked for (#11066): the
@@ -1226,9 +1227,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
             @Override
             public boolean onRecord(final RID rid, final Binary view, final boolean fromOwnImage, final long readInTransaction) {
-              final Document record = (Document) recordFactory.newImmutableRecord(wrappedDatabaseInstance, recordType, rid,
-                  view, null);
-              markScanned(record, fromOwnImage, readInTransaction);
+              Document record = (Document) writtenByTransaction(context, rid);
+              if (record == null) {
+                record = (Document) recordFactory.newImmutableRecord(wrappedDatabaseInstance, recordType, rid, view, null);
+                markScanned(record, fromOwnImage, readInTransaction);
+              }
               continueScan.set(callback.onRecord(record));
               return continueScan.get();
             }
@@ -1456,6 +1459,13 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       final LocalBucket bucket = schema.getBucketById(rid.getBucketId(), false);
       return bucket != null && bucket.existsRecord(rid);
     });
+  }
+
+  // An update reaches the pages a scan reads only at the commit, so a record the running transaction has written is answered
+  // from the transaction (#16031). Asked per record: a callback may commit and begin another transaction.
+  private static Record writtenByTransaction(final DatabaseContext.DatabaseContextTL context, final RID rid) {
+    final TransactionContext tx = context.getLastTransaction();
+    return tx != null ? tx.getWrittenRecord(rid) : null;
   }
 
   /**
