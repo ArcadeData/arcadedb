@@ -5246,6 +5246,12 @@ public class TransactionContext implements Transaction {
       throw new TransactionException("Transaction cannot be committed: " + rollbackOnlyReason
           + ". Roll it back and retry");
 
+    // What a statement that still runs has left half applied (see StatementSavepoint.nestedStatementFailed) is judged when it ends, and a
+    // commit inside it comes before that. Not marked here: the statement can still fail and be taken back, and the transaction goes on
+    if (statement != null && statement.getNestedFailure() != null)
+      throw new TransactionException("Transaction cannot be committed: an operation of the statement that is running failed after a part of "
+          + "it was written (" + statement.getNestedFailure().getClass().getSimpleName() + "). Let the statement fail, or roll back");
+
     // Issue #9680: a statement terminated on request does not publish what it wrote, even when it reached its commit
     // without passing a check on the way. Same placement as the refusal above and for the same reason: the status has
     // not moved yet, so the caller's error handling rolls the transaction back.

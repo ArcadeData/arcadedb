@@ -682,10 +682,15 @@ public class GraphEngine {
     recordCreated(edge.getType(), edge, fromVertex.getIdentity(), toVertex.getIdentity());
     // EVERY LIGHTWEIGHT EDGE IS CREATED THROUGH HERE (Java API, SQL, Cypher, async): A REGULAR ONE WAS ALREADY REPORTED
     // BY ITS RECORD'S save(). A LISTENER THAT THROWS FAILS THE CREATION, AS A RECORD LISTENER DOES: THE APPEND ABOVE IS
-    // IN THE SAME TRANSACTION, SO ITS ROLLBACK TAKES THE EDGE BACK OUT
+    // IN THE SAME TRANSACTION, SO ITS ROLLBACK TAKES THE EDGE BACK OUT, AND A COMMIT IS REFUSED
     if (edge instanceof LightEdge)
-      for (final EdgeWriteListener listener : edgeWriteListeners)
-        listener.onLightEdgeCreated(edge);
+      try {
+        for (final EdgeWriteListener listener : edgeWriteListeners)
+          listener.onLightEdgeCreated(edge);
+      } catch (final RuntimeException | Error e) {
+        failedHalfway(database, "creating an edge of type '" + edge.getTypeName() + "'", e);
+        throw e;
+      }
   }
 
   /**
