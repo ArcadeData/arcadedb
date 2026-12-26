@@ -71,7 +71,6 @@ import java.io.File;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.lang.reflect.Field;
-import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
@@ -154,11 +153,9 @@ class ProductQuantizationTest {
       assertThat(pqVectors).isNotNull();
       final VectorSimilarityFunction similarity = VectorSimilarityFunction.EUCLIDEAN;
       // The graph numbers its nodes by ordinal; the vid of an ordinal is found by the vector it holds
-      final java.lang.reflect.Method searchVectorValues = LSMVectorIndex.class.getDeclaredMethod("searchVectorValues", int[].class);
-      searchVectorValues.setAccessible(true);
       final int[] ordinalToVectorId = index.getOrdinalToVectorIdForTest();
       assertThat(ordinalToVectorId).hasSize(VECTORS);
-      final RandomAccessVectorValues stored = (RandomAccessVectorValues) searchVectorValues.invoke(index, (Object) ordinalToVectorId);
+      final RandomAccessVectorValues stored = index.scorers().searchVectorValues(ordinalToVectorId);
       final java.util.Map<Integer, Integer> vidOfHash = new java.util.HashMap<>();
       for (int vid = 0; vid < VECTORS; vid++)
         vidOfHash.put(java.util.Arrays.hashCode(base[vid]), vid);
@@ -512,12 +509,12 @@ class ProductQuantizationTest {
     @Test
     void theTrainingSampleIsSortedDistinctInRangeAndTheSameEveryTime() {
       for (final int[] shape : new int[][] { { 3000, 500 }, { 10, 10 }, { 1_000_000, 37 }, { 5, 1 } }) {
-        final int[] sample = LSMVectorIndex.sampleOrdinals(shape[0], shape[1]);
+        final int[] sample = VectorProductQuantization.sampleOrdinals(shape[0], shape[1]);
         assertThat(sample).hasSize(shape[1]);
         assertThat(sample).isSorted().doesNotHaveDuplicates();
         assertThat(sample[0]).isGreaterThanOrEqualTo(0);
         assertThat(sample[sample.length - 1]).isLessThan(shape[0]);
-        assertThat(LSMVectorIndex.sampleOrdinals(shape[0], shape[1])).isEqualTo(sample);
+        assertThat(VectorProductQuantization.sampleOrdinals(shape[0], shape[1])).isEqualTo(sample);
       }
     }
 
@@ -782,17 +779,7 @@ class ProductQuantizationTest {
     void codesOfAnotherGraphAreRebuiltByTheStalePrefixReuse() throws IOException {
       build(NUM_VECTORS);
 
-      try (final DatabaseFactory factory = new DatabaseFactory(dbPath)) {
-        final Database db = factory.open();
-        try {
-          insert(db, NUM_VECTORS, NUM_VECTORS + 50);
-          ((DatabaseInternal) db).kill();
-          db.close();
-        } finally {
-          if (db.isOpen())
-            db.close();
-        }
-      }
+      insertFiftyAndCrash();
 
       final LSMVectorIndexPQFile pqFile = pqFile();
       assertThat(pqFile.loadPQ()).isTrue();
@@ -827,6 +814,45 @@ class ProductQuantizationTest {
           }
         } finally {
           db.drop();
+        }
+      }
+    }
+
+    /** Codes that are the graph's are bound to the prefix, or an approximate search has none until the next build. */
+    @Test
+    void codesOfThePersistedGraphAreKeptByTheStalePrefixReuse() {
+      build(NUM_VECTORS);
+      insertFiftyAndCrash();
+
+      final List<String> logs = new ArrayList<>();
+      try (final DatabaseFactory factory = new DatabaseFactory(dbPath)) {
+        final Database db = factory.open();
+        LSMVectorIndex.acquireAllRebuildPermitsForTest();
+        try {
+          final LSMVectorIndex index = vectorIndex(db);
+          capturingLogs(logs, () -> index.findNeighborsFromVector(embedding(1), 5, 64));
+
+          assertThat(index.getStats().get("stalePrefixGraphReuses")).as("precondition: the prefix reuse ran").isEqualTo(1L);
+          assertThat(index.getPQVectorCount()).isEqualTo(NUM_VECTORS);
+          assertThat(index.pqCodesForPublishedGraphForTest()).as("bound to the prefix it published (issue #10786)").isNotNull();
+          assertThat(logs).as("and kept the codes").noneMatch(m -> m.contains("Building Product Quantization"));
+        } finally {
+          LSMVectorIndex.releaseAllRebuildPermitsForTest();
+          db.drop();
+        }
+      }
+    }
+
+    private void insertFiftyAndCrash() {
+      try (final DatabaseFactory factory = new DatabaseFactory(dbPath)) {
+        final Database db = factory.open();
+        try {
+          insert(db, NUM_VECTORS, NUM_VECTORS + 50);
+          ((DatabaseInternal) db).kill();
+          db.close();
+        } finally {
+          if (db.isOpen())
+            db.close();
         }
       }
     }
@@ -1175,7 +1201,7 @@ class ProductQuantizationTest {
       insert(VECTORS);
       index.buildVectorGraphNow();
 
-      final LSMVectorIndex.PQCodes previous = index.pqCodesForTest();
+      final VectorProductQuantization.PQCodes previous = index.pqCodesForTest();
       assertThat(previous).as("the fixture must have PQ codes to go stale").isNotNull();
       assertThat(index.pqCodesForPublishedGraphForTest()).as("a settled build searches with its own codes")
           .isSameAs(previous.codes());
@@ -1215,7 +1241,7 @@ class ProductQuantizationTest {
       insert(VECTORS);
       index.buildVectorGraphNow();
 
-      final LSMVectorIndex.PQCodes codes = index.pqCodesForTest();
+      final VectorProductQuantization.PQCodes codes = index.pqCodesForTest();
       assertThat(codes.ordinalMap()).isSameAs(index.getOrdinalToVectorIdForTest());
       assertThat(nearest(index, vectors.get(PROBE))).isEqualTo(rids.get(PROBE));
     }
@@ -1312,7 +1338,7 @@ class ProductQuantizationTest {
       insert(VECTORS, false);
       index.buildVectorGraphNow();
       assertThat(index.getLastPqReusedCodes()).as("the first build trains").isZero();
-      final LSMVectorIndex.PQCodes first = index.pqCodesForTest();
+      final VectorProductQuantization.PQCodes first = index.pqCodesForTest();
       assertThat(first.stats().trainedAtCount()).isEqualTo(VECTORS);
       assertThat(first.stats().baselineError()).isPositive();
 
@@ -1321,7 +1347,7 @@ class ProductQuantizationTest {
       delete(10);
       index.buildVectorGraphNow();
 
-      final LSMVectorIndex.PQCodes second = index.pqCodesForTest();
+      final VectorProductQuantization.PQCodes second = index.pqCodesForTest();
       assertThat(second.quantization()).as("the codebook is kept").isSameAs(first.quantization());
       assertThat(second.stats()).as("and so are the statistics it was trained with").isEqualTo(first.stats());
       assertThat(index.getLastPqReusedCodes()).as("every surviving vector keeps its code").isEqualTo(VECTORS - 10);
@@ -1474,14 +1500,14 @@ class ProductQuantizationTest {
       insert(VECTORS, false);
       final LSMVectorIndex built = indexOf();
       built.buildVectorGraphNow();
-      final LSMVectorIndex.PQCodes held = built.pqCodesForTest();
+      final VectorProductQuantization.PQCodes held = built.pqCodesForTest();
       // Same content, another array: bound to a map that is not the resident one
       built.setPqCodesForTest(held.boundTo(held.ordinalMap().clone()));
 
       delete(50);
       database.command("sql", "COMPACT INDEX `Embedding[vector]`");
       final LSMVectorIndex index = indexOf();
-      final LSMVectorIndex.PQCodes afterCompaction = index.pqCodesForTest();
+      final VectorProductQuantization.PQCodes afterCompaction = index.pqCodesForTest();
       assertThat(afterCompaction.ordinalMap() == null || afterCompaction.ordinalMap() == index.getOrdinalToVectorIdForTest())
           .as("never left bound to the map of the reissued ids").isTrue();
 
@@ -1496,12 +1522,12 @@ class ProductQuantizationTest {
     /** The merge of two ascending ordinal maps: a vector id found in both names its previous ordinal, any other one -1. */
     @Test
     void previousOrdinalsAreMatchedByVectorId() {
-      assertThat(LSMVectorIndex.previousOrdinalsOf(new int[] { 1, 3, -1, 7, 9 }, new int[] { 0, 1, 7, 8, 9, 12 }))
+      assertThat(VectorProductQuantization.previousOrdinalsOf(new int[] { 1, 3, -1, 7, 9 }, new int[] { 0, 1, 7, 8, 9, 12 }))
           .containsExactly(-1, 0, 3, -1, 4, -1);
-      assertThat(LSMVectorIndex.previousOrdinalsOf(new int[0], new int[] { 4 })).containsExactly(-1);
+      assertThat(VectorProductQuantization.previousOrdinalsOf(new int[0], new int[] { 4 })).containsExactly(-1);
     }
 
-    private void assertCodesAreTheEncodingOfTheirVectors(final LSMVectorIndex index, final LSMVectorIndex.PQCodes codes) {
+    private void assertCodesAreTheEncodingOfTheirVectors(final LSMVectorIndex index, final VectorProductQuantization.PQCodes codes) {
       final int[] ordinalMap = codes.ordinalMap();
       final VectorLocationIndex locations = index.residentLocationsForTest();
       assertThat(locations).as("the build materialised the locations").isNotNull();
@@ -2873,14 +2899,11 @@ class ProductQuantizationTest {
           new PqFileAtomicRewrite.FailingPQVectors(pq, liveCodes.count(), 64) :
           new PqFileAtomicRewrite.FailingPQVectors(pq, liveCodes.count(), 64, failure);
 
-      final Method persist = LSMVectorIndex.class.getDeclaredMethod("persistProductQuantization", ProductQuantization.class,
-          PQVectors.class, int[].class, Long.class, LSMVectorIndexPQFile.CodebookStats.class);
-      persist.setAccessible(true);
       Throwable escaped = null;
       try {
-        persist.invoke(index, pq, failing, index.getOrdinalToVectorIdForTest(), null, index.pqCodesForTest().stats());
-      } catch (final InvocationTargetException e) {
-        escaped = e.getCause();
+        index.persistProductQuantization(pq, failing, index.getOrdinalToVectorIdForTest(), null, index.pqCodesForTest().stats());
+      } catch (final Throwable e) {
+        escaped = e;
       }
 
       assertThat(pqPath)
@@ -2964,24 +2987,18 @@ class ProductQuantizationTest {
       assertThat((boolean) hasPersistedGraph.invoke(graphFile)).isTrue();
 
       final ReentrantLock graphBuildLock = (ReentrantLock) field("graphBuildLock").get(reopened);
-      final Method decide = LSMVectorIndex.class.getDeclaredMethod("loadPersistedGraphOrDecidePrefix");
-      decide.setAccessible(true);
-      final Object check;
+      final VectorGraphLoader.PersistedGraphCheck check;
       graphBuildLock.lock();
       try {
-        check = decide.invoke(reopened);
+        check = reopened.graphLoader().loadPersistedGraphOrDecidePrefix();
       } finally {
         graphBuildLock.unlock();
       }
 
-      final Method fullyLoaded = check.getClass().getDeclaredMethod("fullyLoaded");
-      fullyLoaded.setAccessible(true);
-      final Method prefix = check.getClass().getDeclaredMethod("prefix");
-      prefix.setAccessible(true);
-      assertThat((boolean) fullyLoaded.invoke(check))
+      assertThat(check.fullyLoaded())
           .as("PRODUCT quantization without PQ data to use must rebuild the graph from scratch, not load it")
           .isFalse();
-      assertThat(prefix.invoke(check)).isNull();
+      assertThat(check.prefix()).isNull();
       assertThat(fragment.hasUsableData()).as("the decision tried the load, and the fragment failed it").isFalse();
     }
 
@@ -3024,8 +3041,8 @@ class ProductQuantizationTest {
       return (LSMVectorIndex) typeIndex.getIndexesOnBuckets()[0];
     }
 
-    private static LSMVectorIndexPQFile pqFileOf(final LSMVectorIndex index) throws Exception {
-      return (LSMVectorIndexPQFile) field("pqFile").get(index);
+    private static LSMVectorIndexPQFile pqFileOf(final LSMVectorIndex index) {
+      return index.productQuantization().pqFile();
     }
 
     private static Field field(final String name) throws Exception {

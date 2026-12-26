@@ -148,7 +148,7 @@ class FullTextFuzzyMatchingCostTest extends TestHelper {
 
     // the same walk with no deadline completes, and expands the clause to the keys one edit from the term and to the term itself
     final Map<FuzzyQuery, Set<String>> expansions = FullTextQueryExecutor.selectFuzzyExpansions(buckets, query,
-        WorkGuard.forDeadline("the test", Long.MAX_VALUE), null);
+        WorkGuard.forDeadline("the test", Long.MAX_VALUE), null).keys();
     assertThat(expansions).hasSize(1);
     assertThat(expansions.values().iterator().next()).hasSize(3);
   }

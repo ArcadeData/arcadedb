@@ -22,11 +22,12 @@ import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
+import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.TargetLabels;
 import com.arcadedb.query.opencypher.ast.Direction;
-import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
@@ -54,6 +55,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * Execution step for variable-length path patterns.
@@ -177,11 +179,11 @@ public class ExpandPathStep extends AbstractExecutionStep implements DistinctEnd
 
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
     final GAVDistinctEndpointTraverser viewTraverser = createViewTraverser(context);
-    // The view tests at most one static label on the node id; anything else in the target pattern is tested on the vertex
+    // The view tests the labels on the node id. This step hands it at most one static label, and tests the rest on the vertex
     final boolean countableByView = targetNodePattern == null || (!targetNodePattern.hasProperties()
         && !targetNodePattern.hasDynamicLabels() && targetNodePattern.getLabels().size() <= 1);
-    final String viewLabel = countableByView && targetNodePattern != null && targetNodePattern.hasLabels() ?
-        targetNodePattern.getLabels().getFirst() : null;
+    final TargetLabels viewLabels = countableByView && targetNodePattern != null ?
+        TargetLabels.of(targetNodePattern.getLabels()) : null;
     final DistinctVertexCounter counted = new DistinctVertexCounter(viewTraverser);
 
     final ResultSet input = prev.syncPull(context, 100);
@@ -191,8 +193,8 @@ public class ExpandPathStep extends AbstractExecutionStep implements DistinctEnd
       if (!(row.getProperty(sourceVariable) instanceof Vertex source))
         continue;
       final Object boundTargetValue = row.getProperty(targetVariable);
-      // A target an earlier OPTIONAL MATCH left null is bound, and a null vertex cannot be reached (#12728)
-      if (boundTargetValue == null && row.hasProperty(targetVariable))
+      // A target an earlier clause bound to null or to a value that is not a node cannot be reached (#12728, #13534)
+      if (isUnmatchableBoundTarget(row, boundTargetValue))
         continue;
       final Vertex boundTarget = boundTargetValue instanceof Vertex vertex ? vertex : null;
       final boolean boundPath = GraphTraverser.isBoundRelationshipList(row, relationshipVariable);
@@ -201,14 +203,14 @@ public class ExpandPathStep extends AbstractExecutionStep implements DistinctEnd
       if (countSources) {
         if (counted.contains(source))
           continue;
-        final int fromView = byView ? viewTraverser.reachesAny(source, excludeSource, viewLabel) : -1;
+        final int fromView = byView ? viewTraverser.reachesAny(source, excludeSource, viewLabels) : -1;
         if (fromView == 1 || (fromView < 0 && nextEnd(endpointsOf(row, source, boundPath, viewTraverser), row, source, boundTarget,
             excludeSource) != null))
           counted.add(source);
         continue;
       }
 
-      if (byView && counted.countThroughView(source, excludeSource, viewLabel))
+      if (byView && counted.countThroughView(source, excludeSource, viewLabels))
         continue;
       final Iterator<Vertex> endpoints = endpointsOf(row, source, boundPath, viewTraverser);
       for (Vertex target = nextEnd(endpoints, row, source, boundTarget, excludeSource); target != null;
@@ -377,13 +379,13 @@ public class ExpandPathStep extends AbstractExecutionStep implements DistinctEnd
             lastResult = prevResults.next();
             final Object sourceObj = lastResult.getProperty(sourceVariable);
 
-            // Check if target variable is already bound (e.g., from a previous MATCH). A target an earlier OPTIONAL MATCH left
-            // null is bound too, and a null vertex cannot be reached (#12728)
+            // Check if target variable is already bound (e.g., from a previous MATCH). A target an earlier clause bound to null
+            // (an OPTIONAL MATCH that found nothing) or to a value that is not a node (a link or a string a WITH projected) is
+            // bound too, and no vertex can be reached as it (#12728, #13534)
             final Object targetObj = lastResult.getProperty(targetVariable);
             boundTarget = targetObj instanceof Vertex vertex ? vertex : null;
-            final boolean nullBoundTarget = targetObj == null && lastResult.hasProperty(targetVariable);
 
-            if (sourceObj instanceof Vertex && !nullBoundTarget) {
+            if (sourceObj instanceof Vertex && !isUnmatchableBoundTarget(lastResult, targetObj)) {
               final Vertex sourceVertex = (Vertex) sourceObj;
               // A relationship list an earlier clause bound to this variable is the whole path: expanding the
               // graph instead ignored the binding and returned every walk the pattern allows (issue #9828)
@@ -415,6 +417,15 @@ public class ExpandPathStep extends AbstractExecutionStep implements DistinctEnd
   }
 
   /**
+   * Whether the row binds the target variable to something no vertex can be: null, as an OPTIONAL MATCH that found nothing leaves
+   * it (#12728), or a value that is not a node, such as a link or a string a WITH projected (#13534). The walk then has no end to
+   * reach for the row, as a bare {@code (m)} over the same binding matches nothing ({@link BoundNodeCheckStep}).
+   */
+  private boolean isUnmatchableBoundTarget(final Result row, final Object boundTargetValue) {
+    return BoundNodeCheckStep.isUnmatchableNodeBinding(row, targetVariable, boundTargetValue);
+  }
+
+  /**
    * Whether a vertex the traversal ended at satisfies the target node pattern (labels, inline properties) and, when the target
    * variable is already bound by an earlier step, is that very vertex.
    */
@@ -438,11 +449,13 @@ public class ExpandPathStep extends AbstractExecutionStep implements DistinctEnd
   /**
    * The walk of the distinct end vertices through a ready Graph Analytical View that covers the pattern's types and every vertex
    * type, or null to walk the records (issue #10548). Asked at execution, where the plan of this step is built: a view the
-   * statement's own uncommitted writes are missing from is never returned. A relationship with an inline property map or
-   * {@code WHERE} tests what no view stores, and walks the records.
+   * statement's own uncommitted writes are missing from is never returned, nor is one to a branch of a UNION next to one that
+   * writes (issue #15997). A relationship with an inline property map or {@code WHERE} tests what no view stores, and walks the
+   * records.
    */
   private GAVDistinctEndpointTraverser createViewTraverser(final CommandContext context) {
-    if (!GraphTraversalProviderRegistry.hasAnyProviders() || !GAVVarLengthExpand.isAnswerableByView(pattern))
+    if (!GraphTraversalProviderRegistry.hasAnyProviders() || !GAVVarLengthExpand.isAnswerableByView(pattern)
+        || GraphViewPins.withholdsNodes(context))
       return null;
     final String[] types = pattern.hasTypes() ? pattern.getTypes().toArray(new String[0]) : new String[0];
     final GraphTraversalProvider provider = GraphTraversalProviderRegistry.findProvider(context, types);
@@ -481,8 +494,13 @@ public class ExpandPathStep extends AbstractExecutionStep implements DistinctEnd
     // Inline WHERE, e.g. -[r:E*1..2 WHERE r.tag = 'ok']->: every traversed relationship must satisfy
     // it, matching the inline property map and the clause-level all(e IN r WHERE ...) spelling. Built
     // per source row so the predicate sees that row's bindings.
-    traverser.withEdgePredicate(pattern.buildInlineWherePredicate(currentResult, context));
+    final Predicate<Edge> edgePredicate = pattern.buildInlineWherePredicate(currentResult, context);
+    traverser.withEdgePredicate(edgePredicate);
     traverser.withContext(context);
+    // Relationships no one reads are followed without loading their records, the rule VarLengthExpand applies (issues #8537, #15725).
+    // The pattern's own variable decides: one the planner made up for relationship uniqueness is compared by identity only
+    traverser.withEdgesUnread((pattern.getVariable() == null || pattern.getVariable().isEmpty())
+        && (pathVariable == null || pathVariable.isEmpty()) && (props == null || props.isEmpty()) && edgePredicate == null);
     return traverser;
   }
 
@@ -535,19 +553,9 @@ public class ExpandPathStep extends AbstractExecutionStep implements DistinctEnd
    * expression may yield a single label or a collection of labels, all of which are required.
    */
   private List<String> resolveEffectiveLabels(final Result currentResult) {
-    final List<String> staticLabels = targetNodePattern.getLabels();
     if (dynamicLabelEvaluator == null)
-      return staticLabels;
-
-    final List<String> labels = new ArrayList<>(staticLabels.size() + targetNodePattern.getDynamicLabels().size());
-    labels.addAll(staticLabels);
-    // (n:A|$([])) is A OR the empty conjunction: every node (issue #12338). Every operand is still evaluated, so a value that
-    // is not a label is the same type error whatever the order of the operands
-    boolean emptyDisjunct = false;
-    for (final Expression dynamicLabel : targetNodePattern.getDynamicLabels())
-      if (!Labels.appendDynamicMatchLabels(labels, dynamicLabelEvaluator.evaluate(dynamicLabel, currentResult, context)))
-        emptyDisjunct = true;
-    return emptyDisjunct && targetNodePattern.isLabelDisjunction() ? List.of() : labels;
+      return targetNodePattern.getLabels();
+    return DynamicNodeLabels.resolveForMatch(targetNodePattern, currentResult, dynamicLabelEvaluator, context);
   }
 
   private boolean matchesTargetProperties(final Vertex vertex, final Result currentResult) {

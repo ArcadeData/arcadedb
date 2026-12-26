@@ -124,18 +124,15 @@ public class CreateEdgesStep extends AbstractExecutionStep {
             throw new CommandExecutionException("Invalid TO vertex for edge");
 
           if (ifNotExists) {
-            if (context.getDatabase().getGraphEngine()
-                .isVertexConnectedTo((VertexInternal) currentFrom, currentTo, Vertex.DIRECTION.OUT, targetClass.getStringValue())) {
-
-              for (Edge existingEdge : context.getDatabase().getGraphEngine()
-                  .getEdges((VertexInternal) currentFrom, Vertex.DIRECTION.OUT, targetClass.getStringValue())) {
-
-                if (existingEdge.getIn().equals(currentTo)) {
-                  currentTo = null;
-                  currentBatch++;
-                  return new UpdatableResult(existingEdgeAsResult(existingEdge));
-                }
-              }
+            // getEdgesConnectedTo reads the edge list of the FROM vertex this transaction holds: currentFrom was loaded before the
+            // edges this statement created for the previous TO vertices, and when the first of them created the vertex's first
+            // edge-list chunk, currentFrom still has no OUT head and would hide it, so a repeated TO got a second edge (#14809)
+            final Iterator<Edge> existingEdges = context.getDatabase().getGraphEngine()
+                .getEdgesConnectedTo((VertexInternal) currentFrom, Vertex.DIRECTION.OUT, currentTo, targetClass.getStringValue());
+            if (existingEdges.hasNext()) {
+              currentTo = null;
+              currentBatch++;
+              return new UpdatableResult(existingEdgeAsResult(existingEdges.next()));
             }
           }
 
@@ -159,8 +156,7 @@ public class CreateEdgesStep extends AbstractExecutionStep {
               // The type says the edge lives inside the two vertices. The rest of the pipeline still works:
               // SaveElementStep's save() is a no-op on a record-less RID, and ConnectEdgeStep does the linking.
               if (properties != null && properties.length > 0)
-                throw new CommandExecutionException("Edge type '" + edgeType.getName()
-                    + "' is declared LIGHTWEIGHT, so its edges cannot have properties");
+                throw GraphEngine.lightweightEdgeCannotHaveProperties(edgeType.getName());
 
               context.getDatabase().getGraphEngine()
                   .checkLightEdgeUniqueness((VertexInternal) currentFrom, edgeType, currentTo.getIdentity());
@@ -211,6 +207,8 @@ public class CreateEdgesStep extends AbstractExecutionStep {
       initiated = true;
     }
     Object fromValues = context.getVariable(fromAlias.getStringValue());
+    if (fromValues == null)
+      throw nullEndpoint("FROM");
     if (fromValues instanceof Iterable iterable && !(fromValues instanceof Identifiable))
       fromValues = iterable.iterator();
     else if (!(fromValues instanceof Iterator))
@@ -220,6 +218,8 @@ public class CreateEdgesStep extends AbstractExecutionStep {
       fromValues = set.copy();
 
     Object toValues = context.getVariable(toAlias.getStringValue());
+    if (toValues == null)
+      throw nullEndpoint("TO");
     if (toValues instanceof Iterable iterable && !(toValues instanceof Identifiable))
       toValues = iterable.iterator();
     else if (!(toValues instanceof Iterator))
@@ -361,6 +361,16 @@ public class CreateEdgesStep extends AbstractExecutionStep {
 
     throw new TypeMismatchException(
         "Invalid vertex for edge creation: " + (currentFrom == null ? "null" : currentFrom.toString()));
+  }
+
+  /**
+   * A FROM or TO that evaluates to null (a variable that is not set, a LET that holds null) is the caller's mistake. It is
+   * refused like a null element of a list, with a message and a client error, and not with the bare NullPointerException of
+   * {@code Set.of(null)} (#13401).
+   */
+  private static TypeMismatchException nullEndpoint(final String side) {
+    return new TypeMismatchException(
+        "Invalid vertex for edge creation: the " + side + " expression evaluated to null (a variable that is not set, for example)");
   }
 
   private static String notAVertexMessage(final Document document) {

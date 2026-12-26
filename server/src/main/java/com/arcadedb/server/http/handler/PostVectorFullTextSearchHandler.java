@@ -19,6 +19,7 @@
 package com.arcadedb.server.http.handler;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.serializer.JsonEncodingBudget;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.query.search.FullTextQuery;
@@ -35,8 +36,8 @@ public class PostVectorFullTextSearchHandler extends AbstractVectorSearchHandler
   }
 
   @Override
-  protected JSONObject search(final Database database, final JSONObject payload) {
-    return FullTextQuery.search(database, payload);
+  protected JSONObject search(final Database database, final JSONObject payload, final JsonEncodingBudget budget) {
+    return FullTextQuery.search(database, payload, budget);
   }
 
   @Override

@@ -21,6 +21,7 @@ package com.arcadedb.query.sql.executor;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
+import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.parser.FunctionCall;
@@ -147,27 +148,34 @@ public final class CorrelatedSubQueryCache {
     return cacheable;
   }
 
-  private static boolean isNodeCacheable(final SimpleNode node) {
+  static boolean isNodeCacheable(final SimpleNode node) {
     if (node instanceof Statement statement)
       return statement.isIdempotent();
 
     if (node instanceof FunctionCall call) {
-      if (call.getName() == null)
-        return false;
-      final String name = call.getName().getStringValue().toLowerCase(Locale.ENGLISH);
-      if (NON_REPEATABLE_FUNCTIONS.contains(name))
-        return false;
-      // date() WITHOUT ARGUMENTS READS THE CLOCK, date('2020-01-01', ...) PARSES ITS ARGUMENTS
-      if ("date".equals(name) && call.getParams().isEmpty())
+      if (call.getName() == null || isNonRepeatableBuiltInCall(call))
         return false;
       // A NAME THE ENGINE DID NOT REGISTER ITSELF IS A USER-DEFINED, LIBRARY OR APPLICATION FUNCTION: ITS BEHAVIOUR IS UNKNOWN
-      return DefaultSQLFunctionFactory.getInstance().isBuiltIn(name);
+      return DefaultSQLFunctionFactory.getInstance().isBuiltIn(call.getName().getStringValue().toLowerCase(Locale.ENGLISH));
     }
 
     if (node instanceof MethodCall call)
       return isTrustedMethod(call);
 
     return true;
+  }
+
+  /**
+   * Whether {@code node} is a call of a built-in function that can answer differently between two calls with the same arguments
+   * inside one execution: one of {@link #NON_REPEATABLE_FUNCTIONS}, or {@code date()} without arguments, which reads the clock
+   * ({@code date('2020-01-01', ...)} parses its arguments). Also read by {@link SubquerySourceSelection}, which evaluates the
+   * predicates of a source again on the record (issue #12593).
+   */
+  static boolean isNonRepeatableBuiltInCall(final SimpleNode node) {
+    if (!(node instanceof FunctionCall call) || call.getName() == null)
+      return false;
+    final String name = call.getName().getStringValue().toLowerCase(Locale.ENGLISH);
+    return NON_REPEATABLE_FUNCTIONS.contains(name) || ("date".equals(name) && call.getParams().isEmpty());
   }
 
   /**
@@ -519,6 +527,36 @@ public final class CorrelatedSubQueryCache {
     @Override
     public RunningQuery getRunningQuery() {
       return outer.getRunningQuery();
+    }
+
+    /** Decides which threads scan, not what the subquery answers, so it neither escapes nor is recorded (issue #15917). */
+    @Override
+    public boolean isUnderEnclosingRow() {
+      return outer.isUnderEnclosingRow();
+    }
+
+    /** As {@link #isUnderEnclosingRow()} (issue #15917). */
+    @Override
+    public boolean holdsEnclosingRow() {
+      return outer.holdsEnclosingRow();
+    }
+
+    /** The same for every row of the outer query, so it neither escapes nor is recorded. */
+    @Override
+    public boolean isReadOnly() {
+      return outer.isReadOnly();
+    }
+
+    /** The views the outer query pinned, the same for every row of it, so it neither escapes nor is recorded. */
+    @Override
+    public GraphViewPins getGraphViewPins() {
+      return outer.getGraphViewPins();
+    }
+
+    /** The same for every row of the outer query, so it neither escapes nor is recorded. */
+    @Override
+    public int getScriptCallerTransactionLevels() {
+      return outer.getScriptCallerTransactionLevels();
     }
 
     @Override

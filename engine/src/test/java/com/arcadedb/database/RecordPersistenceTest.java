@@ -307,6 +307,21 @@ public class RecordPersistenceTest {
       }
     }
 
+    /** Issue #15981: the REGEXP of a link describes the identity of its target, which a link that waits for it does not hold. */
+    @Test
+    void aSuspendedCheckSuspendsTheRegexpOfALinkOnly() {
+      database.command("sql", "ALTER PROPERTY Holder.link REGEXP '#[0-9]+:[0-9]+'");
+      database.command("sql", "ALTER PROPERTY Holder.name REGEXP '[a-z]+'");
+      final RID standIn = new RID(-5, 3);
+      try (final LinkTargetTypeDeferral ignored = DocumentValidator.deferLinkTargetTypeChecks()) {
+        save(holderLinking(standIn));
+        assertThatThrownBy(() -> save(holderLinking(wanted).set("name", "42"))).isInstanceOf(ValidationException.class)
+            .hasMessageContaining("Holder.name");
+      }
+      assertThatThrownBy(() -> save(holderLinking(standIn))).isInstanceOf(ValidationException.class)
+          .hasMessageContaining("does not match the regular expression");
+    }
+
     @Test
     void theCheckIsBackWhenTheScopeEndsWhateverHappenedInIt() {
       try (final LinkTargetTypeDeferral ignored = DocumentValidator.deferLinkTargetTypeChecks()) {

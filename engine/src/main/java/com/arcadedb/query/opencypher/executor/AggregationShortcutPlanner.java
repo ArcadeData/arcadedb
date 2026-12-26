@@ -22,6 +22,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
+import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.ast.ArithmeticExpression;
 import com.arcadedb.query.opencypher.ast.BooleanCoercionExpression;
@@ -65,9 +66,9 @@ import com.arcadedb.query.opencypher.executor.operators.ExpandAll;
 import com.arcadedb.query.opencypher.executor.operators.FilterOperator;
 import com.arcadedb.query.opencypher.executor.operators.GAVExpandAll;
 import com.arcadedb.query.opencypher.executor.operators.GAVFusedChainOperator;
-import com.arcadedb.query.opencypher.executor.operators.GAVVarLengthExpand;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelScan;
 import com.arcadedb.query.opencypher.executor.operators.PhysicalOperator;
+import com.arcadedb.query.opencypher.executor.operators.VarLengthExpand;
 import com.arcadedb.query.opencypher.executor.steps.AggregationStep;
 import com.arcadedb.query.opencypher.executor.steps.DistinctEndpointCountStep;
 import com.arcadedb.query.opencypher.executor.steps.CountChainedEdgesStep;
@@ -88,6 +89,7 @@ import com.arcadedb.index.IndexException;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
+import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.Property;
@@ -95,6 +97,7 @@ import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -153,7 +156,8 @@ final class AggregationShortcutPlanner {
       return null;
 
     final PathPattern firstPattern = firstMatch.getPathPatterns().get(0);
-    if (firstPattern.getRelationshipCount() != 1)
+    // The count reads edge lists and assembles no path, so it cannot tell one that repeats a vertex (issue #14826)
+    if (firstPattern.getRelationshipCount() != 1 || firstPattern.needsAcyclicPathCheck())
       return null;
 
     final RelationshipPattern firstRel = firstPattern.getRelationship(0);
@@ -187,7 +191,7 @@ final class AggregationShortcutPlanner {
       return null;
 
     final PathPattern secondPattern = secondMatch.getPathPatterns().get(0);
-    if (secondPattern.getRelationshipCount() != 1)
+    if (secondPattern.getRelationshipCount() != 1 || secondPattern.needsAcyclicPathCheck())
       return null;
 
     final RelationshipPattern secondRel = secondPattern.getRelationship(0);
@@ -452,8 +456,9 @@ final class AggregationShortcutPlanner {
 
     final PathPattern pathPattern = matchClause.getPathPatterns().get(0);
 
-    // 2. Must have exactly one relationship (single hop, not variable-length)
-    if (pathPattern.getRelationshipCount() != 1)
+    // 2. Must have exactly one relationship (single hop, not variable-length), and no ACYCLIC: the count reads the edge list
+    // and cannot tell a self-loop, a path that repeats its vertex (issue #14826)
+    if (pathPattern.getRelationshipCount() != 1 || pathPattern.needsAcyclicPathCheck())
       return null;
 
     final RelationshipPattern relPattern = pathPattern.getRelationship(0);
@@ -702,13 +707,14 @@ final class AggregationShortcutPlanner {
 
   /**
    * Replaces the rows of {@code MATCH (a)-[:T*0|1..k]->(b) [WHERE b <> a] RETURN count(DISTINCT b)}, walked through a Graph
-   * Analytical View, with a {@link DistinctEndpointCountStep} that counts the end vertices while the walks run (issue #10548):
+   * Analytical View (issue #10548) or the records (issue #15730), with a {@link DistinctEndpointCountStep} that counts the end
+   * vertices while the walks run:
    * the expansion would otherwise build one row per end vertex, the filter test each, and the aggregation hash them.
    * <p>
    * Only where nothing but that count reads the rows: the statement is the MATCH and the RETURN, the RETURN is one
-   * {@code count(DISTINCT)} of one end of the expansion, and the physical plan is the {@link GAVVarLengthExpand} itself or a
-   * filter over it testing nothing but {@code b <> a} between its two ends. The expansion is then in distinct-endpoint mode,
-   * the only one a {@link GAVVarLengthExpand} has, so each row it would produce is a distinct (start, end) pair.
+   * {@code count(DISTINCT)} of one end of the expansion, and the physical plan is the {@link VarLengthExpand} itself or a
+   * filter over it testing nothing but {@code b <> a} between its two ends and conditions that read only the end the walk reaches,
+   * an inline property map included. The expansion is in distinct-endpoint mode, so each row it would produce is a distinct (start, end) pair.
    *
    * @return the counting step, or null to keep the rows and aggregate them
    */
@@ -724,22 +730,29 @@ final class AggregationShortcutPlanner {
 
     PhysicalOperator root = physicalPlan.getRootOperator();
     boolean excludeSource = false;
-    if (root instanceof FilterOperator filter && filter.getChild() instanceof GAVVarLengthExpand expand) {
-      if (!(filter.getPredicate() instanceof ComparisonExpression comparison)
-          || comparison.getOperator() != ComparisonExpression.Operator.NOT_EQUALS
-          || !(comparison.getLeft() instanceof VariableExpression left) || !(comparison.getRight() instanceof VariableExpression right)
-          || !isPairOfEnds(expand, left.getVariableName(), right.getVariableName()))
-        return null;
-      excludeSource = true;
+    BooleanExpression endCondition = null;
+    if (root instanceof FilterOperator filter && filter.getChild() instanceof VarLengthExpand expand) {
+      for (final BooleanExpression conjunct : WhereClause.conjuncts(filter.getPredicate()))
+        if (conjunct instanceof ComparisonExpression comparison
+            && comparison.getOperator() == ComparisonExpression.Operator.NOT_EQUALS
+            && comparison.getLeft() instanceof VariableExpression left && comparison.getRight() instanceof VariableExpression right
+            && isPairOfEnds(expand, left.getVariableName(), right.getVariableName()))
+          excludeSource = true;
+        else if (WhereClause.collectVariables(conjunct).equals(Set.of(expand.getTargetVariable())))
+          endCondition = endCondition == null ? conjunct :
+              new LogicalExpression(LogicalExpression.Operator.AND, endCondition, conjunct);
+        else
+          return null;
       root = expand;
     }
-    if (!(root instanceof GAVVarLengthExpand expand) || expand.getSourceVariable().equals(expand.getTargetVariable()))
+    if (!(root instanceof VarLengthExpand expand) || !expand.isDistinctEndpoints() || expand.getSourceVariable().equals(expand.getTargetVariable()))
       return null;
     // The counted end is the one the walk reaches, or the one the plan starts it from when it anchored on the other end
     final boolean countSources = expand.getSourceVariable().equals(counted);
     if (!countSources && !expand.getTargetVariable().equals(counted))
       return null;
-    return new DistinctEndpointCountStep(expand, excludeSource, countSources, items.getFirst().getOutputName(), context);
+    return new DistinctEndpointCountStep(endCondition != null ? expand.withEndCondition(endCondition) : expand, excludeSource,
+        countSources, items.getFirst().getOutputName(), context);
   }
 
   private static boolean isPairOfEnds(final DistinctEndpointCountStep.Walk expand, final String left, final String right) {
@@ -825,14 +838,17 @@ final class AggregationShortcutPlanner {
    *   seek, which a selective predicate on the source is better served by;</li>
    *   <li>the view is ready, not stale, and covers every vertex type the two labels can match, so enumerating its nodes
    *   finds every source the label scan would; with no label on the far end, it covers every vertex type (a
-   *   transaction holding changes the view cannot see gets no view at all from the registry).</li>
+   *   transaction holding changes the view cannot see gets no view at all from the registry);</li>
+   *   <li>the statement is not a branch of a UNION next to one that writes, whose nodes come from the records
+   *   (issue #15997).</li>
    * </ul>
    * The walk always starts from the outgoing end of the relationship, where every edge type keeps its adjacency.
    *
    * @return the step producing the pattern's rows, or null to keep the optimizer's plan
    */
   AbstractExecutionStep tryGAVOneHopScan(final CommandContext context) {
-    if (physicalPlan == null || statement.getWhereClause() != null || statement.getClausesInOrder() == null)
+    if (physicalPlan == null || statement.getWhereClause() != null || statement.getClausesInOrder() == null
+        || GraphViewPins.withholdsNodes(context))
       return null;
 
     MatchClause matchClause = null;
@@ -1011,8 +1027,9 @@ final class AggregationShortcutPlanner {
       return null;
 
     // Find the single non-optional MATCH clause.
-    // Bail out if any OPTIONAL MATCH, WITH, or UNWIND exists — the optimization only
-    // works for simple MATCH...RETURN patterns without intermediate transformations.
+    // Bail out if the statement holds anything but that MATCH and the RETURN (OPTIONAL MATCH, WITH, UNWIND, a write, a CALL,
+    // FOREACH...): the step this builds replaces the whole chain, so the step of such a clause would be dropped, its writes
+    // never made and its rows never counted (issue #14150).
     MatchClause matchClause = null;
     int matchCount = 0;
     for (final ClauseEntry entry : clausesInOrder) {
@@ -1022,9 +1039,8 @@ final class AggregationShortcutPlanner {
           return null;
         matchClause = mc;
         matchCount++;
-      } else if (entry.getType() == ClauseEntry.ClauseType.WITH
-          || entry.getType() == ClauseEntry.ClauseType.UNWIND)
-        return null; // Intermediate WITH/UNWIND changes the result set shape
+      } else if (entry.getType() != ClauseEntry.ClauseType.RETURN)
+        return null;
     }
     if (matchCount != 1 || matchClause == null)
       return null;
@@ -1034,7 +1050,8 @@ final class AggregationShortcutPlanner {
       return null;
 
     final PathPattern pathPattern = matchClause.getPathPatterns().get(0);
-    if (pathPattern.getRelationshipCount() != 1)
+    // The step replaces the whole chain, the ACYCLIC check included, and counts a self-loop like any other edge (issue #14826)
+    if (pathPattern.getRelationshipCount() != 1 || pathPattern.needsAcyclicPathCheck())
       return null;
 
     final RelationshipPattern relPattern = pathPattern.getRelationship(0);
@@ -1457,45 +1474,40 @@ final class AggregationShortcutPlanner {
       return null;
 
     final ReturnClause returnClause = statement.getReturnClause();
-    if (returnClause == null || returnClause.isDistinct() || returnClause.getReturnItems().size() != 1)
-      return null;
-    final ReturnClause.ReturnItem returnItem = returnClause.getReturnItems().getFirst();
-    if (!(returnItem.getExpression() instanceof FunctionCallExpression function) || function.getArguments().size() != 1
-        || !(function.getArguments().getFirst() instanceof PropertyAccessExpression access)
-        || !nodePattern.getVariable().equals(access.getVariableName()))
-      return null;
-    final boolean max;
-    if ("max".equalsIgnoreCase(function.getFunctionName()))
-      max = true;
-    else if ("min".equalsIgnoreCase(function.getFunctionName()))
-      max = false;
-    else
+    if (returnClause == null || returnClause.isDistinct() || returnClause.getReturnItems().isEmpty())
       return null;
 
     final String typeName = nodePattern.getLabels().getFirst();
-    final String propertyName = access.getPropertyName();
     final Schema schema = context.getDatabase().getSchema();
     if (!schema.existsType(typeName) || !(schema.getType(typeName) instanceof VertexType type))
       return null;
-    final Property property = type.getPolymorphicPropertyIfExists(propertyName);
-    if (property == null || !CypherOptimizer.INDEX_ORDERED_KEY_TYPES.contains(property.getType()))
-      return null;
 
-    final TypeIndex index = type.getIndexByProperties(propertyName);
-    if (!(index instanceof RangeIndex) || !index.isReadyForQueries())
-      return null;
-    // The metadata is read once (issue #9332) and the whole check is guarded: a concurrent DROP INDEX can take the index
-    // away between any two of these reads, and the planner then answers as it does for an index that is not there
-    try {
-      if (!index.supportsOrderedIterations() || index.getType() != Schema.INDEX_TYPE.LSM_TREE
-          || index.getNullStrategy() == LSMTreeIndexAbstract.NULL_STRATEGY.INDEX)
+    // Several aggregates of the whole label, RETURN min(n.k), max(n.k): each one is read from its own index (issue #12284)
+    if (returnClause.getReturnItems().size() > 1) {
+      if (whereClause != null)
         return null;
-      final IndexMetadata metadata = index.getMetadata();
-      if (metadata == null || metadata.isCaseInsensitive(0))
-        return null;
-    } catch (final IndexException e) {
-      return null;
+      final List<ReturnClause.ReturnItem> items = returnClause.getReturnItems();
+      final String[] propertyNames = new String[items.size()];
+      final boolean[] maxes = new boolean[propertyNames.length];
+      final String[] aliases = new String[propertyNames.length];
+      for (int i = 0; i < propertyNames.length; i++) {
+        final ReturnClause.ReturnItem item = items.get(i);
+        final PropertyAccessExpression access = indexedMinMaxArgument(item, nodePattern, type);
+        if (access == null)
+          return null;
+        propertyNames[i] = access.getPropertyName();
+        maxes[i] = "max".equalsIgnoreCase(((FunctionCallExpression) item.getExpression()).getFunctionName());
+        aliases[i] = item.getOutputName();
+      }
+      return new IndexMinMaxStep(typeName, propertyNames, maxes, aliases, context);
     }
+
+    final ReturnClause.ReturnItem returnItem = returnClause.getReturnItems().getFirst();
+    final PropertyAccessExpression access = indexedMinMaxArgument(returnItem, nodePattern, type);
+    if (access == null)
+      return null;
+    final boolean max = "max".equalsIgnoreCase(((FunctionCallExpression) returnItem.getExpression()).getFunctionName());
+    final String propertyName = access.getPropertyName();
 
     if (whereClause == null)
       return new IndexMinMaxStep(typeName, propertyName, max, returnItem.getOutputName(), context);
@@ -1506,6 +1518,45 @@ final class AggregationShortcutPlanner {
       return null;
     return new IndexMinMaxStep(typeName, propertyName, max, returnItem.getOutputName(), nodePattern.getVariable(), range,
         condition, context);
+  }
+
+  /**
+   * The property of {@code item} when it is a {@code min(n.p)} or {@code max(n.p)} of the MATCH variable whose answer is one end of
+   * the index on p, else null: an ordered LSM index on p alone, defined on the label, that skips the vertices with no value and holds
+   * its keys case sensitive, on a key type whose index order is Cypher's.
+   */
+  private static PropertyAccessExpression indexedMinMaxArgument(final ReturnClause.ReturnItem item, final NodePattern nodePattern,
+      final VertexType type) {
+    if (!(item.getExpression() instanceof FunctionCallExpression function) || function.getArguments().size() != 1
+        || !(function.getArguments().getFirst() instanceof PropertyAccessExpression access)
+        || !nodePattern.getVariable().equals(access.getVariableName()))
+      return null;
+    if (!"max".equalsIgnoreCase(function.getFunctionName()) && !"min".equalsIgnoreCase(function.getFunctionName()))
+      return null;
+
+    final String propertyName = access.getPropertyName();
+    final Property property = type.getPolymorphicPropertyIfExists(propertyName);
+    if (property == null || !CypherOptimizer.INDEX_ORDERED_KEY_TYPES.contains(property.getType()))
+      return null;
+
+    final TypeIndex index = type.getIndexByProperties(propertyName);
+    // not on the last attempt of a statement whose index kept going away, which reads no key index (issue #15397)
+    if (!(index instanceof RangeIndex) || !index.isReadyForQueries() || WithoutKeyIndexes.isWithheld(index))
+      return null;
+    // The metadata is read once (issue #9332) and the whole check is guarded: a concurrent DROP INDEX can take the index
+    // away between any two of these reads, and the planner then answers as it does for an index that is not there
+    try {
+      if (!index.supportsOrderedIterations() || index.getType() != Schema.INDEX_TYPE.LSM_TREE
+          || index.getNullStrategy() == LSMTreeIndexAbstract.NULL_STRATEGY.INDEX)
+        return null;
+      final IndexMetadata metadata = index.getMetadata();
+      // An index that keys the text of a property declared after it ends on '7', not on 30 (issue #14484)
+      if (metadata == null || metadata.isCaseInsensitive(0) || SelectExecutionPlanner.holdsTextOfNonTextProperty(index))
+        return null;
+    } catch (final IndexException e) {
+      return null;
+    }
+    return access;
   }
 
   /**
