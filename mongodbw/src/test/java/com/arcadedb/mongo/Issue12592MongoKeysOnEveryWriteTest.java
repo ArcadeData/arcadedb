@@ -37,6 +37,9 @@ import com.arcadedb.log.Logger;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
+import com.arcadedb.schema.TypeIndexBuilder;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.utility.FileUtils;
 import de.bwaldvogel.mongo.bson.Document;
@@ -436,6 +439,45 @@ class Issue12592MongoKeysOnEveryWriteTest {
     assertThat(((DatabaseInternal) database).getStats().get("iterateType")).isEqualTo(scans);
     assertThatThrownBy(() -> insert("Sub", new Document("_id", 1))).isInstanceOf(DuplicatedKeyException.class);
     assertThatThrownBy(() -> insert("Super", new Document("_id", 3))).isInstanceOf(DuplicatedKeyException.class);
+  }
+
+  /** The unique index on the plain _id of a subtype, built before #12073, goes also when the subtype inherits the one on the key. */
+  @Test
+  void aSubtypeThatInheritsTheIndexLosesTheOneOfThePlainId() {
+    database.getSchema().createDocumentType("OldParent");
+    database.command("sql", "CREATE DOCUMENT TYPE OldChild EXTENDS OldParent");
+    final TypeIndexBuilder builder = database.getSchema().buildTypeIndex("OldChild", new String[] { "_id" });
+    builder.withType(Schema.INDEX_TYPE.LSM_TREE);
+    builder.withUnique(true);
+    builder.withDefaultKeyTypesForUndeclaredProperties(new Type[] { Type.STRING });
+    builder.create();
+    sql("INSERT INTO OldChild SET _id = 1, k = 'int'");
+    insert("OldParent", new Document("_id", 5));
+
+    insert("OldChild", new Document("_id", "1").append("k", "string"));
+
+    assertThat(database.getSchema().getType("OldChild").getAllIndexes(false)).isEmpty();
+    assertThat(ks("OldChild", new Document("_id", 1))).containsExactly("int");
+    assertThat(ks("OldChild", new Document("_id", "1"))).containsExactly("string");
+  }
+
+  /** A record that cannot have the key of an older index (parallel arrays, a duplicate) does not stop the build of another one. */
+  @Test
+  void aNewIndexIsNotRefusedForTheKeysOfAnother() {
+    createUniqueIndex("Older", new Document("a", 1).append("b", 1));
+    insert("Older", new Document("_id", 1).append("a", 1).append("b", 1).append("c", 1));
+    asAnEarlierRelease("Older", () -> {
+      database.newDocument("Older").set("_id", 2).set("a", List.of(1, 2)).set("b", List.of(3, 4)).set("c", 2).save();
+      database.newDocument("Older").set("_id", 1).set("a", 3).set("b", 3).set("c", 3).save();
+    });
+
+    createUniqueIndex("Older", new Document("c", 1));
+
+    for (int c = 1; c <= 3; c++) {
+      final int taken = c;
+      assertThatThrownBy(() -> insert("Older", new Document("_id", 10).append("a", 10).append("b", 10).append("c", taken))).isInstanceOf(
+          DuplicatedKeyException.class);
+    }
   }
 
   /** The index of a type is on the records of its subtypes too, which are collections of their own with a mark of their own. */

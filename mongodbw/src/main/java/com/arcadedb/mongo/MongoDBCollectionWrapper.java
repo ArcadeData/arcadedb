@@ -473,12 +473,20 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
         singleTextKeyIndex = true;
     }
     final String key = idIndexKey(database, collectionName);
-    return (idKeyIndex || ID_INDEX_GAVE_UP.contains(key) || MongoKeys.isIdKeyIndexed(type)) && (!singleTextKeyIndex || MULTIKEY_UPGRADE_GAVE_UP.contains(key));
+    return (idKeyIndex || ID_INDEX_GAVE_UP.contains(key) || inheritsIdKeyIndex(type)) && (!singleTextKeyIndex || MULTIKEY_UPGRADE_GAVE_UP.contains(key));
   }
 
   private static boolean idKeyIndexReady(final Database database, final String collectionName) {
-    return ID_INDEX_GAVE_UP.contains(idIndexKey(database, collectionName)) || MongoKeys.isIdKeyIndexed(
-        database.getSchema().getType(collectionName));
+    final DocumentType type = database.getSchema().getType(collectionName);
+    return ID_INDEX_GAVE_UP.contains(idIndexKey(database, collectionName)) || MongoKeys.hasIdKeyIndex(type) || inheritsIdKeyIndex(type);
+  }
+
+  /**
+   * Whether a subtype has nothing to build, because the index on the key of the {@code _id} it inherits is on its records: not while it
+   * has the one on the plain {@code _id} built before #12073, which has to go.
+   */
+  private static boolean inheritsIdKeyIndex(final DocumentType type) {
+    return MongoKeys.isIdKeyIndexed(type) && findUniqueIdIndex(type) == null;
   }
 
   /**
@@ -618,11 +626,10 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
         final OwnTransaction tx = OwnTransaction.begin((DatabaseInternal) database);
         try {
           for (final RID rid : batch) {
-            final com.arcadedb.database.Document record = rid.asDocument();
+            final MutableDocument record = loadStored((DatabaseInternal) database, rid);
             if (record.has(property)) {
-              final MutableDocument modified = record.modify();
-              modified.remove(property);
-              modified.save();
+              record.remove(property);
+              ((DatabaseInternal) database).updateRecordWithoutEvents(record);
             }
           }
           tx.commit();
@@ -721,14 +728,15 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
     final OwnTransaction tx = OwnTransaction.begin((DatabaseInternal) database);
     try {
       for (final RID rid : rids) {
-        final MutableDocument record = rid.asDocument().modify();
+        // as in the correction of the keys: only this key changes, the ones of the other indexes are not this build's to compute or refuse
+        final MutableDocument record = loadStored((DatabaseInternal) database, rid);
         final Object key;
         if (paths == null) {
           if (!record.has("_id")) {
             // a key left from when the record had one
             if (record.has(property)) {
               record.remove(property);
-              record.save();
+              ((DatabaseInternal) database).updateRecordWithoutEvents(record);
             }
             continue;
           }
@@ -739,7 +747,7 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
           key = MongoKeys.key(MongoDBToSqlTranslator.convertDocumentToMongoDB(record), paths);
         // a record that has its key is not written again: what a retry after a failed build (or an interrupted one) costs is the scan
         if (!key.equals(record.get(property)))
-          record.set(property, key).save();
+          ((DatabaseInternal) database).updateRecordWithoutEvents(record.set(property, key));
       }
       tx.commit();
     } finally {

@@ -2213,14 +2213,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
             && (events.hasRecordWritingBeforeUpdateListeners()
             || ((LocalDocumentType) document.getType()).hasRecordWritingBeforeUpdateListeners()))
           document.validate();
-
-        if (record instanceof MutableDocument document && !isEdgeListHeadOnlyWrite(record))
-          ((LocalDocumentType) document.getType()).applyDerivedProperties(document);
-      } else if (record instanceof MutableDocument document && document.isAssignedAfterSave()
-          && getTransactionIfExists() instanceof TransactionContext tx && tx.getWrittenRecord(record.getIdentity()) == record)
-        // An edge written on a vertex of this transaction takes along what was assigned to it after its save, and leaves nothing of it
-        // to the commit (#12592). A record the transaction had not written is the engine's own, stored as it is given
-        ((LocalDocumentType) document.getType()).applyDerivedProperties(document);
+      }
     } catch (final RuntimeException | Error e) {
       // Whatever refused the update, a validation, a listener, even an Error: the values are on the queued instance, and over-refusing
       // the commit is the safe side of not knowing why it failed. Counting changes nothing for an exception that is rethrown as is
@@ -2234,10 +2227,32 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   /**
+   * Sets the properties a module derives from the others on a record that is about to be updated (#12592). Under the lock of the write,
+   * which excludes a schema change: the indexes the properties are for are the ones the write then feeds.
+   */
+  private void deriveProperties(final Record record, final boolean fireEvents) {
+    if (!(record instanceof MutableDocument document))
+      return;
+    if (fireEvents ? isEdgeListHeadOnlyWrite(record) : !document.isAssignedAfterSave()
+        || !(getTransactionIfExists() instanceof TransactionContext tx) || tx.getWrittenRecord(record.getIdentity()) != record)
+      // Without events, an edge written on a vertex of this transaction takes along what was assigned to it after its save, and leaves
+      // nothing of it to the commit. A record the transaction had not written is the engine's own, stored as it is given
+      return;
+    try {
+      ((LocalDocumentType) document.getType()).applyDerivedProperties(document);
+    } catch (final RuntimeException | Error e) {
+      countRefusedUpdateOfQueuedRecord(record);
+      throw e;
+    }
+  }
+
+  /**
    * The write half of {@link #updateRecord(Record, boolean, boolean, boolean)}, after the before-update listeners let it through.
    */
   private boolean applyUpdate(final Record record, final boolean writeNow, final boolean discardRecordAfter,
       final boolean fireEvents) {
+    deriveProperties(record, fireEvents);
+
     // Whether the update is an edge-list write only, read ONCE here, before either arm writes anything (issue #11024): the write-now
     // arm reaches the page before it counts the write, and a page write that keeps the instance (discardRecordAfter false) hands it
     // the new buffer through setBuffer(), which clears the flags. Read after it, every property write of that arm was property-less.

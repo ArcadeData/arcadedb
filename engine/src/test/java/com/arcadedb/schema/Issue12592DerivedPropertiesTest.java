@@ -33,6 +33,9 @@ import org.junit.jupiter.api.Test;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -154,6 +157,37 @@ class Issue12592DerivedPropertiesTest extends TestHelper {
       assertThat(database.query("sql", "SELECT FROM Doc WHERE upper = 'LAST" + i + "'").stream()).hasSize(1);
     }
     assertThat(database.query("sql", "SELECT FROM Doc WHERE upper LIKE 'FIRST%' OR upper LIKE 'SECOND%'").stream()).isEmpty();
+  }
+
+  /** The properties are computed with the indexes the write then feeds: no index can be registered in between. */
+  @Test
+  void anIndexIsNotRegisteredWhileARecordIsUpdated() {
+    final DocumentType type = database.getSchema().createDocumentType("Doc");
+    final RID rid = create("one");
+    final ExecutorService other = Executors.newSingleThreadExecutor();
+    final AtomicInteger changedMeanwhile = new AtomicInteger();
+    final AtomicInteger applied = new AtomicInteger();
+    try {
+      database.getSchema().getEmbedded().setDerivedPropertiesProvider(of -> of != type ? null : record -> {
+        if (applied.getAndIncrement() > 0)
+          return;
+        final Future<?> change = other.submit(() -> type.createProperty("added", Type.STRING));
+        try {
+          // it waits for the update to end: the wait times out, or the change came through
+          change.get(500, TimeUnit.MILLISECONDS);
+          changedMeanwhile.incrementAndGet();
+        } catch (final TimeoutException e) {
+          // expected
+        } catch (final Exception e) {
+          throw new IllegalStateException(e);
+        }
+      });
+      database.transaction(() -> rid.asDocument().modify().set("name", "two").save());
+    } finally {
+      other.shutdown();
+    }
+    assertThat(applied.get()).isPositive();
+    assertThat(changedMeanwhile.get()).isZero();
   }
 
   /** The records a transaction saved before the index existed have not the properties: it is refused, and the retry writes them. */
