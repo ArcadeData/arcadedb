@@ -2897,6 +2897,7 @@ public class PageManager extends LockContext {
       if (asyncFlush) {
         int i = 0;
         for (final MutablePage page : updatedPages) {
+          page.clearWrittenSynchronously();
           stripes[i] = beginVersionPublication(page.getPageId());
           started = i + 1;
           putPageInReadCache(new CachedPage(page, true));
@@ -2950,6 +2951,7 @@ public class PageManager extends LockContext {
     // disk and in the read cache: a write that fails leaves the pipeline exactly as it was, and no read can fall
     // back to the file's older image in between.
     final boolean pending = thread != null && thread.hasPendingCopy(page.pageId);
+    page.clearWrittenSynchronously();
     final boolean written = flushPage(page, pending ? thread : null);
     // ADD THE PAGE IN TO READ CACHE. FROM THIS POINT THE PAGE IS NEVER MODIFIED, SO IT CAN BE CACHED
     putPageInReadCache(new CachedPage(page, false));
@@ -3109,6 +3111,9 @@ public class PageManager extends LockContext {
           if (page.isSupersededOnDisk())
             return;
           if (recordSyncWriteIn == null) {
+            if (page.isWrittenSynchronously())
+              // This very image is in the file already, and its writer may have forced the file since (issue #16081)
+              return;
             // A synchronous write already put a newer image there (issue #13441): a copy the flush thread held between
             // poll and publication, out of reach of the detach. Skipped like a detached one, and released here, since
             // no writer has it in its list: the newer image is already on disk
@@ -3123,8 +3128,10 @@ public class PageManager extends LockContext {
           }
           final int written = file.write(page);
           totalPagesWrittenSize.addAndGet(written);
-          if (recordSyncWriteIn != null)
+          if (recordSyncWriteIn != null) {
             recordSyncWriteIn.recordSyncWrite(page);
+            page.markWrittenSynchronously();
+          }
         });
       } catch (final IllegalArgumentException | FileNotFoundException e) {
         // The two - and only two - ways PaginatedComponentFile.write() reports "the file went away under me",
@@ -3154,6 +3161,10 @@ public class PageManager extends LockContext {
         // A synchronous commit took this copy out of the pipeline (issue #13441), whether or not it was written above:
         // the newer image is on disk or about to be, and its writer releases this copy's WAL ack once it is
         return false;
+
+      if (recordSyncWriteIn == null && page.isWrittenSynchronously())
+        // On disk through the synchronous write (issue #16081), which updates the page count and releases the WAL ack itself
+        return true;
 
       try {
         final PaginatedComponent component = (PaginatedComponent) database.getSchema().getFileByIdIfExists(fileId);
