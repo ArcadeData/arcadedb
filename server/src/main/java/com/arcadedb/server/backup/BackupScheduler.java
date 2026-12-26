@@ -119,14 +119,73 @@ public class BackupScheduler {
     LogManager.instance().log(this, Level.INFO,
         "Scheduling backup for database '%s' every %d minutes", databaseName, frequencyMinutes);
 
-    final ScheduledFuture<?> future = executor.scheduleAtFixedRate(
-        task,
-        frequencyMinutes, // Initial delay equals frequency
-        frequencyMinutes,
-        TimeUnit.MINUTES
-    );
+    scheduleFrequencyBased(databaseName, task, frequencyMinutes, TimeUnit.MINUTES);
+  }
 
-    scheduledTasks.put(databaseName, future);
+  /**
+   * Runs the task every {@code period} on a fixed wall-clock cadence, dropping the ticks a run outlasted. A fixed-rate executor
+   * still owes those ticks and fires them back to back the moment the long run ends, each one a full backup of the same data that
+   * pushes older, different archives out of the retention window (issue #14632). A fixed delay would drop them too, but it would
+   * also move every later backup by the duration of the previous one, so "every N minutes" would drift even for short backups.
+   */
+  void scheduleFrequencyBased(final String databaseName, final Runnable task, final long period, final TimeUnit unit) {
+    final long periodNanos = unit.toNanos(period);
+    // Taken BEFORE the executor arms its first trigger, so each tick it fires is at or after the matching slot here.
+    final long firstSlotNanos = System.nanoTime() + periodNanos;
+
+    synchronized (scheduleLock) {
+      // stop() clears running before it takes the lock to cancel, so a schedule installed here is either seen by it or not made.
+      if (!running)
+        return;
+
+      final ScheduledFuture<?> future = executor.scheduleAtFixedRate(
+          new MissedTickSkipper(databaseName, task, firstSlotNanos, periodNanos),
+          period, // The first backup runs one period after scheduling
+          period,
+          unit
+      );
+
+      final ScheduledFuture<?> displaced = scheduledTasks.put(databaseName, future);
+      if (displaced != null)
+        displaced.cancel(false);
+    }
+  }
+
+  /**
+   * Runs the task only on a tick due at or after the first slot that follows the end of the previous run: the ticks fired late
+   * because the previous run outlasted them return without doing anything.
+   */
+  private static final class MissedTickSkipper implements Runnable {
+    private final String   databaseName;
+    private final Runnable task;
+    private final long     firstSlotNanos;
+    private final long     periodNanos;
+    // Only touched by this task's own executions, which a periodic schedule never overlaps and runs one after the other.
+    private       long     nextSlotNanos;
+
+    private MissedTickSkipper(final String databaseName, final Runnable task, final long firstSlotNanos, final long periodNanos) {
+      this.databaseName = databaseName;
+      this.task = task;
+      this.firstSlotNanos = firstSlotNanos;
+      this.periodNanos = periodNanos;
+      this.nextSlotNanos = firstSlotNanos;
+    }
+
+    @Override
+    public void run() {
+      if (System.nanoTime() - nextSlotNanos < 0) {
+        LogManager.instance().log(this, Level.FINE,
+            "Skipping a backup tick for database '%s' missed while the previous backup was running", databaseName);
+        return;
+      }
+
+      try {
+        task.run();
+      } finally {
+        final long sinceFirstSlot = System.nanoTime() - firstSlotNanos;
+        nextSlotNanos = firstSlotNanos + (sinceFirstSlot / periodNanos + 1) * periodNanos;
+      }
+    }
   }
 
   private void scheduleCronBased(final String databaseName, final BackupTask task, final String cronExpression) {
