@@ -482,8 +482,8 @@ class DateUtilsTest {
 
     // no place for a fraction: no seconds, or a sub-second field spelled with n
     assertThat(DateUtils.parseWithFractionTolerantPattern("02/01/2020 10:30", "dd/MM/yyyy HH:mm")).isNull();
-    assertThat(DateUtils.getFractionTolerantFormatter("dd/MM/yyyy HH:mm")).isSameAs(DateUtils.getFormatter("dd/MM/yyyy HH:mm"));
-    assertThat(DateUtils.getFractionTolerantFormatter("HH:mm:ss.nnnnnnnnn")).isSameAs(DateUtils.getFormatter("HH:mm:ss.nnnnnnnnn"));
+    assertThat(DateUtils.parseWithFractionTolerantPattern("02/01/2020 10:30:00.000000000", "dd/MM/yyyy HH:mm:ss.nnnnnnnnn")).isNull();
+    assertThat(DateUtils.getFractionTolerantFormatter("dd/MM/yyyy HH:mm").format(whole)).isEqualTo("02/01/2020 10:30");
     // a dot with no digits, more than 9 digits, or a fraction somewhere else is still refused; so is an impossible date
     assertThat(DateUtils.parseWithFractionTolerantPattern("02/01/2020 10:30:00.", "dd/MM/yyyy HH:mm:ss")).isNull();
     assertThat(DateUtils.parseWithFractionTolerantPattern("02/01/2020 10:30:00.1234567890", "dd/MM/yyyy HH:mm:ss")).isNull();
@@ -491,6 +491,17 @@ class DateUtilsTest {
     assertThat(DateUtils.parseWithFractionTolerantPattern("30/02/2020 10:30:00.1", "dd/MM/yyyy HH:mm:ss")).isNull();
     // only for reading: the pattern as written still renders
     assertThat(DateUtils.getFormatter("dd/MM/yyyy HH:mm:ss").format(whole.withNano(123_000_000))).isEqualTo("02/01/2020 10:30:00");
+  }
+
+  /** Past the ceiling of the formatter cache every call builds its own instance: the answer must not depend on which one it gets. */
+  @Test
+  void aPatternWithNoPlaceForAFractionIsToldWithTheFormatterCacheFull() {
+    for (int i = 0; i < 1_100; i++)
+      DateUtils.getFormatter("yyyy-MM-dd'full-cache-" + i + "'");
+
+    assertThat(DateUtils.parseWithFractionTolerantPattern("02/01/2020 10-30", "dd/MM/yyyy HH-mm")).isNull();
+    assertThat(DateUtils.parseWithFractionTolerantPattern("02/01/2020 10-30-00.5", "dd/MM/yyyy HH-mm-ss"))
+        .isEqualTo(LocalDateTime.of(2020, 1, 2, 10, 30, 0, 500_000_000));
   }
 
   @Test

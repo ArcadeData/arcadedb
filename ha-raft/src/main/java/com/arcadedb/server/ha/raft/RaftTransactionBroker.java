@@ -20,6 +20,7 @@ package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.index.fulltext.FullTextCorpusDeltas;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.network.binary.QuorumNotReachedException;
 import com.arcadedb.network.binary.ReplicatedEntryTooLargeException;
 import org.apache.ratis.client.RaftClient;
 import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
@@ -189,6 +190,7 @@ public class RaftTransactionBroker {
    * @param onEntryCommitted run after each Raft entry the change is sent as has committed, or {@code null}. A change over the
    *                         entry cap is several entries, and a refusal of a later one finds the earlier ones on the followers:
    *                         the caller learns from this whether anything of its change reached the cluster (issue #13437).
+   *                         Also run for a chunk that may have committed, when the change is refused because of it.
    */
   public void replicateSchema(final String dbName, final String schemaJson,
       final Map<Integer, String> filesToAdd, final Map<Integer, String> filesToRemove,
@@ -200,21 +202,53 @@ public class RaftTransactionBroker {
         filesToAdd, filesToRemove, walEntries, bucketDeltas, sealedFileBlobs, false, sealedFileChunks, schemaDelta,
         filesToRename);
 
-    final long cap = groupCommitter.maxEntrySize();
+    final long cap = maxEntrySize();
     if (entry.size() <= cap) {
       submitAndWait(entry, onEntryCommitted);
       return;
     }
 
-    for (final ByteString chunk : splitSchemaEntry(dbName, schemaJson, filesToAdd, filesToRemove, walEntries,
-        bucketDeltas, sealedFileBlobs, sealedFileChunks, cap, entry.size(), false, schemaDelta, filesToRename))
+    final List<ByteString> chunks = splitSchemaEntry(dbName, schemaJson, filesToAdd, filesToRemove, walEntries,
+        bucketDeltas, sealedFileBlobs, sealedFileChunks, cap, entry.size(), false, schemaDelta, filesToRename);
+    final int last = chunks.size() - 1;
+    for (int i = 0; i < last; i++)
+      submitDeliveryChunk(dbName, chunks.get(i), i + 1, chunks.size(), onEntryCommitted);
+    submitAndWait(chunks.get(last), onEntryCommitted);
+  }
+
+  /**
+   * Submits a chunk of a split schema change ahead of the one that publishes it (issue #15890). When its outcome is unknown, or it
+   * committed without its ALL quorum, the publishing chunk is not sent, so the CHANGE is known to be unpublished whatever became of
+   * the chunk: reported as it is, the failure would read as one of the publishing entry, whose outcome the log still tells, and
+   * the caller would wait for an entry that does not exist, or take the change for a committed one. It is a definite refusal
+   * instead. The original failure is suppressed and not the cause, because the callers classify a failure by its cause chain.
+   */
+  private void submitDeliveryChunk(final String dbName, final ByteString chunk, final int position, final int total,
+      final Runnable onEntryCommitted) {
+    try {
       submitAndWait(chunk, onEntryCommitted);
+    } catch (final ReplicationDispatchedTimeoutException | MajorityCommittedAllFailedException e) {
+      // It may be on the followers: the change is not one that reached nobody (issue #13437)
+      if (onEntryCommitted != null)
+        onEntryCommitted.run();
+      final QuorumNotReachedException refusal = new QuorumNotReachedException(
+          "The schema change of database '" + dbName + "' was not published: entry " + position + " of the " + total
+              + " it was split into was not confirmed, and the one that publishes it was not sent (" + e.getMessage() + ")");
+      refusal.addSuppressed(e);
+      throw refusal;
+    }
   }
 
   private void submitAndWait(final ByteString entry, final Runnable onEntryCommitted) {
-    groupCommitter.submitAndWait(entry.toByteArray());
+    submitEntry(entry.toByteArray());
     if (onEntryCommitted != null)
       onEntryCommitted.run();
+  }
+
+  /** Hands one encoded schema entry to the log and waits for its outcome. */
+  // @VisibleForTesting
+  void submitEntry(final byte[] entry) {
+    groupCommitter.submitAndWait(entry);
   }
 
   /**

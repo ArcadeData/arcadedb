@@ -32,6 +32,7 @@ import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexCursor;
@@ -1542,6 +1543,11 @@ public class SelectExecutionPlanner {
           info.preAggregateProjection.getItems().add(item);
           info.aggregateProjection.getItems().add(projectionFromAlias(item.getAlias()));
           info.projection.getItems().add(projectionFromAlias(item.getAlias()));
+        } else if (info.groupBy != null && info.aggregateProjection != null) {
+          // THE UNSPLIT GROUP BY: ITS AGGREGATED ROW HOLDS ONLY THE KEYS AND NO LET VARIABLE, SO THE SORT KEY IS COMPUTED ON THE RECORDS
+          // TOO, OR IT IS THE SAME (NULL, OR THE LAST RECORD'S LET VALUE) FOR EVERY GROUP AND THE ROWS ARE NOT SORTED
+          info.aggregateProjection.getItems().add(item);
+          info.projection.getItems().add(projectionFromAlias(item.getAlias()));
         } else {
           info.projection.getItems().add(item);
         }
@@ -1959,6 +1965,10 @@ public class SelectExecutionPlanner {
     if (expression == null || !expression.isBaseIdentifier())
       return false;
     final String name = expression.getDefaultAlias().getStringValue();
+    // A $ VARIABLE IS READ FROM THE CONTEXT BEFORE THE ROW: ON THE AGGREGATED ROW OF THE UNSPLIT PATH IT ANSWERS THE LAST RECORD'S VALUE
+    // FOR EVERY GROUP, SO IT HAS TO BE COMPUTED PER RECORD BY THE SPLIT, WHATEVER NAME IT IS PROJECTED UNDER
+    if (name.startsWith("$"))
+      return false;
     for (final Expression key : groupBy.getItems())
       if (name.equals(key.getDefaultAlias().getStringValue()))
         return true;
@@ -2597,10 +2607,7 @@ public class SelectExecutionPlanner {
   private void handleIndexAsTarget(final SelectExecutionPlan result, final QueryPlanningInfo info,
       final IndexIdentifier indexIdentifier, final Set<String> filterClusters, final CommandContext context) {
     final String indexName = indexIdentifier.getIndexName();
-    final RangeIndex index = (RangeIndex) context.getDatabase().getSchema().getIndexByName(indexName);
-    if (index == null) {
-      throw new SchemaException("Index not found: " + indexName);
-    }
+    final RangeIndex index = indexTarget(indexName, context);
 
     List<Integer> filterClusterIds = null;
     if (filterClusters != null)
@@ -2648,20 +2655,40 @@ public class SelectExecutionPlanner {
       break;
     case VALUES:
     case VALUESASC:
-      if (!index.supportsOrderedIterations()) {
-        throw new CommandExecutionException("Index " + indexName + " does not allow iteration on values");
-      }
+      checkIteratesOnValues(index, indexName);
       result.chain(new FetchFromIndexValuesStep(index, true, context));
       result.chain(new GetValueFromIndexEntryStep(context, filterClusterIds));
       break;
     case VALUESDESC:
-      if (!index.supportsOrderedIterations()) {
-        throw new CommandExecutionException("Index " + indexName + " does not allow iteration on values");
-      }
+      checkIteratesOnValues(index, indexName);
       result.chain(new FetchFromIndexValuesStep(index, false, context));
       result.chain(new GetValueFromIndexEntryStep(context, filterClusterIds));
       break;
     }
+  }
+
+  /**
+   * The index an {@code index:}, {@code indexvalues:}, {@code indexvaluesasc:} or {@code indexvaluesdesc:} target names, for the
+   * SELECT, DELETE and TRAVERSE planners. An index that cannot be read as a target at all (the index of one bucket of a hash,
+   * full-text, geospatial or vector index, named directly) is the statement's error, refused as such instead of failing a cast
+   * (issue #15030).
+   */
+  static RangeIndex indexTarget(final String indexName, final CommandContext context) {
+    final Index index = context.getDatabase().getSchema().getIndexByName(indexName);
+    if (index == null)
+      throw new SchemaException("Index not found: " + indexName);
+    if (index instanceof RangeIndex rangeIndex)
+      return rangeIndex;
+    throw new CommandSemanticException("Index " + indexName + " cannot be used as a target: it does not allow iteration");
+  }
+
+  /**
+   * The {@code indexvalues*:} targets walk the whole index in key order, which only an ordered index can do: any other is refused
+   * as the statement's error (a 400 over HTTP), the same way by every planner (issue #15030).
+   */
+  static void checkIteratesOnValues(final RangeIndex index, final String indexName) {
+    if (!index.supportsOrderedIterations())
+      throw new CommandSemanticException("Index " + indexName + " does not allow iteration on values");
   }
 
   private BooleanExpression getKeyCondition(final AndBlock andBlock) {
@@ -6272,12 +6299,15 @@ public class SelectExecutionPlanner {
     if (match == AMBIGUOUS_ITEM)
       return null;
     final String resolved = baseIdentifierName(match);
-    if (resolved == null || info.preAggregateProjection == null)
+    // What is computed on the records: the pre-aggregate projection, or the aggregation itself in a GROUP BY that is not split
+    final Projection onRecords = info.preAggregateProjection != null ? info.preAggregateProjection
+        : info.groupBy != null ? info.aggregateProjection : null;
+    if (resolved == null || onRecords == null)
       return resolved;
 
-    // A projection split for the aggregation (GROUP BY) holds the forwarded alias as a bare identifier: it names a column of the
-    // pre-aggregate projection, not a stored property, and only resolves to one through the item that computes it there
-    final ProjectionItem preMatch = uniqueItemByAlias(info.preAggregateProjection, resolved);
+    // The projection of an aggregated row (GROUP BY) holds the forwarded alias as a bare identifier: it names a column of that row,
+    // not a stored property, and only resolves to one through the item that computes it on the records
+    final ProjectionItem preMatch = uniqueItemByAlias(onRecords, resolved);
     return preMatch == null || preMatch == AMBIGUOUS_ITEM ? null : baseIdentifierName(preMatch);
   }
 
@@ -6720,7 +6750,7 @@ public class SelectExecutionPlanner {
     if (sortKey == null)
       return null;
     try {
-      if (chosen.keyCondition instanceof AndBlock key && fullySorted(info, key, chosen.getIndex()))
+      if (chosen.keyCondition instanceof AndBlock key && fullySorted(info, key, chosen.getIndex(), context))
         return null;
     } catch (final IndexException e) {
       logSkippedIndex(chosen.getIndex(), e);
@@ -6758,7 +6788,7 @@ public class SelectExecutionPlanner {
           nullsIndexed = false;
         final IndexSearchDescriptor candidate = buildIndexSearchDescriptor(context, index, block, type);
         if (candidate == null || !(candidate.keyCondition instanceof AndBlock key) || key.getSubBlocks().size() != 1
-            || candidate.requiresMultipleIndexLookups() || !fullySorted(info, key, index))
+            || candidate.requiresMultipleIndexLookups() || !fullySorted(info, key, index, context))
           continue;
         // the fewer properties the index holds, the more entries a page fits in
         if (walk == null || properties.size() < walkProperties) {
@@ -7055,7 +7085,7 @@ public class SelectExecutionPlanner {
         filterClusterIds = clazz.getBucketIds(true);
       }
       final boolean indexOrderApplied = orderAsc != null && info.orderBy != null && !info.subTypesConcatenated
-          && fullySorted(info, (AndBlock) desc.keyCondition, desc.getIndex());
+          && fullySorted(info, (AndBlock) desc.keyCondition, desc.getIndex(), context);
       final GetValueFromIndexEntryStep.ScanFallback decimalScan = decimalScanFor(desc, clazz, filterClusters);
       result.add(new GetValueFromIndexEntryStep(context, filterClusterIds,
           decimalScan != null || indexOrderApplied ? decimalScan : scanFallbackFor(desc, clazz, filterClusters, info, context),
@@ -7198,7 +7228,39 @@ public class SelectExecutionPlanner {
     return item.getAlias() != null ? resolveOrderByProperty(item, info) : item.getName();
   }
 
-  private boolean fullySorted(final QueryPlanningInfo info, final AndBlock conditions, final Index idx) {
+  /** Whether the entries of a search come in the order of the ORDER BY, so that no sort step is needed. */
+  private boolean fullySorted(final QueryPlanningInfo info, final AndBlock conditions, final Index idx, final CommandContext context) {
+    return keysCoverSort(info, conditions, idx) && !readsSeveralKeysOfAnEquality(conditions, idx, context);
+  }
+
+  /**
+   * Whether an equality of the key can select more than one key: a DOUBLE or a FLOAT looked up in a DECIMAL key equals every decimal that
+   * narrows to it (issue #14700). The slots after it are then in order only within each of those keys, and so are the entries of a list of
+   * values looked up after it (issue #15882). It depends on the value, so a plan made for a parameter is not reused for another one.
+   */
+  private boolean readsSeveralKeysOfAnEquality(final AndBlock conditions, final Index idx, final CommandContext context) {
+    final Type[] keyTypes = idx instanceof IndexInternal internal ? internal.getKeyTypes() : null;
+    if (!FetchFromIndexStep.holdsDecimal(keyTypes))
+      return false;
+    final List<BooleanExpression> slots = conditions.getSubBlocks();
+    for (int i = 0; i < slots.size() && i < keyTypes.length; i++) {
+      if (keyTypes[i] != Type.DECIMAL || !(slots.get(i) instanceof BinaryCondition condition)
+          || !(condition.getOperator() instanceof EqualsCompareOperator))
+        continue;
+      final Expression right = condition.getRight();
+      if (!right.isLiteral()) {
+        if (!isBareInputParameter(right))
+          // known only when the search runs
+          return true;
+        planDependsOnInputParameters = true;
+      }
+      if (FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, right.execute((Result) null, context)))
+        return true;
+    }
+    return false;
+  }
+
+  private boolean keysCoverSort(final QueryPlanningInfo info, final AndBlock conditions, final Index idx) {
     if (!idx.supportsOrderedIterations() || keysOrderOtherThanValues(idx))
       return false;
 

@@ -23,6 +23,8 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DetachedDocument;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.EmbeddedDocument;
+import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableEmbeddedDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.Edge;
@@ -49,8 +51,10 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.serializer.json.NonFiniteNumbers;
 import com.arcadedb.utility.DateUtils;
+import com.google.gson.JsonElement;
 
 import java.lang.reflect.Array;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.OffsetTime;
@@ -58,6 +62,7 @@ import java.time.ZonedDateTime;
 import java.time.temporal.ChronoField;
 import java.time.temporal.ChronoUnit;
 import java.time.temporal.Temporal;
+import java.time.temporal.TemporalAccessor;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -177,24 +182,38 @@ public class JsonSerializer {
   }
 
   public JSONObject serializeDocument(final Document document) {
+    return writeDocument(document, null);
+  }
+
+  /** {@link #serializeDocument(Document)}, counted against {@code budget} while it is built, which may stop it. */
+  public JSONObject serializeDocument(final Document document, final JsonEncodingBudget budget) {
+    if (budget != null)
+      budget.beginRow();
+    final JSONObject json = writeDocument(document, budget);
+    if (budget != null)
+      budget.end();
+    return json;
+  }
+
+  private JSONObject writeDocument(final Document document, final JsonEncodingBudget budget) {
     beginWriting(document);
     try {
-      return serializeDocumentContent(document);
+      return serializeDocumentContent(document, budget);
     } finally {
       endWriting();
     }
   }
 
   /** A document inside another value: its JSON, or its RID when it is already being written further up (issue #11850). */
-  private Object serializeNestedDocument(final Document document) {
+  private Object serializeNestedDocument(final Document document, final JsonEncodingBudget budget) {
     if (isBeingWritten(document)) {
       final String reference = referenceTo(document);
       return reference != null ? reference : JSONObject.NULL;
     }
-    return serializeDocument(document);
+    return writeDocument(document, budget);
   }
 
-  private JSONObject serializeDocumentContent(final Document document) {
+  private JSONObject serializeDocumentContent(final Document document, final JsonEncodingBudget budget) {
     // null for a detached copy: its type still says each property's precision, and the configured patterns stand in for the schema's
     final Database database = document.getDatabase();
     final String schemaDateTimeFormat = dateTimeFormatOf(database);
@@ -215,12 +234,21 @@ public class JsonSerializer {
     if (typeName != null)
       object.put(TYPE_PROPERTY, typeName);
 
+    if (budget != null) {
+      // the object itself, then what a record carries besides its properties
+      budget.value(document);
+      budget.openRecord();
+      countRecordMembers(document, budget);
+    }
+
     final DocumentType type = document.getType();
     final Map<String, Object> documentAsMap = document.toMap();
     for (final Map.Entry<String, Object> documentEntry : documentAsMap.entrySet()) {
       final String p = documentEntry.getKey();
+      if (budget != null)
+        budget.member(p);
       // Issue #7778: same dispatch as serializeResult(), so both paths render a property identically
-      Object value = serializeObject(database, documentEntry.getValue());
+      Object value = serializeObject(database, documentEntry.getValue(), budget);
 
       // Issue #4149: format temporals with the column's declared precision so DATETIME_MICROS /
       // DATETIME_NANOS / DATETIME_SECOND don't all collapse onto the schema-wide format string. Called for an
@@ -239,16 +267,41 @@ public class JsonSerializer {
       object.put(p, value);
     }
 
-    setMetadata(document, object);
+    setMetadata(document, object, budget);
+
+    if (budget != null)
+      budget.closeRecord();
 
     return object;
   }
 
   public JSONObject serializeResult(final Database database, final Result result) {
+    return writeResult(database, result, null);
+  }
+
+  /**
+   * {@link #serializeResult(Database, Result)}, counted against {@code budget} while it is built, which may stop it.
+   */
+  public JSONObject serializeResult(final Database database, final Result result, final JsonEncodingBudget budget) {
+    if (budget != null)
+      budget.beginRow();
+    final JSONObject json = writeResult(database, result, budget);
+    if (budget != null)
+      budget.end();
+    return json;
+  }
+
+  private JSONObject writeResult(final Database database, final Result result, final JsonEncodingBudget budget) {
     final String schemaDateTimeFormat = dateTimeFormatOf(database);
     final String schemaDateFormat = dateFormatOf(database);
     final JSONObject object = new JSONObject().setDateFormat(schemaDateFormat)
         .setDateTimeFormat(schemaDateTimeFormat);
+
+    if (budget != null) {
+      // the row object itself: a row of a record with no properties takes heap too
+      budget.value(result);
+      budget.openRecord();
+    }
 
     DocumentType type = null;
     if (result.isElement()) {
@@ -259,15 +312,19 @@ public class JsonSerializer {
       if (typeName != null)
         object.put(TYPE_PROPERTY, typeName);
 
-      setMetadata(document, object);
+      setMetadata(document, object, budget);
+      if (budget != null)
+        countRecordMembers(document, budget);
 
       type = document.getType();
 
       if (result.getMetadata("_projectionName") != null) {
         final StringBuilder projectionTypes = includeTypeHints ? new StringBuilder() : null;
         for (final Map.Entry<String, Object> entry : document.toMap().entrySet()) {
+          if (budget != null)
+            budget.member(entry.getKey());
           // Issue #4149: keep precision-aware formatting on the projection branch too.
-          Object projValue = serializeObject(database, entry.getValue());
+          Object projValue = serializeObject(database, entry.getValue(), budget);
           // Undeclared properties go through it too (null type = the value's own precision), as in serializeDocument (#9005).
           final Type propertyType = declaredType(type, entry.getKey());
           // Issue #11016: same rule as an element row below - a property the schema does not declare and whose value is
@@ -286,6 +343,8 @@ public class JsonSerializer {
         }
         if (projectionTypes != null && !projectionTypes.isEmpty())
           object.put(Property.PROPERTY_TYPES_PROPERTY, projectionTypes.toString());
+        if (budget != null)
+          budget.closeRecord();
         return object;
       }
     }
@@ -341,7 +400,9 @@ public class JsonSerializer {
           appendTypeHint(propertyTypes, propertyName, propertyType, value);
       }
 
-      value = serializeObject(database, value);
+      if (budget != null)
+        budget.member(propertyName);
+      value = serializeObject(database, value, budget);
 
       // Issue #4149: format temporals with the column's declared precision so DATETIME_MICROS /
       // DATETIME_NANOS / DATETIME_SECOND keep their fractional digits even when the schema-wide
@@ -361,7 +422,26 @@ public class JsonSerializer {
     if (propertyTypes != null && !propertyTypes.isEmpty())
       object.put(Property.PROPERTY_TYPES_PROPERTY, propertyTypes.toString());
 
+    if (budget != null)
+      budget.closeRecord();
+
     return object;
+  }
+
+  /** The members written for a record besides its properties: {@code @rid}, {@code @type}, {@code @cat} and, for an edge or a vertex, {@code @in} and {@code @out}. */
+  private static void countRecordMembers(final Document document, final JsonEncodingBudget budget) {
+    budget.member(RID_PROPERTY);
+    budget.value(document.getIdentity());
+    budget.member(TYPE_PROPERTY);
+    budget.value(document.getTypeName());
+    budget.member(CAT_PROPERTY);
+    budget.value(CAT_PROPERTY);
+    if (document instanceof Vertex || document instanceof Edge) {
+      budget.member(IN_PROPERTY);
+      budget.value(null);
+      budget.member(OUT_PROPERTY);
+      budget.value(null);
+    }
   }
 
   private static void appendTypeHint(final StringBuilder propertyTypes, final String propertyName, final Type propertyType,
@@ -469,7 +549,7 @@ public class JsonSerializer {
   }
 
   private Object serializeCollection(final Database database, final Collection<?> value,
-                                     Class<? extends Document> entryType) {
+                                     final Class<? extends Document> entryType, final JsonEncodingBudget budget) {
     Object result = value;
     if (useCollectionSize) {
       result = value.size();
@@ -482,7 +562,7 @@ public class JsonSerializer {
         final JSONArray list = new JSONArray();
         final TemporalFormats formats = new TemporalFormats(database);
         for (final Object o : value)
-          list.put(formatNestedTemporal(serializeObject(database, o), formats));
+          list.put(formatNestedTemporal(serializeObject(database, o, budget), formats));
 
         result = list;
       }
@@ -547,19 +627,25 @@ public class JsonSerializer {
   }
 
   private Object serializeIterator(final Database database, final Iterator<?> value,
-                                   final Class<? extends Document> entryType) {
+                                   final Class<? extends Document> entryType, final JsonEncodingBudget budget) {
     final List<Object> list = new ArrayList<>();
-    while (value.hasNext())
+    while (value.hasNext()) {
       list.add(value.next());
+      if (budget != null)
+        // the slot of the list, before what it holds is written
+        budget.value(null);
+    }
 
-    return serializeCollection(database, list, entryType);
+    return serializeCollection(database, list, entryType, budget);
   }
 
-  private Object serializeResultSet(final Database database, final ResultSet resultSet) {
+  private Object serializeResultSet(final Database database, final ResultSet resultSet, final JsonEncodingBudget budget) {
     final JSONArray array = new JSONArray();
     while (resultSet.hasNext()) {
       final Result row = resultSet.next();
-      array.put(serializeResult(database, row));
+      if (budget != null)
+        budget.value(row);
+      array.put(writeResult(database, row, budget));
     }
     return array;
   }
@@ -569,13 +655,19 @@ public class JsonSerializer {
    * and relationships are written whole whatever {@link #setUseCollectionSizeForEdges} says: that setting keeps a
    * vertex's edge lists from being dumped, while the relationships of a path are part of the value itself.
    */
-  private JSONObject serializePath(final TraversalPath path) {
+  private JSONObject serializePath(final TraversalPath path, final JsonEncodingBudget budget) {
     final JSONArray nodes = new JSONArray();
-    for (final Vertex vertex : path.getVertices())
-      nodes.put(serializeNestedDocument(vertex));
+    for (final Vertex vertex : path.getVertices()) {
+      if (budget != null)
+        budget.value(vertex);
+      nodes.put(serializeNestedDocument(vertex, budget));
+    }
     final JSONArray relationships = new JSONArray();
-    for (final Edge edge : path.getEdges())
-      relationships.put(serializeNestedDocument(edge));
+    for (final Edge edge : path.getEdges()) {
+      if (budget != null)
+        budget.value(edge);
+      relationships.put(serializeNestedDocument(edge, budget));
+    }
 
     final JSONObject json = new JSONObject();
     json.put(TraversalPath.TYPE_KEY, TraversalPath.PATH_TYPE);
@@ -585,15 +677,19 @@ public class JsonSerializer {
     return json;
   }
 
-  private Object serializeMap(final Database database, final Map<Object, Object> value) {
+  private Object serializeMap(final Database database, final Map<Object, Object> value, final JsonEncodingBudget budget) {
     final Object result;
     if (useCollectionSize) {
       result = value.size();
     } else {
       final JSONObject map = new JSONObject().setDateFormat(dateFormatOf(database)).setDateTimeFormat(dateTimeFormatOf(database));
       final TemporalFormats formats = new TemporalFormats(database);
-      for (final Map.Entry<Object, Object> entry : value.entrySet())
-        map.put(String.valueOf(entry.getKey()), formatNestedTemporal(serializeObject(database, entry.getValue()), formats));
+      for (final Map.Entry<Object, Object> entry : value.entrySet()) {
+        final String name = String.valueOf(entry.getKey());
+        if (budget != null)
+          budget.entry(name);
+        map.put(name, formatNestedTemporal(serializeObject(database, entry.getValue(), budget), formats));
+      }
       result = map;
     }
     return result;
@@ -659,7 +755,7 @@ public class JsonSerializer {
    */
   public JSONObject serializeFacets(final Database database, final FacetResults facets) {
     // the engine hands the values over as a row of the property holds them: encoded here exactly as such a row's
-    final JSONObject json = facets.toJSON((value, type) -> serializeValue(database, value, type));
+    final JSONObject json = facets.toJSON((value, type) -> writeValue(database, value, type, null));
     if (includeTypeHints)
       for (final String alias : facets.aliases()) {
         final FacetResult result = facets.get(alias);
@@ -697,15 +793,34 @@ public class JsonSerializer {
    * a value no database owns; the configured default patterns are used then.
    */
   public Object serializeValue(final Database database, final Object value) {
-    return serializeValue(database, value, null);
+    return writeValue(database, value, null, null);
+  }
+
+  /**
+   * {@link #serializeValue(Database, Object, JsonEncodingBudget)} for a value that is a part of the one {@code budget} is counting:
+   * it adds to what was counted since {@link JsonEncodingBudget#beginValue()} instead of starting over.
+   */
+  public Object serializeNestedValue(final Database database, final Object value, final JsonEncodingBudget budget) {
+    return writeValue(database, value, null, budget);
+  }
+
+  /** {@link #serializeValue(Database, Object)}, counted against {@code budget} while it is built, which may stop it. */
+  public Object serializeValue(final Database database, final Object value, final JsonEncodingBudget budget) {
+    if (budget != null)
+      budget.beginValue();
+    final Object json = writeValue(database, value, null, budget);
+    if (budget != null)
+      budget.end();
+    return json;
   }
 
   /**
    * One value as {@link #serializeResult} writes a column of {@code propertyType} (null when unknown): the JSON-ready form, a temporal
    * already formatted.
    */
-  private Object serializeValue(final Database database, final Object value, final Type propertyType) {
-    final Object serialized = formatTemporalForPrecision(serializeObject(database, value), propertyType,
+  private Object writeValue(final Database database, final Object value, final Type propertyType,
+      final JsonEncodingBudget budget) {
+    final Object serialized = formatTemporalForPrecision(serializeObject(database, value, budget), propertyType,
         dateTimeFormatOf(database), dateFormatOf(database));
     if (!(serialized instanceof Date || serialized instanceof Calendar || serialized instanceof Temporal))
       return serialized;
@@ -715,7 +830,7 @@ public class JsonSerializer {
     return row.get("v");
   }
 
-  private void setMetadata(final Document document, final JSONObject object) {
+  private void setMetadata(final Document document, final JSONObject object, final JsonEncodingBudget budget) {
     switch (document) {
       case DetachedDocument doc -> {
         final DocumentType docType = doc.getType();
@@ -736,12 +851,12 @@ public class JsonSerializer {
           } else {
             final JSONArray outEdges = new JSONArray();
             for (final Edge e : vertex.getEdges(Vertex.DIRECTION.OUT))
-              outEdges.put(e.getIdentity().toString());
+              outEdges.put(countedText(e.getIdentity().toString(), budget));
             object.put(OUT_PROPERTY, outEdges);
 
             final JSONArray inEdges = new JSONArray();
             for (final Edge e : vertex.getEdges(Vertex.DIRECTION.IN))
-              inEdges.put(e.getIdentity().toString());
+              inEdges.put(countedText(e.getIdentity().toString(), budget));
             object.put(IN_PROPERTY, inEdges);
           }
         }
@@ -754,6 +869,12 @@ public class JsonSerializer {
       case null, default -> object.put(CAT_PROPERTY, "d");
     }
 
+  }
+
+  static String countedText(final String text, final JsonEncodingBudget budget) {
+    if (budget != null)
+      budget.text(text.length());
+    return text;
   }
 
   /**
@@ -964,12 +1085,16 @@ public class JsonSerializer {
    * {@code 0.10000000149011612}), a non-finite float or double the same name, and {@code useCollectionSize} the length.
    * An array of objects has no primitive to take a shortcut on and keeps the collection path.
    */
-  private Object serializeArray(final Database database, final Object array) {
+  private Object serializeArray(final Database database, final Object array, final JsonEncodingBudget budget) {
     if (!array.getClass().getComponentType().isPrimitive())
-      return serializeCollection(database, Arrays.asList((Object[]) array), null);
+      return serializeCollection(database, Arrays.asList((Object[]) array), null, budget);
 
     if (useCollectionSize)
       return Array.getLength(array);
+
+    if (budget != null)
+      // before the array of that many elements is allocated
+      budget.numbers(Array.getLength(array));
 
     final JSONArray json = new JSONArray(Array.getLength(array));
     switch (array) {
@@ -1016,33 +1141,100 @@ public class JsonSerializer {
     return json;
   }
 
-  private Object serializeObject(final Database database, Object value) {
+  private Object serializeObject(final Database database, Object value, final JsonEncodingBudget budget) {
+    if (budget != null)
+      budget.value(value);
+
     if (value == null)
       value = JSONObject.NULL;
     else if (value instanceof Document document)
-      value = serializeNestedDocument(document);
+      value = serializeNestedDocument(document, budget);
     else if (value instanceof Result res)
-      value = serializeResult(database, res);
+      value = writeResult(database, res, budget);
     else if (value instanceof ResultSet res)
-      value = serializeResultSet(database, res);
+      value = serializeResultSet(database, res, budget);
     else if (value instanceof Collection<?> coll)
-      value = serializeCollection(database, coll, null);
+      value = serializeCollection(database, coll, null, budget);
     else if (value instanceof IterableGraph<?> iter)
-      value = serializeIterator(database, iter.iterator(), iter.getEntryType());
+      value = serializeIterator(database, iter.iterator(), iter.getEntryType(), budget);
     else if (value instanceof Iterable<?> iter)
-      value = serializeIterator(database, iter.iterator(), null);
+      value = serializeIterator(database, iter.iterator(), null, budget);
     else if (value instanceof Iterator<?> iter)
-      value = serializeIterator(database, iter, null);
+      value = serializeIterator(database, iter, null, budget);
     else if (value instanceof Map)
-      value = serializeMap(database, (Map<Object, Object>) value);
+      value = serializeMap(database, (Map<Object, Object>) value, budget);
     else if (value instanceof TraversalPath path)
-      value = serializePath(path);
+      value = serializePath(path, budget);
     else if (value.getClass().isArray())
-      value = serializeArray(database, value);
+      value = serializeArray(database, value, budget);
+    else if (budget != null && isWrittenAsItsText(value))
+      // converted here, as the JSON object or array that receives it would do, so that its length is known
+      value = countedText(value.toString(), budget);
 
     value = convertNonNumbers(value);
 
     return value;
+  }
+
+  /** The values {@link JSONObject} has no form for, which it writes as their {@code toString()}. */
+  private static boolean isWrittenAsItsText(final Object value) {
+    return !(value instanceof String || value instanceof Number || value instanceof Boolean || value instanceof Character
+        || value instanceof Identifiable || value instanceof Enum<?> || value instanceof Class<?> || value instanceof Date
+        || value instanceof Calendar || value instanceof TemporalAccessor || value instanceof Duration
+        || value instanceof CypherDuration || value instanceof JsonElement);
+  }
+
+  /**
+   * Counts against {@code budget} the JSON of a value that is about to be expanded by code that takes no budget
+   * ({@link JSONObject#put(String, Object)}, {@code Result.toJSON()}), following the same nesting: nothing is built, so a value that
+   * does not fit is refused before any of its JSON is.
+   *
+   * @param recordsAsLinks true when that code writes a record as its RID, false when it expands it
+   */
+  public static void countValue(final Object value, final boolean recordsAsLinks, final JsonEncodingBudget budget) {
+    budget.beginValue();
+    countNested(value, recordsAsLinks, budget);
+    budget.end();
+  }
+
+  static void countNested(final Object value, final boolean recordsAsLinks, final JsonEncodingBudget budget) {
+    budget.value(value);
+    if (value instanceof Document document) {
+      if ((!recordsAsLinks || document instanceof EmbeddedDocument) && !isBeingWritten(document)) {
+        beginWriting(document);
+        try {
+          countMembers(document.toMap(false), recordsAsLinks, budget);
+        } finally {
+          endWriting();
+        }
+      }
+    } else if (value instanceof Result result)
+      for (final String name : result.getPropertyNames()) {
+        budget.entry(name);
+        countNested(result.getProperty(name), recordsAsLinks, budget);
+      }
+    else if (value instanceof Map<?, ?> map)
+      countMembers(map, recordsAsLinks, budget);
+    else if (value instanceof Iterable<?> iterable)
+      for (final Object item : iterable)
+        countNested(item, recordsAsLinks, budget);
+    else if (value instanceof Object[] items)
+      for (final Object item : items)
+        countNested(item, recordsAsLinks, budget);
+    else if (value instanceof TraversalPath path)
+      countMembers(path.toMap(), recordsAsLinks, budget);
+    else if (value != null && value.getClass().isArray())
+      budget.numbers(Array.getLength(value));
+    // an iterator can be read only once, by the code that writes it
+    else if (value != null && !(value instanceof Iterator<?>) && isWrittenAsItsText(value))
+      budget.text(value.toString().length());
+  }
+
+  private static void countMembers(final Map<?, ?> members, final boolean recordsAsLinks, final JsonEncodingBudget budget) {
+    for (final Map.Entry<?, ?> entry : members.entrySet()) {
+      budget.entry(String.valueOf(entry.getKey()));
+      countNested(entry.getValue(), recordsAsLinks, budget);
+    }
   }
 
   /**

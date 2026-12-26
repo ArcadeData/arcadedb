@@ -100,8 +100,9 @@ public class ImmutableDocument extends BaseDocument {
     final Binary content = requireBuffer("read a property of");
     try {
       return database.getSerializer().deserializePropertyOf(database, content, this, propertyName, rid, null);
-    } catch (final DatabaseIsClosedException e) {
-      // A CLOSED DATABASE IS NOT A DAMAGED RECORD: LET THE CALLER SEE IT, AS db.query() DOES (SAME AT EVERY CATCH BELOW)
+    } catch (final DatabaseIsClosedException | ConcurrentModificationException e) {
+      // A CLOSED DATABASE IS NOT A DAMAGED RECORD: LET THE CALLER SEE IT, AS db.query() DOES (SAME AT EVERY CATCH BELOW). NOR IS AN
+      // EXTERNAL VALUE A CONCURRENT TRANSACTION CHANGED: THE CALLER RETRIES (ISSUE #15897)
       throw e;
     } catch (Exception e) {
       Interruptions.rethrowIfInterruption(e);
@@ -122,7 +123,7 @@ public class ImmutableDocument extends BaseDocument {
     final Binary content = requireBuffer("read a property of");
     try {
       return database.getSerializer().deserializePropertyOf(database, content, this, propertyName, rid, absentValue);
-    } catch (final DatabaseIsClosedException e) {
+    } catch (final DatabaseIsClosedException | ConcurrentModificationException e) {
       throw e;
     } catch (Exception e) {
       Interruptions.rethrowIfInterruption(e);

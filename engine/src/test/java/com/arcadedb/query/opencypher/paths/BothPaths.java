@@ -19,8 +19,16 @@
 package com.arcadedb.query.opencypher.paths;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DeferredExistenceChecks;
+import com.arcadedb.exception.CauseChain;
+import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.index.Index;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.UnionStatement;
@@ -36,12 +44,19 @@ import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -58,6 +73,9 @@ public final class BothPaths {
   private static final ThreadLocal<Boolean> COMPARING = ThreadLocal.withInitial(() -> false);
 
   private static final long NO_BUDGET = -1;
+
+  /** How many pairs of tied nodes a comparison of shadow mode tries: only the nodes the statement creates can be tied there. */
+  private static final int MAX_PAIRS_ROLLED_BACK = 20;
 
   private BothPaths() {
   }
@@ -91,6 +109,277 @@ public final class BothPaths {
     final CypherStatement statement = new Cypher25AntlrParser().parse(query);
     return compare(database, statement, params, query,
         new CypherExecutionPlanner(database, statement, params, OpenCypherQueryEngine.getExpressionEvaluator(), query), budgetMillis);
+  }
+
+  /**
+   * Fails unless the two paths return the same rows and leave the same graph ({@link Verdict#AGREE}, or {@link Verdict#COUNT_ONLY}
+   * under SKIP/LIMIT, which excuses the rows and never the graph), or refuse the statement alike and leave the graph as it was
+   * ({@link Verdict#BOTH_FAILED}).
+   */
+  public static void assertBothPathsWriteAlike(final Consumer<Database> fixture, final String query,
+      final Map<String, Object> parameters) {
+    final Outcome outcome = compareWrites(fixture, query, parameters);
+    assertThat(outcome.verdict()).as("%s: %s", query, outcome.detail()).isIn(Verdict.AGREE, Verdict.COUNT_ONLY, Verdict.BOTH_FAILED);
+  }
+
+  /**
+   * {@link #compare(DatabaseInternal, String, Map)} for a statement that writes: each path runs on a database of its own, built by
+   * the fixture, in a transaction of its own that is committed at the end. The rows are compared as for a read, a record in them by
+   * its place in the graph and the type and properties the row shows, not by its record ID, then the graphs the two paths left
+   * ({@link GraphSnapshot}).
+   * <p>
+   * The fixture has to build the same graph each time, and commit it. The plan runs without the existence checks the engine defers to
+   * the end of a statement, so a node created without a mandatory property fails at once.
+   */
+  public static Outcome compareWrites(final Consumer<Database> fixture, final String query, final Map<String, Object> parameters) {
+    return compareWrites(fixture, fixture, query, parameters);
+  }
+
+  /**
+   * {@link #compareWrites(Consumer, String, Map)} with a fixture for each path. Both build the same graph, and may differ in what
+   * serves its reads: an index, an analytical view.
+   */
+  public static Outcome compareWrites(final Consumer<Database> optimizerFixture, final Consumer<Database> stepsFixture,
+      final String query, final Map<String, Object> parameters) {
+    final Map<String, Object> params = parameters != null ? parameters : Map.of();
+    return compareWrites(optimizerFixture, stepsFixture, query, params, database -> new CypherExecutionPlanner(database,
+        new Cypher25AntlrParser().parse(query), params, OpenCypherQueryEngine.getExpressionEvaluator(), query));
+  }
+
+  /** {@link #compareWrites(Consumer, String, Map)} with the planner of the optimizer path given: a test feeds it another one. */
+  static Outcome compareWrites(final Consumer<Database> fixture, final String query, final Map<String, Object> parameters,
+      final Function<DatabaseInternal, CypherExecutionPlanner> optimizerPlanner) {
+    return compareWrites(fixture, fixture, query, parameters, optimizerPlanner);
+  }
+
+  private static Outcome compareWrites(final Consumer<Database> optimizerFixture, final Consumer<Database> stepsFixture,
+      final String query, final Map<String, Object> parameters,
+      final Function<DatabaseInternal, CypherExecutionPlanner> optimizerPlanner) {
+    final boolean outermost = !COMPARING.get();
+    COMPARING.set(true);
+    try (final OwnDatabase optimizer = new OwnDatabase(optimizerFixture); final OwnDatabase legacy = new OwnDatabase(stepsFixture)) {
+      return runWrites(optimizer, legacy, query, parameters, optimizerPlanner);
+    } finally {
+      if (outermost)
+        COMPARING.set(false);
+    }
+  }
+
+  private static Outcome runWrites(final OwnDatabase optimizer, final OwnDatabase legacy, final String query,
+      final Map<String, Object> parameters, final Function<DatabaseInternal, CypherExecutionPlanner> optimizerPlanner) {
+    final CypherStatement statement = new Cypher25AntlrParser().parse(query);
+    final GraphSnapshot optimizerBefore = GraphSnapshot.of(optimizer.database);
+    final GraphSnapshot legacyBefore = GraphSnapshot.of(legacy.database);
+    final GraphSnapshot.Comparison before = new GraphSnapshot.Comparison(legacyBefore, optimizerBefore);
+    if (!before.sameGraph())
+      throw new IllegalArgumentException("the fixture does not build the same graph each time: " + before.difference());
+
+    if (!optimizer.run(optimizerPlanner, plan -> isOptimized(optimizer.database, statement, parameters, query, plan)))
+      return new Outcome(Verdict.NOT_OPTIMIZED, "");
+    legacy.run(database -> new LegacyPlanner(database, new Cypher25AntlrParser().parse(query), parameters,
+        OpenCypherQueryEngine.getExpressionEvaluator(), query), plan -> true);
+
+    final GraphSnapshot optimizerAfter = GraphSnapshot.of(optimizer.database);
+    final GraphSnapshot legacyAfter = GraphSnapshot.of(legacy.database);
+    if (optimizer.failure != null || legacy.failure != null) {
+      final Outcome failures = compareFailures(optimizer.rows, optimizer.failure, legacy.rows, legacy.failure,
+          () -> sameRefusal(optimizer.failure, optimizer.database, legacy.failure, legacy.database));
+      if (failures.verdict() == Verdict.BOTH_FAILED && !(optimizerAfter.equals(optimizerBefore) && legacyAfter.equals(legacyBefore)))
+        return new Outcome(Verdict.MISMATCH, "a refused statement changed the graph: " + failures.detail());
+      return failures;
+    }
+
+    return compareWritten(statement, before, legacy.rows, legacyAfter, optimizer.rows, optimizerAfter,
+        GraphSnapshot.Comparison.MAX_PAIRS);
+  }
+
+  /** The verdict on the rows of the two paths and the graphs they left, each row told by the graph its path found and left. */
+  private static Outcome compareWritten(final CypherStatement statement, final GraphSnapshot.Comparison before,
+      final List<Map<String, Object>> legacyRows, final GraphSnapshot legacyAfter, final List<Map<String, Object>> optimizedRows,
+      final GraphSnapshot optimizerAfter, final int maxPairs) {
+    final GraphSnapshot.Comparison after = new GraphSnapshot.Comparison(legacyAfter, optimizerAfter, maxPairs);
+    final Outcome rows = RowComparison.compare(legacyRows, optimizedRows, statement.getOrderByClause() != null,
+        comparesCountsOnly(statement), listsAreOrdered(statement),
+        record -> identity(after.inLegacy(record), before.inLegacy(record)),
+        record -> identity(after.inOptimized(record), before.inOptimized(record)));
+    if (rows.verdict() != Verdict.MISMATCH && !after.sameGraph())
+      return new Outcome(Verdict.MISMATCH, "the graphs differ: " + after.difference());
+    return rows;
+  }
+
+  /**
+   * Compares a statement that writes on the database it is about to run on, and leaves the database as it was (shadow mode, #15799):
+   * each path runs in a transaction of its own, opened beside the one of the caller, that is never committed. The rows and the graph
+   * are read before the rollback and compared as in {@link #compareWrites(Consumer, String, Map)}, except that a record both paths
+   * started from is told by its record ID. What only the commit would refuse, a duplicate key, is the same for both paths where the
+   * graphs are.
+   *
+   * @param maxRecords how many nodes, and how many relationships, the graph may hold
+   *
+   * @throws NotComparableException when the statement would leave something behind, or the answers cannot be told apart
+   */
+  static Outcome compareWritesRolledBack(final DatabaseInternal database, final CypherStatement statement,
+      final Map<String, Object> parameters, final String query, final long budgetMillis, final int maxRecords) {
+    final Map<String, Object> params = parameters != null ? parameters : Map.of();
+    return compareWritesRolledBack(database, statement, params, budgetMillis, maxRecords,
+        target -> new CypherExecutionPlanner(target, statement, params, OpenCypherQueryEngine.getExpressionEvaluator(), query), query);
+  }
+
+  /** The same with the planner of the optimizer path given, made for the database it is to run on: a test feeds it another one. */
+  static Outcome compareWritesRolledBack(final DatabaseInternal database, final CypherStatement statement,
+      final Map<String, Object> parameters, final long budgetMillis, final int maxRecords,
+      final Function<DatabaseInternal, CypherExecutionPlanner> optimizerPlanner, final String query) {
+    final boolean outermost = !COMPARING.get();
+    COMPARING.set(true);
+    try (final Footprint footprint = new Footprint(database, false)) {
+      final GraphSnapshot before = rolledBack(database, () -> snapshot(database, maxRecords));
+      // Both paths run on a database that refuses to create a type. The steps go first: a statement they need one for is skipped
+      final DatabaseInternal fixedSchema = FixedSchema.of(database);
+      final Written legacy = runRolledBack(database, new LegacyPlanner(fixedSchema, statement, parameters,
+          OpenCypherQueryEngine.getExpressionEvaluator(), query), statement, budgetMillis, maxRecords);
+      final NotComparableException refused = CauseChain.find(legacy.failure, NotComparableException.class);
+      if (refused != null)
+        throw refused;
+      final Written optimized = runRolledBack(database, optimizerPlanner.apply(fixedSchema), statement, budgetMillis, maxRecords);
+      checkUnchanged(database, before, maxRecords, () -> compareRolledBack(statement, before, legacy, optimized));
+      return compareRolledBack(statement, before, legacy, optimized);
+    } finally {
+      if (outermost)
+        COMPARING.set(false);
+    }
+  }
+
+  /** The verdict on what the two paths answered and left before their rollback. */
+  private static Outcome compareRolledBack(final CypherStatement statement, final GraphSnapshot before, final Written legacy,
+      final Written optimized) {
+    if (optimized.failure instanceof TimeoutException)
+      return new Outcome(Verdict.OPTIMIZER_TIMEOUT, optimized.failure.getMessage());
+    if (legacy.failure instanceof TimeoutException)
+      return new Outcome(Verdict.LEGACY_TIMEOUT, legacy.failure.getMessage());
+    final NotComparableException refused = CauseChain.find(optimized.failure, NotComparableException.class);
+    if (refused != null)
+      return new Outcome(Verdict.MISMATCH, "only the optimizer: " + refused.getMessage());
+    if (optimized.failure == null && !optimized.planned)
+      return new Outcome(Verdict.NOT_OPTIMIZED, "");
+    if (optimized.failure != null || legacy.failure != null)
+      return compareFailures(optimized.rows, optimized.failure, legacy.rows, legacy.failure,
+          () -> sameRefusal(optimized.failure, legacy.failure));
+    if (optimized.tooLarge != null && legacy.tooLarge != null)
+      throw legacy.tooLarge;
+    // One path stayed within the cap, so the graphs differ
+    if (optimized.tooLarge != null)
+      return new Outcome(Verdict.MISMATCH, "the graphs differ: only the optimizer left " + optimized.tooLarge.getMessage());
+    if (legacy.tooLarge != null)
+      return new Outcome(Verdict.MISMATCH, "the graphs differ: only the steps left " + legacy.tooLarge.getMessage());
+    return compareWritten(statement, new GraphSnapshot.Comparison(before.knowing(before), before.knowing(before)), legacy.rows,
+        legacy.graph.knowing(before), optimized.rows, optimized.graph.knowing(before), MAX_PAIRS_ROLLED_BACK);
+  }
+
+  /**
+   * Refuses the comparison when the graph is not the one it started from. Another thread of the test may have written, or a path may
+   * have left something behind: the two cannot be told apart, so the message holds what changed and what the paths compared as.
+   */
+  private static void checkUnchanged(final DatabaseInternal database, final GraphSnapshot before, final int maxRecords,
+      final Supplier<Outcome> compared) {
+    String changed;
+    try {
+      final GraphSnapshot after = rolledBack(database, () -> snapshot(database, maxRecords));
+      if (before.equals(after))
+        return;
+      changed = new GraphSnapshot.Comparison(before.knowing(before), after.knowing(before), MAX_PAIRS_ROLLED_BACK).difference()
+          .replace("only legacy", "only at the start").replace("only optimizer", "only at the end");
+    } catch (final NotComparableException e) {
+      changed = e.getMessage();
+    }
+    String paths;
+    try {
+      final Outcome outcome = compared.get();
+      paths = outcome.verdict() + " " + outcome.detail();
+    } catch (final NotComparableException e) {
+      paths = e.reason() + " " + e.getMessage();
+    }
+    throw new NotComparableException(WriteSkip.GRAPH_CHANGED_MEANWHILE,
+        "the graph is not the one the comparison started from: " + changed + "; the paths compared as " + paths);
+  }
+
+  /**
+   * What a path answered and the graph its transaction held at the end, or what it threw. A graph over the cap is not kept:
+   * {@code tooLarge} says so in its place.
+   */
+  private record Written(boolean planned, List<Map<String, Object>> rows, GraphSnapshot graph, NotComparableException tooLarge,
+                         RuntimeException failure) {
+  }
+
+  private static Written runRolledBack(final DatabaseInternal database, final CypherExecutionPlanner planner,
+      final CypherStatement statement, final long budgetMillis, final int maxRecords) {
+    // Both paths find the bucket at the same place, so that a message that names a created record is the same
+    try (final Footprint footprint = new Footprint(database, true)) {
+      return rolledBack(database, () -> run(database, planner, statement, budgetMillis, maxRecords));
+    }
+  }
+
+  private static Written run(final DatabaseInternal database, final CypherExecutionPlanner planner, final CypherStatement statement,
+      final long budgetMillis, final int maxRecords) {
+    final List<Map<String, Object>> rows = new ArrayList<>();
+    final boolean planned;
+    // As the engine runs a statement that writes: a mandatory property may be set by a later clause
+    final DeferredExistenceChecks existence = DeferredExistenceChecks.open(database);
+    try {
+      final CypherExecutionPlan plan = planner.createExecutionPlan(database.getConfiguration());
+      planned = plan.getPhysicalPlan() != null;
+      rows.addAll(rows(plan, budget(database, statement, budgetMillis)));
+      if (existence != null)
+        existence.check();
+      rows.replaceAll(RowComparison::asRead);
+    } catch (final RuntimeException e) {
+      return new Written(false, null, null, null, e);
+    } finally {
+      if (existence != null)
+        existence.close();
+    }
+    try {
+      return new Written(planned, rows, snapshot(database, maxRecords), null, null);
+    } catch (final NotComparableException e) {
+      if (e.reason() != WriteSkip.GRAPH_TOO_LARGE)
+        throw e;
+      return new Written(planned, rows, null, e, null);
+    }
+  }
+
+  /** The graph read as the owner of the database, whatever the user of the statement may read. */
+  private static GraphSnapshot snapshot(final DatabaseInternal database, final int maxRecords) {
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
+    final SecurityDatabaseUser user = context.getCurrentUser();
+    context.setCurrentUser(null);
+    try {
+      return GraphSnapshot.of(database, maxRecords);
+    } catch (final ConcurrentModificationException e) {
+      throw new NotComparableException(WriteSkip.GRAPH_CHANGED_MEANWHILE, e.getMessage());
+    } finally {
+      context.setCurrentUser(user);
+    }
+  }
+
+  /** Runs in a transaction of its own, nested in the open one if any, that is rolled back. */
+  private static <T> T rolledBack(final DatabaseInternal database, final Supplier<T> work) {
+    final int levels = database.isTransactionActive() ? database.getNestedTransactions() : 0;
+    database.begin();
+    try {
+      return work.get();
+    } finally {
+      while (database.isTransactionActive() && database.getNestedTransactions() > levels)
+        database.rollback();
+    }
+  }
+
+  /**
+   * What stands for a record of a row when each path has a database of its own: its place in the graph the statement left, or for a
+   * record it deleted, in the graph it found.
+   */
+  private static Object identity(final Object after, final Object before) {
+    if (after != null)
+      return after;
+    return before != null ? List.of("deleted", before) : "created and deleted by the statement";
   }
 
   /**
@@ -149,17 +438,25 @@ public final class BothPaths {
       legacyFailure = e;
     }
 
+    if (optimizerFailure != null || legacyFailure != null) {
+      final RuntimeException ofOptimizer = optimizerFailure;
+      final RuntimeException ofLegacy = legacyFailure;
+      return compareFailures(optimized, ofOptimizer, legacy, ofLegacy, () -> sameRefusal(ofOptimizer, ofLegacy));
+    }
+    return RowComparison.compare(legacy, optimized, statement.getOrderByClause() != null, comparesCountsOnly(statement),
+        listsAreOrdered(statement));
+  }
+
+  /** The outcome of two runs of which one or both threw: a path that did has a failure and no rows. */
+  private static Outcome compareFailures(final List<Map<String, Object>> optimized, final RuntimeException optimizerFailure,
+      final List<Map<String, Object>> legacy, final RuntimeException legacyFailure, final BooleanSupplier sameRefusal) {
     if (optimizerFailure != null && legacyFailure != null)
-      return sameRefusal(optimizerFailure, legacyFailure) ?
+      return sameRefusal.getAsBoolean() ?
           new Outcome(Verdict.BOTH_FAILED, optimizerFailure.toString()) :
           new Outcome(Verdict.MISMATCH, "optimizer threw " + optimizerFailure + ", legacy threw " + legacyFailure);
     if (optimizerFailure != null)
       return new Outcome(Verdict.OPTIMIZER_FAILED, optimizerFailure + "; legacy answered " + legacy.size() + " rows");
-    if (legacyFailure != null)
-      return new Outcome(Verdict.LEGACY_FAILED, legacyFailure + "; optimizer answered " + optimized.size() + " rows");
-
-    return RowComparison.compare(legacy, optimized, statement.getOrderByClause() != null, comparesCountsOnly(statement),
-        listsAreOrdered(statement));
+    return new Outcome(Verdict.LEGACY_FAILED, legacyFailure + "; optimizer answered " + optimized.size() + " rows");
   }
 
   /**
@@ -225,6 +522,27 @@ public final class BothPaths {
     return rootA.getClass() == rootB.getClass() && Objects.equals(rootA.getMessage(), rootB.getMessage());
   }
 
+  /**
+   * The same for two failures of which each path had a database of its own: a duplicate key names the index of one bucket, whose name
+   * ends in a number made up when the index is created. It is compared by its bucket, its type and its properties instead.
+   */
+  static boolean sameRefusal(final RuntimeException a, final Database databaseOfA, final RuntimeException b,
+      final Database databaseOfB) {
+    final Throwable rootA = rootCause(a);
+    final Throwable rootB = rootCause(b);
+    return rootA.getClass() == rootB.getClass() && Objects.equals(refusal(rootA, databaseOfA), refusal(rootB, databaseOfB));
+  }
+
+  private static String refusal(final Throwable root, final Database database) {
+    if (!(root instanceof DuplicatedKeyException duplicate) || !database.getSchema().existsIndex(duplicate.getIndexName()))
+      return root.getMessage();
+    final Index index = database.getSchema().getIndexByName(duplicate.getIndexName());
+    if (index instanceof TypeIndex)
+      return root.getMessage();
+    final String bucket = database.getSchema().getBucketById(index.getAssociatedBucketId()).getName();
+    return root.getMessage().replace("'" + index.getName() + "'", bucket + " " + index.getTypeName() + index.getPropertyNames());
+  }
+
   private static Throwable rootCause(final Throwable throwable) {
     Throwable root = throwable;
     while (root.getCause() != null && root.getCause() != root)
@@ -285,6 +603,57 @@ public final class BothPaths {
     @Override
     protected CypherExecutionPlanner branchPlanner(final CypherStatement branch) {
       return new LegacyPlanner(database, branch, parameters, OpenCypherQueryEngine.getExpressionEvaluator(), null);
+    }
+  }
+
+  /** A database one path has for itself, built by the fixture and dropped at the end, and what the path answered on it. */
+  private static final class OwnDatabase implements AutoCloseable {
+    private final DatabaseInternal          database;
+    private       List<Map<String, Object>> rows;
+    private       RuntimeException          failure;
+
+    private OwnDatabase(final Consumer<Database> fixture) {
+      database = (DatabaseInternal) new DatabaseFactory("./target/databases/BothPaths-" + UUID.randomUUID()).create();
+      try {
+        fixture.accept(database);
+      } catch (final RuntimeException | Error e) {
+        close();
+        throw e;
+      }
+    }
+
+    /**
+     * Runs the plan of the planner in a transaction, to the commit, and keeps its rows or its failure. False, with nothing run, when
+     * the plan is not one to compare.
+     */
+    private boolean run(final Function<DatabaseInternal, CypherExecutionPlanner> planner, final Predicate<CypherExecutionPlan> compared) {
+      database.begin();
+      try {
+        final CypherExecutionPlan plan = planner.apply(database).createExecutionPlan(database.getConfiguration());
+        if (!compared.test(plan))
+          return false;
+        final List<Map<String, Object>> answered = new ArrayList<>();
+        for (final Map<String, Object> row : rows(plan, null))
+          answered.add(RowComparison.asRead(row));
+        database.commit();
+        rows = answered;
+      } catch (final RuntimeException e) {
+        failure = e;
+      } finally {
+        rollback();
+      }
+      return true;
+    }
+
+    private void rollback() {
+      while (database.isTransactionActive())
+        database.rollback();
+    }
+
+    @Override
+    public void close() {
+      rollback();
+      database.drop();
     }
   }
 }

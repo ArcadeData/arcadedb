@@ -27,6 +27,8 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.VertexType;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -597,8 +599,9 @@ class CypherUnlabelledNodeIndexSeekTest extends TestHelper {
   }
 
   // Regression: #12522
-  @Test
-  void aWriteOfAnEarlierRowDoesNotFeedTheMatchOfALaterRow() {
+  @ParameterizedTest
+  @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+  void aWriteOfAnEarlierRowDoesNotFeedTheMatchOfALaterRow(final String clauseBefore) {
     // the same key on more rows than a batch holds (100): the CREATE of the first rows writes vertices the match of the later
     // rows could read if it were seeked again, and a serial execution of the statement reads the database as it was when the
     // statement started: one vertex per row
@@ -606,20 +609,24 @@ class CypherUnlabelledNodeIndexSeekTest extends TestHelper {
     final Map<String, Object> params = new HashMap<>();
     params.put("keys", Collections.nCopies(250, "entity-1"));
 
-    database.transaction(() -> database.command("opencypher", "UNWIND $keys AS k MATCH (n {uuid: k}) CREATE (m:Plain {uuid: k})", params));
+    // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
+    database.transaction(() -> database.command("opencypher",
+        clauseBefore + "UNWIND $keys AS k MATCH (n {uuid: k}) CREATE (m:Plain {uuid: k})", params));
 
     assertThat(uuidsOf(database, "MATCH (n:Plain) WHERE n.uuid = 'entity-1' RETURN n.uuid AS uuid", null)).hasSize(250);
   }
 
   // Regression: #12522
-  @Test
-  void aWriteOfAnEarlierRowDoesNotFeedTheMatchOfALaterRowOfALabelledNode() {
+  @ParameterizedTest
+  @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+  void aWriteOfAnEarlierRowDoesNotFeedTheMatchOfALaterRowOfALabelledNode(final String clauseBefore) {
     // the reference: the labelled form of the same statement, which has always been seeked for every row
     buildMain(database, true);
     final Map<String, Object> params = new HashMap<>();
     params.put("keys", Collections.nCopies(250, "plain-1"));
 
-    database.transaction(() -> database.command("opencypher", "UNWIND $keys AS k MATCH (n:Plain {uuid: k}) CREATE (m:Plain {uuid: k})", params));
+    database.transaction(() -> database.command("opencypher",
+        clauseBefore + "UNWIND $keys AS k MATCH (n:Plain {uuid: k}) CREATE (m:Plain {uuid: k})", params));
 
     assertThat(uuidsOf(database, "MATCH (n:Plain) WHERE n.uuid = 'plain-1' RETURN n.uuid AS uuid", null)).hasSize(251);
   }
@@ -1234,8 +1241,9 @@ class CypherUnlabelledNodeIndexSeekTest extends TestHelper {
   }
 
   // Regression: #12546
-  @Test
-  void aWriteOfAnEarlierRowDoesNotFeedTheMatchOfALaterRowInList() {
+  @ParameterizedTest
+  @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+  void aWriteOfAnEarlierRowDoesNotFeedTheMatchOfALaterRowInList(final String clauseBefore) {
     // the same list on more rows than a batch holds (100): the CREATE of the first rows writes vertices the match of the later
     // rows could read if it were seeked again, and a serial execution of the statement reads the database as it was when the
     // statement started: one vertex per row
@@ -1244,19 +1252,20 @@ class CypherUnlabelledNodeIndexSeekTest extends TestHelper {
     params.put("lists", Collections.nCopies(250, List.of("entity-1")));
 
     database.transaction(() -> database.command("opencypher",
-        "UNWIND $lists AS ks MATCH (n) WHERE n.uuid IN ks CREATE (m:Plain {uuid: 'entity-1'})", params));
+        clauseBefore + "UNWIND $lists AS ks MATCH (n) WHERE n.uuid IN ks CREATE (m:Plain {uuid: 'entity-1'})", params));
 
     assertThat(uuidsOf(database, "MATCH (n:Plain) WHERE n.uuid = 'entity-1' RETURN n.uuid AS uuid", null)).hasSize(250);
   }
 
   // Regression: #12546
-  @Test
-  void aWriteOfAnEarlierRowDoesNotFeedTheMatchOfALaterRowOfAListThatNoRowDecides() {
+  @ParameterizedTest
+  @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+  void aWriteOfAnEarlierRowDoesNotFeedTheMatchOfALaterRowOfAListThatNoRowDecides(final String clauseBefore) {
     // the candidates of a list every row shares are read once and replayed, as the walk they replace was
     buildMainInList(database, true);
 
     database.transaction(() -> database.command("opencypher",
-        "UNWIND range(1, 250) AS i MATCH (n) WHERE n.uuid IN ['entity-1', 'nobody'] CREATE (m:Plain {uuid: 'entity-1'})"));
+        clauseBefore + "UNWIND range(1, 250) AS i MATCH (n) WHERE n.uuid IN ['entity-1', 'nobody'] CREATE (m:Plain {uuid: 'entity-1'})"));
 
     assertThat(uuidsOf(database, "MATCH (n:Plain) WHERE n.uuid = 'entity-1' RETURN n.uuid AS uuid", null)).hasSize(250);
   }

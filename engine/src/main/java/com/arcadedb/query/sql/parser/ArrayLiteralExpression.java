@@ -21,6 +21,7 @@ package com.arcadedb.query.sql.parser;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 
 import java.util.ArrayList;
@@ -59,6 +60,7 @@ public class ArrayLiteralExpression extends MathExpression {
     for (final Expression item : items) {
       result.add(item.execute(currentRecord, context));
     }
+    ExpressionHeapLimit.checkLiteral(context, "list literal", result);
     return result;
   }
 
@@ -68,6 +70,7 @@ public class ArrayLiteralExpression extends MathExpression {
     for (final Expression item : items) {
       result.add(item.execute(currentRecord, context));
     }
+    ExpressionHeapLimit.checkLiteral(context, "list literal", result);
     return result;
   }
 

@@ -21,6 +21,7 @@ package com.arcadedb.function.sql.vector;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 
@@ -140,6 +141,26 @@ class SQLFunctionVectorDiscoverTest extends TestHelper {
       names.add(rs.next().getProperty("name"));
     rs.close();
     assertThat(names).containsExactly("B");
+  }
+
+  /**
+   * Issue #15786: a candidate the running transaction wrote is scored on the transaction's own copy, which can be changed again
+   * after the save that made the index check its vector. One holding a NaN scores NaN, and {@code Float.compare} orders NaN
+   * above every number, so it used to rank first and, at k = 1, to be the only row returned.
+   */
+  @Test
+  void nanScoredCandidateIsSkippedInsteadOfRankingFirst() {
+    database.begin();
+    try {
+      final MutableVertex d = ridByName.get("D").asVertex().modify().set("embedding", new float[] { 0.2f, 0.9f, 0.0f });
+      d.save();
+      d.set("embedding", new float[] { Float.NaN, 1.0f, 0.0f });
+
+      assertThat(discover(List.of(pair("A", "C")), 1)).containsExactly("B");
+      assertThat(discover(List.of(pair("A", "C")), 4)).hasSize(3).startsWith("B").doesNotContain("D");
+    } finally {
+      database.rollback();
+    }
   }
 
   // --- helpers ---

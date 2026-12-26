@@ -35,6 +35,7 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
@@ -679,7 +680,14 @@ class CypherWriteVisibilityTest {
     @Test
     @Timeout(value = 120, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
     void legacyPipelineRaisesEveryKeyOnce() {
-      // AN UNWIND BEFORE THE MATCH TAKES THE ORDINARY PIPELINE, WHICH READS NO INDEX RANGE
+      // A CALL BEFORE THE MATCH TAKES THE ORDINARY PIPELINE, WHICH READS NO INDEX RANGE
+      database.command("opencypher", "CALL { RETURN 1 AS x } MATCH (n:A) WHERE n.k > 0 SET n.k = n.k + 1000 * x").close();
+      assertRaisedOnce(1000);
+    }
+
+    @Test
+    @Timeout(value = 120, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void matchBehindAnUnwindRaisesEveryKeyOnce() {
       database.command("opencypher", "UNWIND [1] AS x MATCH (n:A) WHERE n.k > 0 SET n.k = n.k + 1000 * x").close();
       assertRaisedOnce(1000);
     }
@@ -885,9 +893,17 @@ class CypherWriteVisibilityTest {
           "UNWIND range(0, " + (N - 1) + ") AS i CREATE (:C {k1: 1, k2: i, id: i}), (:C {k1: 2, k2: i, id: -1})").close());
     }
 
+    /** Joins each node of the prefix 1 to the one as far from its other end. */
+    private void createMirrors() {
+      database.transaction(
+          () -> database.command("opencypher", "MATCH (a:C {k1: 1}), (b:C {k1: 1}) WHERE b.id = " + (N - 1) + " - a.id CREATE (a)-[:R]->(b)")
+              .close());
+    }
+
+    // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH of most of them
     @ParameterizedTest
-    @ValueSource(ints = { 1, 8 })
-    void aSetOfALaterColumnWritesEachNodeOnce(final int buckets) {
+    @CsvSource({ "1, ''", "8, ''", "1, 'CALL { RETURN 1 AS one } '", "8, 'CALL { RETURN 1 AS one } '" })
+    void aSetOfALaterColumnWritesEachNodeOnce(final int buckets, final String clauseBefore) {
       createNodes(buckets, Integer.class);
       final String[] statements = {
           "UNWIND [1] AS k MATCH (n:C {k1: 1}) SET n.k2 = $raise",
@@ -909,46 +925,62 @@ class CypherWriteVisibilityTest {
           "WITH 1 AS k MATCH (n:C {k1: 1}) MERGE (m:M {id: 1}) ON CREATE SET n.k2 = $raise ON MATCH SET n.k2 = $raise",
           "WITH 1 AS k MATCH (n:C {k1: 1}) MATCH (m:C {k1: n.k1, k2: n.k2}) SET m.k2 = CASE WHEN m.k2 < 20000 THEN m.k2 + 1000 ELSE m.k2 END" };
       for (int i = 0; i < statements.length; i++) {
-        final String statement = statements[i].replace("$raise", RAISE);
+        final String statement = clauseBefore + statements[i].replace("$raise", RAISE);
         database.command("opencypher", statement).close();
         // EACH STATEMENT RAISES THE KEYS THE ONE BEFORE IT LEFT
         assertThat(offsets(1)).as(statement).hasSize(N).containsOnly((i + 1) * 1000);
       }
     }
 
-    @Test
-    void aRemoveOfALaterColumnMeetsEachNodeOnce() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void aRemoveOfALaterColumnMeetsEachNodeOnce(final String clauseBefore) {
       createNodes(1, Integer.class);
-      assertThat(rows("WITH 1 AS k MATCH (n:C {k1: 1}) REMOVE n.k2 RETURN n.id AS id")).hasSize(N).doesNotHaveDuplicates();
+      database.begin();
+      assertThat(rows(clauseBefore + "WITH 1 AS k MATCH (n:C {k1: 1}) REMOVE n.k2 RETURN n.id AS id")).hasSize(N).doesNotHaveDuplicates();
+      database.rollback();
+      // AN ENTRY WITHOUT THE KEY GOES TO THE FRONT OF THE PREFIX: ONLY A NODE THE WALK HAS NOT REACHED CAN BE MISSED
+      createMirrors();
+      assertThat(rows(clauseBefore + "WITH 1 AS k MATCH (n:C {k1: 1}) MATCH (n)-[:R]->(m) REMOVE m.k2 RETURN n.id AS id")).hasSize(N)
+          .doesNotHaveDuplicates();
+      assertThat(rows("MATCH (n:C {k1: 1}) WHERE n.k2 IS NOT NULL RETURN n.id AS id")).isEmpty();
     }
 
-    @Test
-    void aDecimalPrefixSoughtWithADoubleIsReadFirst() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void aDecimalPrefixSoughtWithADoubleIsReadFirst(final String clauseBefore) {
       createNodes(1, BigDecimal.class);
-      final String statement = "WITH 1.0 AS k MATCH (n:C {k1: k}) SET n.k2 = " + RAISE;
+      final String statement = clauseBefore + "WITH 1.0 AS k MATCH (n:C {k1: k}) SET n.k2 = " + RAISE;
       database.command("opencypher", statement).close();
       assertThat(offsets(1)).hasSize(N).containsOnly(1000);
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "WITH 1 AS k MATCH (n:C {k1: 1})", "MATCH (n:C {k1: 1})", "MATCH (x:G), (n:C) WHERE n.k1 = x.k1" })
+    @ValueSource(strings = { "WITH 1 AS k MATCH (n:C {k1: 1})", "CALL { RETURN 1 AS one } MATCH (n:C {k1: 1})", "MATCH (n:C {k1: 1})",
+        "MATCH (x:G), (n:C) WHERE n.k1 = x.k1" })
     void aWriteThroughAnotherVariableHidesNoNodeFromTheWalk(final String match) {
       createNodes(1, Integer.class);
       database.transaction(() -> database.command("opencypher", "CREATE (:G {k1: 1})").close());
-      database.transaction(
-          () -> database.command("opencypher", "MATCH (a:C {k1: 1}), (b:C {k1: 1}) WHERE b.id = " + (N - 1) + " - a.id CREATE (a)-[:R]->(b)")
-              .close());
+      createMirrors();
       // EACH NODE MOVES ITS MIRROR TO THE FRONT OF THE PREFIX, BEHIND THE WALK FOR THE ONES NOT YET SERVED
       final List<Object> served = rows(match + " MATCH (n)-[:R]->(m) SET m.k2 = -1 - m.id RETURN n.id AS id");
       assertThat(served).hasSize(N).doesNotHaveDuplicates();
     }
 
-    @Test
-    void aCreateOrMergeInThePrefixIsNotMet() {
+    /** The barrier in front of a CREATE or a MERGE of the label matched keeps the nodes out of the walk, however the prefix is read. */
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void aCreateOrMergeInThePrefixWaitsForTheWalkToEnd(final String clauseBefore) {
       createNodes(1, Integer.class);
-      database.command("opencypher", "WITH 1 AS k MATCH (n:C {k1: 1}) CREATE (:C {k1: 1, k2: n.k2 + 1000, id: n.id + 1000})").close();
+      for (final String write : List.of("CREATE (:C {k1: 1, k2: n.k2 + 1000})", "MERGE (:C {k1: 1, k2: n.k2 + 1000})"))
+        try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + clauseBefore + "WITH 1 AS k MATCH (n:C {k1: 1}) " + write)) {
+          assertThat(rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2)).as(write).contains("EAGER");
+        }
+      database.command("opencypher",
+          clauseBefore + "WITH 1 AS k MATCH (n:C {k1: 1}) CREATE (:C {k1: 1, k2: n.k2 + 1000, id: n.id + 1000})").close();
       assertThat(offsets(1)).hasSize(2 * N);
-      database.command("opencypher", "WITH 1 AS k MATCH (n:C {k1: 2}) MERGE (:C {k1: 2, k2: n.k2 + 1000, id: 7})").close();
+      database.command("opencypher",
+          clauseBefore + "WITH 1 AS k MATCH (n:C {k1: 2}) MERGE (:C {k1: 2, k2: n.k2 + 1000, id: 7})").close();
       assertThat(offsets(2)).hasSize(2 * N);
     }
 
@@ -960,7 +992,9 @@ class CypherWriteVisibilityTest {
       final long baseline = QueryHeapBudget.getReservedBytes();
       GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1L);
       try {
-        for (final String match : List.of("WITH 1 AS k MATCH (n:C {k1: 3})", "MATCH (n:C {k1: 3})")) {
+        // THE OPTIONAL MATCH RUNS ON THE STEPS. A CALL IN FRONT WOULD COUNT AS A WRITE OF EVERY COLUMN
+        for (final String match : List.of("WITH 1 AS k MATCH (n:C {k1: 3})", "WITH 1 AS k OPTIONAL MATCH (n:C {k1: 3})",
+            "MATCH (n:C {k1: 3})")) {
           assertThat(rows(match + " WITH n LIMIT 3 SET n.other = 1 RETURN n.k2 AS id")).as(match).hasSize(3);
           assertThat(rows(match + " RETURN n.k2 AS id LIMIT 3")).as(match).hasSize(3);
           assertThatThrownBy(() -> rows(match + " WITH n LIMIT 3 SET n.k2 = 0 RETURN n.k2 AS id")).as(match)
@@ -1280,33 +1314,42 @@ class CypherWriteVisibilityTest {
     private static final String EAGER = "EAGER";
     private static final int    ROWS  = 150;
 
-    @Test
-    void duplicateLookupsMatchBeforeAnOpaqueWriteOfAnotherMapRewritesTheKey() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void duplicateLookupsMatchBeforeAnOpaqueWriteOfAnotherMapRewritesTheKey(final String clauseBefore) {
+      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
       database.command("opencypher", "CREATE (:P {id: 1})");
       final List<Object> rows = new ArrayList<>();
       for (int i = 0; i < ROWS; i++)
         rows.add(Map.of("id", 1, "props", Map.of("id", 2)));
-      assertThat(count("UNWIND $rows AS row MATCH (n:P {id: row.id}) SET n += row.props RETURN count(*) AS c", Map.of("rows", rows)))
+      assertThat(count(clauseBefore + "UNWIND $rows AS row MATCH (n:P {id: row.id}) SET n += row.props RETURN count(*) AS c",
+          Map.of("rows", rows)))
           .isEqualTo((long) ROWS);
     }
 
-    @Test
-    void duplicateLookupsMatchBeforeAWholeMapReplacementRewritesTheKey() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void duplicateLookupsMatchBeforeAWholeMapReplacementRewritesTheKey(final String clauseBefore) {
+      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
       database.command("opencypher", "CREATE (:P {id: 1})");
       final List<Object> rows = new ArrayList<>();
       for (int i = 0; i < ROWS; i++)
         rows.add(Map.of("id", 1, "props", Map.of("id", 2)));
-      assertThat(count("UNWIND $rows AS row MATCH (n:P) WHERE n.id = row.id SET n = row.props RETURN count(*) AS c", Map.of("rows", rows)))
+      assertThat(count(clauseBefore + "UNWIND $rows AS row MATCH (n:P) WHERE n.id = row.id SET n = row.props RETURN count(*) AS c",
+          Map.of("rows", rows)))
           .isEqualTo((long) ROWS);
     }
 
-    @Test
-    void theUpsertShapeStillAnswersEveryRow() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void theUpsertShapeStillAnswersEveryRow(final String clauseBefore) {
+      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
       database.command("opencypher", "CREATE (:P {id: 1})");
       final List<Object> rows = new ArrayList<>();
       for (int i = 0; i < ROWS; i++)
         rows.add(Map.of("id", 1, "name", "x"));
-      assertThat(count("UNWIND $rows AS row MATCH (n:P {id: row.id}) SET n += row RETURN count(*) AS c", Map.of("rows", rows)))
+      assertThat(count(clauseBefore + "UNWIND $rows AS row MATCH (n:P {id: row.id}) SET n += row RETURN count(*) AS c",
+          Map.of("rows", rows)))
           .isEqualTo((long) ROWS);
     }
 
@@ -1399,6 +1442,18 @@ class CypherWriteVisibilityTest {
       assertThat(checkDatabaseErrors()).isZero();
     }
 
+    /** The CALL in front keeps the statement on the steps, whose own walk of the edge list then meets the deleted segments. */
+    @Test
+    void deletingTheOldestEdgesOnTheStepsDeletesThemAll() {
+      buildHub(3000);
+
+      assertThat(deleteRange("CALL { RETURN 1 AS one } " + DELETE, 0, 999)).isEqualTo(1000);
+      assertThat(hubDegree()).isEqualTo(2000);
+      assertThat(hubDegreeTo("E999")).isZero();
+      assertThat(hubDegreeTo("E1000")).isEqualTo(1);
+      assertThat(checkDatabaseErrors()).isZero();
+    }
+
     @Test
     void aSmallerHubFailsTheSameWay() {
       buildHub(300);
@@ -1478,7 +1533,11 @@ class CypherWriteVisibilityTest {
     }
 
     private long deleteRange(final int from, final int to) {
-      try (final ResultSet rs = database.command("opencypher", DELETE, Map.of("from", from, "to", to))) {
+      return deleteRange(DELETE, from, to);
+    }
+
+    private long deleteRange(final String delete, final int from, final int to) {
+      try (final ResultSet rs = database.command("opencypher", delete, Map.of("from", from, "to", to))) {
         return rs.stream().count();
       }
     }

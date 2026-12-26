@@ -1059,7 +1059,18 @@ public class TransactionContext implements Transaction {
       return;
     if (immediateWrites == null)
       immediateWrites = new RidHashSet();
-    immediateWrites.add(rid);
+    if (immediateWrites.add(rid) && statement != null)
+      statement.immediateWriteAdded(rid);
+  }
+
+  /**
+   * Remembers that this transaction wrote or deleted the EXTERNAL value at {@code rid}, so the value is not taken for one a
+   * concurrent transaction changed when an image of the record read before is asked for it (issue #15897). Only a
+   * {@code REPEATABLE_READ} transaction refuses such a read, so the others remember nothing.
+   */
+  public void trackExternalValueWrite(final RID rid) {
+    if (isRepeatableRead())
+      trackImmediateWrite(rid);
   }
 
   /**
@@ -1171,6 +1182,18 @@ public class TransactionContext implements Transaction {
   public void setRollbackOnly(final String reason) {
     if (rollbackOnlyReason == null)
       rollbackOnlyReason = reason;
+  }
+
+  /**
+   * Call it when an operation of several writes fails after the first one. What it wrote is in the transaction, so a caller that handles
+   * the failure and commits would store half of the operation, such as an edge record that no vertex lists. The commit is refused instead,
+   * as after a delete that was refused halfway. A statement is taken back to its savepoint by the layer that runs it.
+   */
+  public void failedHalfway(final String operation, final Throwable cause) {
+    if (statement == null)
+      setRollbackOnly(operation + " failed after a part of it was written (" + cause.getClass().getSimpleName() + ")");
+    else
+      statement.nestedStatementFailed(cause);
   }
 
   /** Why {@link #commit1stPhase(boolean)} will refuse this transaction, or {@code null} when it will not. */
@@ -1511,6 +1534,11 @@ public class TransactionContext implements Transaction {
   /** The statement that named these vertices was taken back: the commit does not depend on them any more (#15840). */
   void restoreVerticesReadByRid(final RidHashSet toRemove) {
     verticesReadByRid = without(verticesReadByRid, toRemove);
+  }
+
+  /** The statement that wrote these records at once was taken back, and their pages hold again what the transaction read (#15897). */
+  void restoreImmediateWrites(final RidHashSet toRemove) {
+    immediateWrites = without(immediateWrites, toRemove);
   }
 
   /** The statement that appended to the edge lists of these vertices was taken back: see {@link #restoreVerticesReadByRid}. */
@@ -2115,9 +2143,10 @@ public class TransactionContext implements Transaction {
    * A conclusion that is neither a commit nor a rollback (a commit that failed past its point of no return, or whose WAL flush
    * failed: both fence the database) drops it, and so does a rollback run by another thread than the one that carries the
    * transaction - the registering one, or the one it was handed to with {@link #transferToCurrentThread()} - the sweep of a dead
-   * thread. A commit runs it on the thread that concludes the commit, as it runs the after-commit callbacks. Exceptions are
-   * logged and do not affect the outcome of the transaction or the other callbacks; an {@link Error} is not caught, as it is not by
-   * the after-commit callbacks.
+   * thread. The one that ends a transaction on behalf of its carrier takes it instead, to run it elsewhere
+   * ({@link #rollbackTakingOwedCallbacks()}, issue #13430). A commit runs it on the thread that concludes the commit, as it runs
+   * the after-commit callbacks. Exceptions are logged and do not affect the outcome of the transaction or the other callbacks; an
+   * {@link Error} is not caught, as it is not by the after-commit callbacks.
    *
    * @return true if the callback was registered, false if one is registered under {@code key} already
    */
@@ -2144,6 +2173,33 @@ public class TransactionContext implements Transaction {
   public void transferToCurrentThread() {
     if (afterCompletionCallbacks != null)
       afterCompletionOwner = Thread.currentThread();
+  }
+
+  /**
+   * Rolls the transaction back on behalf of the thread that carries it, and hands back the work the transaction owes whichever way
+   * it ends instead of running or dropping it (issue #13430). For the one that ends a transaction no thread carries any more: the
+   * transaction of a protocol session that expired, was terminated, or whose user is gone, rolled back by a timer or by the thread
+   * of another request. The samples such a session wrote to a TIMESERIES type are stored (#7410), so the refresh of the continuous
+   * aggregates over the type is owed as it is by any other rollback, but the calling thread is in the middle of work of its own and
+   * must not run it: the caller runs what is returned somewhere else, or drops it knowingly.
+   * <p>
+   * The caller holds the transaction exclusively (the lock of its session), as for {@link #transferToCurrentThread()}: no other
+   * thread works on it, and nothing else defers its callbacks. The sweep of a dead thread's transaction does not come here, and
+   * still drops them (see {@link #rollback()}).
+   *
+   * @return the work owed, to run once, or {@code null} when the transaction owed none
+   */
+  public Runnable rollbackTakingOwedCallbacks() {
+    transferToCurrentThread();
+    deferCallbacks();
+    final Runnable owed;
+    try {
+      rollback();
+    } finally {
+      // the deferral ends whatever happened to the rollback: the callbacks are deferred as its last step, so one that failed owes none
+      owed = takeDeferredCallbacks();
+    }
+    return owed;
   }
 
   /**
@@ -2481,6 +2537,20 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * {@link #checkRecordIsStillTheOneRead} for an update that waits for the commit. A record that is gone from the page is refused here
+   * and not at the commit: a record this transaction inserts can take its slot in between, and the commit would write the update of the
+   * deleted record over it. So is one a concurrent commit created on a page this transaction already held (#12644): its copy of the page
+   * has no slot to write it through, and the slot is free for an insert as soon as another commit deletes the record.
+   */
+  private static void checkQueuedUpdate(final LocalBucket bucket, final RID rid, final BasePage recordPage, final Record record) {
+    if (recordPage != null && !bucket.holdsRecordAt(rid, recordPage))
+      throw new ConcurrentModificationException("Record " + rid + " updated in transaction was " + (bucket.isRecordHiddenByOwnPageImage(rid) ?
+          "created by a concurrent transaction after this one took its page" :
+          "deleted by a concurrent transaction") + ". Please retry the operation");
+    checkRecordIsStillTheOneRead(bucket, rid, recordPage, record);
+  }
+
+  /**
    * Queues a record for the deferred write performed by {@link #commit1stPhase()}.
    * <p>
    * A dropped write (see {@code false} below) leaves two traces, both deliberate. {@code onBeforeUpdate} has already
@@ -2539,9 +2609,9 @@ public class TransactionContext implements Transaction {
       // by neither.
       final long fingerprint = bucket.offPageContentFingerprint(rid, recordPage, slotMerge);
       try {
-        checkRecordIsStillTheOneRead(bucket, rid, recordPage, record);
+        checkQueuedUpdate(bucket, rid, recordPage, record);
       } catch (final ConcurrentModificationException e) {
-        if (isEdgeListOnlyWrite(record)) {
+        if (isEdgeListOnlyWrite(record) && bucket.holdsRecordAt(rid, recordPage)) {
           // #11498: a vertex whose edge-list head this transaction moved, and nothing else: the commit merges the move onto
           // whatever the concurrent transaction committed (mergeEdgeListHeads), and refuses it there if that is not possible
           if (staleEdgeListWrites == null)
@@ -2658,6 +2728,11 @@ public class TransactionContext implements Transaction {
     return getPageHeldByTransaction(pageId);
   }
 
+  /** Whether {@link #getPinnedPage} can answer a page at all: spares a caller the page id when the transaction holds none. */
+  public boolean holdsPages() {
+    return !immutablePages.isEmpty() || modifiedPages != null && !modifiedPages.isEmpty() || newPages != null && !newPages.isEmpty();
+  }
+
   /**
    * Releases an immutable page pinned by {@code REPEATABLE_READ} so the next {@link #getPage} pins the newest committed
    * copy. Only for a page no earlier read of this transaction relied on: a multi-page record read that pinned it itself
@@ -2739,10 +2814,18 @@ public class TransactionContext implements Transaction {
   private void forgetSnapshotChunkChain(final RID rid) {
     if (rid == null)
       return;
-    if (snapshotChunkChains != null)
-      snapshotChunkChains.remove(rid);
-    if (snapshotRecordContents != null)
-      snapshotRecordContents.remove(rid);
+    final long[] chain = snapshotChunkChains != null ? snapshotChunkChains.remove(rid) : null;
+    final byte[] content = snapshotRecordContents != null ? snapshotRecordContents.remove(rid) : null;
+    if (statement != null && (chain != null || content != null))
+      statement.snapshotForgotten(rid, chain, content);
+  }
+
+  /** The statement that wrote or deleted the record was taken back: later reads answer what the earlier ones did (#15897). */
+  void restoreSnapshot(final RID rid, final long[] chain, final byte[] content) {
+    if (chain != null)
+      setSnapshotChunkChain(rid, chain);
+    if (content != null)
+      setSnapshotRecordContent(rid, content);
   }
 
   /**
@@ -4171,9 +4254,14 @@ public class TransactionContext implements Transaction {
         return false;
       // a scan of the page read every slot of it, the ones it did not find included
       final int scanned = wholePage ? Math.max(bucket.getSlotCountInPage(page), bucket.getSlotCountInPage(committed)) : 0;
-      for (int slot = 0; slot < scanned; slot++)
+      for (int slot = 0; slot < scanned; slot++) {
+        if (!page.isUnusedSlotsRead() && !page.isSlotRead(slot) && bucket.isSlotUnused(page, slot))
+          // #15892: a scan read this slot from the committed page, so a record there is one it returned, or one committed after it: the
+          // phantom READ_COMMITTED allows, as when the image was not stale yet (#13572)
+          continue;
         if (!isReplayedSlot(bucket, pageId, buffer, slot) && !isReadSlotCurrent(bucket, page, committed, slot))
           return false;
+      }
       for (int slot = page.nextSlotRead(scanned); slot >= 0; slot = page.nextSlotRead(slot + 1))
         if (!isReplayedSlot(bucket, pageId, buffer, slot) && !isReadSlotCurrent(bucket, page, committed, slot))
           return false;
@@ -4334,14 +4422,20 @@ public class TransactionContext implements Transaction {
       ++ownImageReads;
       if (edgeAppendDepth > 0)
         deferRead(mutable, slot);
-      else {
-        if (slot < 0)
-          mutable.markWholePageRead();
-        else
-          mutable.markSlotRead(slot);
-        noteReadStaleness(mutable);
-      }
+      else
+        recordReadOf(mutable, slot);
     }
+  }
+
+  /** @param slot the slot read, {@link #WHOLE_PAGE} or {@link #ALL_RECORDS} */
+  private void recordReadOf(final MutablePage image, final int slot) {
+    if (slot == ALL_RECORDS)
+      image.markAllRecordsRead();
+    else if (slot == WHOLE_PAGE)
+      image.markWholePageRead();
+    else
+      image.markSlotRead(slot);
+    noteReadStaleness(image);
   }
 
   /**
@@ -4430,12 +4524,25 @@ public class TransactionContext implements Transaction {
     return vertex.isEdgeListHeadRead(out) || isHeadReadFromOwnImage(vertex.getIdentity(), out);
   }
 
-  /** {@link #trackReadFromPage(BasePage, int)} for a read of the page as a whole, as a scan of it is (#11590). */
+  /**
+   * {@link #trackReadFromPage(BasePage, int)} for a scan of the page (#11590), which reads the slots the image has no record in from the
+   * committed page (#15892): the caller asked {@code LocalBucket.committedPageHiddenByImage} for it, BEFORE this call. In that order a
+   * commit landing between the two is noted as a stale read of the records of the image; in the other one the scan could return a record
+   * of that commit next to the records it replaced, and nothing would tell the commit of this transaction.
+   */
   public boolean trackScanOfPage(final BasePage page) {
     final long ownImageReadsBefore = ownImageReads;
-    trackReadFromPage(page, -1);
+    trackReadFromPage(page, ALL_RECORDS);
     // #12320: whether the scan reads the page from the transaction's own image, which the records built from it carry
     return ownImageReads != ownImageReadsBefore;
+  }
+
+  /**
+   * Records on {@code image} the reads of a scan that goes on with a page it took before the transaction wrote it (#11590): a slot with
+   * no record is read from that page too, not from the committed one.
+   */
+  public void trackScanOfKeptPage(final MutablePage image) {
+    trackReadFromPage(image, WHOLE_PAGE);
   }
 
   /**
@@ -4486,13 +4593,8 @@ public class TransactionContext implements Transaction {
       final MutablePage page = deferredReadPages[i];
       final int slot = deferredReadSlots[i];
       deferredReadPages[i] = null;
-      if (slot < 0) {
-        page.markWholePageRead();
-        noteReadStaleness(page);
-      } else if (!isChunkAppendedInWindow(page.getPageId(), slot)) {
-        page.markSlotRead(slot);
-        noteReadStaleness(page);
-      }
+      if (slot < 0 || !isChunkAppendedInWindow(page.getPageId(), slot))
+        recordReadOf(page, slot);
     }
     deferredReads = 0;
     for (int i = 0; i < deferredChunkReads; ++i) {
@@ -5185,6 +5287,12 @@ public class TransactionContext implements Transaction {
     if (rollbackOnlyReason != null)
       throw new TransactionException("Transaction cannot be committed: " + rollbackOnlyReason
           + ". Roll it back and retry");
+
+    // #16036: a commit asked for from inside a statement (a function, a script) that holds the half of an operation that failed.
+    // endStatement() would refuse it only once it is published. Not marked rollback-only: the statement can still be taken back
+    if (statement != null && statement.getNestedFailure() != null)
+      throw new TransactionException("Transaction cannot be committed: an operation of the running statement failed after a part of it "
+          + "was written (" + statement.getNestedFailure().getClass().getSimpleName() + "). Roll it back and retry");
 
     // Issue #9680: a statement terminated on request does not publish what it wrote, even when it reached its commit
     // without passing a check on the way. Same placement as the refusal above and for the same reason: the status has
@@ -7310,6 +7418,10 @@ public class TransactionContext implements Transaction {
       return null;
     return pageManager.getImmutablePage(pageId, pageSize, false, false);
   }
+
+  // What trackReadFromPage records instead of one slot: the page as a whole, or the records of the image only (#15892)
+  private static final int WHOLE_PAGE  = -1;
+  private static final int ALL_RECORDS = -2;
 
   private static final int VERTEX_OUT_HEAD_OFFSET = Binary.BYTE_SERIALIZED_SIZE;
   private static final int VERTEX_IN_HEAD_OFFSET  = VERTEX_OUT_HEAD_OFFSET + Binary.INT_SERIALIZED_SIZE + Binary.LONG_SERIALIZED_SIZE;

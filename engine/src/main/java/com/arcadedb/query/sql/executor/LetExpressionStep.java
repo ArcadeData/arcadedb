@@ -22,12 +22,18 @@ import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.query.sql.parser.Expression;
 import com.arcadedb.query.sql.parser.Identifier;
 
+import java.util.Collection;
+import java.util.Map;
+
 /**
  * Created by luigidellaquila on 03/08/16.
  */
 public class LetExpressionStep extends AbstractExecutionStep {
   private final Identifier varName;
   private final Expression expression;
+
+  // The value of the row being served, held on the budget: each row takes the place of the previous one, batch after batch
+  private OperationHeapLimit held;
 
   public LetExpressionStep(final Identifier varName, final Expression expression, final CommandContext context) {
     super(context);
@@ -46,6 +52,10 @@ public class LetExpressionStep extends AbstractExecutionStep {
 
     cost = 0L;
 
+    if (held == null)
+      held = OperationHeapLimit.of(context, "LET");
+    final OperationHeapLimit limit = held;
+
     return new ResultSet() {
       final ResultSet source = getPrev().syncPull(context, nRecords);
 
@@ -61,6 +71,7 @@ public class LetExpressionStep extends AbstractExecutionStep {
 
           final Result result = source.next();
           final Object value = expression.execute(result, context);
+          hold(limit, value);
           // Not every upstream Result is a ResultInternal (e.g. wrapper Results): guard the cast to avoid a
           // ClassCastException. When the row cannot carry per-row metadata, the LET value is still exposed through
           // the context variable below, so $varName keeps resolving.
@@ -77,9 +88,31 @@ public class LetExpressionStep extends AbstractExecutionStep {
 
       @Override
       public void close() {
+        limit.release();
         source.close();
       }
     };
+  }
+
+  private static void hold(final OperationHeapLimit limit, final Object value) {
+    if (!limit.isCharging())
+      return;
+    final long bytes = value instanceof String || value instanceof Collection<?> || value instanceof Map<?, ?> ?
+        HeapEstimator.estimate(value) :
+        0L;
+    final long target = bytes < ExpressionHeapLimit.SMALL_BYTES ? 0L : bytes;
+    final long charged = limit.getChargedBytes();
+    if (target > charged)
+      limit.charge(target - charged);
+    else if (target < charged)
+      limit.release(charged - target);
+  }
+
+  @Override
+  public void close() {
+    if (held != null)
+      held.release();
+    super.close();
   }
 
   @Override

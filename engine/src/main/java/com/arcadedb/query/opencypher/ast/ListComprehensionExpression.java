@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.ast;
 
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.VariableOverlayResult;
@@ -84,22 +85,29 @@ public class ListComprehensionExpression implements Expression {
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
     int walked = 0;
 
-    for (final Object item : iterable) {
-      guard.checkPeriodically(walked++);
-      iterResult.bind(item);
+    // The bytes are held while the list is built and given back when it is returned, as for a pattern comprehension
+    final ExpressionHeapLimit limit = ExpressionHeapLimit.of(context, "list comprehension");
+    try {
+      for (final Object item : iterable) {
+        guard.checkPeriodically(walked++);
+        iterResult.bind(item);
 
-      // Apply WHERE filter if present
-      if (whereExpression != null) {
-        final Object filterValue = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(whereExpression, iterResult, context);
-        if (!Boolean.TRUE.equals(BooleanCoercionExpression.toPredicate(filterValue)))
-          continue; // Skip items that don't match the filter
+        // Apply WHERE filter if present
+        if (whereExpression != null) {
+          final Object filterValue = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(whereExpression, iterResult, context);
+          if (!Boolean.TRUE.equals(BooleanCoercionExpression.toPredicate(filterValue)))
+            continue; // Skip items that don't match the filter
+        }
+
+        // Apply mapping expression if present, otherwise use the item itself
+        final Object value = mapExpression != null ?
+            OpenCypherQueryEngine.getExpressionEvaluator().evaluate(mapExpression, iterResult, context) :
+            item;
+        resultList.add(value);
+        limit.add(resultList.size(), value);
       }
-
-      // Apply mapping expression if present, otherwise use the item itself
-      if (mapExpression != null)
-        resultList.add(OpenCypherQueryEngine.getExpressionEvaluator().evaluate(mapExpression, iterResult, context));
-      else
-        resultList.add(item);
+    } finally {
+      limit.release();
     }
 
     return resultList;

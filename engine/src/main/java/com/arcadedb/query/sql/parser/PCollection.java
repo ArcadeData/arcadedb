@@ -23,6 +23,7 @@ package com.arcadedb.query.sql.parser;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 
 import java.util.ArrayList;
@@ -58,6 +59,7 @@ public class PCollection extends SimpleNode {
     for (final Expression exp : expressions) {
       result.add(exp.execute(currentRecord, context));
     }
+    ExpressionHeapLimit.checkLiteral(context, "list literal", result);
     return result;
   }
 
@@ -66,6 +68,7 @@ public class PCollection extends SimpleNode {
     for (final Expression exp : expressions) {
       result.add(exp.execute(currentRecord, context));
     }
+    ExpressionHeapLimit.checkLiteral(context, "list literal", result);
     return result;
   }
 

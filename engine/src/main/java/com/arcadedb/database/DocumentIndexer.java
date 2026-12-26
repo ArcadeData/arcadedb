@@ -645,6 +645,21 @@ public class DocumentIndexer {
   }
 
   /**
+   * The state of {@code record} its index entries were written from, when it is not the one the record answers: the last state the
+   * transaction indexed for a record it updated, the stored image for one modified and not saved yet or one an after-read listener
+   * rewrote (#12579). Null when the record answers what the indexes hold, or when nothing tells.
+   */
+  public Document getIndexedStateIfDifferent(final Document record) {
+    final TransactionContext tx = database.getTransactionIfExists();
+    final Document snapshot = tx != null && record.getIdentity() != null ? tx.getLastIndexedSnapshot(record.getIdentity()) : null;
+    if (snapshot != null)
+      return snapshot;
+    if (!(record instanceof final BaseRecord base) || base.getStoredBuffer() == null)
+      return null;
+    return record instanceof MutableDocument || base.isContentRewrittenByListener() ? database.getOriginalDocument(record) : null;
+  }
+
+  /**
    * Records, as the state a later update of the record inside this transaction diffs against, what the indexes hold for
    * {@code pending} once {@code built} has been built over its pending state (issue #10490).
    * <p>
@@ -800,6 +815,30 @@ public class DocumentIndexer {
             "Cannot modify the partition key " + partitionProperties + " of a record of type '" + modifiedRecord.getTypeName()
                 + "': its bucket selection is partitioned on it, so the record cannot move to another bucket. Delete it and insert it again");
     }
+  }
+
+  /** A copy of {@code document} that answers every value an index keys without reading a bucket, the endpoints of an edge included. */
+  static Document withValuesLoaded(final Document document) {
+    final Map<String, Object> values = new LinkedHashMap<>(document.propertiesAsMap());
+    if (document instanceof Edge edge) {
+      values.put("@out", edge.getOut());
+      values.put("@in", edge.getIn());
+    }
+    return new DetachedDocument(document, values);
+  }
+
+  /** Whether one of {@code indexes} reads its key from one of the root properties {@code names}. */
+  static boolean isAnyIndexed(final List<IndexInternal> indexes, final Set<String> names) {
+    if (names.isEmpty())
+      return false;
+    for (final IndexInternal index : indexes)
+      for (final String key : index.getPropertyNames())
+        for (final String name : names)
+          // THE PROPERTY ITSELF, A NESTED PATH IN IT ("a.b"), OR ONE WITH A MODIFIER ("a by item")
+          if (key.startsWith(name) && (key.length() == name.length() || key.charAt(name.length()) == '.'
+              || key.charAt(name.length()) == ' '))
+            return true;
+    return false;
   }
 
   /**

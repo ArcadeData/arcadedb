@@ -107,6 +107,10 @@ final class AppliedIndexFile {
 
   private          boolean                   appliedIndexFileWrittenDurably    = false;
 
+  // The databases the file on disk names as quarantined (issue #15900), which is not what divergedDatabases says after a write that
+  // failed. Replaced under appliedIndexFileLock, read without it
+  private volatile Set<String>               quarantinedOnDisk                 = Set.of();
+
   AppliedIndexFile(final ArcadeStateMachine sm) {
     this.sm = sm;
   }
@@ -386,6 +390,7 @@ final class AppliedIndexFile {
                   appliedIndexByDbOfPreviousSession.put(entry.getKey(), entry.getValue());
               // The write that clears what was restored must be durable, or a power loss brings it back (issue #11517)
               appliedIndexFileCarriesQuarantine = !sm.divergedDatabases.isEmpty() || !sm.staleDatabaseAppliedFloors.isEmpty();
+              quarantinedOnDisk = Set.copyOf(sm.divergedDatabases.keySet());
             } else
               // Legacy format: a single plain number is the global Raft-log position.
               globalAppliedIndex = Long.parseLong(content);
@@ -571,6 +576,7 @@ final class AppliedIndexFile {
       // Reached only when the write succeeded: a throw above leaves both flags as they were, so the next write is still
       // made durable whenever this one had to be
       appliedIndexFileCarriesQuarantine = carriesQuarantine;
+      quarantinedOnDisk = Set.copyOf(sm.divergedDatabases.keySet());
       return true;
     } catch (final Exception e) {
       LogManager.instance().log(sm, Level.FINE, "Could not write persisted applied index: %s", e.getMessage());
@@ -589,6 +595,14 @@ final class AppliedIndexFile {
       if (globalAppliedIndex >= 0)
         persistAppliedIndexFile(true);
     }
+  }
+
+  /**
+   * Whether a restart would find {@code dbName} quarantined: {@link DatabaseQuarantine#quarantineDatabase} is best effort about its
+   * write, so a quarantine can stand in memory only (issue #15900). Reads no file and takes no lock.
+   */
+  boolean isQuarantineOnDisk(final String dbName) {
+    return quarantinedOnDisk.contains(dbName);
   }
 
   Path getAppliedIndexFile() {

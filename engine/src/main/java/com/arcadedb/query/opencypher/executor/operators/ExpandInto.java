@@ -20,8 +20,10 @@ package com.arcadedb.query.opencypher.executor.operators;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.EdgeIdentitySet;
+import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
@@ -76,6 +78,8 @@ public class ExpandInto extends AbstractPhysicalOperator {
   // Synthetic row property name under which to stash this hop's edge when edgeVariable is null but
   // the edge is still needed by later same-clause hops for the uniqueness check.
   private String          edgeTrackingVar;
+  // See setStatementWrites()
+  private boolean         statementWrites;
 
   public ExpandInto(final PhysicalOperator child, final String sourceVariable,
                     final String targetVariable, final String edgeVariable,
@@ -99,6 +103,16 @@ public class ExpandInto extends AbstractPhysicalOperator {
 
   public void setEdgeTrackingVar(final String edgeTrackingVar) {
     this.edgeTrackingVar = edgeTrackingVar;
+  }
+
+  /**
+   * Makes the hop load each relationship it binds to a name, as {@link ExpandAll} and the steps do by reaching its other end. The walk
+   * of a bound pair hands the relationship over unread, and a DELETE of an earlier row may have removed its record by the time a
+   * later clause asks for its ends: {@code UNWIND [1, 1] AS k MATCH (n {id: k})-[r]->(n) DETACH DELETE endNode(r)} (issue #15960).
+   * A statement that only reads loads a relationship where it is read.
+   */
+  public void setStatementWrites(final boolean statementWrites) {
+    this.statementWrites = statementWrites;
   }
 
   @Override
@@ -195,6 +209,15 @@ public class ExpandInto extends AbstractPhysicalOperator {
           // The set is null when no same-clause rel var is bound, so the check is free.
           if (currentInputUsedEdgeRids != null && currentInputUsedEdgeRids.contains(edge.getIdentity()))
             continue;
+
+          if (statementWrites && edgeVariable != null)
+            try {
+              edge.getOut();
+            } catch (final RecordNotFoundException e) {
+              // Ghost edge, as in ExpandAll: a pointer to a relationship that is gone cannot contribute a row
+              GhostEdgeReporter.reportSkipped(e);
+              continue;
+            }
 
           final ResultInternal result = ResultInternal.copyBindings(currentInputResult, 2);
 

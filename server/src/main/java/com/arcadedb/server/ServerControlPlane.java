@@ -30,6 +30,7 @@ import com.arcadedb.engine.MaintenanceCoordinator.Operation;
 import com.arcadedb.engine.OperationProgress;
 import com.arcadedb.engine.OperationProgressRegistry;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.DatabaseNotFoundException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.DatabaseOperationInProgressException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
@@ -134,6 +135,8 @@ public class ServerControlPlane {
   public static final  long               DEFAULT_TERMINATE_WAIT_MS = 5_000L;
   /** The longest a terminate waits, whatever the caller asks: the wait holds a request thread, and a client that needs longer polls "list queries". */
   public static final  long               MAX_TERMINATE_WAIT_MS     = 10_000L;
+  /** How long {@code open database} waits for a close, a drop or a restore of the same database to end before it is refused (#15060). */
+  private static final long               OPEN_WAIT_MS              = 3_000L;
 
   private final ArcadeDBServer server;
 
@@ -1231,7 +1234,8 @@ public class ServerControlPlane {
   /**
    * Drops {@code databaseName}: opened first when it is not open, except a database whose own files cannot be parsed (an empty
    * configuration.json, say), which cannot be opened and has its directory deleted instead - without HA, where there is no
-   * replicated log to tell.
+   * replicated log to tell. The same for what an earlier drop that could not delete every file left: see
+   * {@link #isLeftOverOfAFailedDrop}.
    * <p>
    * With HA nothing changes: the drop of a replicated database is an entry of the replicated log, submitted through the opened
    * database, and deleting this node's directory behind the cluster's back would leave the database on the other nodes. An
@@ -1249,9 +1253,30 @@ public class ServerControlPlane {
         server.dropUnreadableDatabase(databaseName);
         return;
       }
+      if (e instanceof DatabaseNotFoundException && isLeftOverOfAFailedDrop(databaseName)) {
+        LogManager.instance().log(this, Level.WARNING,
+            "Dropping what is left of database '%s': its directory holds no database anymore, as a drop that could not delete "
+                + "every file leaves it", null, databaseName);
+        server.dropUnreadableDatabase(databaseName);
+        return;
+      }
       throw e;
     }
     dropDatabaseClusterWide(database, databaseName);
+  }
+
+  /**
+   * Whether {@code databaseName} is what a drop that could not delete every file left: a name the server still registers, whose
+   * directory holds no database anymore. The schema went with the files the drop did delete, so there is nothing to open, and
+   * the open refuses the directory instead of creating an empty database in it, which is how the retry of such a drop went
+   * through before (issue #14365). The retry deletes what is left instead.
+   * <p>
+   * Only a registered name: a directory of the database directory that never was a database is not the server's to delete. And
+   * only without HA, as for a database that cannot be read.
+   */
+  private boolean isLeftOverOfAFailedDrop(final String databaseName) {
+    return server.getHA() == null && !server.isHARequested() && server.existsDatabase(databaseName) && !ArcadeDBServer.holdsDatabase(
+        new File(databaseDirectory(databaseName)));
   }
 
   /**
@@ -1269,10 +1294,49 @@ public class ServerControlPlane {
       server.dropLocalDatabase(database.getEmbedded(), databaseName);
   }
 
+  /**
+   * Opens {@code databaseName}, or does nothing when it is open.
+   * <p>
+   * A database that is not open is opened under the maintenance slot of its name (issue #15060). {@link #closeDatabase} closes
+   * the instance outside the registry lock, and must: the close waits for every operation running through the instance, with no
+   * bound, and the Raft apply thread takes that lock. So an open that ran while the close was unwinding found the registered
+   * instance closed, opened the directory a second time and was refused by the engine with "Found active instance of database
+   * ... already in use", an HTTP 500. Under the slot the open waits for a close, a drop or a restore in progress to end, up to
+   * {@link #OPEN_WAIT_MS}, and only then is refused with the {@link OperationInProgressException} those answer (409 over HTTP).
+   * <p>
+   * Only those three hold it up. {@link Operation#OPEN} runs beside a backup, an import, an export and another open of the same
+   * database, which work through the instance and may be about to open it themselves, and the slot is the one of this database,
+   * so the open of another is never delayed.
+   * <p>
+   * A database that is open returns before the slot is asked for. One that a close is about to close is still open at that
+   * point: the open is answered first and the close closes it next, an order the caller of the two cannot tell from the other.
+   *
+   * @throws OperationInProgressException when a close, a drop or a restore of the same database is still running after the wait
+   */
   public void openDatabase(final String databaseName) {
     requireDatabaseName(databaseName);
 
-    server.getDatabaseForOperator(databaseName);
+    if (isRegisteredAndOpen(databaseName))
+      return;
+
+    final BackupCoordinator coordinator = server.getBackupCoordinator();
+    final Operation running = coordinator.begin(databaseName, Operation.OPEN, OPEN_WAIT_MS);
+    if (running != null) {
+      // Opened meanwhile by the operation that holds the slot: a restore opens the target it is about to replace
+      if (isRegisteredAndOpen(databaseName))
+        return;
+      throw new OperationInProgressException(refusal(Operation.OPEN, databaseName, running));
+    }
+    try {
+      server.getDatabaseForOperator(databaseName);
+    } finally {
+      coordinator.end(databaseName, Operation.OPEN);
+    }
+  }
+
+  private boolean isRegisteredAndOpen(final String databaseName) {
+    final ServerDatabase registered = server.getRegisteredDatabase(databaseName);
+    return registered != null && registered.isOpen();
   }
 
   /**
@@ -1311,7 +1375,9 @@ public class ServerControlPlane {
           server.unmarkClosedByCommand(database.getName());
       }
 
-      server.removeClosedDatabase(database.getName());
+      // THE INSTANCE CLOSED HERE, NOT WHATEVER IS REGISTERED NOW: AN OPERATOR STEP THAT MET THE FILES RELEASED HAS OPENED THEM AGAIN
+      // ALREADY, AND DEREGISTERING ITS INSTANCE LEFT IT OPEN, HOLDING THE FILES, AND SERVED BY NOBODY (#15060)
+      server.removeClosedDatabase(database.getName(), database);
     } finally {
       server.getBackupCoordinator().end(databaseName, Operation.CLOSE);
     }
@@ -1940,9 +2006,27 @@ public class ServerControlPlane {
 
   public JSONObject setBackupConfig(final JSONObject configJson) throws IOException {
 
-    // Validate backup directory - must be relative path without traversal
-    if (configJson.has("backupDirectory"))
-      validateBackupDirectory(configJson.getString("backupDirectory"));
+    // The whole document is validated the way the server reads it, before anything is written. The file is what the auto-backup
+    // plugin loads when the server starts, and a file it refuses (a frequency below one minute, a CRON expression that does not
+    // parse, a retention of zero files) stops the server from starting at all: "Error starting plugin". Written first, a document
+    // the reload below then refused was answered with an error and stayed on disk, replacing the last good one (issue #14624).
+    try {
+      // Parsed first, so a backupDirectory of the wrong JSON type is refused like every other malformed field
+      final AutoBackupConfig parsed = AutoBackupConfig.fromJSON(configJson);
+
+      // The backup directory must be a relative path that stays inside the server root. An enabled document that does not name
+      // one gets the default, which the plugin checks at startup like any other: a default that leaves the root through a
+      // symbolic link is refused here too, rather than at the next start.
+      if (configJson.has("backupDirectory") || parsed.isEnabled())
+        validateBackupDirectory(parsed.getBackupDirectory());
+    } catch (final IllegalArgumentException e) {
+      // Already the exception both callers answer as a client error (HTTP 400, gRPC INVALID_ARGUMENT), with the validation's
+      // own message: rethrown as is rather than wrapped by the clause below.
+      throw e;
+    } catch (final RuntimeException e) {
+      // A JSONException (wrong JSON type), a DateTimeParseException (time window) and the like: still the caller's document
+      throw new IllegalArgumentException("Invalid backup configuration: " + e.getMessage(), e);
+    }
 
     // Save configuration to file
     final Path configPath = Paths.get(server.getConfigPath(), AutoBackupConfig.CONFIG_FILE_NAME);

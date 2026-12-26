@@ -519,6 +519,8 @@ class WholeNumberArgumentsTest {
         Map.entry("function/sql/vector/SQLFunctionVectorAbstract#parseInteger: java/lang/Integer.parseInt", 1),
         Map.entry("function/sql/vector/SQLFunctionVectorAbstract#toInt8Code: i2b", 1),
         Map.entry("function/sql/vector/SQLFunctionVectorAbstract#toInt8Code: l2i", 1),
+        // the group budget of a grouped search scaled down to the candidate cap: computed from the budgets, never from an argument (issue #15727)
+        Map.entry("function/sql/vector/SQLFunctionVectorAbstract#searchGroupedWithStaleTopUp: d2i", 1),
         // the shared option-map reader: a text option parsed by Integer.parseInt, which refuses rather than truncates, and the sign check of a value getInt/getLong already read strictly
         Map.entry("function/sql/FunctionOptions#getInt: java/lang/Integer.parseInt", 1),
         Map.entry("function/sql/FunctionOptions#requireNonNegative: java/lang/Number.longValue", 1),

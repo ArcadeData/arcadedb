@@ -1215,7 +1215,7 @@ public enum GlobalConfiguration {
       the body of a function) and the elements of the arrays and objects a user defined JavaScript function answers, the records a MATCH prefetches, the vertices a MATCH while:/maxDepth: walk holds along its current path and the \
       values an aggregate that keeps them holds, like list(), set(), percentile() or the ts.* windows; in OpenCypher also the rows \
       a Cartesian product or a hash join buffers, UNION, collect(), the eager materialization ahead of a write, the rows a CALL that only reads holds ahead of a write, and the rows the \
-      YIELD/WHERE clause of a SHOW command produces, and the objects a GraphQL query builds for one row of its answer). If exceeded, the query fails with a CommandExecutionException. Negative number means no limit. \
+      YIELD/WHERE clause of a SHOW command produces, the objects a GraphQL query builds for one row of its answer, and the lists an expression builds, like a list comprehension or a concatenation, from 8192 elements on). If exceeded, the query fails with a CommandExecutionException. Negative number means no limit. \
       This setting is intended as a safety measure against excessive resource consumption from a single query (eg. prevent OutOfMemory). \
       When left at the default it auto-scales with the JVM max heap (roughly one element every 2KB of heap, never below 500000), so \
       large-cardinality analytical queries (eg. top-N-by-aggregate over millions of distinct keys) complete out of the box on servers \
@@ -1237,7 +1237,7 @@ public enum GlobalConfiguration {
       database: the rows an ORDER BY sorts, the keys a DISTINCT or a UNION remembers, the groups a GROUP BY keeps, the result \
       of a LET subquery, the records a TRAVERSE has visited and the rows it keeps queued to expand, the records a MATCH prefetches, the record addresses an UPDATE reads ahead \
       of its writes, the values an aggregate like list() or percentile() holds, and in OpenCypher also the values collect() gathers, the rows a Cartesian product or a hash join buffers, the eager \
-      materialization ahead of a write, the rows a CALL that only reads holds ahead of a write and the records a label write (SET n:Label, REMOVE n:Label) replaced until its statement ends, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, the rows of a buffered HTTP answer (application/json) until it has been sent, or the record addresses an index range reads ahead of a write to its key. Every \
+      materialization ahead of a write, the rows a CALL that only reads holds ahead of a write and the records a label write (SET n:Label, REMOVE n:Label) replaced until its statement ends, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, the rows of a buffered HTTP answer (application/json) and of an MCP answer until it has been sent, the rows, portals and prepared statements a Postgres connection holds and the row it is sending, or the record addresses an index range reads ahead of a write to its key; also the texts and lists an expression or a LET builds, from 64KB on (a single text an expression builds is limited to 100 million characters whatever the budget, and so are the JSON of a value in an HTTP or MCP answer and a list or map in a Postgres answer when the budget is disabled). Every \
       buffer reserves its estimated size from this budget as it grows and gives it \
       back when it is released, so many large queries running together cannot exhaust the heap even when each one stays \
       below arcadedb.queryMaxHeapElementsAllowedPerOp. A query whose buffers would take the reservations past the budget \
@@ -2148,14 +2148,14 @@ public enum GlobalConfiguration {
       plugin starts""", Long.class, 60_000L),
 
   SERVER_METRICS_TRACING_ENABLED("arcadedb.serverMetrics.tracing.enabled", SCOPE.SERVER,
-      "Enable OpenTelemetry distributed tracing (requires the optional tracing plugin on the classpath). Note: query/command spans include the statement text as the db.statement span attribute, which may contain sensitive data, so secure the OTLP collector endpoint",
+      "Enable OpenTelemetry distributed tracing (requires the optional tracing plugin on the classpath). Spans are produced for every HTTP request (continuing an incoming W3C traceparent header) and, as its children, for every query and command at the engine boundary, whatever the protocol; there is no span per gRPC call or per transaction, and requests ArcadeDB sends to other servers (for example a follower forwarding to the leader) carry no traceparent. Note: query/command spans include the statement text as the db.statement span attribute, which may contain sensitive data, so secure the OTLP collector endpoint",
       Boolean.class, false),
 
   SERVER_METRICS_TRACING_ENDPOINT("arcadedb.serverMetrics.tracing.endpoint", SCOPE.SERVER, "OTLP trace export endpoint", String.class,
       "http://localhost:4317"),
 
   SERVER_METRICS_TRACING_SAMPLING_RATE("arcadedb.serverMetrics.tracing.samplingRate", SCOPE.SERVER,
-      "Parent-based trace sampling ratio in [0.0,1.0]", Float.class, 0.0f),
+      "Parent-based trace sampling ratio in [0.0,1.0]: 0 samples no new trace (a trace an upstream caller sampled is still continued), 1 samples every one. A value outside the range is clamped to it, with a WARNING, when the tracing plugin starts", Float.class, 0.0f),
 
   SERVER_METRICS_TRACING_EXCLUDED_PATHS("arcadedb.serverMetrics.tracing.excludedPaths", SCOPE.SERVER, """
       Comma-separated HTTP request paths that never produce a trace span, matched exactly against the request path \
@@ -3147,6 +3147,12 @@ public enum GlobalConfiguration {
       setting changed with ALTER DATABASE or 'set database setting' is replicated as a DATABASE_CONFIGURATION_ENTRY \
       (issue #9763) and is refused by the same interlock, but this setting does NOT switch that refusal off \
       (issue #11195): it can wait for the peer. \
+      \
+      A group or API-token change that adds a grant of the 'backupDatabase' permission is refused the same way while \
+      a peer has not proved it knows that permission (issue #11334), and this setting switches that refusal off too. \
+      A change that adds no such grant is not refused for the grants the document already holds (issue #15977), so a \
+      token can be revoked and access removed from a group; the seed of a joining peer is refused while the documents \
+      grant the permission at all. \
       \
       The peer is asked over POST /api/v1/cluster/capabilities, the #7219 handshake. Every unknown counts as a \
       no: a peer that is unreachable, whose address identifies no single node, or that runs a build without that \

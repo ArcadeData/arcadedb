@@ -820,6 +820,9 @@ jobs:
           - shard: rest
             modules: '!e2e,!load-tests,!bench,!e2e-ha,!ha-raft,!integration,!postgresw,!bolt'
             extra-args: -Pfork-isolation -Dfailsafe.forkCount=2
+    # A hung test held a runner for GitHub's 6-hour default (issue #15911). A hang detector, not a duration
+    # target: the slowest of 14 green runs took 29 min.
+    timeout-minutes: 60
     permissions:
       contents: read
       checks: write
@@ -1479,6 +1482,9 @@ jobs:
       && needs.vector-unit-tests.result != 'skipped'
       && needs.opencypher-tck-tests.result != 'skipped'
       && needs.integration-tests.result != 'skipped' }}
+    env:
+      # Only whether the token is there, never the token: the `if` of a step cannot read `secrets`
+      HAS_CODACY_TOKEN: ${{ secrets.CODACY_PROJECT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -1545,7 +1551,8 @@ jobs:
 
 
       # Fails when a suite contributed no report, so nothing downstream publishes a merge that is
-      # missing a module. The steps below deliberately carry no `if`, so they are skipped on failure.
+      # missing a module. The steps below deliberately do not run on failure:
+      # an `if` without a status function, as the one of the Codacy step, keeps that.
       - name: Get coverage files
         id: coverage-files-generator
         run: |
@@ -1559,7 +1566,10 @@ jobs:
             integration-tests-protocols=integration-coverage-protocols \
             integration-tests-rest=integration-coverage-rest
 
+      # GitHub hands no secrets to a pull request from a fork or from Dependabot, and without the token this step fails, which
+      # turned `CI Status` red on every one of them. Skipped there only: anywhere else a missing token still fails the job.
       - name: Codacy coverage reporter
+        if: github.event_name != 'pull_request' || env.HAS_CODACY_TOKEN == 'true'
         uses: codacy/codacy-coverage-reporter-action@89d6c85cfafaec52c72b6c5e8b2878d33104c699 # v1.3.0
         with:
           language: java

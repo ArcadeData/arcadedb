@@ -19,6 +19,7 @@
 package com.arcadedb.gremlin.integration.importer.format;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.graph.MutableVertex;
@@ -32,17 +33,21 @@ import com.arcadedb.integration.importer.ImporterSettings;
 import com.arcadedb.integration.importer.ImporterTransactions;
 import com.arcadedb.integration.importer.Parser;
 import com.arcadedb.integration.importer.SourceSchema;
+import com.arcadedb.integration.misc.ValueTypeHints;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.CollectionUtils;
 import org.apache.tinkerpop.gremlin.structure.io.IoCore;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -112,12 +117,16 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
       // THE LINES THAT WERE READ NAME VERTICES THAT WERE NOT: THE READER REFUSES AN EDGE WHOSE SOURCE IT NEVER SAW
       final long droppedEdges = cutShort ? dropEdgesOfMissingVertices(lines) : 0;
 
+      // THE TYPES THE TARGET HAD BEFORE THE IMPORT, WHICH CREATES A TYPE FOR EVERY LABEL IT MEETS
+      final Set<String> typesBefore = typeNames(database);
       plainMapsForMissingDocumentTypes(lines, database);
       completeIncomingEdges(lines);
 
-      // The types the export writes (issue #10202), so a Byte, a BigDecimal or a date is read back as one
+      // The types the export writes (issue #10202), so a Byte, a BigDecimal or a date is read back as one. The reader sets the
+      // values it decoded on the vertices and the edges itself, so the embedded documents are built as it sets them (issue #15684)
       readGraph(new LinesInputStream(lines), database, context,
-          graph -> graph.io(IoCore.graphson()).reader().mapper(ArcadeGraphSONValuesModule.mapper(graph)).create(), "GraphSON");
+          graph -> graph.io(IoCore.graphson()).reader().mapper(ArcadeGraphSONValuesModule.mapper(graph)).create(), "GraphSON",
+          value -> embeddedDocuments(value, database, typesBefore));
 
       // REPORTED ONCE THE READER IS THROUGH, AS THE OTHER BRANCH REPORTS ITS DROPPED EDGES ONLY FOR A PASS THAT COMMITTED (#12047)
       context.skippedEdges.addAndGet(droppedEdges);
@@ -337,7 +346,8 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
    * the value of a plain map, is stored as it is instead, so the element of a {@code LIST OF} / {@code MAP OF} document type came
    * back with the two entries as ordinary keys (issue #15580): there only a map that carries both, as the export writes them, is
    * taken for a document, and a map the user stored with an {@code @type} key only keeps it (see {@link #plainValue}). A type the
-   * target has is left alone, so the map still becomes an embedded document of it. Only the lines that change are written back.
+   * target has is left alone here: the map becomes an embedded document of it when its value is set, by the engine at a property
+   * value and by {@link #embeddedDocuments} anywhere else (issue #15684). Only the lines that change are written back.
    */
   static void plainMapsForMissingDocumentTypes(final List<String> lines, final DatabaseInternal database) {
     final Predicate<String> typeExists = database.getSchema()::existsType;
@@ -509,6 +519,86 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
   }
 
   /**
+   * {@code value}, a property value as the import decoded it, with every map the export wrote an embedded document as turned back
+   * into an embedded document of its type, at any depth: the elements of a list or a set, the values of a map, the properties of
+   * such a document (issue #15684).
+   * <p>
+   * The engine turns a map with an {@code @type} entry into a document only where it is a property value, and the elements of a
+   * list or the values of a map only for a property declared {@code LIST OF} / {@code MAP OF} a document type. GraphSON carries no
+   * schema, so in a target that has the document type and does not declare the property those elements stayed maps, with the
+   * {@code @type} and {@code @cat} of the export as ordinary keys, where the GraphML import gives documents. A map is taken for an
+   * exported document as {@link #plainValue} takes it anywhere but at a property value: it carries a string {@code @type} AND the
+   * {@code "@cat": "d"} that {@code toMap(true)} writes next to it, so a map the user stored with an {@code @type} key keeps it and
+   * stays a map. The type must be one the target had before the import (a missing one was already made a plain map, and a label of
+   * the file is no document type) and one an embedded document can be of: a map naming a vertex or an edge type, which no export
+   * writes, is left as it is rather than failing the import, and so is a map the engine refuses to load as a document of the type
+   * (a property holding a map whose {@code @type} names no document type of the target, for one). A map with only an
+   * {@code @type} at a property value is still the engine's to convert.
+   * <p>
+   * The document is loaded as the JSONL import loads an exported record, so a property whose name starts with {@code @} comes back
+   * with it.
+   *
+   * @return {@code value} itself when it holds no such map, otherwise a copy of the lists and maps that hold one
+   */
+  // The reference comparisons below are the point, not an oversight: a value that holds no such map comes back as itself, and
+  // equals() would walk every nested list and map to answer what the identity already says.
+  @SuppressWarnings("PMD.CompareObjectsWithEquals")
+  static Object embeddedDocuments(final Object value, final DatabaseInternal database, final Set<String> typesBefore) {
+    if (value instanceof Map<?, ?> map) {
+      Map<Object, Object> converted = null;
+      for (final Map.Entry<?, ?> entry : map.entrySet()) {
+        final Object element = entry.getValue();
+        final Object document = embeddedDocuments(element, database, typesBefore);
+        if (document != element) {
+          if (converted == null)
+            converted = new LinkedHashMap<>(map);
+          converted.put(entry.getKey(), document);
+        }
+      }
+      final Map<?, ?> result = converted != null ? converted : map;
+
+      if (!(CollectionUtils.getOrNullIfKeyRefused(map, "@type") instanceof String typeName) || !"d".equals(map.get("@cat"))
+          || !typesBefore.contains(typeName) || database.getSchema().getType(typeName).getClass() != LocalDocumentType.class)
+        return result;
+
+      final Map<String, Object> properties = new LinkedHashMap<>();
+      for (final Map.Entry<?, ?> entry : result.entrySet()) {
+        if (!(entry.getKey() instanceof String name))
+          // NO DOCUMENT HAS SUCH A PROPERTY: NOT A MAP OF THE EXPORT
+          return result;
+        if (!"@type".equals(name) && !"@cat".equals(name))
+          properties.put(name, entry.getValue());
+      }
+      try {
+        final MutableDocument document = database.newEmbeddedDocument(null, typeName);
+        ValueTypeHints.loadExportedProperties(document, properties);
+        return document;
+      } catch (final RuntimeException e) {
+        // THE ENGINE REFUSES ONE OF THE PROPERTIES, WHICH IT CONVERTS AS IT SETS THEM: A MAP WITH AN "@type" THAT NAMES NO DOCUMENT
+        // TYPE OF THE TARGET, A VALUE THE DECLARATION OF THE TYPE CANNOT TAKE. NO EXPORT WRITES SUCH A DOCUMENT, SO THE MAP STAYS THE
+        // MAP IT WAS STORED AS BEFORE THE DOCUMENTS WERE BUILT HERE, AND THE IMPORT GOES ON AS IT DID
+        return result;
+      }
+    }
+
+    if (value instanceof Collection<?> collection) {
+      List<Object> converted = null;
+      int i = 0;
+      for (final Object element : collection) {
+        final Object document = embeddedDocuments(element, database, typesBefore);
+        if (document != element) {
+          if (converted == null)
+            converted = new ArrayList<>(collection);
+          converted.set(i, document);
+        }
+        ++i;
+      }
+      return converted != null ? converted : value;
+    }
+    return value;
+  }
+
+  /**
    * Custom import method that handles GraphSON files with non-RID vertex IDs.
    * <p>
    * This method:
@@ -523,6 +613,9 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
       final DatabaseInternal database, final ImporterContext context) {
     final Map<Object, RID> idMapping = new HashMap<>();
     final List<EdgeData> pendingEdges = new ArrayList<>();
+    // The types the target had before the import, which creates a type for every label it meets: an embedded document of a type
+    // the target lacks is a plain map on every line, not only on those read before a vertex type took the same name
+    final Set<String> typesBefore = typeNames(database);
 
     // WHETHER THE TRANSACTIONS BELOW ARE THIS IMPORT'S TO BEGIN, COMMIT AND ROLL BACK - SEE
     // ImporterContext#importOwnsTransaction. ASKED ONCE, BEFORE THE FIRST begin(), BECAUSE AFTER THAT A TRANSACTION
@@ -531,11 +624,12 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
 
     // First pass: create vertices and collect edge data
     inTransaction(database, ownsTransaction, context,
-        () -> createVertices(firstLine, reader, limit, database, idMapping, pendingEdges, context));
+        () -> createVertices(firstLine, reader, limit, database, idMapping, pendingEdges, context, typesBefore));
 
     // Second pass: create edges using the ID mapping
     if (!pendingEdges.isEmpty())
-      inTransaction(database, ownsTransaction, context, () -> createEdges(pendingEdges, database, idMapping, context));
+      inTransaction(database, ownsTransaction, context,
+          () -> createEdges(pendingEdges, database, idMapping, context, typesBefore));
   }
 
   /**
@@ -606,10 +700,7 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
    */
   private void createVertices(final String firstLine, final BufferedReader reader, final long limit,
       final DatabaseInternal database, final Map<Object, RID> idMapping, final List<EdgeData> pendingEdges,
-      final ImporterContext context) {
-    // The types the target had before the import, which creates a type for every label it meets: an embedded document of a type
-    // the target lacks is a plain map on every line, not only on those read before a vertex type took the same name
-    final Set<String> typesBefore = typeNames(database);
+      final ImporterContext context, final Set<String> typesBefore) {
     long read = 0;
     for (String line = firstLine; line != null; line = readNextLine(reader)) {
       final JSONObject vertexJson = new JSONObject(line);
@@ -637,7 +728,7 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
         for (final String propName : properties.keySet()) {
           final Object propValue = extractPropertyValue(properties, propName);
           if (propValue != null) {
-            vertex.set(propName, propValue);
+            vertex.set(propName, embeddedDocuments(propValue, database, typesBefore));
           }
         }
       }
@@ -688,7 +779,7 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
 
   /** The edge pass: the edges collected by {@link #createVertices}, resolved through the original-id mapping. */
   private void createEdges(final List<EdgeData> pendingEdges, final DatabaseInternal database,
-      final Map<Object, RID> idMapping, final ImporterContext context) {
+      final Map<Object, RID> idMapping, final ImporterContext context, final Set<String> typesBefore) {
     for (final EdgeData edgeData : pendingEdges) {
       final RID outRid = idMapping.get(edgeData.outV);
       final RID inRid = idMapping.get(edgeData.inV);
@@ -728,7 +819,7 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
         for (final String propName : edgeData.properties.keySet()) {
           final Object propValue = extractPropertyValue(edgeData.properties, propName);
           if (propValue != null)
-            edgeProperties.put(propName, propValue);
+            edgeProperties.put(propName, embeddedDocuments(propValue, database, typesBefore));
         }
       }
 

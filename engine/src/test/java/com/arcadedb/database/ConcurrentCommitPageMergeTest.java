@@ -181,33 +181,26 @@ class ConcurrentCommitPageMergeTest extends TestHelper {
   }
 
   // Regression: #13572
-  /** The order of #11590 still refuses: a scan made AFTER the concurrent insert committed misses it, so the merge must not run. */
+  /**
+   * A scan made AFTER the concurrent insert committed used to miss it, and the merge was refused for it (#11590). Since #15892 the scan
+   * returns the record, so the commit does not rest on a scan that missed anything and goes through.
+   */
   @Test
-  void scanOfTheWrittenPageAfterAConcurrentInsertIsStillRefused() throws Exception {
+  void scanOfTheWrittenPageAfterAConcurrentInsertSeesItAndMerges() throws Exception {
     createSkuType();
 
     database.begin();
     final RID own = database.newVertex("Sku").set("id", 1).save().getIdentity();
     final RID other = commitFromAnotherThread("CREATE (n:Sku {id: 2}) RETURN n");
     assertThat(pageOf(other)).isEqualTo(pageOf(own));
-    assertThat(scanCountOfSku()).as("the scan of the transaction's own image misses the concurrent insert").isEqualTo(2L);
+    assertThat(scanCountOfSku()).as("the scan sees the concurrent insert").isEqualTo(3L);
+    database.commit();
 
-    Throwable failure = null;
-    try {
-      database.commit();
-    } catch (final ConcurrentModificationException e) {
-      failure = e;
-    } finally {
-      if (database.isTransactionActive())
-        database.rollback();
-    }
-    assertThat(failure).as("a commit must not rest on a scan that missed a record committed before it")
-        .isInstanceOf(ConcurrentModificationException.class);
-    assertThat(idsOfSku()).containsExactly(0, 2);
+    assertThat(idsOfSku()).containsExactly(0, 1, 2);
   }
 
   // Regression: #13572
-  /** Same as above for a record read by RID after a concurrent commit changed it: the stale read still refuses the merge. */
+  /** A record read by RID after a concurrent commit changed it: the stale read still refuses the merge. */
   @Test
   void readOfARecordAfterAConcurrentUpdateOfItIsStillRefused() throws Exception {
     final RID seed = createSkuType();

@@ -71,8 +71,8 @@ class VectorSearchGoneRecordTest extends TestHelper {
     database.transaction(() -> database.lookupByRID(rid[0], true).asVertex().delete());
 
     final JSONArray results = new JSONArray();
-    VectorSearch.appendResult(database, rowOf(unreadGone), false, serializer(), results);
-    VectorSearch.appendResult(database, rowOf(unreadLive), false, serializer(), results);
+    VectorSearch.appendResult(database, rowOf(unreadGone), false, serializer(), results, null);
+    VectorSearch.appendResult(database, rowOf(unreadLive), false, serializer(), results, null);
 
     assertThat(results.length()).isEqualTo(1);
     assertThat(results.getJSONObject(0).getString("rid")).isEqualTo(rid[1].toString());
@@ -111,7 +111,7 @@ class VectorSearchGoneRecordTest extends TestHelper {
 
     final JSONArray results = new JSONArray();
     for (final Result row : rows)
-      VectorSearch.appendResult(database, row, false, serializer(), results);
+      VectorSearch.appendResult(database, row, false, serializer(), results, null);
 
     assertThat(results.length()).isEqualTo(k - 1);
     for (int i = 0; i < results.length(); i++)
@@ -153,7 +153,7 @@ class VectorSearchGoneRecordTest extends TestHelper {
 
     final JSONArray results = new JSONArray();
     for (final Result row : rows)
-      VectorSearch.appendResult(database, row, false, serializer(), results);
+      VectorSearch.appendResult(database, row, false, serializer(), results, null);
 
     assertThat(results.length()).isEqualTo(k - 1);
     for (int i = 0; i < results.length(); i++) {
@@ -198,7 +198,7 @@ class VectorSearchGoneRecordTest extends TestHelper {
       final ResultInternal copy = new ResultInternal(database);
       for (final String name : row.getPropertyNames())
         copy.setProperty(name, row.getProperty(name));
-      VectorSearch.appendResult(database, copy, false, serializer(), results);
+      VectorSearch.appendResult(database, copy, false, serializer(), results, null);
     }
 
     assertThat(results.length()).isEqualTo(k - 1);

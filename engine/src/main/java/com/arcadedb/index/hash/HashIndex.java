@@ -309,8 +309,10 @@ public class HashIndex implements IndexInternal {
   @Override
   public void put(final Object[] keys, final RID[] rids) {
     checkIsValid();
-    final Object[] convertedKeys = convertKeys(keys);
+    putConverted(keys, convertKeys(keys), rids);
+  }
 
+  private void putConverted(final Object[] keys, final Object[] convertedKeys, final RID[] rids) {
     if (getDatabase().getTransaction().getStatus() == TransactionContext.STATUS.BEGUN) {
       final TransactionContext tx = getDatabase().getTransaction();
       for (final RID rid : rids)
@@ -465,7 +467,13 @@ public class HashIndex implements IndexInternal {
 
       db.scanBucket(db.getSchema().getBucketById(metadata.associatedBucketId).getName(), record -> {
         final Document source = IndexInternal.buildSourceRecord(db, record, sharesCallerTransaction);
-        db.getIndexer().addToIndex(HashIndex.this, record.getIdentity(), source);
+        // what DocumentIndexer#addToIndex and put() do, with the keys converted as the ones of a stored record (issue #15035). The
+        // isMaintainedInTransaction guard of addToIndex only turns away a COLUMNAR index, which this class never is
+        final RID rid = record.getIdentity();
+        db.getIndexer().forEachIndexKey(HashIndex.this, source, keys -> {
+          checkIsValid();
+          putConverted(keys, convertStoredKeys(keys, canonicalKeys, rid), new RID[] { rid });
+        });
         total.incrementAndGet();
         IndexBuildTestHooks.recordIndexed(HashIndex.this, record.getIdentity());
 
@@ -756,7 +764,7 @@ public class HashIndex implements IndexInternal {
    */
   public void putIntoShadow(final HashIndexBucket shadow, final Object[] keys, final RID rid) {
     checkForNulls(keys);
-    final Object[] convertedKeys = convertKeys(keys, true);
+    final Object[] convertedKeys = convertStoredKeys(keys, true, rid);
     final boolean nullKey = LSMTreeIndexAbstract.isKeyNull(convertedKeys);
     if (nullKey && bucket.nullStrategy == LSMTreeIndexAbstract.NULL_STRATEGY.SKIP)
       return;
@@ -1002,6 +1010,16 @@ public class HashIndex implements IndexInternal {
       return convertedKeys;
     }
     return null;
+  }
+
+  /** The keys of the stored record {@code rid} as a build writes them: a value the key type cannot read is refused naming the record. */
+  private Object[] convertStoredKeys(final Object[] keys, final boolean canonical, final RID rid) {
+    try {
+      return convertKeys(keys, canonical);
+    } catch (final IllegalArgumentException e) {
+      // the conversion to the key type (Type#convert) raises it for a value it cannot read and for nothing else
+      throw IndexInternal.unreadableStoredKey(this, rid, e);
+    }
   }
 
   @Override

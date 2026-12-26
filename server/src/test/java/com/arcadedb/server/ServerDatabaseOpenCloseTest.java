@@ -27,6 +27,7 @@ import com.arcadedb.exception.DatabaseIsReopeningException;
 import com.arcadedb.exception.DatabaseNotAvailableException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
@@ -52,6 +53,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 
 /**
  * How the server opens, reuses and closes its databases: the narrow "not available" error of a lookup that may not load,
@@ -518,6 +520,36 @@ class ServerDatabaseOpenCloseTest {
       first.close();
       assertThat(closeIdle()).as("ended twice, it counts once").isZero();
       second.close();
+      assertThat(closeIdle()).isEqualTo(1);
+    }
+
+    // Regression: #13430
+    /**
+     * The work a rolled back transaction owes (the refresh of a continuous aggregate) and that was handed to the background thread of
+     * the database is no transaction, statement or session until it begins: the database says it is owed, and stays open for it.
+     */
+    @Test
+    void aDatabaseWithWorkOwedInTheBackgroundIsNotClosedUntilItHasRun() throws Exception {
+      idleTimeout(1);
+      final LocalSchema schema = getServerDatabase(0, getDatabaseName()).getSchema().getEmbedded();
+      final CountDownLatch started = new CountDownLatch(1);
+      final CountDownLatch release = new CountDownLatch(1);
+      try {
+        assertThat(schema.runOwedInBackground(() -> {
+          started.countDown();
+          try {
+            release.await(60, TimeUnit.SECONDS);
+          } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+        }, null)).isTrue();
+        assertThat(started.await(30, TimeUnit.SECONDS)).isTrue();
+
+        assertThat(closeIdle()).as("the work owed keeps the database open").isZero();
+      } finally {
+        release.countDown();
+      }
+      await().atMost(30, TimeUnit.SECONDS).until(() -> !schema.hasOwedWorkInBackground());
       assertThat(closeIdle()).isEqualTo(1);
     }
 

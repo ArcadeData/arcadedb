@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.ast;
 
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.VariableOverlayResult;
@@ -98,26 +99,34 @@ public class AllReduceExpression implements Expression {
     // here too. The check at the first element keeps a list nested in another one answerable as well, whatever its length
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
     int walked = 0;
-    for (final Object item : iterable) {
-      guard.checkPeriodically(walked++);
-      final VariableOverlayResult row;
-      if (item != null)
-        row = iterResult.bind(item, accumulator);
-      else {
-        if (nullItemResult == null)
-          nullItemResult = new VariableOverlayResult(result, null, accumulatorVariable);
-        row = nullItemResult.bindSecond(accumulator);
+    final ExpressionHeapLimit limit = ExpressionHeapLimit.of(context, "allReduce()");
+    try {
+      limit.hold(accumulator);
+      for (final Object item : iterable) {
+        guard.checkPeriodically(walked++);
+        final VariableOverlayResult row;
+        if (item != null)
+          row = iterResult.bind(item, accumulator);
+        else {
+          if (nullItemResult == null)
+            nullItemResult = new VariableOverlayResult(result, null, accumulatorVariable);
+          row = nullItemResult.bindSecond(accumulator);
+        }
+
+        // Evaluate the reduce expression to update accumulator
+        accumulator = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(reduceExpression, row, context);
+
+        limit.hold(accumulator);
+
+        // Check predicate with new accumulator value
+        final Object predicateCheck = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(predicateExpression,
+            row.bindSecond(accumulator), context);
+
+        if (!Boolean.TRUE.equals(BooleanCoercionExpression.toPredicate(predicateCheck)))
+          return false;
       }
-
-      // Evaluate the reduce expression to update accumulator
-      accumulator = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(reduceExpression, row, context);
-
-      // Check predicate with new accumulator value
-      final Object predicateCheck = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(predicateExpression,
-          row.bindSecond(accumulator), context);
-
-      if (!Boolean.TRUE.equals(BooleanCoercionExpression.toPredicate(predicateCheck)))
-        return false;
+    } finally {
+      limit.release();
     }
 
     return true;

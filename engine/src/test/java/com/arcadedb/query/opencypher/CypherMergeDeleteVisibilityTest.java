@@ -94,11 +94,13 @@ class CypherMergeDeleteVisibilityTest {
       assertThat(single("MATCH (n) RETURN count(n) AS c")).as("only the B node is left").isEqualTo(1L);
     }
 
-    @Test
-    void twoRowsBindingTheSameNodeMergeBeforeTheNodeIsDeleted() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void twoRowsBindingTheSameNodeMergeBeforeTheNodeIsDeleted(final String clauseBefore) {
+      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
       drain("CREATE (:A {id: 1}), (:A {id: 2})");
 
-      drain("UNWIND [2, 2] AS i MATCH (x {id: i}) MERGE (x)-[:S]->(c:C) DETACH DELETE x");
+      drain(clauseBefore + "UNWIND [2, 2] AS i MATCH (x {id: i}) MERGE (x)-[:S]->(c:C) DETACH DELETE x");
 
       assertThat(single("MATCH (n) RETURN count(n) AS c")).as("A {id: 1} and the one C").isEqualTo(2L);
       assertThat(single("MATCH ()-[r]->() RETURN count(r) AS c")).isZero();

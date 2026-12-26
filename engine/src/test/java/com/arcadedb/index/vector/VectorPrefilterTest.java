@@ -34,7 +34,6 @@ import com.arcadedb.schema.TypeLSMVectorIndexBuilder;
 import com.arcadedb.utility.Pair;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
-import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -42,9 +41,9 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.util.AbstractSet;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
@@ -298,7 +297,7 @@ class VectorPrefilterTest {
     }
 
     /**
-     * Direct coverage of {@link LSMVectorIndex#shortfallIsAllowListDriven}, the predicate that decides whether the
+     * Direct coverage of {@link VectorSearch#shortfallIsAllowListDriven}, the predicate that decides whether the
      * issue #3722 shortfall log line comes out at FINE (the allow-list itself made the shortfall unavoidable) or
      * WARNING (the graph may genuinely need attention). Exercised without a real degraded-graph fixture: JVector's
      * graph builder is not guaranteed to produce the same structure run to run, so pinning a specific log level on a
@@ -312,16 +311,16 @@ class VectorPrefilterTest {
       final RID b = new RID(1, 1);
       final RID c = new RID(1, 2);
 
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(Set.of(a, b), 5))
+      assertThat(VectorSearch.shortfallIsAllowListDriven(Set.of(a, b), 5))
           .as("an allow-list narrower than expectedResults is what the pre-filter plan could not fully answer")
           .isTrue();
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(null, 5))
+      assertThat(VectorSearch.shortfallIsAllowListDriven(null, 5))
           .as("no allow-list at all is the original issue #3722 degraded-graph case").isFalse();
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(Set.of(), 5))
+      assertThat(VectorSearch.shortfallIsAllowListDriven(Set.of(), 5))
           .as("an empty allow-list means \"no filter\", not \"filter to nothing\"").isFalse();
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(Set.of(a, b, c), 3))
+      assertThat(VectorSearch.shortfallIsAllowListDriven(Set.of(a, b, c), 3))
           .as("an allow-list at least as wide as expectedResults did not force the shortfall by itself").isFalse();
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(Set.of(a, b, c), 2))
+      assertThat(VectorSearch.shortfallIsAllowListDriven(Set.of(a, b, c), 2))
           .as("wider than expectedResults is the same case, comfortably so").isFalse();
     }
 
@@ -490,13 +489,13 @@ class VectorPrefilterTest {
    * pathology as #6502, no pre-filter equivalent before this fix.
    * <p>
    * The fix scores an allow-list narrower than {@link GlobalConfiguration#VECTOR_INDEX_PREFILTER_APPROXIMATE_MAX_SELECTIVITY}
-   * directly against the PQ score function (via {@code LSMVectorIndex#preFilterApproximate}), never touching a raw
+   * directly against the PQ score function (via {@code VectorExactScan#preFilterApproximate}), never touching a raw
    * vector, so it stays zero-disk-I/O like the graph-walk path it replaces. Since the graph walk's own final score for
    * a node is that same PQ function (the reranker forwards to it - see {@code findNeighborsFromVectorApproximate}),
    * the two plans must agree exactly on both ranking and score for any candidate they can both reach.
    * <ul>
    *   <li>{@link #aNarrowAllowListTakesThePreFilterPlanAndMatchesTheGraphAnswer} - the plan switches on below the
-   *       threshold and answers exactly what the graph walk (forced by disabling the plan) answers.</li>
+   *       threshold and scores each row exactly as the graph walk (forced by disabling the plan) does.</li>
    *   <li>{@link #aWideAllowListStaysOnTheGraphWalk} - above the threshold the graph walk is still used.</li>
    *   <li>{@link #disablingThePlanViaZeroSelectivityAlwaysUsesTheGraphWalk} - the escape hatch still works.</li>
    *   <li>{@link #thePreFilterPlanSeesVectorsStillInTheDeltaBuffer} - a delta-buffered allowed vector is merged in.</li>
@@ -534,17 +533,29 @@ class VectorPrefilterTest {
       assertThat(index.getStats().get("preFilterSearches")).as("the narrow allow-list must take the pre-filter plan")
           .isEqualTo(preFilterBefore + 1);
       assertThat(preFiltered).hasSize(K);
+      final List<Pair<RID, Float>> everyAllowedRow = index.findNeighborsFromVectorApproximate(query, allowed.size(), allowed);
+      assertThat(everyAllowedRow).hasSize(allowed.size());
+      assertThat(distancesIn(preFiltered)).isEqualTo(distancesIn(everyAllowedRow).subList(0, K));
 
       GlobalConfiguration.VECTOR_INDEX_PREFILTER_APPROXIMATE_MAX_SELECTIVITY.setValue(0f);
       try {
-        // The pre-filter plan scores every allowed vector; a filtered walk with a beam of K can step past one of only six
-        // allowed nodes and answer the next one instead. A beam as wide as the graph makes the walk reach all six, so the
-        // comparison is between the two plans' scoring, not the walk's recall. The scores are the same PQ function either way.
+        // The pre-filter plan scores every allowed vector, a walk only those it reaches, and the parallel build can leave a node
+        // that not even a beam as wide as the graph reaches (issue #15909). So the walk is held to the scoring, not to its
+        // recall: a row it answers has the score the pre-filter plan gives it, and it is never nearer, rank by rank.
         final List<Pair<RID, Float>> graphWalked = index.findNeighborsFromVectorApproximate(query, K, VERTICES, 0, allowed,
             WorkGuard.forCommandDeadline(null));
-        assertThat(ridsIn(preFiltered)).as("the pre-filter plan must answer exactly what the graph walk answers")
-            .isEqualTo(ridsIn(graphWalked));
-        assertThat(distancesIn(preFiltered)).isEqualTo(distancesIn(graphWalked));
+        assertThat(ridsIn(graphWalked)).hasSize(K).doesNotHaveDuplicates();
+
+        final Map<RID, Float> scoredByThePlan = new HashMap<>();
+        for (final Pair<RID, Float> row : everyAllowedRow)
+          scoredByThePlan.put(row.getFirst(), row.getSecond());
+        for (int i = 0; i < K; i++) {
+          final Pair<RID, Float> walked = graphWalked.get(i);
+          assertThat(walked.getSecond()).as("both plans must give row %s the same score", walked.getFirst())
+              .isEqualTo(scoredByThePlan.get(walked.getFirst()));
+          assertThat(preFiltered.get(i).getSecond()).as("the pre-filter plan must not miss a row nearer than its rank %d", i)
+              .isLessThanOrEqualTo(walked.getSecond());
+        }
       } finally {
         GlobalConfiguration.VECTOR_INDEX_PREFILTER_APPROXIMATE_MAX_SELECTIVITY.reset();
       }
@@ -725,7 +736,7 @@ class VectorPrefilterTest {
    * passes to fill groups that barely exist under the filter.
    * <p>
    * The fix scores an allow-list narrower than {@link GlobalConfiguration#VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY}
-   * directly (via {@code LSMVectorIndex#preFilterGrouped}) instead of walking the graph, applying the same
+   * directly (via {@code VectorGroupedSearch#preFilterGrouped}) instead of walking the graph, applying the same
    * {@code GroupAdmissionState} cap the graph-walk path applies to its own output. The tests below pin:
    * <ul>
    *   <li>{@link #aNarrowAllowListTakesThePreFilterPlanAndMatchesTheGraphAnswer} - the plan switches on below the
@@ -1015,7 +1026,7 @@ class VectorPrefilterTest {
 
       assertThat(predicate).isInstanceOf(PredicateRidSet.class);
       assertThat(predicate.size()).as("the reason size cannot decide it").isEqualTo(Integer.MAX_VALUE);
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(predicate, 5)).isTrue();
+      assertThat(VectorSearch.shortfallIsAllowListDriven(predicate, 5)).isTrue();
     }
   }
 
@@ -1543,10 +1554,7 @@ class VectorPrefilterTest {
     private void invokeBruteForceScan(final LSMVectorIndex index, final float[] query, final int k,
         final Set<RID> allowedRIDs, final List<Pair<RID, Float>> results, final RandomAccessVectorValues vectors,
         final int[] ordinalMap) throws Exception {
-      final Method bruteForceScan = LSMVectorIndex.class.getDeclaredMethod("bruteForceScan", VectorFloat.class, int.class,
-          Set.class, List.class, RandomAccessVectorValues.class, int[].class);
-      bruteForceScan.setAccessible(true);
-      bruteForceScan.invoke(index, VTS.createFloatVector(query), k, allowedRIDs, results, vectors, ordinalMap);
+      index.exactScan().bruteForceScan(VTS.createFloatVector(query), k, allowedRIDs, results, vectors, ordinalMap);
     }
 
     /**

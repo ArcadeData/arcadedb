@@ -64,6 +64,8 @@ public final class PostgresCopyStatement {
    * SQLSTATE {@code syntax_error}, for a COPY this server would run but cannot read.
    */
   static final String SQLSTATE_SYNTAX_ERROR          = "42601";
+  /** The longest NULL specification: it is written for every null value of the output. */
+  static final int    MAX_NULL_LENGTH                = 1024;
 
   /**
    * A COPY the protocol will not run, carrying the SQLSTATE the client is told. Extends the parsing exception
@@ -561,6 +563,9 @@ public final class PostgresCopyStatement {
         throw new CopyException("COPY delimiter cannot be \"\\\" in text mode", SQLSTATE_SYNTAX_ERROR);
 
       final String nul = nullString != null ? nullString : fmt == Format.CSV ? "" : "\\N";
+      if (nul.length() > MAX_NULL_LENGTH)
+        throw new CopyException("COPY null representation cannot be longer than " + MAX_NULL_LENGTH + " characters",
+            SQLSTATE_SYNTAX_ERROR);
       if (nul.indexOf('\r') >= 0 || nul.indexOf('\n') >= 0)
         throw new CopyException("COPY null representation cannot use newline or carriage return", SQLSTATE_SYNTAX_ERROR);
 
@@ -617,24 +622,24 @@ public final class PostgresCopyStatement {
   }
 
   /**
-   * Appends one row to {@code out}: the values in column order, null for SQL NULL, each in the text form the
-   * column's Postgres type gives it.
+   * Appends the value of column {@code index} of a row to {@code out}, after the delimiter when it is not the first: null for SQL
+   * NULL, otherwise the text form the column's Postgres type gives it. The row ends with {@link #endRow}.
    *
-   * @param columnNames the names, in the same order, for FORCE_QUOTE
+   * @param columnNames the names of all the columns of the row, for FORCE_QUOTE
    */
-  public void appendRow(final StringBuilder out, final String[] values, final String[] columnNames) {
-    for (int i = 0; i < values.length; i++) {
-      if (i > 0)
-        out.append(delimiter);
-      final String value = values[i];
-      if (value == null)
-        out.append(nullString);
-      else if (format == Format.CSV)
-        appendCsvValue(out, value, forceQuoteAll || forceQuoteColumns.contains(PostgresCatalog.announcedName(columnNames[i])),
-            values.length == 1);
-      else
-        appendTextValue(out, value);
-    }
+  void appendValue(final StringBuilder out, final String value, final String[] columnNames, final int index) {
+    if (index > 0)
+      out.append(delimiter);
+    if (value == null)
+      out.append(nullString);
+    else if (format == Format.CSV)
+      appendCsvValue(out, value, forceQuoteAll || forceQuoteColumns.contains(PostgresCatalog.announcedName(columnNames[index])),
+          columnNames.length == 1);
+    else
+      appendTextValue(out, value);
+  }
+
+  void endRow(final StringBuilder out) {
     out.append('\n');
   }
 

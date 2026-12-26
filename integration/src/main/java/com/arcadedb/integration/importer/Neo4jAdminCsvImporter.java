@@ -169,6 +169,8 @@ public class Neo4jAdminCsvImporter {
   private       long                 badRelationships   = 0;
   private       long                 loggedProblems     = 0;
   private       boolean              started            = false;
+  // SET BY cancel() FROM ANY THREAD, READ ONCE PER ROW BY THE THREAD OF THE IMPORT
+  private volatile boolean           cancelled          = false;
 
   public Neo4jAdminCsvImporter(final Database database) {
     if (database == null)
@@ -328,6 +330,7 @@ public class Neo4jAdminCsvImporter {
    * @throws ImportException on input the import cannot read: a malformed header, a value that does not parse as the type
    *                         its column declares, a duplicate node with {@link #skipDuplicateNodes} off, a bad relationship
    *                         with {@link #skipBadRelationships} off
+   * @throws ImportCancelledException when {@link #cancel} stopped the import
    */
   public Stats run() throws IOException {
     if (started)
@@ -348,6 +351,8 @@ public class Neo4jAdminCsvImporter {
     try (final IndexMaintenanceSuspension maintenance = IndexMaintenanceSuspension.suspend(database, "Neo4jAdminCsvImporter")) {
       importNodes(nodeHeaders);
       importRelationships(relationshipHeaders);
+      // A CANCEL THAT ARRIVED WHILE THE LAST RELATIONSHIPS WERE BEING LINKED
+      checkNotCancelled();
     } finally {
       // THE ID MAP CAN TAKE GIGABYTES ON A LARGE IMPORT: NOTHING NEEDS IT ONCE THE EDGES ARE IN
       idSpaces.clear();
@@ -363,6 +368,25 @@ public class Neo4jAdminCsvImporter {
         stats.elapsedMillis(), stats.nodes(), stats.relationships(), stats.duplicateNodesSkipped(), stats.badNodesSkipped(),
         stats.badRelationshipsSkipped());
     return stats;
+  }
+
+  /**
+   * Stops a running import: {@link #run} ends with an {@link ImportCancelledException}. Can be called from any thread, and
+   * returns without waiting for the import to stop. Called before {@link #run}, that run imports nothing; called after it
+   * ended, it has no effect. Interrupting the thread of the import does not stop it.
+   * <p>
+   * The database is left consistent and holds a part of the graph, which nothing takes back: discard it when it was created
+   * for this import. In the node pass the import stops at the next row. In the relationship pass it reads no other row and
+   * drops the relationships still buffered, then links the ones already written to their nodes, so it takes a time
+   * proportional to them. Stopping halfway through that would leave relationships reachable from one side only.
+   */
+  public void cancel() {
+    cancelled = true;
+  }
+
+  private void checkNotCancelled() {
+    if (cancelled)
+      throw new ImportCancelledException("The import was cancelled after " + nodes + " nodes and " + relationships + " relationships");
   }
 
   /**
@@ -556,48 +580,54 @@ public class Neo4jAdminCsvImporter {
         .withMaxVertices(ordinals)
         .build()) {
 
-      for (final Header header : headers) {
-        final IdSpace startSpace = idSpaces.get(header.idGroups[header.startColumn]);
-        final IdSpace endSpace = idSpaces.get(header.idGroups[header.endColumn]);
-        final Object[] properties = new Object[header.propertyCount() * 2];
+      try {
+        for (final Header header : headers) {
+          final IdSpace startSpace = idSpaces.get(header.idGroups[header.startColumn]);
+          final IdSpace endSpace = idSpaces.get(header.idGroups[header.endColumn]);
+          final Object[] properties = new Object[header.propertyCount() * 2];
 
-        readRows(header, (row, file, line) -> {
-          final String startId = header.startColumn < row.length ? row[header.startColumn] : null;
-          final String endId = header.endColumn < row.length ? row[header.endColumn] : null;
+          readRows(header, (row, file, line) -> {
+            final String startId = header.startColumn < row.length ? row[header.startColumn] : null;
+            final String endId = header.endColumn < row.length ? row[header.endColumn] : null;
 
-          final long from = lookup(startSpace, startId);
-          if (from < 0) {
-            badRelationship(file, line, "start node '" + startId + "' not found");
-            return;
-          }
-          final long to = lookup(endSpace, endId);
-          if (to < 0) {
-            badRelationship(file, line, "end node '" + endId + "' not found");
-            return;
-          }
+            final long from = lookup(startSpace, startId);
+            if (from < 0) {
+              badRelationship(file, line, "start node '" + startId + "' not found");
+              return;
+            }
+            final long to = lookup(endSpace, endId);
+            if (to < 0) {
+              badRelationship(file, line, "end node '" + endId + "' not found");
+              return;
+            }
 
-          String type = header.typeColumn >= 0 && header.typeColumn < row.length ? row[header.typeColumn] : null;
-          if (type == null || type.isEmpty())
-            type = header.group.type;
-          if (type == null) {
-            badRelationship(file, line, "no relationship type");
-            return;
-          }
-          ensureEdgeType(schema, type, file, line);
+            String type = header.typeColumn >= 0 && header.typeColumn < row.length ? row[header.typeColumn] : null;
+            if (type == null || type.isEmpty())
+              type = header.group.type;
+            if (type == null) {
+              badRelationship(file, line, "no relationship type");
+              return;
+            }
+            ensureEdgeType(schema, type, file, line);
 
-          final int count = convertProperties(header, row, properties, 0, file, line);
+            final int count = convertProperties(header, row, properties, 0, file, line);
 
-          int hints = 0;
-          if (markFirstEdge(outEdgeSeen, from))
-            hints |= GraphBatch.SOURCE_HAS_NO_OUT_EDGES;
-          if (markFirstEdge(inEdgeSeen, to))
-            hints |= GraphBatch.DESTINATION_HAS_NO_IN_EDGES;
+            int hints = 0;
+            if (markFirstEdge(outEdgeSeen, from))
+              hints |= GraphBatch.SOURCE_HAS_NO_OUT_EDGES;
+            if (markFirstEdge(inEdgeSeen, to))
+              hints |= GraphBatch.DESTINATION_HAS_NO_IN_EDGES;
 
-          batch.newEdgeWithHints(getRid(from), type, getRid(to), hints, count == 0 ? NO_PROPERTIES : Arrays.copyOf(properties, count));
+            batch.newEdgeWithHints(getRid(from), type, getRid(to), hints, count == 0 ? NO_PROPERTIES : Arrays.copyOf(properties, count));
 
-          if (++relationships % PROGRESS_EVERY == 0)
-            LogManager.instance().log(this, Level.INFO, "neo4j-admin CSV import: %,d relationships imported", relationships);
-        });
+            if (++relationships % PROGRESS_EVERY == 0)
+              LogManager.instance().log(this, Level.INFO, "neo4j-admin CSV import: %,d relationships imported", relationships);
+          });
+        }
+      } catch (final ImportCancelledException e) {
+        // DROPS THE BUFFERED EDGES, WHICH close() WOULD WRITE, AND LINKS THE ONES ALREADY WRITTEN ON BOTH SIDES
+        batch.abandon();
+        throw e;
       }
     }
   }
@@ -913,6 +943,7 @@ public class Neo4jAdminCsvImporter {
         String[] row;
         boolean firstRow = true;
         while (true) {
+          checkNotCancelled();
           row = parser.parseNext();
           if (row == null)
             break;
@@ -951,7 +982,11 @@ public class Neo4jAdminCsvImporter {
     settings.getFormat().setDelimiter(delimiter);
     settings.getFormat().setQuote(quote);
     settings.getFormat().setQuoteEscape(quote);
-    // NO COMMENT LINES IN THIS FORMAT: A VALUE STARTING WITH '#' IS A VALUE
+    // UNDEFINED IT IS '\0', AND THE PARSER THEN DROPS THE NUL CHARACTERS OF A QUOTED VALUE THAT ALSO HOLDS AN ESCAPED QUOTE OR
+    // CROSSES THE END OF ITS BUFFER (ISSUE #15964). A QUOTE ESCAPED BY ITSELF READS THE SAME WITH IT SET
+    settings.getFormat().setCharToEscapeQuoteEscaping(quote);
+    // NO COMMENT LINES IN THIS FORMAT: A VALUE STARTING WITH '#' IS A VALUE. THE SWITCH TOO, OR A ROW STARTING WITH A NUL IS ONE
+    settings.setCommentProcessingEnabled(false);
     settings.getFormat().setComment('\0');
     settings.setDelimiterDetectionEnabled(false);
     settings.setQuoteDetectionEnabled(false);

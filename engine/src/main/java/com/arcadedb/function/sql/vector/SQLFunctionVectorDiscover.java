@@ -68,6 +68,7 @@ import java.util.Set;
  * Options: {@code efSearch} (forwarded to the candidate-generation HNSW search),
  * {@code overfetch} (multiplier on {@code k} for the candidate pool, default 5).
  * Example RIDs are excluded from the result automatically, and do not count against the candidate pool.
+ * A candidate whose score is not a number (its vector holds a NaN or an infinite element) is dropped.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -220,6 +221,10 @@ public class SQLFunctionVectorDiscover extends SQLFunctionVectorAbstract {
       float score = 0.0f;
       for (final float[][] pair : resolvedPairs)
         score += VectorUtils.cosineSimilarity(cVec, pair[0]) - VectorUtils.cosineSimilarity(cVec, pair[1]);
+      // Float.compare orders NaN above every number, so a NaN score would rank first. The index refuses such a vector when it is
+      // saved, but the transaction's own copy read here can have been changed since that save (issue #15786)
+      if (Float.isNaN(score))
+        continue;
       rescored.add(new Scored(row, score));
     }
     rescored.sort((a, b) -> Float.compare(b.score(), a.score()));

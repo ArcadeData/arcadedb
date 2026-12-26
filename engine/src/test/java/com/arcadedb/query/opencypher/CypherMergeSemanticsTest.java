@@ -706,12 +706,14 @@ class CypherMergeSemanticsTest {
       assertThat(database.countType("A", true)).isEqualTo(16L);
     }
 
-    @Test
-    void singleNonChainedMatchIsUnaffected() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void singleNonChainedMatchIsUnaffected(final String clauseBefore) {
       // A single MATCH (not cartesian-joined with a second pattern) never re-opens its scan mid-query, so it
       // was never affected by the bug and must keep behaving exactly as before: only alias0 = 'D' survives the
       // WHERE filter, contributing the 15 pre-existing Seed vertices - MERGE's new vertex must not appear.
-      final ResultSet rs = database.command("opencypher", """
+      // The CALL in front keeps the statement on the steps.
+      final ResultSet rs = database.command("opencypher", clauseBefore + """
           UNWIND ['D', 'eUu'] AS alias0
           MATCH (n:Seed)
           WHERE NOT ((alias0 + alias0) >= 'a')
@@ -727,12 +729,14 @@ class CypherMergeSemanticsTest {
       assertThat(database.countType("Seed", true)).isEqualTo(16L);
     }
 
-    @Test
-    void singleLabelChainedPatternWithNoPropertiesIsAlsoCacheable() {
+    /** The CALL in front keeps the statement on the steps, which cache the candidates; without it the optimizer joins the patterns. */
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void singleLabelChainedPatternWithNoPropertiesIsAlsoCacheable(final String clauseBefore) {
       // The other regression tests exercise the no-label and multi-label branches; this one exercises a
       // genuine single-label pattern with no properties/WHERE - the branch with the most conditional logic
       // in isRowIndependentFullScan(), since it is the only one that inspects properties/whereFilter at all.
-      final ResultSet rs = database.command("opencypher", """
+      final ResultSet rs = database.command("opencypher", clauseBefore + """
           UNWIND ['D', 'eUu'] AS alias0
           MATCH (n:Seed), (m:Seed)
           WHERE NOT ((alias0 + alias0) >= 'a')

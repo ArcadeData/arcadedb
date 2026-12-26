@@ -1229,7 +1229,7 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
   }
 
   /** Denies the read of every record of the types, and grants everything else. */
-  private static void deny(final Database database, final String... typeNames) {
+  static void deny(final Database database, final String... typeNames) {
     final Set<Integer> deniedBucketIds = new HashSet<>();
     for (final String typeName : typeNames)
       deniedBucketIds.addAll(database.getSchema().getType(typeName).getBucketIds(false));

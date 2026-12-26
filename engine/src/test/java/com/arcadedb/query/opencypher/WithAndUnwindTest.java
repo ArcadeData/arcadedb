@@ -478,6 +478,27 @@ class WithAndUnwindTest {
     assertThat(countResult2.next().<Long>getProperty("cnt")).isEqualTo(10L);
     countResult2.close();
 
+    // The optimizer plans both forms above: a CALL in front keeps the WHERE form on the steps, whose MatchNodeStep takes the predicates
+    final List<Map<String, Object>> batch3 = List.of(
+        Map.of("src", "20", "dst", "21"),
+        Map.of("src", "22", "dst", "23"),
+        Map.of("src", "24", "dst", "25"),
+        Map.of("src", "26", "dst", "27"),
+        Map.of("src", "28", "dst", "29")
+    );
+
+    database.transaction(() ->
+      database.command("opencypher",
+          "CALL { RETURN 1 AS one } UNWIND $batch AS e MATCH (a:BenchNode), (b:BenchNode) WHERE a.uid = e.src AND b.uid = e.dst "
+              + "CREATE (a)-[:BENCH_EDGE]->(b)",
+          Map.of("batch", batch3)));
+
+    final ResultSet countResult3 = database.query("opencypher",
+        "MATCH (:BenchNode)-[r:BENCH_EDGE]->(:BenchNode) RETURN count(r) AS cnt");
+    assertThat(countResult3.hasNext()).isTrue();
+    assertThat(countResult3.next().<Long>getProperty("cnt")).isEqualTo(15L);
+    countResult3.close();
+
     // WHERE clause version should complete in reasonable time (not timeout)
     // With 200 nodes, without pushdown it would do 200*200 = 40000 comparisons per UNWIND row
     // With pushdown it does ~200 comparisons per UNWIND row
