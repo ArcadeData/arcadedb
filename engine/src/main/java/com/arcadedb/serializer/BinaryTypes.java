@@ -468,9 +468,11 @@ public class BinaryTypes {
       case BinaryTypes.TYPE_FLOAT -> Float.class;
       case BinaryTypes.TYPE_DOUBLE -> Double.class;
       case BinaryTypes.TYPE_DATETIME,
-           BinaryTypes.TYPE_DATETIME_MICROS,
-           BinaryTypes.TYPE_DATETIME_NANOS,
            BinaryTypes.TYPE_DATETIME_SECOND -> GlobalConfiguration.DATE_TIME_IMPLEMENTATION.getValue();
+      case BinaryTypes.TYPE_DATETIME_MICROS,
+           BinaryTypes.TYPE_DATETIME_NANOS ->
+          // a Date and a Calendar have milliseconds only: a record returns the value in another class then
+          BinarySerializer.subMillisDateTimeImplementation(GlobalConfiguration.DATE_TIME_IMPLEMENTATION.getValue());
       case BinaryTypes.TYPE_DATE -> GlobalConfiguration.DATE_IMPLEMENTATION.getValue();
       case BinaryTypes.TYPE_OFFSET_TIME -> OffsetTime.class;
       case BinaryTypes.TYPE_LOCAL_TIME -> LocalTime.class;

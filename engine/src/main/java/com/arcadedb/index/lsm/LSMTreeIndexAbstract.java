@@ -46,6 +46,8 @@ import com.arcadedb.utility.RidHashSet;
 import java.io.File;
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
@@ -78,6 +80,8 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
   protected static final LSMTreeIndexCompacted.LookupResult HIGHER    = new LSMTreeIndexCompacted.LookupResult(false, true, 0,
       null);
   protected static final byte                               valueType = BinaryTypes.TYPE_COMPRESSED_RID;
+
+  private static final TimeZone UTC = TimeZone.getTimeZone("UTC");
 
   // the shapes numberTextKind() tells a key text apart by, see there
   /** The text is none of the shapes below. */
@@ -880,7 +884,26 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
       if ((key instanceof Collection || key.getClass().isArray()) && isUndeclaredProperty(database, typeName, propertyNames, keyIndex))
         return Type.canonicalListKey(key);
     }
-    return Type.convertIndexKeyOrNull(database, key, BinaryTypes.getClassFromType(keyType));
+    final Object converted = Type.convertIndexKeyOrNull(database, key, BinaryTypes.getClassFromType(keyType));
+    return switch (keyType) {
+      case BinaryTypes.TYPE_DATETIME, BinaryTypes.TYPE_DATETIME_SECOND, BinaryTypes.TYPE_DATETIME_MICROS, BinaryTypes.TYPE_DATETIME_NANOS ->
+          inUtc(converted);
+      default -> converted;
+    };
+  }
+
+  /**
+   * A DATETIME is stored as an instant, with no zone. In the zone it was sent with, the key of an INSERT did not equal the key that an
+   * UPDATE of the same transaction removes, and the old entry stayed in the index.
+   */
+  private static Object inUtc(final Object dateTime) {
+    if (dateTime instanceof ZonedDateTime zoned)
+      return zoned.withZoneSameInstant(ZoneOffset.UTC);
+    if (!(dateTime instanceof Calendar calendar))
+      return dateTime;
+    final Calendar utc = new GregorianCalendar(UTC);
+    utc.setTimeInMillis(calendar.getTimeInMillis());
+    return utc;
   }
 
   /** True when the schema declares no property for the i-th key: the Cypher fallback of an index created before any value existed. */
