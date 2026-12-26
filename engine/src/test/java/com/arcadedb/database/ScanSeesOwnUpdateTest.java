@@ -92,6 +92,11 @@ class ScanSeesOwnUpdateTest extends TestHelper {
     database.commit();
 
     assertThat(database.countType("T", false)).isZero();
+    // countType() can answer from a counter: a scan reads the records
+    try (final ResultSet result = database.query("sql", "SELECT FROM T")) {
+      assertThat(result.stream()).isEmpty();
+    }
+    database.transaction(() -> assertThat(scanType()).isEmpty());
     // neither key may be left in the unique index
     database.transaction(() -> {
       database.newDocument("T").set("k", 1).save();
@@ -100,6 +105,55 @@ class ScanSeesOwnUpdateTest extends TestHelper {
     try (final ResultSet result = database.query("sql", "SELECT FROM T WHERE k IN [1, 5]")) {
       assertThat(result.stream().count()).isEqualTo(2);
     }
+  }
+
+  @Test
+  void aRecordDeletedInTheTransactionIsNotScanned() {
+    database.transaction(() -> database.newDocument("T").set("k", 2).set("v", "old").save());
+
+    database.begin();
+    database.command("sql", "DELETE FROM T WHERE k = 1").close();
+    // and one that was updated before it was deleted
+    database.command("sql", "UPDATE T SET v = 'new' WHERE k = 2").close();
+    database.command("sql", "DELETE FROM T WHERE k = 2").close();
+
+    assertThat(scanType()).isEmpty();
+    database.commit();
+  }
+
+  @Test
+  void aRecordCreatedInTheTransactionIsScannedOnce() {
+    database.begin();
+    database.newDocument("T").set("k", 2).set("v", "inserted").save();
+
+    assertThat(scanType()).containsExactlyInAnyOrder("old", "inserted");
+    database.rollback();
+  }
+
+  @Test
+  void aPolymorphicScanAnswersTheUpdateOfASubtypeRecord() {
+    database.command("sql", "CREATE DOCUMENT TYPE S EXTENDS T BUCKETS 1").close();
+    database.transaction(() -> database.newDocument("S").set("k", 2).set("v", "old of S").save());
+
+    database.begin();
+    database.command("sql", "UPDATE S SET v = 'new of S' WHERE k = 2").close();
+
+    final List<String> seen = new ArrayList<>();
+    database.scanType("T", true, r -> seen.add(r.getTypeName() + " " + r.getString("v")));
+    assertThat(seen).containsExactlyInAnyOrder("T old", "S new of S");
+    database.rollback();
+  }
+
+  @Test
+  void rebuildTypeKeepsTheUpdateOfTheTransaction() {
+    database.begin();
+    database.command("sql", "UPDATE T SET v = 'new' WHERE k = 1").close();
+    database.command("sql", "REBUILD TYPE T").close();
+    // the rebuild does not commit the transaction of its caller
+    assertThat(database.isTransactionActive()).isTrue();
+    database.commit();
+
+    database.transaction(() -> assertThat(scanType()).containsExactly("new"));
   }
 
   private List<String> scanType() {

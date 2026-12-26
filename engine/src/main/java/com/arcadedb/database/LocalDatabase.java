@@ -1227,12 +1227,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
             @Override
             public boolean onRecord(final RID rid, final Binary view, final boolean fromOwnImage, final long readInTransaction) {
-              Document record = (Document) writtenByTransaction(context, rid);
-              if (record == null) {
-                record = (Document) recordFactory.newImmutableRecord(wrappedDatabaseInstance, recordType, rid, view, null);
-                markScanned(record, fromOwnImage, readInTransaction);
-              }
-              continueScan.set(callback.onRecord(record));
+              final Record written = writtenByTransaction(context, rid);
+              final Record record = written != null ? written : newScanned(recordType, rid, view, fromOwnImage, readInTransaction);
+              continueScan.set(callback.onRecord((Document) record));
               return continueScan.get();
             }
           }, errorRecordCallback);
@@ -1466,6 +1463,13 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   private static Record writtenByTransaction(final DatabaseContext.DatabaseContextTL context, final RID rid) {
     final TransactionContext tx = context.getLastTransaction();
     return tx != null ? tx.getWrittenRecord(rid) : null;
+  }
+
+  private Record newScanned(final DocumentType type, final RID rid, final Binary view, final boolean fromOwnImage,
+      final long readInTransaction) {
+    final Record record = recordFactory.newImmutableRecord(wrappedDatabaseInstance, type, rid, view, null);
+    markScanned(record, fromOwnImage, readInTransaction);
+    return record;
   }
 
   /**
