@@ -23,6 +23,7 @@ import org.junit.jupiter.api.extension.ExtensionContext;
 import org.junit.jupiter.api.extension.TestWatcher;
 import org.testcontainers.containers.ContainerLaunchException;
 import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.containers.output.OutputFrame;
 import org.testcontainers.containers.output.ToStringConsumer;
 import org.testcontainers.containers.wait.strategy.Wait;
 
@@ -60,7 +61,7 @@ public abstract class ArcadeContainerTemplate {
       plugins.append(",GremlinServerPlugin");
     }
 
-    final ToStringConsumer startupLog = new ToStringConsumer();
+    final StartupLog startupLog = new StartupLog();
     ARCADE = new GenericContainer<>(IMAGE)
         .withExposedPorts(ports.toArray(new Integer[0]))
         .withEnv(Map.of(
@@ -85,6 +86,7 @@ public abstract class ArcadeContainerTemplate {
     System.out.println("ArcadeDB e2e image: " + IMAGE + (NATIVE ? " (native)" : ""));
     try {
       ARCADE.start();
+      startupLog.started = true;
     } catch (final ContainerLaunchException e) {
       System.out.println("===== ArcadeDB container log (failed to start) =====");
       System.out.println(startupLog.toUtf8String());
@@ -104,6 +106,20 @@ public abstract class ArcadeContainerTemplate {
   /** Gremlin is bundled in the JVM image only. */
   protected static void assumeGremlin() {
     assumeFalse(NATIVE, "the native image does not bundle Gremlin");
+  }
+
+  /**
+   * The log of the server while it starts, not of the whole run, which would pile up in the memory of the tests. A class and
+   * not a lambda: the frames arrive on another thread, where a lambda of the template would wait for its static initializer.
+   */
+  private static class StartupLog extends ToStringConsumer {
+    private volatile boolean started;
+
+    @Override
+    public void accept(final OutputFrame frame) {
+      if (!started)
+        super.accept(frame);
+    }
   }
 
   /**

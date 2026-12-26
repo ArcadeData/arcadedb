@@ -14,7 +14,6 @@
 # limitations under the License.
 #
 
-
 import pytest
 from sqlalchemy import create_engine, text
 from testcontainers.core.container import DockerContainer
