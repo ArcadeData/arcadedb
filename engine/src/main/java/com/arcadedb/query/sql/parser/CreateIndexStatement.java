@@ -39,6 +39,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.IndexBuildMode;
 import com.arcadedb.schema.IndexBuilder;
 import com.arcadedb.schema.IndexMetadata;
+import com.arcadedb.schema.LSMVectorIndexMetadata;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.MultiTypeIndexes;
 import com.arcadedb.schema.Schema;
@@ -68,9 +69,12 @@ public class CreateIndexStatement extends DDLStatement {
    * Only that one setting is mandatory: it is compared against the length of every candidate vector, so
    * an index built without it indexes nothing. The others all have defaults, which the previous wording
    * ("requires METADATA with dimensions, similarity, maxConnections, and beamWidth") did not say (#5607).
+   * An index that takes its dimensions from its first vector is the alternative, and the hint names it: the
+   * clause is accepted since issue #13027, as the Cypher path accepted it before.
    */
   private static final String LSM_VECTOR_METADATA_HINT =
-      "LSM_VECTOR index requires a METADATA clause with a positive 'dimensions', e.g. METADATA {\"dimensions\": 384}. "
+      "LSM_VECTOR index requires a METADATA clause with a positive 'dimensions', e.g. METADATA {\"dimensions\": 384}, "
+          + "or one that takes them from the first vector written, e.g. METADATA {\"sizeOnFirstVector\": true}. "
           + "Optional: similarity (default COSINE), maxConnections (default 32), beamWidth (default 100), "
           + "quantization (default NONE)";
 
@@ -233,6 +237,12 @@ public class CreateIndexStatement extends DDLStatement {
   public ResultSet executeDDL(final CommandContext context) {
     final Database database = context.getDatabase();
 
+    // The grammar accepts CREATE INDEX `name` <index type> without an ON clause (the legacy shape), which names neither the type nor
+    // the properties to index: there is nothing to build, and it used to end in a NullPointerException on the missing type
+    if (this.typeName == null)
+      throw new CommandSQLParsingException(
+          "CREATE INDEX needs an ON clause naming the type and the properties to index: CREATE INDEX [<name>] ON <type> (<property>[, ...]) <index type>");
+
     final String typeName;
     if (this.typeName.getStringValue().startsWith("$")) {
       final Object resolved = context.getVariable(this.typeName.getStringValue());
@@ -291,7 +301,9 @@ public class CreateIndexStatement extends DDLStatement {
     // in LocalDocumentType.addIndexInternal, including the BY KEY/VALUE/ITEM modifier (spaces stripped), otherwise the existsIndex
     // check below never detects a pre-existing modifier index (issues #4879, #4881). A COLUMNAR index has a name of its own
     // (Type[p]_columnar), so it can sit next to a key index on the same property.
-    final String indexName = userProvidedName ? name.getValue() : LocalDocumentType.defaultIndexName(typeName, List.of(fields), indexType);
+    final String indexName = userProvidedName ?
+        name.getValue() :
+        LocalDocumentType.defaultIndexName(database.getSchema(), typeName, List.of(fields), indexType);
 
     // Collation settings (e.g., CI for case-insensitive), normalised and validated by IndexMetadata.
     //
@@ -444,8 +456,17 @@ public class CreateIndexStatement extends DDLStatement {
         // An empty or dimension-less METADATA satisfied the null check above and then built an index with
         // dimensions=0, which accepts writes and indexes nothing. The builder refuses it too, but raising a
         // parsing exception here keeps a malformed statement a client error (HTTP 400) instead of a 500.
-        if (jsonMetadata.getInt("dimensions", 0) < 1)
-          throw new CommandSQLParsingException(LSM_VECTOR_METADATA_HINT);
+        // A clause that asks the index to take its dimensions from its first vector is the alternative the
+        // builder's own refusal names ("or the index must take them from its first vector: METADATA
+        // {\"sizeOnFirstVector\": true}"), and the Cypher path accepts it: the check below read the dimensions
+        // and nothing else, so it refused the very alternative it points at (issue #13027). The rule is the one the
+        // Cypher path applies, so the two languages refuse the same declarations.
+        try {
+          LSMVectorIndexMetadata.checkDimensionsDeclared(jsonMetadata.getInt("dimensions", 0),
+              jsonMetadata.getBoolean("sizeOnFirstVector", false));
+        } catch (final IllegalArgumentException e) {
+          throw new CommandSQLParsingException(LSM_VECTOR_METADATA_HINT, e);
+        }
 
         // Read the buildGraphNow directive (default true), then strip every directive before the clause reaches the
         // builder - which reads what is left as configuration and refuses anything it does not recognise.

@@ -18,6 +18,8 @@
  */
 package com.arcadedb.server.http;
 
+import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.server.security.ServerSecurityUser;
@@ -42,7 +44,8 @@ import java.util.logging.Level;
  * until its rollback is over, so {@link #hasSessionOnDatabase} never calls a database free while the sweep is still rolling
  * a transaction back on it;</li>
  * <li>the sessions of a dropped or re-passworded user are each removed with a conditional remove before their transaction is
- * rolled back, so none of them is resolvable once {@link #removeSessionsForUser} returns;</li>
+ * rolled back, so none of them is resolvable once {@link #removeSessionsForUser} returns, and is counted by
+ * {@link #hasSessionOnDatabase} until it is rolled back (issue #13430);</li>
  * <li>the committed sessions remembered for a retried `/commit` (issue #10164) form an ordered, capped map, guarded by its own
  * monitor: only `/commit`, a retried `/commit` and the sweep touch it.</li>
  * </ul>
@@ -65,6 +68,12 @@ public class HttpSessionManager {
    * is not recognised. Guarded by its own monitor.
    */
   private final       LinkedHashMap<String, CommittedSession> committedSessions      = new LinkedHashMap<>();
+  /**
+   * The sessions {@link #removeSessionsForUser} unregistered and has not rolled back yet (issue #13430). Their transactions are on
+   * no thread and they resolve for nobody, so this is all that tells a server closing idle databases that their databases are
+   * still in use ({@link #hasSessionOnDatabase}).
+   */
+  private final       Set<HttpSession>                        endingSessions         = ConcurrentHashMap.newKeySet();
   private final       long                                    transactionTimeoutInMs;
   private final       Timer                                   timer;
 
@@ -95,9 +104,10 @@ public class HttpSessionManager {
     // A SNAPSHOT: session.cancel() BELOW CAN BLOCK FOR A WHILE ON AN IN-FLIGHT COMMAND
     final List<HttpSession> snapshot = new ArrayList<>(sessions.values());
 
-    // CANCEL ALL THE SESSIONS
+    // CANCEL ALL THE SESSIONS. THE WORK THEIR TRANSACTIONS OWE RUNS HERE, BEFORE THE DATABASES CLOSE: NO BACKGROUND THREAD WOULD GET
+    // TO IT BEFORE THEY DO (issue #13430)
     for (final HttpSession session : snapshot)
-      session.cancel();
+      session.cancelAtShutdown();
 
     sessions.clear();
     synchronized (committedSessions) {
@@ -110,7 +120,7 @@ public class HttpSessionManager {
 
     int expired = 0;
     for (final HttpSession session : sessions.values()) {
-      if (session.elapsedFromLastUpdate() > transactionTimeoutInMs) {
+      if (isIdleBeyondTimeout(session)) {
         // ONLY END THE SESSION IF IT'S ACTUALLY IDLE (NO COMMAND CURRENTLY EXECUTING ON IT): cancelIfIdle() ROLLS IT BACK AND
         // UNREGISTERS IT UNDER THE SESSION LOCK. A BUSY SESSION IS LEFT ALONE FOR THIS SWEEP AND RE-EVALUATED ON THE NEXT TICK, ONE ANOTHER
         // REQUEST ENDED MEANWHILE (COMMIT, ROLLBACK, TERMINATE) IS THAT REQUEST'S BUSINESS
@@ -126,6 +136,14 @@ public class HttpSessionManager {
     return expired;
   }
 
+  /**
+   * Resolves the session {@code txId} for {@code user}. Not a plain lookup: a session of that principal found idle for longer
+   * than the timeout is ended here ({@link HttpSession#cancelIfIdle}, the call the sweep makes) and not returned, so the timeout
+   * holds whatever the phase of the sweep (issue #13943).
+   *
+   * @return the session, or {@code null} when there is none under that id, when it belongs to another principal, or when it
+   * had expired and this call ended it
+   */
   public HttpSession getSessionById(final ServerSecurityUser user, final String txId) {
     // A ConcurrentHashMap refuses a null key where the HashMap answered "no such session": keep that answer
     final HttpSession session = txId != null ? sessions.get(txId) : null;
@@ -140,7 +158,28 @@ public class HttpSessionManager {
     // users map without routing through those hooks must also invalidate the affected sessions here.
     if (user != null && (session.user == null || !session.user.equals(user)))
       return null;
+
+    // The sweep runs once per timeout, so a session idle for more than the timeout lives on until its next tick, up to twice the
+    // timeout, and the request that finds it there refreshes the clock (HttpSession.execute) and keeps it for good: the timeout
+    // 'computed from the latest command' was not honoured. The session is ended here the way the sweep ends it - rolled back and
+    // unregistered under its own lock, left alone while a command runs on it - and the request is answered as one naming a session
+    // that no longer resolves. After the ownership check, so a request of another principal cannot end the session.
+    // A session that cancelIfIdle() finds refreshed meanwhile (NOT_EXPIRED) or busy is the caller's to use
+    if (isIdleBeyondTimeout(session)) {
+      final HttpSession.IdleCancelOutcome outcome = session.cancelIfIdle();
+      if (outcome != HttpSession.IdleCancelOutcome.BUSY && outcome != HttpSession.IdleCancelOutcome.NOT_EXPIRED) {
+        // the line the sweep logs, so an expiry reads the same whichever of the two found it
+        if (outcome == HttpSession.IdleCancelOutcome.ROLLED_BACK)
+          LogManager.instance().log(this, Level.FINE, "Canceling session %s because of timeout (%dms)", session.id,
+              transactionTimeoutInMs);
+        return null;
+      }
+    }
     return session;
+  }
+
+  boolean isIdleBeyondTimeout(final HttpSession session) {
+    return session.elapsedFromLastUpdate() > transactionTimeoutInMs;
   }
 
   /**
@@ -241,21 +280,82 @@ public class HttpSessionManager {
       return 0;
 
     // Unregister first, then cancel() (rollback): cancel() waits on the per-session lock for any in-flight command. The
-    // conditional remove makes each session go exactly once, whoever else ends it at the same time
+    // conditional remove makes each session go exactly once, whoever else ends it at the same time.
+    // Issue #13430: the rollback of one session can wait a long time for the request running in another, and all that while an
+    // unregistered session said nothing about its database: closed for idleness in between, the database refused the work the
+    // rollback handed over. Each session is marked as ending BEFORE it is unregistered and until it is rolled back, so the one
+    // asking (hasSessionOnDatabase) finds it in one place or the other, and then finds the work it handed over
     final List<HttpSession> removed = new ArrayList<>();
-    for (final HttpSession session : sessions.values())
-      if (session.user != null && userName.equals(session.user.getName()) && sessions.remove(session.id, session))
-        removed.add(session);
+    try {
+      for (final HttpSession session : sessions.values())
+        if (session.user != null && userName.equals(session.user.getName())) {
+          endingSessions.add(session);
+          if (sessions.remove(session.id, session))
+            removed.add(session);
+          else
+            endingSessions.remove(session);
+        }
 
-    // A recreated same-name principal must not be told it committed the prior principal's sessions (issue #10164)
-    synchronized (committedSessions) {
-      committedSessions.values().removeIf(committed -> userName.equals(committed.userName));
+      // A recreated same-name principal must not be told it committed the prior principal's sessions (issue #10164)
+      synchronized (committedSessions) {
+        committedSessions.values().removeIf(committed -> userName.equals(committed.userName));
+      }
+
+      for (final HttpSession session : removed) {
+        session.cancel();
+        endingSessions.remove(session);
+      }
+    } finally {
+      // whatever interrupted the loop: a mark left behind would keep its database open for good
+      removed.forEach(endingSessions::remove);
     }
 
-    for (final HttpSession session : removed)
-      session.cancel();
-
     return removed.size();
+  }
+
+  /**
+   * Runs the work the transaction of a session owed when it was rolled back by a thread that does not carry it (issue #13430): the
+   * refresh of the continuous aggregates over the TIMESERIES types the session wrote to, whose samples the rollback leaves stored
+   * (#7410, #10687). The callers are the idle sweep on the one timer thread that expires every session, a request ending the
+   * session of another one ({@code terminate transaction}), and the thread applying a user change, which under HA can be inside
+   * the replication layer (#12251). None of them may run a refresh, which begins and commits a transaction of its own, so it goes
+   * to the background thread of the database. Until it has run there, the database reports it
+   * ({@code LocalSchema.hasOwedWorkInBackground()}) and a server closing idle databases leaves it open: the session is
+   * unregistered and the work has not begun its transaction yet, so nothing else would say the database is about to be written to.
+   * <p>
+   * The work runs with no user set, as the periodic maintenance of the database does: what it computes is fixed by the definition
+   * of the aggregate, and the user of the session may be the one that was just dropped.
+   * <p>
+   * {@code atShutdown} is for the sessions the server ends as it stops, on the stopping thread: the databases close right after,
+   * before a background thread would run anything, so the work runs here. Not on a replicated database: the HA service has
+   * stopped before the HTTP one, and the commit of the refresh could only wait for a quorum that is gone. Its aggregate catches up
+   * at its next refresh, as it did before.
+   */
+  void runOwedWork(final DatabaseInternal database, final Runnable owed, final boolean atShutdown) {
+    if (atShutdown) {
+      if (database.isReplicated()) {
+        logDroppedOwedWork(database, "the server is stopping and replication has stopped");
+        return;
+      }
+      final String databasePath = database.getDatabasePath();
+      final boolean contextInstalledHere = DatabaseContext.INSTANCE.getContextIfExists(databasePath) == null;
+      try {
+        owed.run();
+      } finally {
+        if (contextInstalledHere)
+          DatabaseContext.INSTANCE.removeContext(databasePath);
+      }
+      return;
+    }
+
+    if (!database.getSchema().getEmbedded().runOwedInBackground(owed, null))
+      logDroppedOwedWork(database, "the database is closing");
+  }
+
+  private void logDroppedOwedWork(final DatabaseInternal database, final String reason) {
+    LogManager.instance().log(this, Level.INFO,
+        "Dropping the work the rolled back transaction of a session of database '%s' owed (%s): the continuous aggregates it would "
+            + "have refreshed catch up at their next refresh", null, database.getName(), reason);
   }
 
   /** A snapshot of the open transaction sessions (issue #9680). */
@@ -275,6 +375,10 @@ public class HttpSessionManager {
     for (final HttpSession session : sessions.values())
       if (session.transaction != null && databaseName.equals(session.transaction.getDatabase().getName()))
         return true;
+    // AFTER the registered ones: a session is marked as ending before it is unregistered (issue #13430)
+    for (final HttpSession session : endingSessions)
+      if (session.transaction != null && databaseName.equals(session.transaction.getDatabase().getName()))
+        return true;
     return false;
   }
 
@@ -282,6 +386,10 @@ public class HttpSessionManager {
   public Set<String> getSessionDatabaseNames() {
     final Set<String> names = new HashSet<>();
     for (final HttpSession session : sessions.values())
+      if (session.transaction != null)
+        names.add(session.transaction.getDatabase().getName());
+    // AFTER the registered ones, as in hasSessionOnDatabase (issue #13430)
+    for (final HttpSession session : endingSessions)
       if (session.transaction != null)
         names.add(session.transaction.getDatabase().getName());
     return names;

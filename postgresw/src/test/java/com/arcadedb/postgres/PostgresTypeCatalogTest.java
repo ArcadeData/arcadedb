@@ -801,6 +801,46 @@ class PostgresTypeCatalogTest {
         "SELECT e.oid, n.nspname = ANY(current_schemas(true)), n.nspname, e.typname FROM pg_catalog.pg_type t JOIN pg_catalog.pg_type e "
             + "ON t.typelem = e.oid JOIN pg_catalog.pg_namespace n ON t.typnamespace = n.oid WHERE t.oid = $1";
 
+    /** pgjdbc 42.7.15: the OID of a type named without a schema (issue #13730). */
+    private static final String OID_OF_NAME_42_7_15 =
+        "SELECT pg_type.oid, typname   FROM pg_catalog.pg_type  WHERE typname OPERATOR(pg_catalog.=) $1 AND NOT "
+            + "pg_catalog.pg_is_other_temp_schema(typnamespace) ORDER BY pg_catalog.pg_type_is_visible(pg_type.oid) DESC, pg_type.oid "
+            + "DESC LIMIT 1;";
+
+    /** pgjdbc 42.7.15: the array type of an element type. */
+    private static final String ARRAY_OF_TYPE_42_7_15 =
+        "SELECT t.typarray, arr.typname   FROM pg_catalog.pg_type t  JOIN pg_catalog.pg_namespace n ON t.typnamespace = n.oid  JOIN "
+            + "pg_catalog.pg_type arr ON arr.oid = t.typarray WHERE t.typname OPERATOR(pg_catalog.=) $1 AND (n.nspname "
+            + "OPERATOR(pg_catalog.=) $2 OR $3 AND pg_catalog.pg_type_is_visible(t.oid)) ORDER BY t.oid DESC LIMIT 1";
+
+    /** pgjdbc 42.7.15: the OID of a type named with a schema, or quoted. */
+    private static final String OID_OF_QUALIFIED_NAME_42_7_15 =
+        "SELECT t.oid, t.typname   FROM pg_catalog.pg_type t  JOIN pg_catalog.pg_namespace n ON t.typnamespace = n.oid WHERE "
+            + "t.typname OPERATOR(pg_catalog.=) $1 AND (n.nspname OPERATOR(pg_catalog.=) $2 OR $3 AND "
+            + "pg_catalog.pg_type_is_visible(t.oid)) ORDER BY t.oid DESC LIMIT 1";
+
+    /** pgjdbc 42.7.15: the name of a type, and whether it is visible on the search path. */
+    private static final String NAME_OF_OID_42_7_15 =
+        "SELECT pg_catalog.pg_type_is_visible(t.oid), n.nspname, t.typname FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n "
+            + "ON t.typnamespace = n.oid WHERE t.oid OPERATOR(pg_catalog.=) $1";
+
+    /** pgjdbc 42.7.15: the delimiter of an array type. */
+    private static final String DELIMITER_OF_ARRAY_42_7_15 =
+        "SELECT e.typdelim FROM pg_catalog.pg_type t, pg_catalog.pg_type e WHERE t.oid OPERATOR(pg_catalog.=) $1 and t.typelem = e.oid";
+
+    /** pgjdbc 42.7.15: the element of an array type. */
+    private static final String ELEMENT_OF_ARRAY_42_7_15 =
+        "SELECT e.oid, pg_catalog.pg_type_is_visible(e.oid), n.nspname, e.typname FROM pg_catalog.pg_type t JOIN pg_catalog.pg_type e "
+            + "ON t.typelem = e.oid JOIN pg_catalog.pg_namespace n ON e.typnamespace = n.oid WHERE t.oid OPERATOR(pg_catalog.=) $1";
+
+    /** pgjdbc 42.7.15: what java.sql.Types constant a type is, for one OID and for every type. */
+    private static final String SQL_TYPE_42_7_15 =
+        "SELECT typinput OPERATOR(pg_catalog.=) 'pg_catalog.array_in'::regproc as is_array, typtype, typname, pg_type.oid   FROM "
+            + "pg_catalog.pg_type ";
+
+    private static final String SQL_TYPE_ORDER_42_7_15 =
+        " ORDER BY pg_catalog.pg_type_is_visible(pg_type.oid) DESC, pg_type.oid DESC;";
+
     /** A driver that loads every type up front, composites, ranges and enums included. */
     private static final String EVERY_TYPE =
         "SELECT ns.nspname, t.oid, t.typname FROM pg_type AS t JOIN pg_namespace AS ns ON (ns.oid = typnamespace) "
@@ -922,6 +962,106 @@ class PostgresTypeCatalogTest {
           assertThat(rowsOf(ELEMENT_OF_ARRAY, type.code)).as("element of %s", type.typeName)
               .hasSize(1).first().satisfies(row -> assertThat(row.get(0)).isEqualTo(type.elementCode));
       }
+    }
+
+    // ---------------------------------------------------------------- the same lookups as pgjdbc 42.7.15 spells them
+
+    // Regression: #13730
+    @Test
+    void pgjdbc42715FindsTheOidOfATypeNameThatIsInNoOtherSessionsTempSchema() {
+      assertThat(rowsOf(OID_OF_NAME_42_7_15, "jsonb")).containsExactly(List.of(PostgresType.JSONB.code, "jsonb"));
+      assertThat(rowsOf(OID_OF_NAME_42_7_15, "int4")).containsExactly(List.of(23, "int4"));
+      assertThat(rowsOf(OID_OF_NAME_42_7_15, "_int4")).containsExactly(List.of(1007, "_int4"));
+      assertThat(rowsOf(OID_OF_NAME_42_7_15, "hstore")).isEmpty();
+      assertThat(rowsOf(OID_OF_NAME_42_7_15, "")).isEmpty();
+    }
+
+    // Regression: #13730
+    @Test
+    void pgjdbc42715FindsTheArrayTypeAndTheQualifiedNameThroughTypeVisibility() {
+      assertThat(rowsOf(ARRAY_OF_TYPE_42_7_15, "int4", "", true)).containsExactly(List.of(1007, "_int4"));
+      assertThat(rowsOf(ARRAY_OF_TYPE_42_7_15, "int4", "pg_catalog", false)).containsExactly(List.of(1007, "_int4"));
+      assertThat(rowsOf(ARRAY_OF_TYPE_42_7_15, "int4", "other", false)).isEmpty();
+      assertThat(rowsOf(ARRAY_OF_TYPE_42_7_15, "int4", "", false)).isEmpty();
+      assertThat(rowsOf(ARRAY_OF_TYPE_42_7_15, "hstore", "", true)).isEmpty();
+      assertThat(rowsOf(ARRAY_OF_TYPE_42_7_15, "_int4", "", true)).isEmpty();
+      // a name written without a schema is bound with a NULL one, which no schema equals: the search path decides
+      assertThat(rowsOf(ARRAY_OF_TYPE_42_7_15, "interval", null, true)).containsExactly(List.of(1187, "_interval"));
+      assertThat(rowsOf(ARRAY_OF_TYPE, "interval", null, true)).containsExactly(List.of(1187, "_interval"));
+      assertThat(rowsOf(ARRAY_OF_TYPE_42_7_15, "interval", null, false)).isEmpty();
+
+      assertThat(rowsOf(OID_OF_QUALIFIED_NAME_42_7_15, "int4", "", true)).containsExactly(List.of(23, "int4"));
+      assertThat(rowsOf(OID_OF_QUALIFIED_NAME_42_7_15, "int4", "pg_catalog", false)).containsExactly(List.of(23, "int4"));
+      assertThat(rowsOf(OID_OF_QUALIFIED_NAME_42_7_15, "int4", "other", false)).isEmpty();
+      assertThat(rowsOf(OID_OF_QUALIFIED_NAME_42_7_15, "hstore", "", true)).isEmpty();
+      assertThat(rowsOf(OID_OF_QUALIFIED_NAME_42_7_15, "int4", null, true)).containsExactly(List.of(23, "int4"));
+    }
+
+    // Regression: #13730
+    @Test
+    void pgjdbc42715NamesAnOidAnArrayAndItsElementAsPostgresTypeDoes() {
+      assertThat(rowsOf(NAME_OF_OID_42_7_15, 999_999)).isEmpty();
+      assertThat(rowsOf(DELIMITER_OF_ARRAY_42_7_15, 1007)).containsExactly(List.of(","));
+      assertThat(rowsOf(DELIMITER_OF_ARRAY_42_7_15, 23)).isEmpty();
+      assertThat(rowsOf(ELEMENT_OF_ARRAY_42_7_15, 23)).isEmpty();
+
+      for (final PostgresType type : PostgresTypeCatalog.types()) {
+        assertThat(rowsOf(OID_OF_NAME_42_7_15, type.typeName)).as(type.typeName).containsExactly(List.of(type.code, type.typeName));
+        assertThat(rowsOf(NAME_OF_OID_42_7_15, type.code)).as("oid %d", type.code)
+            .containsExactly(List.of(true, "pg_catalog", type.typeName));
+        if (type.isArrayType())
+          assertThat(rowsOf(ELEMENT_OF_ARRAY_42_7_15, type.code)).as("element of %s", type.typeName)
+              .hasSize(1).first().satisfies(row -> {
+                assertThat(row.get(0)).isEqualTo(type.elementCode);
+                assertThat(row.subList(1, 3)).containsExactly(true, "pg_catalog");
+              });
+      }
+    }
+
+    // Regression: #13730
+    @Test
+    void pgjdbc42715ReadsWhetherATypeIsAnArrayOffItsInputFunction() {
+      final String byOid = SQL_TYPE_42_7_15 + " WHERE pg_type.oid OPERATOR(pg_catalog.=) $1 " + SQL_TYPE_ORDER_42_7_15;
+      assertThat(rowsOf(byOid, 23)).containsExactly(List.of(false, "b", "int4", 23));
+      assertThat(rowsOf(byOid, 1007)).containsExactly(List.of(true, "b", "_int4", 1007));
+      assertThat(rowsOf(byOid, 999_999)).isEmpty();
+
+      // every type once, the built-in ones and the row type of the one relation: the driver keeps the first row it reads for a name
+      final List<List<Object>> all = rowsOf(SQL_TYPE_42_7_15 + SQL_TYPE_ORDER_42_7_15);
+      assertThat(all).hasSize(PostgresTypeCatalog.types().size() + 1);
+      assertThat(all).extracting(row -> row.get(3)).doesNotHaveDuplicates();
+      for (final PostgresType type : PostgresTypeCatalog.types())
+        assertThat(all).as(type.typeName).contains(List.of(type.isArrayType(), "b", type.typeName, type.code));
+    }
+
+    // Regression: #13730
+    /** ArcadeDB has no temporary schemas, so no schema is ever another session's: FALSE, and NULL for NULL as the function is strict. */
+    @Test
+    void noSchemaIsAnotherSessionsTempSchema() {
+      assertThat(rowsOf("select pg_catalog.pg_is_other_temp_schema(typnamespace), pg_is_other_temp_schema(0) from pg_type "
+          + "where oid = 23")).containsExactly(List.of(false, false));
+      assertThat(rowsOf("select n.nspname from pg_namespace n where not pg_catalog.pg_is_other_temp_schema(n.oid) and n.nspname = "
+          + "'pg_catalog'")).containsExactly(List.of("pg_catalog"));
+      assertThat(rowsOf("select pg_is_other_temp_schema(null) from pg_database")).containsExactly(Collections.singletonList(null));
+      // a call PostgreSQL has no function for is not answered
+      assertThat(resolve("select pg_is_other_temp_schema() from pg_database")).isSameAs(PostgresCatalog.DECLINED);
+      assertThat(resolve("select pg_is_other_temp_schema(1, 2) from pg_database")).isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    // Regression: #13730
+    /** A function is held by its name, so a regproc literal is that name with or without the schema every function is in. */
+    @Test
+    void aRegprocLiteralNamesTheFunctionWithOrWithoutItsSchema() {
+      final String inputOf = "select typname from pg_type where typinput = %s and oid in (23, 1007) order by oid";
+      assertThat(rowsOf(inputOf.formatted("'pg_catalog.array_in'::regproc"))).containsExactly(List.of("_int4"));
+      assertThat(rowsOf(inputOf.formatted("'array_in'::regproc"))).containsExactly(List.of("_int4"));
+      assertThat(rowsOf(inputOf.formatted("'PG_CATALOG.array_in'::pg_catalog.regproc"))).containsExactly(List.of("_int4"));
+      assertThat(rowsOf(inputOf.formatted("'pg_catalog.int4in'::regproc"))).containsExactly(List.of("int4"));
+      // a function of another schema is none of the catalog's
+      assertThat(rowsOf(inputOf.formatted("'public.array_in'::regproc"))).isEmpty();
+      // the column is a name already, and a NULL stays one
+      assertThat(rowsOf("select typinput::regproc, null::regproc from pg_type where oid = 1007")).containsExactly(
+          Arrays.asList("array_in", null));
     }
 
     // ---------------------------------------------------------------- what the evaluator reads, each on its own

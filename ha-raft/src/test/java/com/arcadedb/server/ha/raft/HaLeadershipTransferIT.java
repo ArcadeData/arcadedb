@@ -23,12 +23,14 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.server.RaftServerRpcWithProxy;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -75,6 +77,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <li><b>#8592</b>: the leader leaving goes through the shared hand-off (the ranked candidates of
  * {@link StepDownTargets#selectStepDownTargets}, no bare step-down) and the removal; the two nodes left keep a leader and a
  * configuration without it.</li>
+ * <li><b>#15637</b>: a targeted transfer to a peer the leader does not reach is refused with a 503 before anything is
+ * sent, and a follower that rebuilt its channels to recreated peers still wins the transfer it is handed.</li>
  * <li>{@code RaftTransferLeadershipIT}: the basic targeted transfer through the HTTP endpoint, after which the target takes
  * writes that replicate.</li>
  * </ul>
@@ -187,6 +191,102 @@ class HaLeadershipTransferIT extends BaseRaftHATest {
         .untilAsserted(() -> assertThat(findLeaderIndex()).isEqualTo(targetIndex));
   }
 
+  /**
+   * Issue #15637: a targeted transfer to a peer this leader no longer reaches is refused at once, with a retryable
+   * status, and changes nothing: no transfer stays pending in Ratis, so the leader keeps leading and taking writes. It
+   * used to be sent whatever the leader knew about the target, and held every write refused for the whole timeout.
+   */
+  @Test
+  @Tag("slow")
+  void aTargetedTransferToAPeerTheLeaderDoesNotReachIsRefused() throws Exception {
+    final int leaderIndex = waitForLeaderIndex(30_000);
+    assertThat(leaderIndex).isGreaterThanOrEqualTo(0);
+    final RaftHAServer leader = getRaftPlugin(leaderIndex).getRaftHAServer();
+    final int targetIndex = leaderIndex == 0 ? 1 : 0;
+    final String targetPeerId = peerIdForIndex(targetIndex);
+    Awaitility.await("the target answers the leader before it is stopped").atMost(30, TimeUnit.SECONDS)
+        .pollInterval(50, TimeUnit.MILLISECONDS).until(() -> leader.followerContactPeers().contains(targetPeerId));
+
+    getServer(targetIndex).stop();
+    Awaitility.await("the leader stops hearing from the stopped target").atMost(60, TimeUnit.SECONDS)
+        .pollInterval(100, TimeUnit.MILLISECONDS).until(() -> !leader.followerContactPeers().contains(targetPeerId));
+
+    final HttpResult result = postTransferLeader(leaderIndex,
+        new JSONObject().put("peerId", targetPeerId).put("timeoutMs", 60_000).toString());
+    assertThat(result.code()).as("Response: %s", result.body()).isEqualTo(503);
+    assertThat(result.body()).contains("Refusing to transfer leadership to " + targetPeerId);
+
+    assertThat(leader.isLeader()).as("the refusal must not cost the leadership").isTrue();
+    // A transfer pending in Ratis refuses every write on the leader: this one going through says none was started.
+    final Database leaderDb = getServerDatabase(leaderIndex, getDatabaseName());
+    leaderDb.command("sql", "CREATE VERTEX TYPE Issue15637 IF NOT EXISTS");
+    leaderDb.transaction(() -> leaderDb.newVertex("Issue15637").set("n", 1).save());
+    assertThat(leaderDb.countType("Issue15637", true)).isEqualTo(1);
+  }
+
+  /**
+   * Issue #15637: a follower whose peers were all recreated under new addresses rebuilds its channels to them, and can
+   * then win the election a targeted transfer starts. Its channels are the ones it asks for votes on; before, nothing
+   * rebuilt them on a node that does not lead, so the pod a rolling restart recreated first deposed the leader and
+   * reached nobody. The addresses cannot change in one JVM, so the name answers are the test's own: what is checked on
+   * the live cluster is that the rebuild runs on a follower and leaves it able to take the leadership.
+   */
+  @Test
+  void aFollowerThatRebuiltItsChannelsToRecreatedPeersWinsTheTransfer() throws Exception {
+    final int leaderIndex = waitForLeaderIndex(30_000);
+    assertThat(leaderIndex).isGreaterThanOrEqualTo(0);
+    final RaftHAServer leader = getRaftPlugin(leaderIndex).getRaftHAServer();
+    final int targetIndex = leaderIndex == 0 ? 1 : 0;
+    final RaftHAServer target = getRaftPlugin(targetIndex).getRaftHAServer();
+    final String targetPeerId = peerIdForIndex(targetIndex);
+
+    final RaftPeerId targetId = RaftPeerId.valueOf(targetPeerId);
+    final RaftPeerId leaderId = RaftPeerId.valueOf(peerIdForIndex(leaderIndex));
+    final int otherIndex = 3 - leaderIndex - targetIndex;
+    final RaftPeerId otherId = RaftPeerId.valueOf(peerIdForIndex(otherIndex));
+
+    final AtomicReference<String> address = new AtomicReference<>("10.244.0.1");
+    final StalePeerChannelDetector detector = new StalePeerChannelDetector(
+        host -> new InetAddress[] { InetAddress.getByName(address.get()) });
+    final StalePeerChannelDetector leaderDetector = new StalePeerChannelDetector(
+        host -> new InetAddress[] { InetAddress.getByName(address.get()) });
+    assertThat(target.rebuildChannelsToReplacedPeers(target.getLivePeers(), detector)).as("the first look only records")
+        .isZero();
+    assertThat(leader.rebuildChannelsToReplacedPeers(leader.getLivePeers(), leaderDetector)).isZero();
+
+    // The channels as they stand before the addresses change: a rebuild must replace exactly the follower's.
+    final Object targetToLeader = proxyOf(target, leaderId);
+    final Object targetToOther = proxyOf(target, otherId);
+    final Object leaderToTarget = proxyOf(leader, targetId);
+    final Object leaderToOther = proxyOf(leader, otherId);
+
+    address.set("10.244.0.2");
+    assertThat(target.rebuildChannelsToReplacedPeers(target.getLivePeers(), detector))
+        .as("a follower rebuilds its channel to each of the two peers whose address was replaced").isEqualTo(2);
+    assertThat(proxyOf(target, leaderId)).as("the follower's channel to the leader is a new one").isNotSameAs(targetToLeader);
+    assertThat(proxyOf(target, otherId)).as("the follower's channel to the other peer is a new one")
+        .isNotSameAs(targetToOther);
+    // A second look on the leader, with the same replaced addresses: the first one never reports anything.
+    assertThat(leader.rebuildChannelsToReplacedPeers(leader.getLivePeers(), leaderDetector))
+        .as("the leader's channels carry the replication and are left to its own recovery").isZero();
+    assertThat(proxyOf(leader, targetId)).as("the leader keeps its channel to the target").isSameAs(leaderToTarget);
+    assertThat(proxyOf(leader, otherId)).as("the leader keeps its channel to the other peer").isSameAs(leaderToOther);
+
+    Awaitility.await("the target answers the leader").atMost(30, TimeUnit.SECONDS).pollInterval(50, TimeUnit.MILLISECONDS)
+        .until(() -> leader.followerContactPeers().contains(targetPeerId));
+    final HttpResult result = postTransferLeader(leaderIndex,
+        new JSONObject().put("peerId", targetPeerId).put("timeoutMs", 30_000).toString());
+    assertThat(result.code()).as("Response: %s", result.body()).isEqualTo(200);
+    Awaitility.await().atMost(30, TimeUnit.SECONDS).pollInterval(100, TimeUnit.MILLISECONDS)
+        .untilAsserted(() -> assertThat(findLeaderIndex()).isEqualTo(targetIndex));
+  }
+
+  /** The outbound Raft proxy (the gRPC channels) {@code raft} currently holds for {@code peer}. */
+  private static Object proxyOf(final RaftHAServer raft, final RaftPeerId peer) throws Exception {
+    final RaftServerRpcWithProxy<?, ?> rpc = (RaftServerRpcWithProxy<?, ?>) raft.getRaftServerForTesting().getServerRpc();
+    return rpc.getProxies().getProxy(peer);
+  }
+
   /** Issue #8480, from {@code Issue8480NoTargetTransferIsARealHandoffIT}. */
   @Test
   @Tag("slow")
@@ -196,6 +296,11 @@ class HaLeadershipTransferIT extends BaseRaftHATest {
       assertThat(exLeaderIndex).as("round %d: a Raft leader must be elected", round).isGreaterThanOrEqualTo(0);
       final RaftHAServer exLeader = getRaftPlugin(exLeaderIndex).getRaftHAServer();
       final RaftPeerId exLeaderId = exLeader.getLocalPeerId();
+
+      // A leader elected by the previous round has heard from no follower yet, so it has no candidate to hand off to
+      // and falls back to the bare step-down, whose election may re-elect it. That is the documented answer (false),
+      // not the hand-off this round measures.
+      awaitHandOffCandidate(exLeader, "round " + round);
 
       assertThat(exLeader.transferLeadership(10_000))
           .as("round %d: the no-target transfer must report a handoff", round).isTrue();
@@ -363,6 +468,10 @@ class HaLeadershipTransferIT extends BaseRaftHATest {
       final JSONArray alerts = ClusterAlerts.scan(getServer(replacingIndex), replacingSm);
       assertThat(alerts.toString()).contains("leader-replacing-database");
 
+      // The leader just elected has heard from no follower yet. A hand-off asked now finds no candidate, backs off for
+      // 10 s, and with the health check off in this fixture nothing asks again.
+      awaitHandOffCandidate(replacingRaft, "the replacing leader");
+
       // The health tick's hook (RaftHAServer is the monitor's target) hands leadership to a peer.
       replacingRaft.handOffLeadershipWhileReplacingDatabase();
       Awaitility.await("leadership leaves the replacing node").atMost(30, TimeUnit.SECONDS)
@@ -517,5 +626,16 @@ class HaLeadershipTransferIT extends BaseRaftHATest {
   }
 
   private record HttpResult(int code, String body) {
+  }
+
+  /**
+   * Waits until {@code leader} has a peer its hand-off would pick: the same screen {@link RaftClusterManager} applies
+   * (lag, stalled, proven reachable, no service gap). A leader has none until a follower answered it, which is right
+   * after the election these tests make.
+   */
+  private static void awaitHandOffCandidate(final RaftHAServer leader, final String what) {
+    Awaitility.await(what + ": the leader has a peer to hand off to").atMost(30, TimeUnit.SECONDS)
+        .pollInterval(50, TimeUnit.MILLISECONDS).until(() -> !StepDownTargets.selectStepDownTargets(leader.getLivePeers(),
+            leader.getLocalPeerId(), leader.getClusterMonitor(), leader.handoffReachablePeers()).isEmpty());
   }
 }

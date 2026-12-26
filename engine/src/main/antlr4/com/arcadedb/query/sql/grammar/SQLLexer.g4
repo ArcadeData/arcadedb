@@ -89,6 +89,14 @@ DESC: D E S C;
 LIMIT: L I M I T;
 SKIP_KW: S K I P;
 OFFSET: O F F S E T;
+// the SQL:2008 row-limiting clause, FETCH { FIRST | NEXT } [n] { ROW | ROWS } ONLY (issue #13772). The parser's identifier rule
+// takes every one of them, so a property, an alias or a function (first()) spelled like one keeps working
+FETCH: F E T C H;
+FIRST: F I R S T;
+NEXT: N E X T;
+ROW: R O W;
+ROWS: R O W S;
+ONLY: O N L Y;
 TIMEOUT: T I M E O U T;
 
 // Control Flow Keywords
@@ -423,17 +431,22 @@ HASH: '#';
 
 INDEX_COLON: I N D E X COLON;
 
+// The name is part of the token, so that `indexvalues` stays an ordinary identifier everywhere else (a map key, a named argument).
+// It is a bare name or, as after `index:`, a back-tick quoted one: an index is named `Type[property]` unless CREATE INDEX names it,
+// and that cannot be written bare (issue #15030).
 INDEXVALUES_IDENTIFIER
-    : I N D E X V A L U E S COLON ('__@recordmap@___')? IDENTIFIER (( DOT | MINUS ) IDENTIFIER)*
+    : I N D E X V A L U E S COLON INDEXVALUES_NAME
     ;
 
 INDEXVALUESASC_IDENTIFIER
-    : I N D E X V A L U E S A S C COLON ('__@recordmap@___')? IDENTIFIER (( DOT | MINUS ) IDENTIFIER)*
+    : I N D E X V A L U E S A S C COLON INDEXVALUES_NAME
     ;
 
 INDEXVALUESDESC_IDENTIFIER
-    : I N D E X V A L U E S D E S C COLON ('__@recordmap@___')? IDENTIFIER (( DOT | MINUS ) IDENTIFIER)*
+    : I N D E X V A L U E S D E S C COLON INDEXVALUES_NAME
     ;
+
+fragment INDEXVALUES_NAME: QUOTED_IDENTIFIER | IDENTIFIER (( DOT | MINUS ) IDENTIFIER)*;
 
 // Parameterized bucket identifiers (must come before BUCKET_IDENTIFIER to take precedence)
 BUCKET_NAMED_PARAM: B U C K E T COLON COLON IDENTIFIER;          // bucket::paramName

@@ -30,6 +30,7 @@ import org.apache.tinkerpop.gremlin.structure.io.GraphReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.function.Function;
+import java.util.function.UnaryOperator;
 
 /**
  * A format that hands the whole source to one of TinkerPop's own graph readers ({@code GraphMLReader}, the standard
@@ -57,10 +58,21 @@ public abstract class AbstractTinkerPopImporterFormat extends CSVImporterFormat 
    */
   protected void readGraph(final InputStream source, final DatabaseInternal database, final ImporterContext context,
       final Function<ArcadeGraph, GraphReader> readerFactory, final String formatName) {
+    readGraph(source, database, context, readerFactory, formatName, null);
+  }
+
+  /**
+   * {@link #readGraph(InputStream, DatabaseInternal, ImporterContext, Function, String)} that stores every property value the
+   * reader sets as {@code importedValue} answers it: see {@link ArcadeGraph#openForImport}.
+   *
+   * @param importedValue the value to store for a value read from the source, or null to store it as the reader decoded it
+   */
+  protected void readGraph(final InputStream source, final DatabaseInternal database, final ImporterContext context,
+      final Function<ArcadeGraph, GraphReader> readerFactory, final String formatName, final UnaryOperator<Object> importedValue) {
     // ASKED ONCE, BEFORE THE READER WRITES ANYTHING: AFTER THAT A TRANSACTION IS ALWAYS ACTIVE
     final boolean ownsTransaction = context.importOwnsTransaction(database);
     final boolean transactionActiveBefore = database.isTransactionActive();
-    final ArcadeGraph graph = ownsTransaction ? ArcadeGraph.open(database) : ArcadeGraph.openInCallerTransaction(database);
+    final ArcadeGraph graph = ArcadeGraph.openForImport(database, !ownsTransaction, importedValue);
 
     // TinkerPop's readers report no per-record progress, so the statistics this format owes the caller
     // (context.parsed/createdVertices/createdEdges - see ImporterContext#toMap()) are taken as a before/after delta across

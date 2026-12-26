@@ -23,6 +23,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.BasicDatabase;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseRID;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
@@ -74,6 +75,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -81,6 +83,7 @@ import java.util.ListIterator;
 import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.logging.Level;
@@ -124,6 +127,8 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
   public static final String ARCADEDB_SESSION_CLOSED = "arcadedb-session-closed";
 
   private final    String                               databaseName;
+  // The name as it is written into a request path: the name never changes, so it is encoded once and not on every request
+  private final    String                               databaseSegment;
   private          BinarySerializer                     serializer;
   private          String                               sessionId;
   private          Database.TRANSACTION_ISOLATION_LEVEL transactionIsolationLevel =
@@ -157,6 +162,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
                         final String userPassword, final ContextConfiguration configuration) {
     super(server, port, userName, userPassword, configuration);
     this.databaseName = databaseName;
+    this.databaseSegment = pathSegment(databaseName);
     // Issue #7163: no longer wrapped in a catch that logged and carried on with a NULL serializer. An
     // unresolvable arcadedb.dateImplementation now fails the construction with a ConfigurationException naming
     // the class, which is the better of the two: the degraded path only deferred the failure to the first
@@ -350,8 +356,8 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
         }
 
         // #4959, ported from LocalDatabase.transaction(): a genuine duplicate is deterministic and fails identically on
-        // every attempt. Only racing a commit that landed between attempts can succeed on a retry, and one retry is enough
-        // to tell: fail fast instead of burning the remaining attempts and their pauses (issue #8617). The client policy
+        // every attempt. Only racing a commit that landed between attempts can succeed on a retry, and one retry per key is
+        // enough to tell (#14189): fail fast instead of burning the remaining attempts and their pauses (issue #8617). The client policy
         // keeps retrying a node-bound refusal: the next attempt can reach another node. Shared with every retry loop (#10759)
         if (!retryPolicy.mayRetry(e))
           throw e;
@@ -476,7 +482,8 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
 
     // For STICKY strategy: pin to a concrete cluster member before the HTTP call so
     // that begin, command, and commit all reach the same physical node. Prefer the
-    // leader (already resolved from the cluster topology) to avoid an extra LB hop.
+    // leader (already resolved from the cluster topology) to avoid an extra LB hop. The other strategies pin the transaction to the
+    // server that answers the begin (see sendBegin()).
     if (getConnectionStrategy() == CONNECTION_STRATEGY.STICKY)
       setStickyTransactionServer(resolveStickyTargetServer());
 
@@ -484,10 +491,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       final JSONObject jsonRequest = new JSONObject().put("isolationLevel", isolationLevel);
       String payload = getRequestPayload(jsonRequest);
 
-      HttpRequest request = createRequestBuilder("POST", getUrl("begin", databaseName)).POST(
-          HttpRequest.BodyPublishers.ofString(payload)).header("Content-Type", "application/json").build();
-
-      HttpResponse<String> response = sendWithWatchdog(request);
+      HttpResponse<String> response = sendBegin(payload);
 
       if (response.statusCode() != 204) {
         final Exception detail = manageException(response, "begin transaction");
@@ -518,6 +522,69 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
     } finally {
       if (getSessionId() == null)
         setStickyTransactionServer(null);
+    }
+  }
+
+  /**
+   * Sends the begin request, moving to another server while it provably never reached one (issue #12615). No transaction exists
+   * yet, so unlike a request inside one this may go to any live server. Only {@code httpCommand()} failed over before, so with the
+   * server the client was connected to stopped, every {@code begin()} failed and nothing moved {@code currentServer} to a live node.
+   * The FIXED strategy keeps to its server, as it does for every other request.
+   * <p>
+   * The next server is chosen the way {@code httpCommand()} chooses it ({@link #nextFailoverServer}): the one that answered the
+   * reload, else the next known replica, never the advertised leader, which during an election can still be the stopped node.
+   * <p>
+   * The server that answers is the one the transaction is bound to, whatever the strategy (issue #13330): the HTTP session lives on
+   * that node only, so the commands, the queries, the commit and the rollback all have to reach it. Without the pin a command, which
+   * prefers the leader, left the node that held the session. After a failover the current server moves to the answering node too, so
+   * that what follows the transaction does not start on a node that was found stopped; STICKY keeps its current server, as before.
+   */
+  private HttpResponse<String> sendBegin(final String payload) throws IOException, InterruptedException {
+    final CONNECTION_STRATEGY strategy = getConnectionStrategy();
+    final int maxAttempts = strategy == CONNECTION_STRATEGY.FIXED ? 1 : maxFailoverAttempts();
+    final String command = "begin/" + databaseSegment;
+
+    Pair<String, Integer> target = getRoutedServer();
+    boolean failedOver = false;
+    // Once a reload found no server able to answer, asking them all again on every attempt only multiplies the timeouts
+    boolean reloadFailed = false;
+    // The servers this begin could not reach, so the walk tries every known server once before it revisits one
+    Set<Pair<String, Integer>> unreachable = null;
+
+    for (int attempt = 1; ; attempt++) {
+      final HttpRequest request = createRequestBuilder("POST", getUrl(target, command)).POST(
+          HttpRequest.BodyPublishers.ofString(payload)).header("Content-Type", "application/json").build();
+      try {
+        final HttpResponse<String> response = sendWithWatchdog(request);
+        // The server answered, so it is alive and, when it opened a session, holds it: the rest of the transaction goes where the
+        // session is. begin() releases the pin again when no session came back
+        setStickyTransactionServer(target);
+        if (failedOver && strategy != CONNECTION_STRATEGY.STICKY) {
+          currentServer = target.getFirst();
+          currentPort = target.getSecond();
+        }
+        return response;
+      } catch (final IOException e) {
+        if (attempt >= maxAttempts || !provablyNeverSent(e))
+          throw e;
+
+        if (!reloadFailed)
+          reloadFailed = !reloadClusterConfiguration();
+
+        if (unreachable == null)
+          unreachable = new HashSet<>();
+        unreachable.add(target);
+        final Pair<String, Integer> next = nextFailoverServer(target, false, unreachable);
+        if (next == null)
+          throw e;
+
+        LogManager.instance()
+            .log(this, Level.WARNING, "Remote server (%s:%d) seems unreachable, switching to server %s:%d to begin the transaction...",
+                target.getFirst(), target.getSecond(), next.getFirst(), next.getSecond());
+
+        target = next;
+        failedOver = true;
+      }
     }
   }
 
@@ -552,7 +619,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
     boolean provenNotApplied = false;
     try {
       HttpRequest request =
-          createRequestBuilder("POST", getUrl("commit", databaseName)).POST(HttpRequest.BodyPublishers.noBody())
+          createRequestBuilder("POST", getDatabaseUrl("commit")).POST(HttpRequest.BodyPublishers.noBody())
               .build();
 
       HttpResponse<String> response = sendWithWatchdog(request);
@@ -650,7 +717,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
 
     try {
       HttpRequest request =
-          createRequestBuilder("POST", getUrl("rollback", databaseName)).POST(HttpRequest.BodyPublishers.noBody())
+          createRequestBuilder("POST", getDatabaseUrl("rollback")).POST(HttpRequest.BodyPublishers.noBody())
               .build();
 
       HttpResponse<String> response = sendWithWatchdog(request);
@@ -1114,7 +1181,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
 
     try {
       final HttpRequest httpRequest = addReadConsistencyHeaders(createRequestBuilder("POST",
-          getUrl("vector/" + databaseName + "/" + operation)))
+          getUrl("vector/" + databaseSegment + "/" + operation)))
           .method("POST", HttpRequest.BodyPublishers.ofString(request.toString()))
           .header("Content-Type", "application/json")
           .build();
@@ -1208,7 +1275,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       // No request timeout: on JDK 26+ it covers the whole body, which would cap how long a result may stream.
       // sendStreamed bounds the wait for the headers and then every read of the body instead (issue #8473).
       final HttpRequest request = addReadConsistencyHeaders(
-          createRequestBuilder("POST", getUrl(operation + "/" + databaseName), false))
+          createRequestBuilder("POST", getUrl(operation + "/" + databaseSegment), false))
           .method("POST", HttpRequest.BodyPublishers.ofString(jsonRequest.toString()))
           .header("Content-Type", "application/json")
           .header("Accept", NDJSON_CONTENT_TYPE)
@@ -1319,7 +1386,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
                                  final Map<String, Object> params, final boolean requiresLeader,
                                  final Callback callback) {
     checkDatabaseIsOpen();
-    return httpCommand("POST", databaseName, operation, language, payloadCommand, params, requiresLeader, true,
+    return httpCommand("POST", databaseSegment, operation, language, payloadCommand, params, requiresLeader, true,
         callback);
   }
 
@@ -1332,7 +1399,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
    */
   private ResultSet queryAllRows(final String query, final Map<String, Object> params) {
     checkDatabaseIsOpen();
-    return (ResultSet) httpQueryWithRowLimit(databaseName, "sql", query, params,
+    return (ResultSet) httpQueryWithRowLimit(databaseSegment, "sql", query, params,
         (connection, response) -> createResultSet(response), UNLIMITED_ROWS);
   }
 
@@ -1346,7 +1413,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
   public List<JSONObject> getProgress() {
     checkDatabaseIsOpen();
     try {
-      final HttpRequest request = createRequestBuilder("GET", getUrl("progress", databaseName)).GET().build();
+      final HttpRequest request = createRequestBuilder("GET", getDatabaseUrl("progress")).GET().build();
       final HttpResponse<String> response = sendWithWatchdog(request);
 
       if (response.statusCode() != 200)
@@ -1397,7 +1464,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       // precision=ms is not optional: the endpoint defaults to nanoseconds, which would divide every timestamp
       // LineProtocolWriter emits by a million.
       final HttpRequest request = createRequestBuilder("POST",
-          getUrl("ts", databaseName) + "/write?precision=ms")
+          getDatabaseUrl("ts") + "/write?precision=ms")
           .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
           .header("Content-Type", "text/plain")
           .build();
@@ -1562,7 +1629,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       final Object tagValue) {
     checkDatabaseIsOpen();
 
-    final StringBuilder url = new StringBuilder(getUrl("ts", databaseName)).append("/latest?type=")
+    final StringBuilder url = new StringBuilder(getDatabaseUrl("ts")).append("/latest?type=")
         .append(URLEncoder.encode(typeName, DatabaseFactory.getDefaultCharset()));
     if (tagName != null && !tagName.isBlank())
       url.append("&tag=").append(URLEncoder.encode(tagName + ":" + tagValue, DatabaseFactory.getDefaultCharset()));
@@ -1594,7 +1661,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
   private JSONObject postToTimeSeriesEndpoint(final String endpoint, final JSONObject payload,
       final String operation) {
     try {
-      final HttpRequest request = createRequestBuilder("POST", getUrl("ts", databaseName) + "/" + endpoint)
+      final HttpRequest request = createRequestBuilder("POST", getDatabaseUrl("ts") + "/" + endpoint)
           .POST(HttpRequest.BodyPublishers.ofString(payload.toString()))
           .header("Content-Type", "application/json")
           .build();
@@ -1704,8 +1771,9 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
     return builder;
   }
 
-  private String getUrl(final String command, final String databaseName) {
-    return getUrl(command) + "/" + databaseName;
+  /** The URL of a route that takes the database as its next path segment, {@code /api/v1/<command>/<database>}. */
+  private String getDatabaseUrl(final String command) {
+    return getUrl(command) + "/" + databaseSegment;
   }
 
   /**
@@ -1775,7 +1843,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
 
   /** The {@code POST /api/v1/batch} URL with the caller's options rendered as its query string. */
   private String batchUrl(final Map<String, String> queryParams) {
-    final StringBuilder urlBuilder = new StringBuilder(getUrl("batch", databaseName));
+    final StringBuilder urlBuilder = new StringBuilder(getDatabaseUrl("batch"));
     if (queryParams != null && !queryParams.isEmpty()) {
       urlBuilder.append('?');
       boolean first = true;
@@ -2020,18 +2088,42 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       if (value instanceof List<?> list) {
         final List<Object> converted = new ArrayList<>(list.size());
         for (final Object item : list)
-          converted.add(item == null ? null : Type.convertOrKeep(null, item, elementImplementation));
+          converted.add(item == null ? null : bindLink(Type.convertOrKeep(null, item, elementImplementation)));
         return converted;
       }
       if (value instanceof Map<?, ?> map) {
         final Map<Object, Object> converted = new LinkedHashMap<>(map.size());
         for (final Map.Entry<?, ?> mapEntry : map.entrySet())
           converted.put(mapEntry.getKey(),
-              mapEntry.getValue() == null ? null : Type.convertOrKeep(null, mapEntry.getValue(), elementImplementation));
+              mapEntry.getValue() == null ? null : bindLink(Type.convertOrKeep(null, mapEntry.getValue(), elementImplementation)));
         return converted;
       }
     }
-    return Type.convertOrKeep(null, value, javaImplementationForType(hint.type()));
+    return bindLink(Type.convertOrKeep(null, value, javaImplementationForType(hint.type())));
+  }
+
+  /**
+   * A link this driver decoded, bound to this database, and any other value as it is. The conversion has no embedded database to
+   * give {@code RID.create()}, so it answers a plain {@link RID}, and {@code rid.asDocument()} on a plain RID looks for a database
+   * active on the calling thread, which an application that only uses a remote client never has (issue #12603). The record's own
+   * identity was already bound ({@link #newRID(String)}); this binds the links it holds the same way, as the embedded API does.
+   * Only a RID is touched: any other value costs one type check.
+   */
+  private Object bindLink(final Object value) {
+    return bindLink(this, value);
+  }
+
+  /** {@code value} with a link bound to {@code database}; see {@link #bindLink(Object)} (issue #12603). */
+  static Object bindLink(final RemoteDatabase database, final Object value) {
+    return value instanceof RID rid ? bindRID(database, rid) : value;
+  }
+
+  /**
+   * {@code rid} bound to {@code database} when it is a plain {@link RID} (issue #12603). Any subclass is kept as it is: a
+   * {@link DatabaseRID} is bound already, and another kind carries state a copy would drop.
+   */
+  static RID bindRID(final RemoteDatabase database, final RID rid) {
+    return rid.getClass() == RID.class ? new DatabaseRID(database, rid) : rid;
   }
 
   private Class<?> javaImplementationForType(final Type type) {
