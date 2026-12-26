@@ -77,8 +77,13 @@ public final class BothPaths {
 
   private static final long NO_BUDGET = -1;
 
+  /** What may stand between two tokens: blanks and comments. */
+  private static final String BLANK = "(?:\\s|/\\*(?s:.*?)\\*/|//[^\\n]*\\n)*";
+
   /** A subquery with a body of its own. A pattern written without MATCH counts: EXISTS { (a)-->(b) }. */
-  static final Pattern HAS_BODY = Pattern.compile("(?i)\\b(CALL|EXISTS|COUNT|COLLECT)\\s*(\\([^)]*\\)\\s*)?\\{");
+  static final Pattern HAS_BODY = Pattern.compile("(?i)\\b(CALL|EXISTS|COUNT|COLLECT)" + BLANK + "(\\([^)]*\\)" + BLANK + ")?\\{");
+
+  private static final Pattern HAS_COLLECT_BODY = Pattern.compile("(?i)\\bCOLLECT" + BLANK + "\\{");
 
   /** How many pairs of tied nodes a comparison of shadow mode tries: only the nodes the statement creates can be tied there. */
   private static final int MAX_PAIRS_ROLLED_BACK = 20;
@@ -421,8 +426,8 @@ public final class BothPaths {
       final String query, final CypherExecutionPlanner optimizerPlanner, final long budgetMillis) {
     List<Map<String, Object>> optimized = null;
     RuntimeException optimizerFailure = null;
+    final Bodies bodies = new Bodies(false);
     try {
-      final Bodies bodies = new Bodies(false);
       final CypherExecutionPlan plan = optimizerPlanner.createExecutionPlan(database.getConfiguration()).withBodyPlanner(bodies);
       final boolean planned = isOptimized(database, statement, parameters, query, plan);
       // The body of a subquery is planned as it runs, so a statement that has one is run to know (#15593)
@@ -455,7 +460,7 @@ public final class BothPaths {
       return compareFailures(optimized, ofOptimizer, legacy, ofLegacy, () -> sameRefusal(ofOptimizer, ofLegacy));
     }
     return RowComparison.compare(legacy, optimized, statement.getOrderByClause() != null, comparesCountsOnly(statement),
-        listsAreOrdered(statement));
+        listsAreOrdered(statement) || bodies.ordered() && HAS_COLLECT_BODY.matcher(query).find());
   }
 
   /** The outcome of two runs of which one or both threw: a path that did has a failure and no rows. */
@@ -596,6 +601,7 @@ public final class BothPaths {
   static final class Bodies extends SubqueryBodyPlanner {
     private final boolean legacy;
     private       boolean planned;
+    private       boolean ordered;
 
     Bodies(final boolean legacy) {
       this.legacy = legacy;
@@ -606,9 +612,15 @@ public final class BothPaths {
       return planned;
     }
 
+    /** Whether a body that ran has an ORDER BY, which gives the list a COLLECT { } makes of it a defined order. */
+    boolean ordered() {
+      return ordered;
+    }
+
     @Override
     public PhysicalPlan plan(final DatabaseInternal database, final CypherStatement body, final Map<String, Object> parameters,
         final Set<String> seedNames, final boolean seedsGlobal) {
+      ordered |= listsAreOrdered(body);
       if (legacy)
         return PhysicalPlan.ofSegments(Map.of());
       final PhysicalPlan plan = planNow(database, body, parameters, seedNames, seedsGlobal);

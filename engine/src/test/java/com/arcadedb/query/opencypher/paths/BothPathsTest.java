@@ -140,6 +140,32 @@ class BothPathsTest extends TestHelper {
         .isTrue();
   }
 
+  /** The ORDER BY of a COLLECT body gives its list an order, though the statement has none: a list in the other order is no agreement. */
+  @Test
+  void theListOfACollectBodyComparesInTheOrderOfItsOrderBy() {
+    final String query = "OPTIONAL MATCH (o:Missing) RETURN COLLECT { MATCH (a:A) RETURN a.id ORDER BY a.id } AS l";
+    assertThat(BothPaths.compare((DatabaseInternal) database, query, Map.of()).verdict()).isEqualTo(Verdict.AGREE);
+    assertThat(compareWith(query, query.replace("ORDER BY a.id", "ORDER BY a.id DESC")).verdict()).isEqualTo(Verdict.MISMATCH);
+    // without an ORDER BY the order is free
+    final String unordered = query.replace(" ORDER BY a.id", "");
+    assertThat(compareWith(unordered, unordered).verdict()).isEqualTo(Verdict.AGREE);
+  }
+
+  /** The rows the steps give for a query, against those the optimizer gives for another one. */
+  private Outcome compareWith(final String query, final String ofOptimizer) {
+    final DatabaseInternal db = (DatabaseInternal) database;
+    return BothPaths.compare(db, new Cypher25AntlrParser().parse(query), Map.of(), query,
+        new CypherExecutionPlanner(db, new Cypher25AntlrParser().parse(ofOptimizer), Map.of(), OpenCypherQueryEngine.getExpressionEvaluator(),
+            ofOptimizer));
+  }
+
+  @Test
+  void aCommentBeforeTheBraceOfABodyDoesNotHideIt() {
+    for (final String body : new String[] { "COLLECT /* note */ {", "CALL (a) // note\n {", "EXISTS{", "COUNT  {" })
+      assertThat(BothPaths.HAS_BODY.matcher("MATCH (a:A) " + body + " MATCH (b) }").find()).as(body).isTrue();
+    assertThat(BothPaths.HAS_BODY.matcher("MATCH (a:A) RETURN count(a), {x: 1}").find()).isFalse();
+  }
+
   @Test
   void aBudgetedRunIsATopLevelReadOnlyStatement() {
     // A budget is passed as the outer context of the plan: it must not make the plan run as a nested one (#12565)

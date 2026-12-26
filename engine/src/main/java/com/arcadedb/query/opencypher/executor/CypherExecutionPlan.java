@@ -20,7 +20,6 @@ package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.query.opencypher.planner.GatelessPlan;
 import com.arcadedb.query.opencypher.planner.CypherPlanningObserver;
-import com.arcadedb.query.sql.executor.ExecutionStepInternal;
 import com.arcadedb.query.opencypher.executor.steps.OptimizedSegmentStep;
 import com.arcadedb.query.opencypher.planner.SubqueryBodyPlanner;
 import com.arcadedb.ContextConfiguration;
