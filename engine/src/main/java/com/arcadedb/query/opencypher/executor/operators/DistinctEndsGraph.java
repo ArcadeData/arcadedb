@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher.executor.operators;
 import com.arcadedb.database.BaseRecord;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GhostEdgeReporter;
@@ -65,9 +66,11 @@ final class DistinctEndsGraph {
   static final long MAX_BYTES = 64L * 1024 * 1024;
 
   private static final int INITIAL_CAPACITY = 256;
-  // The number in the index, the reference and the flags of a vertex, and the vertex, whose content is not loaded
+  // The number in the index, the reference and the flags of a vertex, and the vertex without its content, which is charged on its own
   private static final int VERTEX_BYTES     = 160;
+  private static final int SCRATCH_BYTES    = Integer.BYTES + 2 * Long.BYTES;
   private static final int LIGHT_EDGE_BYTES = 160;
+  private static final int ADJACENCY_BYTES  = 96;
 
   private final ExpandToDistinctEnds.Hop[] hops;
   // Hops that read the same relationships share what was read: the first one that did
@@ -90,7 +93,8 @@ final class DistinctEndsGraph {
   private byte[][]             verdicts;
   private Map<Object, Integer> lightEdges;
   private long                 chargedBytes;
-  private long                 contentBytes;
+  // What the arrays the relationships are gathered in take: they outlive the vertices
+  private long                 scratchBytes;
 
   // Where the relationships of a vertex are gathered before they are kept
   private int[]  targets   = new int[INITIAL_CAPACITY];
@@ -131,15 +135,29 @@ final class DistinctEndsGraph {
     reset();
   }
 
-  /** Called before each input row, when nobody holds the number of a vertex. */
-  void startRow() {
-    if (chargedBytes + contentBytes > maxBytes || !ExpandedVertexCache.readsCommittedStateOnly(context.getDatabase()))
+  /**
+   * Called before each input row, when nobody holds the number of a vertex any more.
+   *
+   * @param handedOut the vertices the rows before this one were given, whose content may have been read since
+   */
+  void startRow(final DistinctEndsLayer handedOut) {
+    if (index == null) {
+      reset();
+      return;
+    }
+    long read = 0;
+    for (int i = 0; i < handedOut.size(); i++)
+      read += contentToCharge(handedOut.vertexId(i));
+    if (chargedBytes + read > maxBytes || !ExpandedVertexCache.readsCommittedStateOnly(context.getDatabase())) {
       if (size > 0)
         reset();
+    } else if (read > 0)
+      for (int i = 0; i < handedOut.size(); i++)
+        chargeContent(handedOut.vertexId(i));
   }
 
   private void reset() {
-    release();
+    releaseVertices();
     index = new RidIntHashMap(INITIAL_CAPACITY);
     vertices = new Vertex[INITIAL_CAPACITY];
     weighed = new boolean[INITIAL_CAPACITY];
@@ -150,14 +168,34 @@ final class DistinctEndsGraph {
     adjacencies = new Adjacency[hops.length][];
     verdicts = new byte[hops.length][];
     lightEdges = null;
-    contentBytes = 0;
   }
 
-  void release() {
+  private void releaseVertices() {
     if (chargedBytes > 0) {
       limit.release(chargedBytes);
       chargedBytes = 0;
     }
+  }
+
+  /** Lets go of everything it holds. A row started after this finds it empty. */
+  void release() {
+    releaseVertices();
+    if (scratchBytes > 0) {
+      limit.release(scratchBytes);
+      scratchBytes = 0;
+    }
+    index = null;
+    vertices = null;
+    weighed = null;
+    parallelStamps = null;
+    parallel = null;
+    size = 0;
+    adjacencies = null;
+    verdicts = null;
+    lightEdges = null;
+    targets = new int[INITIAL_CAPACITY];
+    buckets = new long[INITIAL_CAPACITY];
+    positions = new long[INITIAL_CAPACITY];
   }
 
   private void charge(final long bytes) {
@@ -194,18 +232,32 @@ final class DistinctEndsGraph {
     return size++;
   }
 
-  /** Counts the content of a vertex that was handed out, or read by a predicate: it stays in memory as long as the vertex does. */
-  void weigh(final int id) {
-    if (weighed[id])
-      return;
-    final int loaded = vertices[id] instanceof BaseRecord vertexRecord ? vertexRecord.getLoadedSize() : 0;
+  /** The content of the vertex, when it has been read and not charged yet: it stays in memory as long as the vertex does. */
+  private long contentToCharge(final int id) {
+    return weighed[id] || !(vertices[id] instanceof BaseRecord vertexRecord) ? 0 : vertexRecord.getLoadedSize();
+  }
+
+  private void chargeContent(final int id) {
+    final long loaded = contentToCharge(id);
     if (loaded > 0) {
+      charge(loaded);
       weighed[id] = true;
-      contentBytes += loaded;
     }
   }
 
-  /** The relationships {@code hop} can take from the vertex. */
+  /** Replaces a vertex a predicate read only to refuse it with one that holds no content. */
+  private void dropContent(final int id) {
+    if (contentToCharge(id) == 0)
+      return;
+    try {
+      vertices[id] = (Vertex) ((DatabaseInternal) context.getDatabase()).lookupThroughGraph(vertices[id].getIdentity());
+    } catch (final RecordNotFoundException | ConcurrentModificationException e) {
+      // Deleted since it was read: what was read stays
+    }
+    chargeContent(id);
+  }
+
+  /** The relationships {@code hop} can take from the vertex, to be read before those of another vertex are asked for. */
   Adjacency adjacency(final int hop, final int id) {
     final int shared = sharedWith[hop];
     Adjacency[] known = adjacencies[shared];
@@ -215,34 +267,32 @@ final class DistinctEndsGraph {
     final Vertex source = vertices[id];
     if (source == null)
       return Adjacency.NONE;
-    final Adjacency read = read(shared, source);
-    final long bytes = read.bytes();
-    if (chargedBytes + bytes > maxBytes)
-      return read;
+    if (++parallelStamp == Integer.MAX_VALUE) {
+      Arrays.fill(parallelStamps, 0);
+      parallelStamp = 1;
+    }
+    final boolean withIdentity = identified[shared];
+    final int count = withIdentity ? readEdges(shared, hops[shared], source) : readNeighbours(shared, hops[shared], source);
+    // The edge lists of a vertex are found through its content
+    chargeContent(id);
 
+    final long bytes = ADJACENCY_BYTES + (long) count * (withIdentity ? SCRATCH_BYTES : Integer.BYTES);
+    if (chargedBytes + bytes > maxBytes)
+      // Handed out where they were gathered
+      return new Adjacency(count, targets, withIdentity ? buckets : null, withIdentity ? positions : null);
+
+    known = adjacencies[shared];
     if (known == null || id >= known.length) {
       final int capacity = vertices.length;
       charge((long) (capacity - (known == null ? 0 : known.length)) * Long.BYTES);
       known = known == null ? new Adjacency[capacity] : Arrays.copyOf(known, capacity);
       adjacencies[shared] = known;
     }
-    charge(bytes);
-    known[id] = read;
-    return read;
-  }
-
-  private Adjacency read(final int hopIndex, final Vertex source) {
-    final ExpandToDistinctEnds.Hop hop = hops[hopIndex];
-    if (++parallelStamp == Integer.MAX_VALUE) {
-      Arrays.fill(parallelStamps, 0);
-      parallelStamp = 1;
-    }
-    final int count = identified[hopIndex] ? readEdges(hopIndex, hop, source) : readNeighbours(hopIndex, hop, source);
     if (count == 0)
-      return Adjacency.NONE;
-    return identified[hopIndex] ?
-        new Adjacency(Arrays.copyOf(targets, count), Arrays.copyOf(buckets, count), Arrays.copyOf(positions, count)) :
-        new Adjacency(Arrays.copyOf(targets, count), null, null);
+      return known[id] = Adjacency.NONE;
+    charge(bytes);
+    return known[id] = new Adjacency(count, Arrays.copyOf(targets, count), withIdentity ? Arrays.copyOf(buckets, count) : null,
+        withIdentity ? Arrays.copyOf(positions, count) : null);
   }
 
   private int readNeighbours(final int hopIndex, final ExpandToDistinctEnds.Hop hop, final Vertex source) {
@@ -265,7 +315,7 @@ final class DistinctEndsGraph {
       if (parallelStamps[target] == parallelStamp || !accepts(hopIndex, hop, target))
         continue;
       parallelStamps[target] = parallelStamp;
-      ensureRoom(count, false);
+      ensureRoom(count);
       targets[count++] = target;
     }
     return count;
@@ -301,7 +351,7 @@ final class DistinctEndsGraph {
         continue;
       ++parallel[target];
 
-      ensureRoom(count, true);
+      ensureRoom(count);
       final RID identity = edge.getIdentity();
       targets[count] = target;
       buckets[count] = identity.getBucketId();
@@ -310,13 +360,15 @@ final class DistinctEndsGraph {
     return count;
   }
 
-  private void ensureRoom(final int count, final boolean withIdentity) {
-    if (count == targets.length)
-      targets = Arrays.copyOf(targets, count << 1);
-    if (withIdentity && count == buckets.length) {
-      buckets = Arrays.copyOf(buckets, count << 1);
-      positions = Arrays.copyOf(positions, count << 1);
-    }
+  private void ensureRoom(final int count) {
+    if (count < targets.length)
+      return;
+    final long added = (long) count * SCRATCH_BYTES;
+    limit.charge(added);
+    scratchBytes += added;
+    targets = Arrays.copyOf(targets, count << 1);
+    buckets = Arrays.copyOf(buckets, count << 1);
+    positions = Arrays.copyOf(positions, count << 1);
   }
 
   /** The number of the vertex at the other end of the relationship, looked up as {@link ExpandAll} does the first time it is met. */
@@ -380,27 +432,29 @@ final class DistinctEndsGraph {
           break;
         }
       known[id] = verdict;
-      weigh(id);
+      if (verdict == 1)
+        chargeContent(id);
+      else
+        dropContent(id);
     }
     return known[id] == 1;
   }
 
   /** The relationships of a vertex on a hop: the vertex each one leads to and, when asked for, its identity. */
   static final class Adjacency {
-    private static final Adjacency NONE = new Adjacency(new int[0], null, null);
+    private static final Adjacency NONE = new Adjacency(0, new int[0], null, null);
 
+    final int    count;
     final int[]  targets;
     final long[] buckets;
     final long[] positions;
 
-    private Adjacency(final int[] targets, final long[] buckets, final long[] positions) {
+    /** The arrays may be longer than {@code count}. */
+    private Adjacency(final int count, final int[] targets, final long[] buckets, final long[] positions) {
+      this.count = count;
       this.targets = targets;
       this.buckets = buckets;
       this.positions = positions;
-    }
-
-    private long bytes() {
-      return 48 + (long) targets.length * (buckets == null ? Integer.BYTES : Integer.BYTES + 2 * Long.BYTES);
     }
   }
 }

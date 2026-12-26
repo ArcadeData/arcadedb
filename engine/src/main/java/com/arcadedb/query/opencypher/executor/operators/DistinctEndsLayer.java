@@ -100,6 +100,16 @@ final class DistinctEndsLayer {
     }
   }
 
+  /** Clears it and lets go of its arrays, which grow with the vertices of the graph. */
+  void release() {
+    clear();
+    vertexIds = new int[INITIAL_CAPACITY];
+    counts = new int[INITIAL_CAPACITY];
+    paths = new long[INITIAL_CAPACITY][];
+    slotOf = new int[INITIAL_CAPACITY];
+    stamps = new int[INITIAL_CAPACITY];
+  }
+
   int size() {
     return size;
   }

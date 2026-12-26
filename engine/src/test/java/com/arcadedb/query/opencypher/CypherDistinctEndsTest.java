@@ -20,8 +20,10 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -34,6 +36,7 @@ import java.util.Random;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A statement that reads only the distinct far ends of a chain of anonymous hops is answered by ExpandToDistinctEnds, which
@@ -230,6 +233,11 @@ class CypherDistinctEndsTest extends TestHelper {
    */
   @Test
   void aBoundFarEndIsTheOnlyEndReached() {
+    // A vertex no relationship touches: bound, and never reached
+    database.transaction(() -> database.newVertex("P").set("id", 999, "age", 30, "team", "alone").save());
+    assertThat(single("MATCH (x:P) WHERE x.id = 999 RETURN count(x) AS n", Map.of())).isEqualTo(1);
+    assertThat(plan("MATCH (x:P), (p:P)-[:K*2]-(x) WHERE p.id = $id AND x.id = 999 RETURN count(DISTINCT x) AS n")).contains(
+        "ExpandToDistinctEnds");
     for (int start = 0; start < NODES; start++) {
       final Map<String, Object> id = Map.of("id", start);
       assertThat(single("MATCH (p:P)-[:K*2]-(p) WHERE p.id = $id RETURN count(DISTINCT p) AS n", id)).as("closed *2 from " + start)
@@ -446,6 +454,57 @@ class CypherDistinctEndsTest extends TestHelper {
     }
     assertThat(rows("MATCH (p:P)-[r:K]-(a)-[s:K]-(b)-[t:K]-(x:P) WHERE p.team = 'start' AND x.age < 5 "
         + "WITH p, x, type(r) + type(s) + type(t) AS types RETURN count(DISTINCT x) AS n, sum(DISTINCT p.id) AS s")).isEqualTo(expected);
+  }
+
+  /** The records a predicate reads are charged to the query while they are held, and the ones it refuses are not held. */
+  @Test
+  void theContentOfTheVerticesIsChargedToTheQuery() {
+    database.transaction(() -> {
+      final MutableVertex start = database.newVertex("P").set("id", 30_000, "age", 1, "team", "big").save();
+      final MutableVertex hub = database.newVertex("Q").set("id", 30_001).save();
+      start.newEdge("W", hub);
+      for (int i = 0; i < 200; i++)
+        hub.newEdge("W", database.newVertex("Q").set("id", 31_000 + i, "age", 5, "payload", "x".repeat(32 * 1024)).save());
+    });
+    final String query = "MATCH (p:P)-[:W*2]->(x) WHERE p.id = 30000 AND x.age = $age RETURN count(DISTINCT x) AS n";
+    assertThat(plan(query)).contains("ExpandToDistinctEnds");
+    final Object budget = GlobalConfiguration.QUERY_MAX_HEAP_RAM.getValue();
+    try {
+      // The records take more than 6 MB
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(3L);
+      assertThat(single(query, Map.of("age", 6))).isZero();
+      assertThatThrownBy(() -> single(query, Map.of("age", 5))).hasStackTraceContaining(HeapLimitExceededException.class.getName());
+      assertThat(QueryHeapBudget.getReservedBytes()).as("a refused query gives back what it had").isZero();
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(64L);
+      assertThat(single(query, Map.of("age", 5))).isEqualTo(200);
+      assertThat(QueryHeapBudget.getReservedBytes()).isZero();
+    } finally {
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(budget);
+    }
+  }
+
+  /** Parallel relationships that must all be told apart, more than is kept: handed out where they were gathered. */
+  @Test
+  void manyParallelRelationshipsNextToANamedOne() {
+    database.transaction(() -> {
+      final MutableVertex[] nodes = new MutableVertex[4];
+      for (int i = 0; i < nodes.length; i++)
+        nodes[i] = database.newVertex("P").set("id", 40_000 + i, "age", 1, "team", "parallel").save();
+      nodes[0].newEdge("K", nodes[1]);
+      for (int i = 0; i < 10_000; i++)
+        nodes[1].newEdge("K", nodes[2]);
+      nodes[2].newEdge("K", nodes[3]);
+    });
+    final Object budget = GlobalConfiguration.QUERY_MAX_HEAP_RAM.getValue();
+    try {
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1L);
+      final String query = "MATCH (s:P)-[r:K]->(p)-[:K*2]-(x) WHERE s.id = 40000 AND type(r) = 'K' RETURN DISTINCT p.id AS a, x.id AS x";
+      assertThat(plan(query)).contains("ExpandToDistinctEnds");
+      // Out and back over two of the parallel ones, or on to the last vertex: never back over r
+      assertThat(pairs(query)).isEqualTo(Set.of(List.of(40_001, 40_001), List.of(40_001, 40_003)));
+    } finally {
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(budget);
+    }
   }
 
   private Set<List<Object>> pairs(final String query) {

@@ -300,12 +300,9 @@ public class ExpandToDistinctEnds extends AbstractPhysicalOperator {
 
     private boolean startRow(final Result row) {
       // The vertices handed out for the row before had their content read, if at all, by whoever got them
-      final DistinctEndsLayer handedOut = layers[hops.length - 1];
-      for (int i = 0; i < handedOut.size(); i++)
-        graph.weigh(handedOut.vertexId(i));
+      graph.startRow(layers[hops.length - 1]);
       for (final DistinctEndsLayer layer : layers)
         layer.clear();
-      graph.startRow();
 
       input = row;
       for (int i = 0; i < hops.length; i++) {
@@ -375,7 +372,7 @@ public class ExpandToDistinctEnds extends AbstractPhysicalOperator {
       final long[] outside = external[hop];
       final int reachedWidth = hop == 0 ? 0 : layers[hop - 1].width();
 
-      for (int i = 0; i < targets.length; i++) {
+      for (int i = 0; i < adjacency.count; i++) {
         guard.checkPeriodically(++steps);
         final int target = targets[i];
         if ((bound >= 0 && target != bound) || layer.isSettled(target))
@@ -450,7 +447,7 @@ public class ExpandToDistinctEnds extends AbstractPhysicalOperator {
 
     private void release() {
       for (final DistinctEndsLayer layer : layers)
-        layer.clear();
+        layer.release();
       graph.release();
     }
   }
