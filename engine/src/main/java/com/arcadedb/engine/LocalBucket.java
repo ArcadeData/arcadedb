@@ -1815,7 +1815,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * head chunk keep their body elsewhere, so it is assembled and compared whole (#8985), and the off-page fingerprint
    * ({@link #offPageContentFingerprint(RID, BasePage, boolean)}) covers what changes AFTER that. A placeholder's
    * content returns {@code false}: it is not a record of its own. A freed or deleted slot also returns {@code false}:
-   * the commit's own vanished-record check (#4959) is what reports that one.
+   * {@link #holdsRecordAt} tells that one.
    * <p>
    * Throws only the retryable {@link ConcurrentModificationException} of a multi-page record found moving while it was
    * assembled. A page that cannot be read where a record was is not a reason to fail a write that would otherwise
@@ -1862,6 +1862,26 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
           .log(this, Level.FINE, "Unable to re-read record %s on page %s while taking it for update", e, rid,
               page.getPageId());
       return false;
+    }
+  }
+
+  /**
+   * Whether the slot of {@code rid} on {@code page} holds a record of its own: in place, in parts, or behind a placeholder pointer. A free
+   * slot does not, and neither does one that a part or the moved content of another record has taken. A slot that cannot be read answers
+   * true: that is left to whoever reads the record.
+   */
+  public boolean holdsRecordAt(final RID rid, final BasePage page) {
+    try {
+      final int positionInPage = (int) (rid.getPosition() % maxRecordsInPage);
+      if (positionInPage >= page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET))
+        return false;
+      final int recordPositionInPage = getRecordPositionInPage(page, positionInPage);
+      if (recordPositionInPage == 0)
+        return false;
+      final long marker = page.readNumber(recordPositionInPage);
+      return marker > 0 || marker == RECORD_PLACEHOLDER_POINTER || marker == FIRST_CHUNK;
+    } catch (final Exception e) {
+      return true;
     }
   }
 
