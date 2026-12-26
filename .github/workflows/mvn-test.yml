@@ -820,6 +820,9 @@ jobs:
           - shard: rest
             modules: '!e2e,!load-tests,!bench,!e2e-ha,!ha-raft,!integration,!postgresw,!bolt'
             extra-args: -Pfork-isolation -Dfailsafe.forkCount=2
+    # A hung test held a runner for GitHub's 6-hour default (issue #15911). A hang detector, not a duration
+    # target: the slowest of 14 green runs took 29 min.
+    timeout-minutes: 60
     permissions:
       contents: read
       checks: write
