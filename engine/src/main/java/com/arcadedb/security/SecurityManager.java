@@ -58,10 +58,11 @@ public interface SecurityManager {
 
   /**
    * The user {@code name} as {@code database} sees it, with the permissions it has now, or {@code null} when there is no such user.
-   * The name is the one {@link SecurityDatabaseUser#getName()} answers.
+   * The name is the one {@link SecurityDatabaseUser#getName()} answers. The refreshes of the materialized views and of the continuous
+   * aggregates need it: an implementation that binds users to the threads of a database has to provide it.
    */
   default SecurityDatabaseUser getDatabaseUser(final DatabaseInternal database, final String name) {
-    return null;
+    throw new UnsupportedOperationException(getClass().getName() + " does not look up the users of a database by name");
   }
 
   default Set<String> getUsers() {

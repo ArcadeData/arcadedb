@@ -249,6 +249,29 @@ class ViewCreatorServerTest extends BaseGraphServerTest {
   }
 
   @Test
+  void aViewWithNoCreatorIsNotRefreshedAsTheCreatorOfTheViewItReads() {
+    asCreator("CREATE MATERIALIZED VIEW Upstream AS SELECT name, amount FROM " + SOURCE + " REFRESH INCREMENTAL");
+    database.command("sql", "CREATE MATERIALIZED VIEW Downstream AS SELECT name, amount FROM Upstream REFRESH INCREMENTAL").close();
+    insert("b", 2);
+    assertThat(count("Downstream")).isEqualTo(2);
+
+    final JSONObject permissions = new JSONObject().put("types",
+        new JSONObject().put("*", access()).put(SOURCE, access("createRecord", "readRecord")));
+    bind(security.authenticateByApiToken(
+        security.getApiTokenConfiguration().createToken("writer", getDatabaseName(), 0, permissions).getString("token")));
+    try {
+      insert("c", 3);
+      assertThat(currentUser().getName()).isEqualTo("apitoken:writer");
+    } finally {
+      bind(null);
+    }
+    assertThat(count("Upstream")).isEqualTo(3);
+    assertThat(viewStatus("Upstream")).isEqualTo("VALID");
+    assertThat(count("Downstream")).isEqualTo(2);
+    assertThat(viewStatus("Downstream")).isNotEqualTo("VALID");
+  }
+
+  @Test
   void aViewWithNoCreatorKeepsRefreshing() {
     database.command("sql", "CREATE MATERIALIZED VIEW V AS SELECT name, amount FROM " + SOURCE).close();
     assertThat(definition("materializedViews", "V").has("creator")).isFalse();

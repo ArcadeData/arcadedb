@@ -55,8 +55,14 @@ final class CreatorScope implements AutoCloseable {
    * @throws SecurityException when the creator does not exist any more
    */
   static CreatorScope open(final Database database, final String creator, final String what) {
-    if (!isRecorded(creator))
-      return new CreatorScope(database, null, null);
+    if (!isRecorded(creator)) {
+      // Refreshed by the commit of the refresh of another view, whose creator is bound: this one has nothing to do with that user
+      final DatabaseContext.DatabaseContextTL outer = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+      if (outer == null || !(outer.getCurrentUser() instanceof Creator other))
+        return new CreatorScope(database, null, null);
+      outer.setCurrentUser(other.caller());
+      return new CreatorScope(database, outer, other);
+    }
 
     final DatabaseInternal internal = (DatabaseInternal) database;
     final SecurityManager security = internal.getSecurity();
@@ -72,8 +78,9 @@ final class CreatorScope implements AutoCloseable {
     if (context == null)
       context = DatabaseContext.INSTANCE.init(internal);
 
-    final CreatorScope scope = new CreatorScope(database, context, context.getCurrentUser());
-    context.setCurrentUser(new Creator(user));
+    final SecurityDatabaseUser previous = context.getCurrentUser();
+    final CreatorScope scope = new CreatorScope(database, context, previous);
+    context.setCurrentUser(new Creator(user, previous instanceof Creator other ? other.caller() : previous));
     return scope;
   }
 
@@ -102,6 +109,8 @@ final class CreatorScope implements AutoCloseable {
     if (context == null)
       return true;
     final SecurityDatabaseUser user = context.getCurrentUser();
+    if (user == null)
+      return true;
     final Schema schema = database.getSchema();
     for (final String typeName : typeNames)
       if (schema.existsType(typeName))
@@ -121,8 +130,8 @@ final class CreatorScope implements AutoCloseable {
       context.setCurrentUser(previous);
   }
 
-  /** The creator, without the limits of its profile. */
-  private record Creator(SecurityDatabaseUser user) implements SecurityDatabaseUser {
+  /** The creator, without the limits of its profile, and the user the thread ran as before any refresh, null when none. */
+  private record Creator(SecurityDatabaseUser user, SecurityDatabaseUser caller) implements SecurityDatabaseUser {
     @Override
     public boolean requestAccessOnDatabase(final DATABASE_ACCESS access) {
       return user.requestAccessOnDatabase(access);
