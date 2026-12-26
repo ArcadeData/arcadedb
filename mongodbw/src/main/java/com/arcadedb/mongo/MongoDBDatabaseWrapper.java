@@ -1178,7 +1178,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     final Document queryObject = documentField(document, "query");
     // read first: an invalid option is an error whether or not the collection exists
     final long limit = getOptionalLong(document, "limit", -1L);
-    final long skip = getOptionalLong(document, "skip", 0L);
+    final long skip = nonNegative("skip", getOptionalLong(document, "skip", 0L));
 
     final Document response = responseOk();
     if (getCollection(collectionName) instanceof MongoDBCollectionWrapper collection)
@@ -1201,7 +1201,9 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     final Document sort = documentField(document, "sort");
     // A missing/0 limit means "no limit" (a -1 sentinel here would be interpreted as a legacy single-batch limit of 1)
     final int limit = this.getOptionalNumber(document, "limit", 0);
-    final int skip = this.getOptionalNumber(document, "skip", 0);
+    // read as the int64 it is on the wire and checked before it is narrowed: narrowed first, -4294967296 is 0 and gets through, and
+    // 2147483648 is negative and is refused with a value the client never sent. A skip past the int range skips every document
+    final int skip = (int) Math.min(nonNegative("skip", getOptionalLong(document, "skip", 0L)), Integer.MAX_VALUE);
     final String collectionName = (String) document.get("find");
     final long batchSize = cursorBatchSize("find", document);
     // a negative limit is the legacy way to ask for one batch and no cursor
@@ -1274,6 +1276,13 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       throw new MongoServerError(ErrorCode.BadValue.getValue(), ErrorCode.BadValue.name(),
           "BSON field '" + command + ".batchSize' value must be >= 0, actual value '" + size + "'");
     return size;
+  }
+
+  /** A skip below zero is refused as mongod refuses it (it was ignored: every document came back). */
+  private static long nonNegative(final String field, final long value) {
+    if (value < 0L)
+      throw new MongoServerError(51024, "Location51024", "BSON field '" + field + "' value must be >= 0, actual value '" + value + "'");
+    return value;
   }
 
   // ---- the cursors a find leaves open between its batches
