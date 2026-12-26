@@ -284,8 +284,10 @@ public class ExpandToDistinctEnds extends AbstractPhysicalOperator {
         graph.predicateRead(id, satisfied);
         if (!satisfied)
           continue;
-        if (level == bindingHops.length - 1)
+        if (level == bindingHops.length - 1) {
+          graph.handOut(id);
           return row;
+        }
 
         rows[level] = row;
         if (walkFrom(hop + 1, row, layer.count(slot), layer.paths(slot)))
@@ -301,8 +303,7 @@ public class ExpandToDistinctEnds extends AbstractPhysicalOperator {
     }
 
     private boolean startRow(final Result row) {
-      // The vertices handed out for the row before had their content read, if at all, by whoever got them
-      graph.startRow(layers[hops.length - 1]);
+      graph.startRow();
       for (final DistinctEndsLayer layer : layers)
         layer.clear();
 

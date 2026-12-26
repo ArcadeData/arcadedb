@@ -71,6 +71,8 @@ final class DistinctEndsGraph {
   private static final int SCRATCH_BYTES    = Integer.BYTES + 2 * Long.BYTES;
   private static final int LIGHT_EDGE_BYTES = 160;
   private static final int ADJACENCY_BYTES  = 96;
+  // More rows than a step pulls before it hands them on; a power of two
+  private static final int HANDED_OUT       = 256;
 
   private final ExpandToDistinctEnds.Hop[] hops;
   // Hops that read the same relationships share what was read: the first one that did
@@ -93,6 +95,9 @@ final class DistinctEndsGraph {
   private byte[][]             verdicts;
   private Map<Object, Integer> lightEdges;
   private long                 chargedBytes;
+  // The last vertices rows were returned with, as a ring
+  private final int[]          handedOut = new int[HANDED_OUT];
+  private long                 handedOutCount;
   // What the arrays the relationships are gathered in take: they outlive the vertices
   private long                 scratchBytes;
 
@@ -135,25 +140,24 @@ final class DistinctEndsGraph {
     reset();
   }
 
-  /**
-   * Called before each input row, when nobody holds the number of a vertex any more.
-   *
-   * @param handedOut the vertices the rows before this one were given, whose content may have been read since
-   */
-  void startRow(final DistinctEndsLayer handedOut) {
-    if (index == null) {
+  /** Called before each input row, when nobody holds the number of a vertex any more. */
+  void startRow() {
+    if (index == null || (size > 0 && (chargedBytes > maxBytes || !ExpandedVertexCache.readsCommittedStateOnly(
+        context.getDatabase()))))
       reset();
+  }
+
+  /**
+   * Called for each vertex a row is returned with. Whoever gets the row may read the content of the vertex, but only later, so the
+   * vertex is looked at again, and what was read charged, {@link #HANDED_OUT} rows after.
+   */
+  void handOut(final int id) {
+    if (weighed[id])
       return;
-    }
-    long read = 0;
-    for (int i = 0; i < handedOut.size(); i++)
-      read += contentToCharge(handedOut.vertexId(i));
-    if (chargedBytes + read > maxBytes || !ExpandedVertexCache.readsCommittedStateOnly(context.getDatabase())) {
-      if (size > 0)
-        reset();
-    } else if (read > 0)
-      for (int i = 0; i < handedOut.size(); i++)
-        chargeContent(handedOut.vertexId(i));
+    final int at = (int) (handedOutCount++ & (HANDED_OUT - 1));
+    if (handedOutCount > HANDED_OUT)
+      chargeContent(handedOut[at]);
+    handedOut[at] = id;
   }
 
   private void reset() {
@@ -171,6 +175,7 @@ final class DistinctEndsGraph {
   }
 
   private void releaseVertices() {
+    handedOutCount = 0;
     if (chargedBytes > 0) {
       limit.release(chargedBytes);
       chargedBytes = 0;

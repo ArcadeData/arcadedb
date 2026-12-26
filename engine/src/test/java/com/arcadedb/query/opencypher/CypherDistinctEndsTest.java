@@ -495,6 +495,35 @@ class CypherDistinctEndsTest extends TestHelper {
     }
   }
 
+  /** The ends of one branch are replaced by those of the next one before the next input row: what was read of them is charged too. */
+  @Test
+  void theContentReadFromTheRowsReturnedIsChargedToTheQuery() {
+    database.transaction(() -> {
+      final MutableVertex start = database.newVertex("P").set("id", 50_000, "age", 1, "team", "branches").save();
+      for (int i = 0; i < 400; i++) {
+        final MutableVertex branch = database.newVertex("Q").set("id", 51_000 + i).save();
+        final MutableVertex middle = database.newVertex("Q").set("id", 52_000 + i).save();
+        start.newEdge("W", branch);
+        branch.newEdge("W", middle);
+        middle.newEdge("W", database.newVertex("Q").set("id", 53_000 + i, "payload", "x".repeat(64 * 1024)).save());
+      }
+    });
+    final String query = "MATCH (p:P)-[:W]->(b)-[:W*2]->(x) WHERE p.id = 50000 RETURN DISTINCT b.id AS a, x.id AS x";
+    assertThat(plan(query)).contains("ExpandToDistinctEnds");
+    final Object budget = GlobalConfiguration.QUERY_MAX_HEAP_RAM.getValue();
+    try {
+      // The ends that are looked at again take 9 MB
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(4L);
+      assertThatThrownBy(() -> pairs(query)).hasStackTraceContaining(HeapLimitExceededException.class.getName());
+      assertThat(QueryHeapBudget.getReservedBytes()).isZero();
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(64L);
+      assertThat(pairs(query)).hasSize(400);
+      assertThat(QueryHeapBudget.getReservedBytes()).isZero();
+    } finally {
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(budget);
+    }
+  }
+
   /** Parallel relationships that must all be told apart, more than is kept: handed out where they were gathered. */
   @Test
   void manyParallelRelationshipsNextToANamedOne() {

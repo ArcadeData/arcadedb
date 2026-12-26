@@ -54,7 +54,9 @@ final class DistinctEndsLayer {
   static final int  MAX_TEST_STEPS = 4_096;
 
   private static final int INITIAL_CAPACITY = 64;
+  // Per vertex reached: its number, the count of its paths and the reference to them. Per vertex of the graph: its slot and its stamp
   private static final int SLOT_BYTES       = 2 * Integer.BYTES + Long.BYTES;
+  private static final int INDEX_BYTES      = 2 * Integer.BYTES;
 
   // The longs of one path, and the hops still to come that must not use its relationships again
   private final int                width;
@@ -71,7 +73,9 @@ final class DistinctEndsLayer {
   private int[]    slotOf    = new int[INITIAL_CAPACITY];
   private int[]    stamps    = new int[INITIAL_CAPACITY];
   private int      stamp;
+  // What the paths take, until the layer is cleared, and what the arrays above take, until it is released
   private long     chargedBytes;
+  private long     arrayBytes;
   private int      testSteps;
 
   /**
@@ -103,6 +107,10 @@ final class DistinctEndsLayer {
   /** Clears it and lets go of its arrays, which grow with the vertices of the graph. */
   void release() {
     clear();
+    if (arrayBytes > 0) {
+      limit.release(arrayBytes);
+      arrayBytes = 0;
+    }
     vertexIds = new int[INITIAL_CAPACITY];
     counts = new int[INITIAL_CAPACITY];
     paths = new long[INITIAL_CAPACITY][];
@@ -141,6 +149,7 @@ final class DistinctEndsLayer {
   void add(final int vertexId, final long[] path) {
     if (vertexId >= stamps.length) {
       final int capacity = Math.max(vertexId + 1, stamps.length << 1);
+      chargeArrays((long) (capacity - stamps.length) * INDEX_BYTES);
       slotOf = Arrays.copyOf(slotOf, capacity);
       stamps = Arrays.copyOf(stamps, capacity);
     }
@@ -150,6 +159,7 @@ final class DistinctEndsLayer {
       slot = slotOf[vertexId];
     else {
       if (size == vertexIds.length) {
+        chargeArrays((long) size * SLOT_BYTES);
         vertexIds = Arrays.copyOf(vertexIds, size << 1);
         counts = Arrays.copyOf(counts, size << 1);
         paths = Arrays.copyOf(paths, size << 1);
@@ -160,7 +170,6 @@ final class DistinctEndsLayer {
       stamps[vertexId] = stamp;
       slotOf[vertexId] = slot;
       limit.check(size);
-      charge(SLOT_BYTES);
     }
 
     final int count = counts[slot];
@@ -196,6 +205,11 @@ final class DistinctEndsLayer {
   private void free(final int slot) {
     counts[slot] = FREE;
     paths[slot] = null;
+  }
+
+  private void chargeArrays(final long bytes) {
+    limit.charge(bytes);
+    arrayBytes += bytes;
   }
 
   private void charge(final long bytes) {
