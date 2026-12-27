@@ -4936,14 +4936,25 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     // The type's own listeners and the triggers of its lineage, a trigger on a super type included (issue #10207)
     final LocalDocumentType typeEvents = record instanceof Document document ? (LocalDocumentType) document.getType() : null;
 
-    if (!events.hasAfterReadListeners() && (typeEvents == null || !typeEvents.hasAfterReadListeners()))
+    final boolean listening = events.hasAfterReadListeners() || typeEvents != null && typeEvents.hasAfterReadListeners();
+    if (!listening && !events.hasBeforeReadListenersInDatabase())
       return record;
 
     final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
     if (context == null)
-      return dispatchAfterRead(record, typeEvents);
+      return listening ? dispatchAfterRead(record, typeEvents) : record;
 
     if (context.isFiringReadEvents())
+      return record;
+
+    final DeferredReadEvents deferred = context.getDeferredReadEvents();
+    if (deferred != null) {
+      // The BEFORE READ events were kept back too (LocalBucket.fireBeforeReadEvents)
+      deferred.add(record);
+      return record;
+    }
+
+    if (!listening)
       return record;
 
     context.setFiringReadEvents(true);

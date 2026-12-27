@@ -502,6 +502,8 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
     private      boolean                  firingReadEvents = false;
     /** Whether the reads of this thread are made by an index for itself, see {@link IndexMaintenanceReads}. */
     private      boolean                  indexMaintenanceRead = false;
+    /** Where the read events of the lookup running on this thread are kept back, or null when none is: see {@link DeferredReadEvents}. */
+    private      DeferredReadEvents       deferredReadEvents = null;
     /**
      * The existence constraints the statement running on this thread has deferred to its own end, or null when no
      * statement has opened such a scope. See {@link DeferredExistenceChecks}.
@@ -563,6 +565,15 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
     /** See {@link #firingReadEvents}. Callers MUST restore the previous value in a finally. */
     public void setFiringReadEvents(final boolean firingReadEvents) {
       this.firingReadEvents = firingReadEvents;
+    }
+
+    /** See {@link #deferredReadEvents}. */
+    public DeferredReadEvents getDeferredReadEvents() {
+      return deferredReadEvents;
+    }
+
+    void setDeferredReadEvents(final DeferredReadEvents deferredReadEvents) {
+      this.deferredReadEvents = deferredReadEvents;
     }
 
     /** See {@link #indexMaintenanceRead}. */

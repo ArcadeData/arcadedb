@@ -3099,6 +3099,10 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       // query, and firing again is the recursion this exists to stop.
       return true;
 
+    if (context.getDeferredReadEvents() != null)
+      // Asked once the lookup has settled on the records it returns
+      return true;
+
     context.setFiringReadEvents(true);
     try {
       return dispatchBeforeRead(rid, databaseEvents, typeEvents);

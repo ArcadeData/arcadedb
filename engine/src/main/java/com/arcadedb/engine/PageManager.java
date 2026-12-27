@@ -180,6 +180,8 @@ public class PageManager extends LockContext {
   // callWithPublicationsHeld, all guarded by publicationGate: the holds granted (never above zero while a publication is in flight),
   // the callers waiting for one, the publications waiting for the holds, and those of them that waited past PUBLICATION_DEFER_NANOS
   private          int                                publicationHolds;
+  // One entry for each hold granted, the thread it was granted to
+  private final    List<Thread>                       publicationHolders = new ArrayList<>(4);
   private          int                                publicationHoldsWaiting;
   private          int                                publicationsWaiting;
   private          int                                publicationsOverdue;
@@ -2719,7 +2721,10 @@ public class PageManager extends LockContext {
     synchronized (publicationGate) {
       // Joining a publication in flight never waits: no hold can be granted while one is, and a nested call (the reentrant lock of
       // publishPages) waiting for a hold that waits for its own outer publication would stall both
-      if (publicationsInFlight == 0 && (publicationHolds > 0 || publicationHoldsWaiting > 0))
+      // Nor does a thread that holds the publications off itself: holds are reentrant. The readers holding them check the sequence this
+      // moves, and give their read up
+      if (publicationsInFlight == 0 && (publicationHolds > 0 || publicationHoldsWaiting > 0)
+          && !publicationHolders.contains(Thread.currentThread()))
         awaitPublicationHoldsReleased();
       if (publicationsInFlight++ == 0)
         ++publicationSequence;
@@ -2797,6 +2802,7 @@ public class PageManager extends LockContext {
           }
         }
         ++publicationHolds;
+        publicationHolders.add(Thread.currentThread());
       } finally {
         if (--publicationHoldsWaiting == 0 && publicationsWaiting > 0)
           // a publication deferring to the waiting callers stops deferring once none is left
@@ -2807,6 +2813,7 @@ public class PageManager extends LockContext {
       return callable.call();
     } finally {
       synchronized (publicationGate) {
+        publicationHolders.remove(Thread.currentThread());
         if (--publicationHolds == 0 && publicationsWaiting > 0)
           publicationGate.notifyAll();
       }
