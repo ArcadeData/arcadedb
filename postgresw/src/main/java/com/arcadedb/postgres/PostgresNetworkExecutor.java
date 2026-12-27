@@ -336,7 +336,8 @@ public class PostgresNetworkExecutor extends Thread {
 
   /**
    * {@code standard_conforming_strings} for the statement being served: the setting when its text was received, which may differ
-   * from the one of the session when a portal is run later (see {@link PostgresPortal#standardConformingStrings}).
+   * from the one of the session when a portal is run later (see {@link PostgresPortal#standardConformingStrings}). Set
+   * again by every message that reads a statement, and used only by the thread of the connection.
    */
   private boolean  statementConformingStrings = true;
 
@@ -6308,8 +6309,9 @@ public class PostgresNetworkExecutor extends Thread {
   /**
    * The text the engine of {@code language} is handed for {@code text}: for SQL, Cypher, Gremlin and the MongoDB language, every
    * string literal written in the form the lexer of that language decodes to the value PostgreSQL reads, under the
-   * {@code standard_conforming_strings} the text was received with (issue #10871). Applied where the engine is called and not in {@link #getLanguageAndQuery}: the catalog, {@code COPY}
-   * and transaction-control parsers of this module read the statement with PostgreSQL's own literal rules.
+   * {@code standard_conforming_strings} the text was received with (issue #10871). Applied where the engine is called and
+   * not in {@link #getLanguageAndQuery}: the catalog, {@code COPY} and transaction-control parsers of this module read the statement
+   * with PostgreSQL's own literal rules.
    */
   private String toEngineText(final String language, final String text) {
     return "sql".equalsIgnoreCase(language) || "sqlscript".equalsIgnoreCase(language) ?

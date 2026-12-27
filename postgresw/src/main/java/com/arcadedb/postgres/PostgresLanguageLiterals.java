@@ -297,7 +297,8 @@ final class PostgresLanguageLiterals {
       final char next = text.charAt(i + 1);
       if (c == '/' && next == '$')
         return i + 2;
-      i += c == '$' && (next == '$' || next == '/') ? 2 : 1;
+      // $/$ is one escape: its last dollar does not open another one
+      i += c == '$' && next == '/' && i + 2 < len && text.charAt(i + 2) == '$' ? 3 : c == '$' && (next == '$' || next == '/') ? 2 : 1;
     }
     return unterminated("dollar-slashy string");
   }

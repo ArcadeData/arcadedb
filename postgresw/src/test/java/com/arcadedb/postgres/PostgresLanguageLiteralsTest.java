@@ -66,6 +66,8 @@ class PostgresLanguageLiteralsTest extends TestHelper {
 
   @Test
   void everyValueReachesCypherAsItIs() {
+    assertThat(PostgresLanguageLiterals.toEngineLiterals("cypher", "RETURN 1 AS `a``b'`, 'c''d' AS v", true))
+        .isEqualTo("RETURN 1 AS `a``b'`, 'c\\'d' AS v");
     roundTrip("cypher", literals -> "RETURN [" + literals + "] AS v", "v");
     roundTrip("opencypher", literals -> "MATCH (a)--(b) RETURN 1 AS v UNION ALL /* it's */ // don't\n WITH \"o'\\\"\" AS `it's` RETURN ["
         + literals + "] AS v", "v");
@@ -161,7 +163,7 @@ class PostgresLanguageLiteralsTest extends TestHelper {
   @Test
   void aDollarSlashyStringIsOneToken() {
     database.getConfiguration().setValue(GlobalConfiguration.GREMLIN_ENGINE, "groovy");
-    for (final String body : new String[] { "a;b", "a)b", "$$;", "$/$;)", "/ /; \\", "\"", "}" }) {
+    for (final String body : new String[] { "a;b", "a)b", "$$;", "$/$;)", "$/$", "$$ $/$", "/ /; \\", "\"", "}" }) {
       final String query = "g.inject($/" + body + "/$)";
       assertThat(gremlin(query)).isEqualTo(body.replace("$$", "$").replace("$/", "/"));
       assertThat(PostgresQuotedIdentifierRewriter.splitStatements("{gremlin}" + query + "; SELECT 1", true, true))
