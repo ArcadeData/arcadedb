@@ -130,6 +130,7 @@ import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.query.sql.parser.ExplainResultSet;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -295,13 +296,18 @@ public class CypherExecutionPlan {
   /** The branch plans of a UNION body, built on its first seeded run and run again for every later one (issue #12136). */
   private List<CypherExecutionPlan> seededBranchPlans;
   /**
+   * Built with {@link #seededBranchPlans}: the queries of branch {@code i} are the ones from {@code [i]} to {@code [i + 1]}
+   * (excluded) of {@link UnionStatement#getLeafQueries}, more than one when the branch is a braced UNION (issue #16026).
+   */
+  private int[] seededBranchLeaves;
+  /**
    * For the body of a {@code CALL { }}: the predicates of the enclosing statement in force where the body starts, which selected
    * the records a write of the body targets (issue #12593). Null for a statement of its own.
    */
   private SelectionPredicates enclosingSelection;
   /**
-   * For a UNION body whose branches import different outer variables: the enclosing predicates branch {@code i} sees, in place of
-   * {@link #enclosingSelection} (issue #14991). Null otherwise.
+   * For a UNION body whose branches import different outer variables: the enclosing predicates query {@code i} of
+   * {@link UnionStatement#getLeafQueries} sees, in place of {@link #enclosingSelection} (issue #14991). Null otherwise.
    */
   private SelectionPredicates[] branchEnclosingSelections;
 
@@ -495,16 +501,15 @@ public class CypherExecutionPlan {
   /**
    * The columns this statement declares, in order, by the rule Bolt and HTTP announce them with ({@link ReturnScope#declaredColumns}):
    * its RETURN items, or the fields a standalone CALL yields. {@code null} when they are not known before it runs (a write with no
-   * RETURN, a {@code RETURN *} over a scope only the run knows, a CALL of a procedure not known without an explicit YIELD) and for a
-   * {@code UNION}, whose branches answer for themselves. Read from the statement once, on the first call: a plan a cache keeps
-   * and runs again does not walk the statement on every run.
+   * RETURN, a {@code RETURN *} over a scope only the run knows, a CALL of a procedure not known without an explicit YIELD). A
+   * {@code UNION}, which can be a branch of another one, declares those of its first branch, the order it answers its rows in. Read
+   * from the statement once, on the first call: a plan a cache keeps and runs again does not walk the statement on every run.
    */
   @SuppressWarnings("unchecked")
   public List<String> declaredColumns() {
     Object columns = declaredColumns;
     if (columns == null) {
-      final List<String> declared =
-          statement == null || statement instanceof UnionStatement ? null : ReturnScope.declaredColumns(statement);
+      final List<String> declared = statement == null ? null : ReturnScope.declaredColumns(statement);
       columns = declared != null ? List.copyOf(declared) : NO_DECLARED_COLUMNS;
       declaredColumns = columns;
     }
@@ -872,8 +877,9 @@ public class CypherExecutionPlan {
   }
 
   /**
-   * {@link #setEnclosingSelection}, for a UNION body whose branches see different outer variables: branch {@code i} checks its
-   * writes against {@code perBranch[i]}, the enclosing predicates on the variables that branch imports (issue #14991).
+   * {@link #setEnclosingSelection}, for a UNION body whose branches see different outer variables: query {@code i} of
+   * {@link UnionStatement#getLeafQueries} checks its writes against {@code perBranch[i]}, the enclosing predicates on the variables
+   * that query imports (issue #14991).
    */
   public void setBranchEnclosingSelections(final SelectionPredicates[] perBranch) {
     this.branchEnclosingSelections = perBranch;
@@ -894,11 +900,25 @@ public class CypherExecutionPlan {
 
   /**
    * {@link #executeWithSeedRow(Result, CommandContext, int)} for a UNION body whose branches each see their own outer
-   * variables: branch {@code i} runs seeded with {@code branchSeedRows[i]}. A {@code CALL { }} with implicit scope imports
-   * into a branch only what that branch's own importing {@code WITH} names (issue #14991).
+   * variables: query {@code i} of {@link UnionStatement#getLeafQueries} runs seeded with {@code branchSeedRows[i]}. A
+   * {@code CALL { }} with implicit scope imports into a branch only what that branch's own importing {@code WITH} names
+   * (issue #14991).
    */
   public ResultSet executeWithBranchSeedRows(final Result[] branchSeedRows, final CommandContext outerContext, final int batchSize) {
     return executeWithSeedRows(branchSeedRows[0], branchSeedRows, outerContext, batchSize);
+  }
+
+  /** Runs one branch of a UNION body, handing a braced UNION the seed rows of the queries it combines (issue #16026). */
+  private ResultSet executeSeededBranch(final int branch, final Result seedRow, final Result[] branchSeedRows,
+      final CommandContext outerContext, final int batchSize) {
+    final CypherExecutionPlan plan = seededBranchPlans.get(branch);
+    if (branchSeedRows == null)
+      return plan.executeWithSeedRow(seedRow, outerContext, batchSize);
+    final int from = seededBranchLeaves[branch];
+    if (plan.statement instanceof UnionStatement)
+      return plan.executeWithBranchSeedRows(Arrays.copyOfRange(branchSeedRows, from, seededBranchLeaves[branch + 1]), outerContext,
+          batchSize);
+    return plan.executeWithSeedRow(branchSeedRows[from], outerContext, batchSize);
   }
 
   private ResultSet executeWithSeedRows(final Result seedRow, final Result[] branchSeedRows, final CommandContext outerContext,
@@ -908,15 +928,23 @@ public class CypherExecutionPlan {
       if (seededBranchPlans == null) {
         final List<CypherStatement> branches = unionStmt.getQueries();
         final List<CypherExecutionPlan> plans = new ArrayList<>(branches.size());
+        final int[] leaves = new int[branches.size() + 1];
         for (int i = 0; i < branches.size(); i++) {
+          leaves[i + 1] = leaves[i] + (branches.get(i) instanceof UnionStatement nested ? nested.getLeafQueries().size() : 1);
           final CypherExecutionPlan branchPlan = new CypherExecutionPlan(database, branches.get(i), parameters, configuration, null,
               expressionEvaluator).withSeedGlobalToBody(seedGlobalToBody)
               .withViewNodes(viewNodes && !unionStmt.anotherBranchWrites(branches.get(i)));
           if (SubqueryPlans.of(outerContext) == null)
             CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.SEEDED_UNION_BRANCH, branches.get(i));
-          branchPlan.setEnclosingSelection(branchEnclosingSelections != null ? branchEnclosingSelections[i] : enclosingSelection);
+          if (branchEnclosingSelections == null)
+            branchPlan.setEnclosingSelection(enclosingSelection);
+          else if (branches.get(i) instanceof UnionStatement)
+            branchPlan.setBranchEnclosingSelections(Arrays.copyOfRange(branchEnclosingSelections, leaves[i], leaves[i + 1]));
+          else
+            branchPlan.setEnclosingSelection(branchEnclosingSelections[leaves[i]]);
           plans.add(branchPlan);
         }
+        seededBranchLeaves = leaves;
         seededBranchPlans = plans;
       }
       final List<CypherExecutionPlan> branchPlans = seededBranchPlans;
@@ -945,7 +973,7 @@ public class CypherExecutionPlan {
         CreatedReadonlyRecords.inherit(ctx, outerContext);
       }
       final UnionStep unionStep = new UnionStep(branchPlans, removeDuplicates,
-          i -> branchPlans.get(i).executeWithSeedRow(branchSeedRows == null ? seedRow : branchSeedRows[i], outerContext, batchSize), ctx);
+          i -> executeSeededBranch(i, seedRow, branchSeedRows, outerContext, batchSize), ctx);
       return unionStep.syncPull(ctx, batchSize);
     }
 

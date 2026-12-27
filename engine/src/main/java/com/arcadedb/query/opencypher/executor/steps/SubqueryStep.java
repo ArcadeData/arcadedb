@@ -115,7 +115,7 @@ public class SubqueryStep extends AbstractExecutionStep {
   private final ExpressionEvaluator expressionEvaluator;
   private final Set<String> importedVariables;
   private final boolean importAllVariables;
-  // What each branch of an implicit-scope UNION body imports, when the branches differ (null entry = all); else null
+  // What each single query of an implicit-scope UNION body imports, when they differ (null entry = all); else null
   private final List<Set<String>> branchImports;
   private final boolean innerMayWrite;
   // The predicates in force at the CALL (issue #12593)
@@ -242,15 +242,16 @@ public class SubqueryStep extends AbstractExecutionStep {
 
   /**
    * The imports of each branch of an implicit-scope UNION body, in branch order: a branch sees only the outer variables its
-   * own importing WITH names, none without one (issue #14991). Null when every branch imports the same, so the one seed row
-   * serves them all, and for an explicit scope, which imports into every branch.
+   * own importing WITH names, none without one (issue #14991). A branch that is a braced UNION counts as the queries it combines,
+   * in the order of {@link UnionStatement#getLeafQueries} (issue #16026). Null when every branch imports the same, so the one
+   * seed row serves them all, and for an explicit scope, which imports into every branch.
    */
   private static List<Set<String>> computeBranchImports(final SubqueryClause clause) {
     if (clause.getScopeVariables() != null || !(clause.getInnerStatement() instanceof UnionStatement union))
       return null;
     final List<Set<String>> imports = new ArrayList<>();
     boolean differ = false;
-    for (final CypherStatement branch : union.getQueries()) {
+    for (final CypherStatement branch : union.getLeafQueries()) {
       final Set<String> branchImport = collectImportingWithVariables(branch);
       if (!imports.isEmpty() && !Objects.equals(imports.getFirst(), branchImport))
         differ = true;
@@ -901,12 +902,11 @@ public class SubqueryStep extends AbstractExecutionStep {
   private String[] returnedColumns() {
     if (returnedColumns == null) {
       final CypherStatement body = subqueryClause.getInnerStatement();
-      final CypherStatement first = body instanceof UnionStatement union ? union.getQueries().getFirst() : body;
-      final ReturnClause innerReturn = first != null ? first.getReturnClause() : null;
+      final ReturnClause innerReturn = body != null ? body.getReturnClause() : null;
       if (innerReturn == null)
         returnedColumns = new String[0];
       else {
-        List<String> columns = ReturnScope.returnedColumns(first, innerReturn);
+        List<String> columns = ReturnScope.returnedColumns(body, innerReturn);
         if (columns == null) {
           columns = new ArrayList<>();
           for (final ReturnClause.ReturnItem item : innerReturn.getReturnItems())
