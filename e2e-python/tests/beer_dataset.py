@@ -17,11 +17,12 @@
 """The OpenBeer database the test containers import when they start."""
 
 import os
+from pathlib import Path
 
 _IN_CONTAINER = "/tmp/OpenBeer.gz"
 
 # The copy CI downloads once for all the e2e suites. Without it, the server downloads the file while it starts
-_LOCAL_COPY = os.environ.get("ARCADEDB_E2E_DATASET", "").strip()
+_LOCAL_COPY = os.environ.get("ARCADEDB_E2E_DATASET", "")
 
 BEER_DATASET_URL = (f"file://{_IN_CONTAINER}" if _LOCAL_COPY
                     else "https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz")
@@ -33,4 +34,5 @@ def with_beer_dataset(container):
         return container
     if not os.path.isfile(_LOCAL_COPY):
         raise FileNotFoundError(f"ARCADEDB_E2E_DATASET is not a file: {_LOCAL_COPY}")
-    return container.with_volume_mapping(os.path.abspath(_LOCAL_COPY), _IN_CONTAINER, "ro")
+    # Copied, not mounted: a mount keeps the permissions of the host, which the user of the server may not satisfy
+    return container.with_copy_into_container(Path(_LOCAL_COPY), _IN_CONTAINER)

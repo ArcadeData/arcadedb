@@ -61,7 +61,7 @@ var (
 // localBeerDataset is the copy of the OpenBeer dataset CI downloads once for all the
 // e2e suites, or "" when there is none and the server downloads it while it starts.
 func localBeerDataset() string {
-	return strings.TrimSpace(os.Getenv("ARCADEDB_E2E_DATASET"))
+	return os.Getenv("ARCADEDB_E2E_DATASET")
 }
 
 func beerDatasetURL() string {

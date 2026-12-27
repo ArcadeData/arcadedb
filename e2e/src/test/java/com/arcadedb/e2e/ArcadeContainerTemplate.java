@@ -93,7 +93,7 @@ public abstract class ArcadeContainerTemplate {
     // slf4j-api resolves to 1.7.x through Testcontainers, which finds no binding and logs nothing
     System.out.println("ArcadeDB e2e image: " + IMAGE + (NATIVE ? " (native)" : ""));
     if (dataset != null)
-      ARCADE.withCopyFileToContainer(MountableFile.forHostPath(dataset), DATASET_IN_CONTAINER);
+      ARCADE.withCopyFileToContainer(MountableFile.forHostPath(dataset, 0644), DATASET_IN_CONTAINER);
     try {
       ARCADE.start();
       startupLog.started = true;

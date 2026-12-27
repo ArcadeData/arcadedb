@@ -24,16 +24,16 @@ namespace ArcadeDB.E2ETests;
 /// <summary>The OpenBeer database the test containers import when they start.</summary>
 public static class BeerDataset
 {
-    private const string ContainerDirectory = "/tmp/";
+    private const string InContainer = "/tmp/OpenBeer.gz";
 
     // The copy CI downloads once for all the e2e suites. Without it, the server downloads the file while it starts
-    private static readonly string? LocalCopy = Environment.GetEnvironmentVariable("ARCADEDB_E2E_DATASET")?.Trim();
+    private static readonly string? LocalCopy = Environment.GetEnvironmentVariable("ARCADEDB_E2E_DATASET");
 
     public static string Url => string.IsNullOrEmpty(LocalCopy)
         ? "https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz"
-        : $"file://{ContainerDirectory}{Path.GetFileName(LocalCopy)}";
+        : $"file://{InContainer}";
 
     /// <summary>Makes the file <see cref="Url"/> names available in the container.</summary>
     public static ContainerBuilder WithBeerDataset(this ContainerBuilder builder) =>
-        string.IsNullOrEmpty(LocalCopy) ? builder : builder.WithResourceMapping(new FileInfo(LocalCopy), ContainerDirectory);
+        string.IsNullOrEmpty(LocalCopy) ? builder : builder.WithResourceMapping(new FileInfo(LocalCopy), new FileInfo(InContainer));
 }
