@@ -136,6 +136,37 @@ class Issue14643JsonlBucketNamesTest {
     }
   }
 
+  /** Default names past the buckets a creation makes by itself: the ones after them are added, in order, and hold their records. */
+  @Test
+  void moreDefaultNamedBucketsThanACreationTakesComeBackWithTheirNames() {
+    final int buckets = 35;
+    final List<String> names = new ArrayList<>(buckets);
+    for (int i = 0; i < buckets; ++i)
+      names.add("Plain_" + i);
+
+    try (final Database source = new DatabaseFactory(SOURCE_PATH).create()) {
+      source.command("sql", "CREATE DOCUMENT TYPE Plain BUCKETS 32");
+      for (final String name : names.subList(32, buckets)) {
+        source.command("sql", "CREATE BUCKET " + name);
+        source.command("sql", "ALTER TYPE Plain BUCKET +" + name);
+      }
+      source.transaction(() -> source.command("sql", "INSERT INTO bucket:" + names.getLast() + " SET id = 1"));
+      source.command("sql", "EXPORT DATABASE file://" + FILE + " WITH overwrite = true");
+    }
+
+    try (final Database target = new DatabaseFactory(TARGET_PATH).create()) {
+      target.command("sql", "IMPORT DATABASE file://" + new File("exports/" + FILE).getAbsolutePath());
+
+      assertThat(target.getSchema().getType("Plain").getBuckets(false).stream().map(Bucket::getName).toList())
+          .containsExactlyElementsOf(names);
+      assertThat(count(target, "SELECT count(*) AS c FROM Plain")).isEqualTo(1L);
+
+      // a bucket added after the creation takes records as the others do
+      target.transaction(() -> target.command("sql", "INSERT INTO bucket:" + names.getLast() + " SET id = 2"));
+      assertThat(count(target, "SELECT count(*) AS c FROM bucket:" + names.getLast() + " WHERE id = 2")).isEqualTo(1L);
+    }
+  }
+
   /** A type the target refuses (one of its buckets belongs to a type of the target) leaves none of its buckets behind. */
   @Test
   void aRefusedTypeLeavesNoBucketBehind() {
