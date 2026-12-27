@@ -286,10 +286,13 @@ public class GrpcUnauthenticatedCallsTest extends BaseGrpcServerTest {
     // The client of gRPC Java does not flush the call that takes the place of a cancelled one: it leaves when the client writes
     // something else on the connection. So a call that got stuck gives up, and the next one goes through
     watches.getFirst().call.cancel("the client gives up", null);
-    Awaitility.await().atMost(30, TimeUnit.SECONDS).ignoreExceptionsInstanceOf(StatusRuntimeException.class)
+    Awaitility.await().atMost(30, TimeUnit.SECONDS)
+        .ignoreExceptionsMatching(e -> Status.fromThrowable(e).getCode() == Status.Code.DEADLINE_EXCEEDED)
         .until(() -> HealthGrpc.newBlockingStub(channel).withDeadlineAfter(1, TimeUnit.SECONDS)
             .check(HealthCheckRequest.getDefaultInstance()) != null);
     probe(channel);
+    // the other watch is still open, so it was the same connection
+    assertThat(watches.getLast().closed).isNotDone();
   }
 
   @Test
