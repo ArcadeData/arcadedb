@@ -158,7 +158,7 @@ public class ExpandAll extends AbstractPhysicalOperator {
       // the current input row. Computed once per input row, queried per edge.
       private EdgeIdentitySet currentInputUsedEdgeRids = null;
       private RelationshipFilter.RowTest relationshipTest = null; // of the current input row, null without a filter
-      private EdgeIdentitySet emittedSelfLoops = null; // lazily created for a source vertex that has self-loops
+      private EdgeIdentitySet seenSelfLoops = null; // lazily created for a source vertex that has self-loops
       private final List<Result> buffer = new ArrayList<>();
       private int bufferIndex = 0;
       private boolean finished = false;
@@ -232,7 +232,7 @@ public class ExpandAll extends AbstractPhysicalOperator {
                     .getEdgesKnowingEndpoints(internal, arcadeDirection, edgeTypes) :
                 sourceVertex.getEdges(arcadeDirection, edgeTypes).iterator();
             currentInputUsedEdgeRids = collectUsedEdgeRids(currentInputResult);
-            emittedSelfLoops = null;
+            seenSelfLoops = null;
             relationshipTest = relationshipFilter != null ?
                 relationshipFilter.forRow(currentInputResult, filterReadsTarget ? targetVariable : null, context) : null;
           }
@@ -240,6 +240,10 @@ public class ExpandAll extends AbstractPhysicalOperator {
           // Expand edges to target vertices
           if (edgeIterator.hasNext()) {
             final Edge edge = edgeIterator.next();
+            // Before the filter, which may answer differently when it is asked again: rand()
+            if (direction == Direction.BOTH && isSeenSelfLoop(edge))
+              continue;
+
             // Tested before the far node is loaded, but for a relationship the uniqueness check below drops anyway
             if (relationshipTest != null && !filterReadsTarget && (isAlreadyUsed(edge) || !relationshipTest.test(edge, null)))
               continue;
@@ -259,17 +263,6 @@ public class ExpandAll extends AbstractPhysicalOperator {
 
             if (filterReadsTarget && !relationshipTest.test(edge, targetVertex))
               continue;
-
-            // An undirected hop yields each relationship once. A self-loop is stored in both the
-            // outgoing and the incoming list of its vertex, so walking both lists reaches it twice;
-            // the second sighting is the same relationship, not another one. The set is allocated
-            // only for a vertex that actually carries a self-loop, so the common case pays nothing.
-            if (direction == Direction.BOTH && edge.getOut().equals(edge.getIn())) {
-              if (emittedSelfLoops == null)
-                emittedSelfLoops = new EdgeIdentitySet();
-              if (!emittedSelfLoops.add(edge.getIdentity()))
-                continue;
-            }
 
             // Cypher path isomorphism: each relationship in a MATCH pattern must be
             // a distinct edge. The set is empty when no same-clause rel var is bound
@@ -292,6 +285,24 @@ public class ExpandAll extends AbstractPhysicalOperator {
             buffer.add(result);
           }
         }
+      }
+
+      /**
+       * An undirected hop yields each relationship once. A self-loop is stored in both the outgoing and the incoming list of its
+       * vertex, so walking both lists reaches it twice; the second sighting is the same relationship, not another one. The set is
+       * allocated only for a vertex that actually carries a self-loop, so the common case pays nothing.
+       */
+      private boolean isSeenSelfLoop(final Edge edge) {
+        try {
+          if (!edge.getOut().equals(edge.getIn()))
+            return false;
+        } catch (final RecordNotFoundException e) {
+          // A ghost edge: whoever reads it next reports and skips it
+          return false;
+        }
+        if (seenSelfLoops == null)
+          seenSelfLoops = new EdgeIdentitySet();
+        return !seenSelfLoops.add(edge.getIdentity());
       }
 
       private boolean isAlreadyUsed(final Edge edge) {
