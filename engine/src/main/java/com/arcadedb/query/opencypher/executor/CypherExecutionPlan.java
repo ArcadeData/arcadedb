@@ -990,6 +990,7 @@ public class CypherExecutionPlan {
     SubqueryPlans.install(context, outerContext, statement, bodyPlanner);
     // A CALL { ... } IN TRANSACTIONS in a body that a batch runs is not the statement's outermost one (issue #13872)
     SubqueryStep.inheritInsideBatch(context, outerContext);
+    CommittedContent.inherit(context, outerContext);
 
     final SeedRowStep seedStep = new SeedRowStep(context);
     seedStep.seed(seedRow);

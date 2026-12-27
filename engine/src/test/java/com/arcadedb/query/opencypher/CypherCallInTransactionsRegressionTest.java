@@ -1456,7 +1456,7 @@ class CypherCallInTransactionsRegressionTest {
   /**
    * Issue #16084: a batch that changed what the outer WHERE tested made a later batch fail as if another transaction had. A write
    * whose target was not read yet, a node reached over a relationship, counted as changed since the row read it and had the outer
-   * predicates evaluated again on it, although the row held that very content already, re-read after the commit of the batch.
+   * predicates evaluated again on it, although it was what the statement itself had committed.
    */
   @Nested
   class CallInTransactionsOwnCommit extends TestHelper {
@@ -1484,6 +1484,8 @@ class CypherCallInTransactionsRegressionTest {
         "MATCH (a:A {open: true}) WITH a AS x ORDER BY x.id CALL (x) { MATCH (x)-[:R]->(b) SET b.open = false RETURN count(*) AS c }# RETURN x.id AS id, x.v AS v, c",
         // What the statement wrote before the CALL is committed before the first batch
         "MATCH (a:A) WHERE a.v < 4 SET a.v = 50 WITH a ORDER BY a.id CALL (a) { MATCH (a)-[:R]->(b) SET b.z = 1 RETURN count(*) AS c }# RETURN a.id AS id, a.v AS v, c",
+        "MATCH (a:A) WHERE a.v < 4 SET a.v = 50 WITH a WHERE a.id = 3 CALL (a) { MATCH (a)-[:R]->(b) SET b.z = 1 RETURN count(*) AS c }# RETURN a.id AS id, a.v AS v, c",
+        "MATCH (a:A) WHERE a.v < 4 SET a.v = 50 WITH a WHERE a.id = 3 CALL (a) { MATCH (a)-[:R]->(b) REMOVE b.open RETURN count(*) AS c }# RETURN a.id AS id, a.v AS v, c",
         // Writes behind the CALL
         "MATCH (a:A) WHERE a.v < 4 WITH a ORDER BY a.id CALL (a) { MATCH (a)-[:R]->(b) SET b.v = 100 RETURN count(*) AS c }# WITH a, c ORDER BY a.id SET a.z = 1 RETURN a.id AS id, a.v AS v, c",
         "MATCH (a:A) WHERE a.v < 4 WITH a ORDER BY a.id CALL (a) { MATCH (a)-[:R]->(b) SET b.v = 100 RETURN count(*) AS c }# WITH a, c ORDER BY a.id DESC REMOVE a.open RETURN a.id AS id, a.v AS v, c",
@@ -1536,6 +1538,27 @@ class CypherCallInTransactionsRegressionTest {
       }
     }
 
+    /** The same with the claim committed between two batches: the batch that is refused starts after it, and reads it in every variable. */
+    @ParameterizedTest
+    @ValueSource(strings = { "SET b.z = a.id, b.claimed = CASE a.id WHEN 3 THEN 'me' END",
+        "REMOVE b.open SET b.claimed = CASE a.id WHEN 3 THEN 'me' END",
+        "SET b.z = 1 WITH a WHERE a.id = 3 SET a.claimed = 'me'" })
+    void aBatchIsRefusedForWhatAnotherTransactionCommittedBeforeIt(final String write) throws Exception {
+      Claim.database = database;
+      Claim.claimingRow = 2;
+      database.getSchema().registerFunctionLibrary(new JavaClassFunctionLibraryDefinition("claim", Claim.class));
+      try {
+        assertThatThrownBy(() -> run("MATCH (a:A) WHERE a.claimed IS NULL WITH a ORDER BY a.id "
+            + "CALL (a) { WITH a WHERE `claim.byanother`(a.id) MATCH (a)-[:R]->(b) " + write + " RETURN count(*) AS c }" + BATCHES
+            + " RETURN a.id AS id, a.v AS v, c")).hasStackTraceContaining("no longer satisfies the predicates");
+        assertThat(database.lookupByRID(Claim.claimed.get(), true).asVertex().getString("claimed")).isEqualTo("another");
+      } finally {
+        database.getSchema().unregisterFunctionLibrary("claim");
+        Claim.claimingRow = 3;
+        Claim.database = null;
+      }
+    }
+
     private void reset() {
       database.command("opencypher", "MATCH (n) DETACH DELETE n").close();
       database.command("opencypher",
@@ -1560,13 +1583,14 @@ class CypherCallInTransactionsRegressionTest {
       return answer.toString();
     }
 
-    /** The function a body calls to have another transaction claim the node 3, when the body runs for it. */
+    /** The function a body calls to have another transaction claim the node 3, when the body runs for the node {@code claimingRow}. */
     public static final class Claim {
       private static final AtomicReference<RID> claimed = new AtomicReference<>();
       private static       Database             database;
+      private static       int                  claimingRow = 3;
 
       public static boolean byanother(final Object id) throws InterruptedException {
-        if (((Number) id).intValue() == 3) {
+        if (((Number) id).intValue() == claimingRow) {
           final Thread another = new Thread(() -> database.transaction(() -> {
             try (final ResultSet rs = database.command("opencypher", "MATCH (a:A {id: 3}) SET a.claimed = 'another' RETURN a")) {
               claimed.set(rs.next().<Vertex>getProperty("a").getIdentity());

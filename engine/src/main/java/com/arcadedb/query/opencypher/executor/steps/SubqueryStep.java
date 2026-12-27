@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.executor.steps;
 
 import com.arcadedb.query.opencypher.planner.GatelessPlan;
 import com.arcadedb.query.opencypher.planner.CypherPlanningObserver;
+import com.arcadedb.query.opencypher.executor.CommittedContent;
 import com.arcadedb.query.opencypher.executor.SubqueryPlans;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
@@ -830,7 +831,9 @@ public class SubqueryStep extends AbstractExecutionStep {
     DeferredExistenceChecks.checkBeforeCommit(database);
 
     final Database.TRANSACTION_ISOLATION_LEVEL isolationLevel = tx.getIsolationLevel();
+    final CommittedContent.Pending writtenContent = CommittedContent.beforeCommit(tx);
     database.commit();
+    CommittedContent.committed(writtenContent, context);
     database.begin(isolationLevel);
     database.getTransaction().setImplicit(true);
     return written;
@@ -855,7 +858,9 @@ public class SubqueryStep extends AbstractExecutionStep {
       createdVertices = new ArrayList<>();
       batch.collectCreatedVertexIds(createdVertices);
     }
+    final CommittedContent.Pending written = wroteSomething ? CommittedContent.beforeCommit(batch) : null;
     database.commit();
+    CommittedContent.committed(written, context);
     if (createdVertices != null)
       for (int i = 0; i < committedBatchesWatchers.size(); i++)
         committedBatchesWatchers.get(i).committed(createdVertices);

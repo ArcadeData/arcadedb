@@ -36,6 +36,7 @@ import com.arcadedb.graph.VirtualVertex;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.SetClause;
+import com.arcadedb.query.opencypher.executor.CommittedContent;
 import com.arcadedb.query.opencypher.executor.CreatedReadonlyRecords;
 import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.opencypher.executor.DeletedEntityMarker;
@@ -586,7 +587,6 @@ public final class SetClauseApplier {
     // #8610: the values this clause writes are evaluated again against the reloaded content (below), never against the
     // read that went stale, so the write is not the stale read-modify-write the save refuses
     mutable.clearBasedOnStaleRead();
-    final boolean contentHeld = readImage == null && !staleRead && rowHoldsContentOf(mutable, doc, result);
     if (rid != null)
       RowAliases.propagateUpdate(result, doc, mutable);
     if (variable != null)
@@ -607,8 +607,9 @@ public final class SetClauseApplier {
     // what they read leaves a record the statement no longer selects: writing it would build on that commit, and two concurrent
     // "MATCH (r {k: $k}) WHERE r.claimed IS NULL SET r.claimed = $me" both claimed the record. The transaction's own copy is what
     // this transaction wrote, not a concurrent commit: the statement's own writes never unselect a row it already matched. Unless
-    // it assigned no property yet and was built on a concurrent commit (#15831)
-    if (!ownCopy && !contentHeld || staleRead && !mutable.arePropertiesAssigned())
+    // it assigned no property yet and was built on a concurrent commit (#15831). Nor is what an earlier batch of the statement
+    // committed (#16084)
+    if (!ownCopy && !CommittedContent.holds(rid, mutable.getBuffer(), context) || staleRead && !mutable.arePropertiesAssigned())
       selection.requireStillSelected(rid, result, context);
     if (reloadedRids == null)
       reloadedRids = new HashSet<>();
@@ -643,29 +644,6 @@ public final class SetClauseApplier {
   }
 
   /**
-   * Whether the row holds, under another variable too, the content that {@code modify()} just loaded for {@code target}, a record
-   * nothing had read yet, and built {@code mutable} on: every other copy of the record in the row is loaded and holds the same
-   * content, and there is one at least. Nothing was committed since the row read the record then, so the predicates that selected
-   * it are not evaluated again. They can fail on that content with no other transaction around: the rows of a
-   * {@code CALL { } IN TRANSACTIONS} are re-read after the statement's own batches commit (issue #16084). A copy that is not
-   * loaded, or holds other content, tells nothing, and leaves the check in place.
-   */
-  private static boolean rowHoldsContentOf(final MutableDocument mutable, final Document target, final Result row) {
-    final RID rid = target.getIdentity();
-    final Binary content = mutable.getBuffer();
-    if (rid == null || content == null)
-      return false;
-    boolean held = false;
-    for (final String name : row.getPropertyNames())
-      if (row.getProperty(name) instanceof Document other && other != target && rid.equals(other.getIdentity())) {
-        if (!(other instanceof ImmutableDocument copy) || copy.getBuffer() == null || !sameContent(content, copy.getBuffer()))
-          return false;
-        held = true;
-      }
-    return held;
-  }
-
-  /**
    * Takes {@code doc}, the write target a row binds, for update: {@code modify()} pins its page and reloads it when the page moved
    * on, and every alias of the row that binds the record follows the copy. When the reload brought content a concurrent commit
    * changed since the row read it (not what the transaction itself wrote), the predicates that selected the record are evaluated
@@ -682,7 +660,6 @@ public final class SetClauseApplier {
       requireOwnCopyStillSelected(mutable, row, selection, context);
       return mutable;
     }
-    final boolean contentHeld = readImage == null && rowHoldsContentOf(mutable, doc, row);
     RowAliases.propagateUpdate(row, doc, mutable);
     final RID rid = doc.getIdentity();
     if (rid == null)
@@ -691,7 +668,8 @@ public final class SetClauseApplier {
       if (doc instanceof ImmutableDocument read)
         read.markCopyBuiltOnNewerRead(mutable);
       requireOwnCopyStillSelected(mutable, row, selection, context);
-    } else if (mutable.isBasedOnStaleRead() || !contentHeld && holdsOtherContent(doc, readImage))
+    } else if ((mutable.isBasedOnStaleRead() || holdsOtherContent(doc, readImage)) && !CommittedContent.holds(rid, mutable.getBuffer(),
+        context))
       selection.requireStillSelected(rid, row, context);
     return mutable;
   }
