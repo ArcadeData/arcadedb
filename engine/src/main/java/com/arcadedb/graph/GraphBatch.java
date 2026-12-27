@@ -995,13 +995,18 @@ public class GraphBatch implements AutoCloseable {
     linkedEdges.add(new LinkedEdgeToLoad(sourceVertexRID, edgeTypeName, destVertexRID, hasProps ? propertyPairs(properties) : NO_PROPERTIES));
 
     if (linkedEdges.size() >= batchSize) {
-      // The vertices get the heads of their lists, which the edges below extend: what the batch remembers of them is no longer true
-      flush();
-      if (bidirectional && inEdgeCount > 0)
-        connectDeferredIncomingEdges();
-      if (!deferredHeads.isEmpty())
-        batchUpdateVertexHeadChunks();
-      writeLinkedEdges();
+      final WALFile.FlushType walFlushBefore = threadWalFlush();
+      try {
+        // The vertices get the heads of their lists, which the edges below extend: what the batch remembers of them is no longer true
+        flush();
+        if (bidirectional && inEdgeCount > 0)
+          connectDeferredIncomingEdges();
+        if (!deferredHeads.isEmpty())
+          batchUpdateVertexHeadChunks();
+        writeLinkedEdges();
+      } finally {
+        restoreThreadWalFlush(walFlushBefore);
+      }
     }
   }
 
@@ -1027,11 +1032,13 @@ public class GraphBatch implements AutoCloseable {
     database.setReadYourWrites(true);
     try {
       int written = 0;
+      final boolean[] committed = new boolean[1];
       try {
         while (written < linkedEdges.size()) {
           final int to = Math.min(written + perCommit, linkedEdges.size());
+          committed[0] = false;
           try {
-            commitLinkedEdges(written, to);
+            commitLinkedEdges(written, to, committed);
           } catch (final TransactionCommittedRemotelyException e) {
             // The cluster has them: an error to report, not edges to write again
             totalEdgesCreated += to - written;
@@ -1040,6 +1047,13 @@ public class GraphBatch implements AutoCloseable {
           } catch (final TransactionOutcomeUnknownException e) {
             // The cluster can have them: written again, they would be there twice. Not counted, as they can be missing
             written = to;
+            throw e;
+          } catch (final RuntimeException | Error e) {
+            if (committed[0]) {
+              // What failed came after the commit: a callback of it, or the other database, which is completed at its next use
+              totalEdgesCreated += to - written;
+              written = to;
+            }
             throw e;
           }
           totalEdgesCreated += to - written;
@@ -1054,7 +1068,8 @@ public class GraphBatch implements AutoCloseable {
     }
   }
 
-  private void commitLinkedEdges(final int from, final int to) {
+  /** @param committed its first element is set once the edges are stored in this database, whatever fails after that */
+  private void commitLinkedEdges(final int from, final int to, final boolean[] committed) {
     for (int attempt = 1; ; ++attempt)
       try {
         database.begin();
@@ -1062,6 +1077,8 @@ public class GraphBatch implements AutoCloseable {
         final TransactionContext tx = database.getTransaction();
         tx.setUseWALForThisTransaction(true);
         tx.setWALFlush(savedWALFlush);
+        // The first one, so an error of another callback does not keep it from running
+        tx.addAfterCommitCallback(() -> committed[0] = true);
         for (int i = from; i < to; i++) {
           final LinkedEdgeToLoad edge = linkedEdges.get(i);
           database.lookupByRID(edge.source, true).asVertex().newEdge(edge.type, edge.destination, edge.properties);
@@ -1070,7 +1087,7 @@ public class GraphBatch implements AutoCloseable {
         return;
       } catch (final NeedRetryException e) {
         rollbackOpenTransaction(e);
-        if (attempt > commitRetries)
+        if (committed[0] || attempt > commitRetries)
           throw e;
         backoffBeforeRetry(attempt);
       } catch (final RuntimeException | Error e) {

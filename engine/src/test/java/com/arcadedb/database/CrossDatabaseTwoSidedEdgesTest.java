@@ -883,7 +883,7 @@ class CrossDatabaseTwoSidedEdgesTest {
         runs.incrementAndGet();
         throw new AssertionError("callback");
       });
-      assertThatThrownBy(() -> connectBoth(maker)).hasRootCauseInstanceOf(AssertionError.class).hasRootCauseMessage("callback");
+      assertThatThrownBy(() -> connectBoth(maker)).isInstanceOf(AssertionError.class).hasMessage("callback");
       FailPoints.disarmAll();
       assertThat(runs.get()).isEqualTo(2);
       assertThat(orders.countType("Contains", true)).isEqualTo(2);
@@ -891,6 +891,49 @@ class CrossDatabaseTwoSidedEdgesTest {
       products.transaction(() -> assertThat(bike.asVertex().countEdges(Vertex.DIRECTION.IN)).isEqualTo(1));
       makers.transaction(() -> assertThat(maker.asVertex().countEdges(Vertex.DIRECTION.IN)).isEqualTo(1));
     });
+  }
+
+  /** The callbacks run once the locks of the commit are released, or a change of schema is refused to the thread that holds them. */
+  @Test
+  void aCallbackOfTheCommitCanChangeTheSchemaOfBothDatabases() {
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final AtomicInteger runs = new AtomicInteger();
+    orders.begin();
+    ((DatabaseInternal) orders).getTransaction().addAfterCommitCallback(() -> {
+      runs.incrementAndGet();
+      try {
+        for (final Database database : new Database[] { orders, products }) {
+          database.getSchema().createDocumentType("Refreshed");
+          database.transaction(() -> database.newDocument("Refreshed").save());
+        }
+      } catch (final Throwable e) {
+        failure.set(e);
+      }
+    });
+    order.asVertex().newEdge("Contains", linkedBike());
+    orders.commit();
+    assertThat(runs.get()).isEqualTo(1);
+    assertThat(failure.get()).isNull();
+    assertThat(orders.isTransactionActive()).isFalse();
+    for (final Database database : new Database[] { orders, products })
+      assertThat(database.countType("Refreshed", false)).isEqualTo(1);
+    assertThat(orders.countType("Contains", false)).isEqualTo(1);
+  }
+
+  /** A nested transaction gives the enclosing one back, still open, once its callbacks have run. */
+  @Test
+  void theCommitOfANestedTransactionLeavesTheEnclosingOneOpen() {
+    orders.begin();
+    final TransactionContext enclosing = ((DatabaseInternal) orders).getTransaction();
+    orders.begin();
+    ((DatabaseInternal) orders).getTransaction().addAfterCommitCallback(() -> orders.transaction(() -> orders.newVertex("Order").save()));
+    order.asVertex().newEdge("Contains", linkedBike());
+    orders.commit();
+    assertThat(((DatabaseInternal) orders).getTransaction()).isSameAs(enclosing);
+    assertThat(orders.isTransactionActive()).isTrue();
+    orders.rollback();
+    assertThat(orders.countType("Order", false)).as("the callback has a transaction of its own").isEqualTo(2);
+    assertThat(orders.countType("Contains", false)).isEqualTo(1);
   }
 
   /** An error in the commit of one database releases the locks the commit took in the ones after it, which are completed at their next use. */

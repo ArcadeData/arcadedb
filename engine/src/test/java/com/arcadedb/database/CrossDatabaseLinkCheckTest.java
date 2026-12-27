@@ -256,6 +256,46 @@ class CrossDatabaseLinkCheckTest {
     assertThat(incoming()).isZero();
   }
 
+  /** Whether a record of a bucket the user may not read exists, or lists an edge, is not told. */
+  @Test
+  void aUserWhoMayNotReadTheRecordsOfTheOtherDatabaseIsToldNothingOfThem() {
+    final RID edge = connect("Contains");
+    products.transaction(() -> {
+      final MutableVertex vertex = bike.asVertex().modify();
+      vertex.setInEdgesHeadChunk(null);
+      vertex.save();
+    });
+    assertCheck(orders, false, 1, 0, 1, 0);
+    assertCheckAsOneWhoReadsNothingThere(orders);
+
+    assertThat(assertCheck(orders, true, 1, 0, 1, 1)).contains("repaired");
+    orders.transaction(() -> orders.getSchema().getBucketById(edge.getBucketId()).deleteRecord(edge));
+    assertCheck(products, false, 1, 0, 1, 0);
+    assertCheckAsOneWhoReadsNothingThere(products);
+  }
+
+  private static void assertCheckAsOneWhoReadsNothingThere(final Database database) {
+    final SecurityDatabaseUser there = new CrossDatabaseLinkTest.StubUser() {
+      @Override
+      public boolean requestAccessOnFile(final int fileId, final ACCESS access) {
+        return access != ACCESS.READ_RECORD;
+      }
+    };
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.init((DatabaseInternal) database);
+    context.setCurrentUser(new CrossDatabaseLinkTest.StubUser() {
+      @Override
+      public SecurityDatabaseUser onDatabase(final Database other) {
+        return there;
+      }
+    });
+    try {
+      assertThat(assertCheck(database, true, 0, 1, 0, 0)).contains("cannot be read, by the user").doesNotContain("does not exist")
+          .doesNotContain("is missing from");
+    } finally {
+      context.setCurrentUser(null);
+    }
+  }
+
   // ------------------------------------------------------------------------------------------------------------------------------
   // COPIES: THE LINKS ARE BY NAME, SO THE COPY OF A DATABASE HAS THE LINKS OF THE ORIGINAL, AND NOBODY LINKS TO IT
   // ------------------------------------------------------------------------------------------------------------------------------

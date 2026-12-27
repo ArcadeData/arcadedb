@@ -18,6 +18,8 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.engine.WALFile;
+import com.arcadedb.event.BeforeRecordCreateListener;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphBatch;
 import com.arcadedb.graph.Vertex;
@@ -32,6 +34,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.File;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -171,6 +174,45 @@ class CrossDatabaseLinkBatchTest {
       assertThat(order[0].asVertex().countEdges(Vertex.DIRECTION.OUT, "Follows")).isEqualTo(1);
       assertThat(order[1].asVertex().countEdges(Vertex.DIRECTION.IN, "Follows")).isEqualTo(1);
     });
+  }
+
+  /** A callback fails after the edges are committed: they are not written again when the batch is closed. */
+  @Test
+  void anErrorAfterTheCommitWritesNoEdgeTwice() {
+    final AtomicInteger runs = new AtomicInteger();
+    orders.getSchema().getType("Contains").getEvents().registerListener((BeforeRecordCreateListener) record -> {
+      ((DatabaseInternal) orders).getTransaction().addAfterCommitCallbackIfAbsent("issue15819", () -> {
+        if (runs.incrementAndGet() == 1)
+          throw new AssertionError("callback");
+      });
+      return true;
+    });
+    final GraphBatch batch = orders.batch().withBatchSize(2).build();
+    final RID order = batch.createVertices("Order", 1)[0];
+    batch.newEdge(order, "Contains", linked(0));
+    assertThatThrownBy(() -> batch.newEdge(order, "Contains", linked(1))).hasStackTraceContaining("callback");
+    batch.newEdge(order, "Contains", linked(2));
+    batch.close();
+    assertThat(runs.get()).isEqualTo(2);
+    assertThat(batch.getTotalEdgesCreated()).isEqualTo(3);
+    orders.transaction(() -> assertThat(order.asVertex().getVertices(Vertex.DIRECTION.OUT, "Contains").toList()).extracting(Vertex::getIdentity)
+        .containsExactlyInAnyOrder(linked(0), linked(1), linked(2)));
+  }
+
+  /** A buffer full of linked edges writes the pending local ones first, with the durability of the batch: the caller gets its own back at once. */
+  @Test
+  void aFullBufferGivesTheCallerItsWalFlushBack() {
+    try (final GraphBatch batch = orders.batch().withBatchSize(2).withWALFlush(WALFile.FlushType.NO).build()) {
+      final RID[] order = batch.createVertices("Order", 2);
+      final TransactionContext tx = ((DatabaseInternal) orders).getTransaction();
+      tx.setWALFlush(WALFile.FlushType.YES_FULL);
+      batch.newEdge(order[0], "Follows", order[1]);
+      batch.newEdge(order[0], "Contains", linked(0));
+      batch.newEdge(order[0], "Contains", linked(1));
+      assertThat(orders.countType("Contains", false)).isEqualTo(2);
+      assertThat(((DatabaseInternal) orders).getTransaction().getThreadWALFlush()).isEqualTo(WALFile.FlushType.YES_FULL);
+      tx.setWALFlush(null);
+    }
   }
 
   @Test

@@ -48,6 +48,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.function.IntPredicate;
 import java.util.function.Supplier;
 
 /**
@@ -274,6 +275,15 @@ public final class DatabaseLinks {
     return other;
   }
 
+  /** The buckets of {@code target} whose records the current user of {@code source} may read there. */
+  public static IntPredicate bucketsReadableByCaller(final DatabaseInternal source, final DatabaseInternal target) {
+    final SecurityDatabaseUser user = currentUser(source);
+    if (user == null)
+      return bucketId -> true;
+    final SecurityDatabaseUser there = user.onDatabase(target);
+    return bucketId -> there != null && there.requestAccessOnFile(bucketId, SecurityDatabaseUser.ACCESS.READ_RECORD);
+  }
+
   /** Why the edges through the link number {@code link} cannot be compared with the other database. */
   public static String whyNotChecked(final DatabaseInternal source, final int link) {
     for (final DatabaseLink known : listEver(source))
@@ -283,7 +293,7 @@ public final class DatabaseLinks {
           return "the database '" + known.database() + "' is not open";
         if (!canCurrentUserAccess(source, other))
           return "the user may not access its database";
-        return "the database '" + known.database() + "' has no link to this one, or a record there cannot be read";
+        return "the database '" + known.database() + "' has no link to this one, or a record there cannot be read, by the user or at all";
       }
     return "the link does not exist";
   }
@@ -394,7 +404,7 @@ public final class DatabaseLinks {
 
   /** @param entered the containers {@code value} was reached through, null for none: one can hold itself */
   private static boolean holdsLinkedRID(final Object value, final Set<Object> entered) {
-    if (value instanceof Document || value instanceof Result || value instanceof Map<?, ?> || value instanceof Collection<?>
+    if (value instanceof Iterable<?> || value instanceof Document || value instanceof Result || value instanceof Map<?, ?>
         || value instanceof Object[] || value instanceof TraversalPath) {
       final Set<Object> inside = entered != null ? entered : Collections.newSetFromMap(new IdentityHashMap<>());
       return inside.add(value) && containerHoldsLinkedRID(value, inside);
@@ -444,6 +454,13 @@ public final class DatabaseLinks {
       case TraversalPath path -> holdsLinkedRID(path.getVertices(), entered) || holdsLinkedRID(path.getEdges(), entered);
       case Object[] array -> {
         for (final Object item : array)
+          if (holdsLinkedRID(item, entered))
+            yield true;
+        yield false;
+      }
+      // THE LAZY EDGES AND VERTICES OF outE() AND THE LIKE, THAT START OVER WHEN THEY ARE WRITTEN
+      case Iterable<?> items -> {
+        for (final Object item : items)
           if (holdsLinkedRID(item, entered))
             yield true;
         yield false;
@@ -737,10 +754,15 @@ public final class DatabaseLinks {
     return hasLinks(database) && currentUser(database) != null;
   }
 
+  /** Absolute: the path of an embedded database can be its bare name. */
+  private static String folderOf(final Database database) {
+    return new File(database.getDatabasePath()).getAbsoluteFile().getParent();
+  }
+
   /** The open database {@code name} next to {@code source}, or null. */
   private static Database targetOrNull(final Database source, final String name) {
     final Database target = DatabaseFactory.getActiveDatabaseInstance(
-        new File(source.getDatabasePath()).getParent() + File.separator + name);
+        folderOf(source) + File.separator + name);
     return target != null && target.isOpen() ? target : null;
   }
 
@@ -756,9 +778,9 @@ public final class DatabaseLinks {
   public static boolean isLinked(final Database database) {
     if (linksOf(database, null))
       return true;
-    final String folder = new File(database.getDatabasePath()).getParent();
+    final String folder = folderOf(database);
     for (final Database other : DatabaseFactory.getActiveDatabaseInstances())
-      if (Objects.equals(folder, new File(other.getDatabasePath()).getParent()) && linksOf(other, database.getName()))
+      if (Objects.equals(folder, folderOf(other)) && linksOf(other, database.getName()))
         return true;
     return false;
   }

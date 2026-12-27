@@ -35,6 +35,7 @@ import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.IntPredicate;
 import java.util.function.Supplier;
 
 /**
@@ -50,8 +51,11 @@ import java.util.function.Supplier;
  * record, and a fix would delete it.
  */
 final class LinkedEdgesCheck {
-  /** @param cache answers whether the vertices of {@code other} have a pointer, reading each list once */
-  private record Side(DatabaseInternal other, AdjacencyProbeCache cache) {
+  /**
+   * @param cache    answers whether the vertices of {@code other} have a pointer, reading each list once
+   * @param readable the buckets of {@code other} the caller may read: whether a record of another one exists is not told
+   */
+  private record Side(DatabaseInternal other, AdjacencyProbeCache cache, IntPredicate readable) {
   }
 
   private final DatabaseInternal     database;
@@ -78,7 +82,8 @@ final class LinkedEdgesCheck {
     for (final DatabaseLinks.DatabaseLink link : DatabaseLinks.listEver(database)) {
       final DatabaseInternal other = DatabaseLinks.openForCheck(database, link);
       if (other != null)
-        sides.put(link.id(), new Side(other, new AdjacencyProbeCache(other.getGraphEngine(), cacheEntries)));
+        sides.put(link.id(), new Side(other, new AdjacencyProbeCache(other.getGraphEngine(), cacheEntries),
+            DatabaseLinks.bucketsReadableByCaller(database, other)));
     }
   }
 
@@ -151,7 +156,7 @@ final class LinkedEdgesCheck {
     if (!rebuiltVertices.isEmpty())
       for (final Side side : sides.values())
         try {
-          findEdgesInto(side.other);
+          findEdgesInto(side);
         } catch (final RuntimeException e) {
           warnings.accept("the edges of the linked database '" + side.other.getName() + "' could not be read in full (error: "
               + GraphDatabaseChecker.describe(e) + "): the ones into the vertices whose incoming edges were rebuilt can be missing, run the check again");
@@ -207,13 +212,21 @@ final class LinkedEdgesCheck {
   }
 
   /** The edges of {@code holder} are the only other place that knows what the lost part of the lists had: they are all read. */
-  private void findEdgesInto(final DatabaseInternal holder) {
+  private void findEdgesInto(final Side side) {
+    final DatabaseInternal holder = side.other;
+    boolean hidden = false;
     for (final DocumentType type : holder.getSchema().getTypes())
       if (type instanceof EdgeType edgeType && edgeType.isBidirectional() && !edgeType.isLightweight())
-        LinkedCommit.forEachEdgeInto(holder, database, type.getName(), (edge, vertex) -> {
-          if (rebuiltVertices.contains(vertex))
-            suspect(new CrossEdge(holder, database, edge, vertex, true));
-        });
+        if (!type.getBuckets(false).stream().allMatch(bucket -> side.readable.test(bucket.getFileId())))
+          hidden = true;
+        else
+          LinkedCommit.forEachEdgeInto(holder, database, type.getName(), (edge, vertex) -> {
+            if (rebuiltVertices.contains(vertex))
+              suspect(new CrossEdge(holder, database, edge, vertex, true));
+          });
+    if (hidden)
+      warnings.accept("the user may not read all the edges of the linked database '" + holder.getName()
+          + "': the ones into the vertices whose incoming edges were rebuilt can be missing, run the check again as a user who may");
   }
 
   private static Boolean orUnknown(final Supplier<Boolean> question) {
@@ -231,11 +244,13 @@ final class LinkedEdgesCheck {
       ++left;
   }
 
+  /** The database {@code linked} is in, null when the record cannot be looked at. */
   private Side sideOf(final RID linked) {
     final Side side = sides.get(RID.linkOf(linked.getBucketId()));
-    if (side == null)
-      uncheckedOf(linked);
-    return side;
+    if (side != null && side.readable.test(RID.localBucketOf(linked.getBucketId())))
+      return side;
+    uncheckedOf(linked);
+    return null;
   }
 
   private void uncheckedOf(final RID linked) {

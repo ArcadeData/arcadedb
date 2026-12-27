@@ -18,7 +18,9 @@
  */
 package com.arcadedb.server;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseLinks;
+import com.arcadedb.database.Document;
 import com.arcadedb.exception.LinkedRecordsNotSupportedException;
 import com.arcadedb.query.facet.FacetResults;
 import com.arcadedb.query.sql.executor.Result;
@@ -77,13 +79,24 @@ public final class UndeclaredLinkedRIDs {
   }
 
   /** Refuses {@code row}, about to be written as JSON for a node that serves a client with typed values, when it holds such a RID. */
-  public static Result checked(final Result row) {
-    if (isTyped())
+  public static Result checked(final Database database, final Result row) {
+    if (canHold(database))
       checkValue(row);
     return row;
   }
 
-  /** {@link #checked(Result)}, for the values of the facets. */
+  /** {@link #checked(Database, Result)}, for a record about to be written with its properties. */
+  public static void check(final Database database, final Document record) {
+    if (canHold(database))
+      checkValue(record);
+  }
+
+  /** A database with no links has no such RID: its rows, and what is lazy in them, are not read twice. */
+  private static boolean canHold(final Database database) {
+    return isTyped() && (database == null || DatabaseLinks.hasLinks(database));
+  }
+
+  /** {@link #checked(Database, Result)}, for the values of the facets. */
   public static FacetResults checked(final FacetResults facets) {
     if (isTyped())
       facets.toJSON((value, type) -> {

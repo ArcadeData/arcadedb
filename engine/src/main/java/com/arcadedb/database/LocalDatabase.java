@@ -1054,12 +1054,30 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     final TransactionContext tx = getTransactionIfExists();
     if (tx != null && tx.getLinkedChanges() != null)
       // EDGES BETWEEN THIS DATABASE AND A LINKED ONE (#15819): ONE COMMIT WRITES BOTH
-      LinkedCommit.underLocks(this, tx, this::commitTransaction);
+      commitOverLinkedDatabases(tx);
     else
-      commitTransaction();
+      commitTransaction(null);
   }
 
-  private void commitTransaction() {
+  private void commitOverLinkedDatabases(final TransactionContext tx) {
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(getDatabasePath());
+    final List<Runnable> owed = new ArrayList<>(0);
+    try {
+      LinkedCommit.underLocks(this, tx, () -> commitTransaction(owed));
+    } finally {
+      // READ BEFORE THE CALLBACKS RUN, WITH THE ENDED TRANSACTION STILL ON TOP: THEIRS BEGIN ON THIS VERY CONTEXT
+      final boolean ended = tx.getStatus() != TransactionContext.STATUS.BEGUN;
+      try {
+        LinkedCommit.runOwed(this, owed);
+      } finally {
+        if (ended && context.getLastTransaction() == tx)
+          context.popIfNotLastTransaction();
+      }
+    }
+  }
+
+  /** @param owed gets the callbacks of a commit over linked databases, which its caller runs before it pops the transaction. Null for any other */
+  private void commitTransaction(final List<Runnable> owed) {
     executeInReadLock(() -> {
       checkTransactionToEnd();
 
@@ -1070,7 +1088,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       current.handStatementsToOuterTransaction();
       try {
         schema.saveConfigurationBeforeCommit();
-        final Binary result = committing.getLinkedChanges() != null ? LinkedCommit.commit(this, committing) : committing.commit();
+        final Binary result = owed != null ? LinkedCommit.commit(this, committing, owed) : committing.commit();
         if (result != null) {
           stats.writeTx.incrementAndGet();
           markModified();
@@ -1081,7 +1099,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // THAT CANNOT TAKE WRITES) LEAVES THE TRANSACTION BEGUN, FOR THE CALLER TO ROLL BACK (TransactionContext.commit1stPhase). A
         // NESTED ONE POPPED HERE WAS DROPPED LIVE: NEVER ROLLED BACK, ITS EXPLICIT LOCKS AND COMPLETION CALLBACKS NEVER RELEASED, AND
         // THE ROLLBACK() THE EXCEPTION ASKS FOR ROLLED BACK THE ENCLOSING TRANSACTION INSTEAD
-        if (committing.getStatus() != TransactionContext.STATUS.BEGUN)
+        if (owed == null && committing.getStatus() != TransactionContext.STATUS.BEGUN)
           current.popIfNotLastTransaction();
         // AFTER THE POP, AND FOR A FAILED COMMIT TOO: THE DDL IT RAN STANDS EITHER WAY (#8635). A COMMIT CANCELLED IN ITS 2ND PHASE
         // CARRIES THE INTERRUPT FLAG OUT (#10416): THE SAVE CLEARS IT FOR ITSELF AND HANDS IT BACK (#13431)

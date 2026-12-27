@@ -28,6 +28,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.remote.RemoteDatabase;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Type;
+import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -159,6 +160,39 @@ class CrossDatabaseLinkClientIT extends BaseGraphServerTest {
         assertThat(accepted.body()).as(sql + accept).contains(linked.toString()).doesNotContain(HEADER);
       }
     }
+  }
+
+  /** The rows hold only what leads to a linked RID: the lazy edges of a vertex, or the RID of a record that has one in a property. */
+  @Test
+  void aTypedClientIsRefusedTheRidsTheAnswerIsExpandedTo() throws Exception {
+    source.getSchema().getType("Order").createProperty("item", Type.LINK);
+    source.transaction(() -> source.newVertex("Order").set("note", "second").set("item", linked).save());
+    for (final String accept : new String[] { null, "application/x-ndjson" })
+      assertThat(typed("SELECT outE('Contains') AS edges FROM Order WHERE note = 'local'", accept).body()).as(accept).contains(HEADER)
+          .doesNotContain(linked.toString());
+    for (final String serializer : new String[] { "graph", "studio" })
+      for (final String sql : new String[] { "SELECT @rid AS v FROM Order WHERE note = 'second'", "SELECT outE('Contains') AS edges FROM Order",
+          "SELECT list(@rid) AS v FROM Order WHERE note = 'second'" }) {
+        final HttpResponse<String> refused = typedWith(serializer, getDatabaseName(), sql);
+        assertThat(refused.statusCode()).as(serializer + sql + refused.body()).isEqualTo(400);
+        assertThat(refused.body()).contains(HEADER).doesNotContain(linked.toString());
+      }
+    assertThat(typedWith("graph", getDatabaseName(), "SELECT @rid AS v FROM Order WHERE note = 'local'").body()).contains("local");
+
+    // edges without such a RID are checked, and still written whole
+    source.command("sql", "CREATE EDGE TYPE Next").close();
+    source.command("sql", "CREATE EDGE Next FROM (SELECT FROM Order WHERE note = 'local') TO (SELECT FROM Order WHERE note = 'second')").close();
+    final String local = "SELECT outE('Next') AS edges FROM Order WHERE note = 'local'";
+    final JSONArray edges = new JSONObject(typed(local, null).body()).getJSONArray("result").getJSONObject(0).getJSONArray("edges");
+    assertThat(edges.length()).isEqualTo(1);
+    assertThat(edges.toString()).isEqualTo(
+        new JSONObject(command(local, true, null).body()).getJSONArray("result").getJSONObject(0).getJSONArray("edges").toString());
+  }
+
+  private HttpResponse<String> typedWith(final String serializer, final String database, final String sql) throws Exception {
+    return HttpClient.newHttpClient().send(
+        request(database, new JSONObject().put("language", "sql").put("command", sql).put("serializer", serializer), null)
+            .header(HEADER, UndeclaredLinkedRIDs.REFUSE_TYPED).build(), HttpResponse.BodyHandlers.ofString());
   }
 
   private HttpResponse<String> typed(final String sql, final String accept) throws Exception {

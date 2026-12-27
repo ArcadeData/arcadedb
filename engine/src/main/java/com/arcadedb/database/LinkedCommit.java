@@ -390,10 +390,13 @@ public final class LinkedCommit {
     }
   }
 
-  /** Commits {@code tx}, of {@code database}, and what it owes to the linked databases. */
-  static Binary commit(final DatabaseInternal database, final TransactionContext tx) {
-    // WHAT THE TRANSACTIONS OWE RUNS ONCE ALL OF THEM HAVE ENDED: AN ERROR OF A CALLBACK STOPS NONE OF THEM HALF WAY
-    final List<Runnable> owed = new ArrayList<>(0);
+  /**
+   * Commits {@code tx}, of {@code database}, and what it owes to the linked databases.
+   *
+   * @param owed gets the callbacks of all the transactions, for {@link #runOwed} once they have ended and the locks are released: an error of
+   *             one stops none of them half way, and one that changes a schema finds no lock of this commit
+   */
+  static Binary commit(final DatabaseInternal database, final TransactionContext tx, final List<Runnable> owed) {
     tx.deferCallbacks();
     try {
       return commit(database, tx, false, owed);
@@ -401,11 +404,10 @@ public final class LinkedCommit {
       final Runnable own = tx.takeDeferredCallbacks();
       if (own != null)
         owed.addFirst(own);
-      runOwed(database, owed);
     }
   }
 
-  private static void runOwed(final DatabaseInternal database, final List<Runnable> owed) {
+  static void runOwed(final DatabaseInternal database, final List<Runnable> owed) {
     Error error = null;
     for (final Runnable callbacks : owed)
       try {

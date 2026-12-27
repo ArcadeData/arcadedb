@@ -617,6 +617,22 @@ class CrossDatabaseLinkTest {
   }
 
   /** Every grant on whatever database. */
+  /** The databases are opened with their bare names, relative to the folder the process runs in. */
+  @Test
+  void aDatabaseOpenedWithItsBareNameIsLinked() {
+    try (final Database source = new DatabaseFactory("CrossDatabaseLinkTestBareSource").create();
+        final Database target = new DatabaseFactory("CrossDatabaseLinkTestBareTarget").create()) {
+      DatabaseLinks.create(source, "CrossDatabaseLinkTestBareTarget");
+      assertThat(DatabaseLinks.list(source)).hasSize(1);
+      assertThat(DatabaseLinks.isLinked(target)).isTrue();
+      target.drop();
+      source.drop();
+    } finally {
+      FileUtils.deleteRecursively(new File("CrossDatabaseLinkTestBareSource"));
+      FileUtils.deleteRecursively(new File("CrossDatabaseLinkTestBareTarget"));
+    }
+  }
+
   abstract static class StubUser implements SecurityDatabaseUser {
     @Override
     public boolean requestAccessOnDatabase(final DATABASE_ACCESS access) {

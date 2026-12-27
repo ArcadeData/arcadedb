@@ -218,6 +218,15 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
       assertThat(query("linkboth", PASSWORD, trigger)).startsWith("200");
       assertThat(query("linksource", PASSWORD, fire)).as("the creator may read the target").startsWith("200");
       assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, seen)).contains("bike");
+
+      // A TRIGGER OF THE TARGET WITH NO CREATOR, FIRED BY WHAT THE BODY READS, HAS THE GRANTS OF WHO FIRED THE FIRST ONE
+      target.command("sql", "CREATE DOCUMENT TYPE OnlyForReaders").close();
+      target.transaction(() -> target.newDocument("OnlyForReaders").set("a", 1).save());
+      target.command("sql", "CREATE TRIGGER onBike AFTER READ ON TYPE Bike EXECUTE SQL 'SELECT FROM OnlyForReaders'").close();
+      security.refreshAllDatabasePermissions();
+      assertThat(query("linksource", PASSWORD, fire)).as("no access to the target").startsWith("403").contains("linksource");
+      assertThat(query("linkboth", PASSWORD, fire)).as("access to the target").startsWith("200");
+      target.command("sql", "DROP TRIGGER onBike").close();
       saveTargetGroup(security);
       assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, fire)).as("the creator may not any more").startsWith("403");
       saveTargetGroup(security, "readRecord");
@@ -225,7 +234,7 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
 
       assertThat(query("linksource", PASSWORD, trigger)).startsWith("200");
       assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, fire)).as("a creator with no access to the target").startsWith("403");
-      assertThat(source.countType("Fires", true)).isEqualTo(1);
+      assertThat(source.countType("Fires", true)).isEqualTo(2);
       assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, "DROP TRIGGER follows")).startsWith("200");
 
       assertThat(query("linkboth", PASSWORD, "CREATE MATERIALIZED VIEW HeldBikes AS " + names)).startsWith("200");
