@@ -7539,6 +7539,15 @@ public class LocalSchema implements Schema {
   }
 
   /**
+   * Runs {@code change}, the several steps of an {@code ALTER TYPE}, inside one schema recording session (issue #16013): the database
+   * write lock is held from the first step to the last, so no record is created while the type is between two of them. Unlike
+   * {@link #bulkChange}, an exception ends the session without publishing it: {@code change} throws only when it changed nothing.
+   */
+  public void recordTypeAlteration(final Runnable change) {
+    recordChange(change);
+  }
+
+  /**
    * Runs {@code change} of the refresh state of the continuous aggregates (the range of samples appended behind a watermark) inside
    * a schema recording session, so that under HA the followers receive it as well and a follower promoted to leader refreshes with
    * it (issue #10634). An append ships it before committing its samples (issue #10673). The state a refresh writes is not shipped
