@@ -36,6 +36,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
@@ -72,6 +73,7 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
   private final String relationshipVariable;
   private final String targetVariable;
   private final RelationshipPattern pattern;
+  private final boolean whereReadsTarget; // the inline WHERE of the relationship may read the node this hop reaches (#15593)
   private final String pathVariable;
   private final NodePattern targetNodePattern;
   private final Set<String> boundVariableNames;
@@ -177,6 +179,8 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
     this.relationshipVariable = relationshipVariable;
     this.targetVariable = targetVariable;
     this.pattern = pattern;
+    this.whereReadsTarget = targetVariable != null && pattern.hasWhereExpression()
+        && CypherReferencedVariables.freeOf(pattern.getWhereExpression()).referencesAny(Set.of(targetVariable));
     this.pathVariable = pathVariable;
     this.targetNodePattern = targetNodePattern;
     this.boundVariableNames = boundVariableNames;
@@ -538,6 +542,7 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
             whereEvalResult.setProperty(prop, lastResult.getProperty(prop));
         } else
           whereEvalResult = null;
+        final boolean bindsFarNode = whereReadsTarget && !lastResult.hasProperty(targetVariable);
 
         // The pre-bound relationship edge (if any) is `boundRelationshipEdge`, resolved once per source row in
         // fetchMore() by resolveRelationshipBinding()
@@ -566,8 +571,12 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
               continue;
 
             // Filter by inline WHERE predicate on the relationship (e.g., [r:KNOWS WHERE r.since < 2019])
-            if (whereEvalResult != null && !matchesEdgeWhereExpression(edge, whereEvalResult))
-              continue;
+            if (whereEvalResult != null) {
+              if (bindsFarNode)
+                whereEvalResult.setProperty(targetVariable, targetVertex);
+              if (!matchesEdgeWhereExpression(edge, whereEvalResult))
+                continue;
+            }
 
             // Relationship uniqueness: Cypher requires each relationship in a pattern
             // to be matched to a distinct edge (no edge traversed twice)
