@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher.executor.operators;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -100,6 +101,24 @@ class EquiJoinKeyTest {
     for (final String text : List.of("+1", " 2", " 1.5", "+1.5", "1.5e0", ".15e1", "1.", "TRUE", "False", " true", "NaN", "-Infinity ",
         "0x1p3", "1F", "\t1\n"))
       assertThat(EquiJoinKey.canonicalValue(text)).as("'%s'", text).isNotSameAs(EquiJoinKey.UNHASHABLE);
+  }
+
+  /**
+   * Regression: #16132. A long equals the double it rounds to, which narrows once more: next to the midpoint of two floats the two narrow
+   * to different ones, so the long, and its text, have no key by float. Everywhere else they share the key of the double.
+   */
+  @Test
+  void aLongThatNarrowsToAnotherFloatThanItsDoubleIsNotHashedByFloat() {
+    final EquiJoinKey.FloatReading declared = EquiJoinKey.FloatReading.DECLARED;
+    final long pastMidpoint = (1L << 60) + (1L << 36) + 1;
+    assertThat((float) pastMidpoint).isNotEqualTo((float) (double) pastMidpoint);
+    assertThat(EquiJoinKey.canonicalValue(pastMidpoint, declared)).isSameAs(EquiJoinKey.UNHASHABLE);
+    assertThat(EquiJoinKey.canonicalValue("" + pastMidpoint, declared)).isSameAs(EquiJoinKey.UNHASHABLE);
+    // Past the range of a float a text equals the infinity a FLOAT declaration reads it as, and the double a DOUBLE one does
+    for (final Object value : List.of("1e300", "1" + "0".repeat(300), BigInteger.TEN.pow(300)))
+      assertThat(EquiJoinKey.canonicalValue(value, declared)).as("%s", value).isSameAs(EquiJoinKey.UNHASHABLE);
+    assertThat(EquiJoinKey.canonicalValue("Infinity", declared)).isEqualTo(Double.POSITIVE_INFINITY);
+    assertThat(EquiJoinKey.canonicalValue(1L << 60, declared)).isEqualTo(EquiJoinKey.canonicalValue((double) (1L << 60), declared));
   }
 
   /**
