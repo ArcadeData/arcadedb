@@ -138,7 +138,7 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
    - a segment whose rows reach a write in a body, that is a `FOREACH`, a `CALL { }` that writes, or a function that may run a body (`WRITES_IN_A_BODY`): what the steps answer there depends on their pull batches of 100 rows;
    - a statement with several `MERGE`, or a `MERGE` and a `DELETE`, behind its leading `MATCH` clauses, `MATCH (a:A) MERGE (:B {id: a.id}) MERGE (:C {id: a.id})` (`SEVERAL_MERGES_OR_MERGE_WITH_DELETE`): the gate refuses it whole, so it is not planned by its segments;
    - a statement in which a `CALL` or `FOREACH` follows the leading `MATCH` clauses, `MATCH (a:A) CALL db.labels() YIELD label SET a.x = label` (`CALL_OR_FOREACH`), refused whole in the same way;
-   - what step 3b leaves there: a segment after a `CALL` or `FOREACH` (`CALL_OR_FOREACH` too), `RELATIONSHIP_BOUND_BEFORE`, `RANGE_FROM_THE_INPUT_ROW`, `OPTIONAL MATCH`, the bodies of subqueries, and whatever `legacyRoute()` refuses for the pattern itself.
+   - what step 3b leaves there: a segment after a `CALL` or `FOREACH` (`CALL_OR_FOREACH` too), `RELATIONSHIP_BOUND_BEFORE`, `RANGE_FROM_THE_INPUT_ROW`, `OPTIONAL MATCH` (until step 4a), the bodies of subqueries, and whatever `legacyRoute()` refuses for the pattern itself.
 
    **Done in #15960:** a segment whose nodes or relationships a `DELETE` behind a later `WITH` removes (`UNWIND $rows AS r MATCH (n:T {id: r.id}) WITH n DELETE n`) runs on the optimizer too. #15799 kept it on the steps under a route of its own, `DELETE_BEHIND_A_WITH`, out of caution: since #15817 such a `DELETE` waits for the rows after it, and where it waits is decided from the clauses, not from the path that reads the segment. The route is gone. The comparison of the two paths found one difference, which the forms without a `WITH` had since they moved: a relationship between two nodes bound before it was handed over unread (`ExpandInto`), so `DETACH DELETE endNode(r)` failed on the second row that held it. In a statement that writes the hop loads the relationship it binds to a name, as `ExpandAll` does.
 
@@ -149,7 +149,7 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
    - a run that streams tests the key on the scanned node before it makes a row of it, and a `WHERE` on a node with a label that only the hash join relates to the row is evaluated after the key, as the steps do;
    - the statement may stop reading a body at any row, so its hops over a view are fused only when the body itself reads every row (an aggregation, an `ORDER BY`).
 
-   Still on the steps: every body in a statement that writes (until step 3e), a body a parallel worker evaluates, and in a body what steps 3a and 3b leave there: `OPTIONAL MATCH`, a segment after a `CALL`, `RELATIONSHIP_BOUND_BEFORE` and `RANGE_FROM_THE_INPUT_ROW`. `GatelessPlan` counts the bodies planned without the gate. The parts of a count over disconnected patterns, which run with a seed row too, keep the steps.
+   Still on the steps: every body in a statement that writes (until step 3e), a body a parallel worker evaluates, and in a body what steps 3a and 3b leave there: `OPTIONAL MATCH` (until step 4a), a segment after a `CALL`, `RELATIONSHIP_BOUND_BEFORE` and `RANGE_FROM_THE_INPUT_ROW`. `GatelessPlan` counts the bodies planned without the gate. The parts of a count over disconnected patterns, which run with a seed row too, keep the steps.
 
    Not changed: the step chain of a body that reads a scalar of the outer row, not a node (`UNWIND $rows AS x CALL (x) { MATCH (n:N {code: x}) ... }`), is built again for each row, so a lookup with no index reads its label for each row, as before.
 
@@ -180,7 +180,15 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
 
 **Tier 2: whole legacy steps.**
 
-4. `OPTIONAL MATCH` (line 265). Deletes `OptionalMatchStep`.
+4. `OPTIONAL MATCH` (line 265). Deletes `OptionalMatchStep` once the shapes below leave the steps too.
+
+   **Done in step 4a:** an `OPTIONAL MATCH` is a run of its own, planned like any other run and answered by `OptimizedOptionalStep`. The route `OPTIONAL_MATCH` is gone. What it needed:
+   - the step feeds the plan its input rows in parts of 16 to 4,096. Each row carries its place in the part under a name no query can write, so a row the plan returns nothing for is found and handed on with nulls, in the order of the input;
+   - the matches of a row are reused for the rows after it that hold the same values, up to 10,000 matches, as on the steps;
+   - a chain of hops over a graph view is not fused when the `OPTIONAL MATCH` has input rows, as the place of the row is a name from outside the chain;
+   - the `WHERE` of the clause is tested once per input row when it reads only that row.
+
+   Still on the steps, with or without `OPTIONAL`: path variables, `RELATIONSHIP_BOUND_BEFORE`, `RANGE_FROM_THE_INPUT_ROW`, `MATCH_AFTER_WRITE`, and whatever else `legacyRoute()` refuses for the pattern. `OptionalMatchStep` answers those.
 5. Path variables (line 287). Deletes `ExpandPathStep` and `ZeroLengthPathStep`.
 6. Disconnected multi-hop patterns (line 211), repeated relationship variables (lines 243 and 259), multi-label conjunctions (line 339).
 
