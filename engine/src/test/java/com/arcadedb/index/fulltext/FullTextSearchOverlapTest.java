@@ -23,6 +23,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database.TRANSACTION_ISOLATION_LEVEL;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.log.Logger;
@@ -825,6 +826,28 @@ class FullTextSearchOverlapTest extends TestHelper {
       assertThat(others).containsExactly(999);
     } finally {
       database.rollback();
+    }
+  }
+
+  /** A record an after-read listener filters away is no row of a list of RIDs, as it is none of a scan. */
+  @ParameterizedTest
+  @MethodSource("functionsOnRids")
+  void aNoteAListenerFiltersAwayIsNoMatchOnAListOfRids(final Search search) {
+    createNotes(search.index(), search.match());
+    final String function = moreLikeNoteZero(search);
+    final List<RID> rids = new ArrayList<>();
+    try (final ResultSet rows = database.query("sql", "SELECT FROM Note WHERE n IN [997, 998, 999]")) {
+      rows.forEachRemaining(row -> rids.add(row.getIdentity().orElseThrow()));
+    }
+
+    final AfterRecordReadListener listener = record -> rids.get(1).equals(record.getIdentity()) ? null : record;
+    database.getEvents().registerListener(listener);
+    database.begin(TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+    try {
+      assertThat(search("SELECT n FROM " + rids + " WHERE " + function + " = true")).containsExactly(997, 999);
+    } finally {
+      database.rollback();
+      database.getEvents().unregisterListener(listener);
     }
   }
 

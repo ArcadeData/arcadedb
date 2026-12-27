@@ -61,15 +61,16 @@ class CommitOverlap {
   }
 
   /**
-   * The record with its content read, or null when it is gone since the plan fetched it. The fetch of a list of RIDs hands out, under
-   * READ_COMMITTED, records that read their content on the first access: to be called BEFORE {@link #isOneState()}, so that the
-   * content is of the state that answers for.
+   * The record with its content read, or null when it is gone since the plan fetched it, or not to be read. The fetch of a list of
+   * RIDs hands out, under READ_COMMITTED, records that read their content on the first access: to be called BEFORE
+   * {@link #isOneState()}, so that the content is of the state that answers for.
    */
   static Record load(final Identifiable currentRecord) {
     try {
       final Record record = currentRecord instanceof final Record loaded ? loaded : currentRecord.getRecord(true);
-      if (record instanceof final ImmutableDocument document)
-        document.loadContent();
+      if (record instanceof final ImmutableDocument document && !document.loadContent())
+        // an after-read listener filtered it away, which a fetch that loads its records answers as a record that is not there
+        return null;
       return record;
     } catch (final RecordNotFoundException e) {
       return null;
