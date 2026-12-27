@@ -21,10 +21,8 @@ package com.arcadedb.function.sql.text;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
-import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.index.IndexCursorEntry;
 import com.arcadedb.index.TempIndexCursor;
@@ -311,48 +309,29 @@ final class FullTextFunctionSearch {
   }
 
   /**
-   * Tells whether the records a search names by RID, read after the search, are of the committed state the search read the index
-   * in, and holds a record to the query when they may not be (issue #16074). The matches of a search are RIDs, and a record is read
-   * when its row is asked for: in between, a commit can delete a match and give its RID to a new record, or change the values of a
-   * match. The signal is the one the fetch of an index uses before it checks a record against its key: the publication sequence
-   * of the page manager, taken before the index is read, and whether a REPEATABLE_READ transaction held pages then (it can read the
-   * index from a page it pinned long before and the record from a page it reads now, issue #15998).
-   * <p>
-   * With no commit since, the cost of a row is one read of the sequence. Once one is seen, every record read from then on is
-   * checked, on the record alone (see {@link FullTextRecordCheck}).
+   * The {@link CommitOverlap} of the search, which holds a record read after a commit to the query (issue #16074), on the record
+   * alone (see {@link FullTextRecordCheck}).
    * <p>
    * One per search and statement, shared by every fetch and every evaluation of the condition.
    */
-  private static final class Overlap {
+  private static final class Overlap extends CommitOverlap {
     private final DatabaseInternal database;
     private final List<TypeIndex>  indexes;
     private final String           query;
     private final List<String>     restrictedFields;
     private final CommandContext   context;
-    private final long             sequence;
-    private volatile boolean       overlapped;
     private       FullTextRecordCheck check;
     /** The records the fetch checked and answered: the plan evaluates the condition on its rows again, and need not check twice. */
     private       Set<RID>         kept;
 
     private Overlap(final DatabaseInternal database, final List<TypeIndex> indexes, final String query,
         final List<String> restrictedFields, final CommandContext context) {
+      super(database);
       this.database = database;
       this.indexes = indexes;
       this.query = query;
       this.restrictedFields = restrictedFields;
       this.context = context;
-      this.sequence = database.getPageManager().getPublicationSequence();
-      final TransactionContext tx = database.getTransactionIfExists();
-      // an odd sequence is a publication under way: what the search reads can be of either state
-      this.overlapped = (sequence & 1) != 0 || tx != null && tx.isRepeatableRead() && tx.holdsPages();
-    }
-
-    /** Whether the records read until now are of the state the index was read in. To be asked AFTER the record is read. */
-    private boolean isOneState() {
-      if (!overlapped && database.getPageManager().getPublicationSequence() != sequence)
-        overlapped = true;
-      return !overlapped;
     }
 
     /** Whether a record just read, whose RID the search matched, is a row of the search. */
@@ -364,17 +343,9 @@ final class FullTextFunctionSearch {
     private boolean keeps(final Identifiable currentRecord) {
       if (isOneState())
         return true;
-      final Record record;
-      try {
-        record = currentRecord instanceof final Record loaded ? loaded : currentRecord.getRecord(true);
-      } catch (final RecordNotFoundException e) {
-        // gone since the plan fetched it: answered as before
-        return true;
-      }
-      // a document changed in memory and not saved yet answers other values than the ones the index holds
-      if (!(record instanceof final Document document) || document instanceof final MutableDocument mutable && mutable.isDirty())
-        return true;
-      return matches(document, false);
+      // gone since the plan fetched it, or changed in memory and not saved yet: answered as before
+      final Document document = indexedValues(currentRecord);
+      return document == null || matches(document, false);
     }
 
     /**
@@ -461,7 +432,7 @@ final class FullTextFunctionSearch {
         if (!scorer.covers(rid))
           continue;
         if (document == null) {
-          document = indexedValues(currentRecord);
+          document = CommitOverlap.indexedValues(currentRecord);
           if (document == null)
             return Float.NaN;
         }
@@ -480,24 +451,6 @@ final class FullTextFunctionSearch {
           score = own;
       }
       return score;
-    }
-
-    /**
-     * The record whose values the index holds postings for, or null when they may not be: a document changed in memory and not
-     * saved yet, or no document.
-     */
-    private static Document indexedValues(final Identifiable currentRecord) {
-      final Record record;
-      try {
-        record = currentRecord instanceof final Record loaded ? loaded : currentRecord.getRecord(true);
-      } catch (final RecordNotFoundException e) {
-        return null;
-      }
-      if (!(record instanceof final Document document))
-        return null;
-      if (document instanceof final MutableDocument mutable && mutable.isDirty())
-        return null;
-      return document;
     }
   }
 

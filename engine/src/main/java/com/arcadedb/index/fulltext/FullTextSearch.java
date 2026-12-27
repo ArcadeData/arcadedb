@@ -415,7 +415,16 @@ public class FullTextSearch {
    */
   public static IndexCursor searchMoreLikeThis(final TypeIndex typeIndex, final Set<RID> sourceRids, final MoreLikeThisConfig config,
       final WorkGuard guard) {
-    return LSMTreeFullTextIndex.searchMoreLikeThis(getBucketIndexes(typeIndex), sourceRids, config, guard);
+    return searchMoreLikeThis(typeIndex, sourceRids, config, guard, null);
+  }
+
+  /**
+   * {@link #searchMoreLikeThis(TypeIndex, Set, MoreLikeThisConfig, WorkGuard)} telling {@code check}, if any, the terms selected, so
+   * that a record read after the search can be held to them (issue #16121).
+   */
+  public static IndexCursor searchMoreLikeThis(final TypeIndex typeIndex, final Set<RID> sourceRids, final MoreLikeThisConfig config,
+      final WorkGuard guard, final MoreLikeThisRecordCheck check) {
+    return LSMTreeFullTextIndex.searchMoreLikeThis(getBucketIndexes(typeIndex), sourceRids, config, guard, check);
   }
 
   /**
