@@ -69,10 +69,12 @@ class DrainBeforeFreezeTest extends TestHelper {
     final AtomicBoolean suspended = new AtomicBoolean(true);
     final AtomicReference<Throwable> failure = new AtomicReference<>();
     final AtomicBoolean openedDuringTheSuspension = new AtomicBoolean();
+    final AtomicLong lastTxId = new AtomicLong(-1L);
     flush.setSuspended(db, true);
     final Thread reader = new Thread(() -> {
       try (final PageSnapshot snapshot = pageManager.openSnapshot(db)) {
         openedDuringTheSuspension.set(suspended.get());
+        lastTxId.set(snapshot.getLastTxId());
       } catch (final Throwable e) {
         failure.set(e);
       }
@@ -92,6 +94,7 @@ class DrainBeforeFreezeTest extends TestHelper {
 
     assertThat(failure.get()).isNull();
     assertThat(openedDuringTheSuspension).isFalse();
+    assertThat(lastTxId.get()).isEqualTo(db.getTransactionManager().getLastTransactionId()).isNotNegative();
   }
 
   /** The residual drain runs with every committer of the JVM behind the lock, and nothing can write the deferred pages meanwhile. */
@@ -110,7 +113,7 @@ class DrainBeforeFreezeTest extends TestHelper {
 
       // The suspension outlives the wait of the snapshot, which opens all the same
       try (final PageSnapshot snapshot = pageManager.openSnapshot(db)) {
-        assertThat(snapshot).isNotNull();
+        assertThat(snapshot.getLastTxId()).as("the files miss the last transaction, so its id must not be claimed").isEqualTo(-1L);
       }
     } finally {
       db.getConfiguration().setValue(GlobalConfiguration.FLUSH_ALL_PAGES_TIMEOUT, timeout);

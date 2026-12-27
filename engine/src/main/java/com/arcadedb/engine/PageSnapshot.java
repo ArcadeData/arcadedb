@@ -211,6 +211,9 @@ public class PageSnapshot implements AutoCloseable {
    * transaction up to this id is materialised in the pages this snapshot serves - which is what closes the recency
    * gap the suspend-and-freeze path had (section 1.3 of the design document): there, only the in-flight flush batch
    * was awaited, so a restored backup could be a few hundred transactions behind.
+   *
+   * @return the id, or -1 when the window had to open over pages still waiting to be written (issue #16014): the files are consistent,
+   *     but which transaction they stop at is not known
    */
   public long getLastTxId() {
     return lastTxId;

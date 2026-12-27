@@ -1212,7 +1212,8 @@ public class PageManager extends LockContext {
             // THE SYNCHRONOUS PAGE WRITE AND THE FLUSH ENQUEUE, SO NOTHING CAN FEED THE PIPELINE WHILE WE HOLD IT
             // AND THIS CONVERGES BY CONSTRUCTION. IT COVERS EXACTLY THE COMMITS THAT LANDED SINCE STEP 1, WHICH IS
             // WHY THE RETRY LOOP OF #6075 IS GONE (#6125)
-            if (!thread.waitPendingPagesOfDatabaseUntil(database, deadline))
+            final boolean settled = thread.waitPendingPagesOfDatabaseUntil(database, deadline);
+            if (!settled)
               // NOT FATAL: A SNAPSHOT TAKEN OVER A STILL-QUEUED BATCH IS CONSISTENT, JUST POSSIBLY BEHIND - THE
               // BATCH BOUNDARY IS GUARANTEED BY THE SUSPENSION BELOW, NOT BY THIS DRAIN
               LogManager.instance().log(this, Level.WARNING,
@@ -1268,7 +1269,7 @@ public class PageManager extends LockContext {
             // be physically deleted, because deferFileDrop only protects windows that are already published, and the
             // snapshot would then be holding a closed channel
             published = database.getFileManager().executeWithFileSetLocked(
-                () -> registerSnapshot(buildSnapshot(database, spillDirectory, spillVolumeUsableSpace)));
+                () -> registerSnapshot(buildSnapshot(database, spillDirectory, spillVolumeUsableSpace, settled)));
             return published;
           } finally {
             unlock();
@@ -1411,7 +1412,7 @@ public class PageManager extends LockContext {
    * @param spillVolumeUsableSpace  bytes still usable there at that moment, {@code <= 0} when it could not be read.
    */
   private PageSnapshot buildSnapshot(final DatabaseInternal database, final File spillDirectory,
-      final long spillVolumeUsableSpace) throws IOException {
+      final long spillVolumeUsableSpace, final boolean settled) throws IOException {
     final List<PageSnapshot.SnapshotFile> files = new ArrayList<>();
     for (final ComponentFile file : database.getFileManager().getFiles()) {
       // A null slot is a dropped file id, or the reserved slot of a file id that has been allocated but whose file does
@@ -1446,7 +1447,10 @@ public class PageManager extends LockContext {
         "snapshot-" + snapshotCounter.incrementAndGet() + "." + PageSnapshot.SHADOW_FILE_EXT);
     final long maxSize = snapshotMaxShadowSize(configuration, files, spillVolumeUsableSpace);
 
-    return new PageSnapshot(database, this, database.getTransactionManager().getLastTransactionId(), files,
+    // With committed pages still pending, the last id names a transaction the files miss: no id rather than a wrong one, or the follower
+    // that receives them would be taken for as recent as it (issue #16014)
+    final long lastTxId = settled ? database.getTransactionManager().getLastTransactionId() : -1L;
+    return new PageSnapshot(database, this, lastTxId, files,
         captureConfigurationFiles(database), new PageShadow(spillFile, maxRAM, maxSize));
   }
 
