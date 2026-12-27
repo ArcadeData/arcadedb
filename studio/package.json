@@ -48,7 +48,7 @@
     "css-loader": "^7.1.5",
     "style-loader": "^4.0.0",
     "webpack": "^5.114.3",
-    "webpack-cli": "^7.3.3"
+    "webpack-cli": "^7.3.4"
   },
   "overrides": {
     "ajv": "^8.20.0"
