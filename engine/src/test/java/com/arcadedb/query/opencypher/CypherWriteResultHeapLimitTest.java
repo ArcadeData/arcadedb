@@ -153,12 +153,15 @@ class CypherWriteResultHeapLimitTest extends TestHelper {
     QueryHeapBudgetTestSupport.awaitNoReservationLeft();
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, -1L);
 
-    database.transaction(() -> {
-      try (final ResultSet rs = database.command("opencypher", branch + " UNION ALL CREATE (:W) RETURN 1 AS r")) {
-        assertThat(QueryHeapBudget.getReservedBytes()).isGreaterThan((long) BIG_ROWS * FILLER.length());
-      }
-    });
-    assertThat(QueryHeapBudget.getReservedBytes()).isZero();
+    final String union = branch + " UNION ALL CREATE (:W) RETURN 1 AS r";
+    for (final String statement : new String[] { union, "PROFILE " + union, "UNWIND [1] AS k CALL (k) { " + union + " } RETURN r" }) {
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", statement)) {
+          assertThat(QueryHeapBudget.getReservedBytes()).as(statement).isGreaterThan((long) BIG_ROWS * FILLER.length());
+        }
+      });
+      assertThat(QueryHeapBudget.getReservedBytes()).as(statement).isZero();
+    }
   }
 
   @Test
