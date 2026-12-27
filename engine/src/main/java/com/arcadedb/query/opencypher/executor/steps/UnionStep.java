@@ -109,7 +109,7 @@ public class UnionStep extends AbstractExecutionStep {
       private int bufferIndex = 0;
       private final Set<List<Object>> seenResults = removeDuplicates ? new HashSet<>() : null;
       private final OperationHeapLimit distinctLimit = removeDuplicates ? distinctHeapLimit(context, "UNION") : null;
-      private final LazyRecordLoader recordLoader = branchesToLoad > 0 ? new LazyRecordLoader() : null;
+      private final LazyRecordLoader recordLoader = branchesToLoad > 0 ? new LazyRecordLoader(guard) : null;
       private boolean finished = false;
       private static final int LINING_PER_ROW  = 0;
       private static final int LINING_IN_ORDER = 1;
@@ -189,11 +189,14 @@ public class UnionStep extends AbstractExecutionStep {
                 distinctLimit.add(seenResults.size(), resultKey, HeapEstimator.HASH_ENTRY_BYTES);
               }
 
-              // The index is already past the branch being read
-              if (currentQueryIndex <= branchesToLoad)
-                recordLoader.load(result);
-
               buffer.add(result);
+
+              // The index is already past the branch being read
+              if (currentQueryIndex <= branchesToLoad) {
+                recordLoader.load(result);
+                // Handed out one at a time: who holds the rows charges what this one loaded before the next one loads more
+                return;
+              }
             } finally {
               if (context.isProfiling())
                 cost += System.nanoTime() - begin;

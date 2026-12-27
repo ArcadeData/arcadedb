@@ -23,15 +23,20 @@ import com.arcadedb.database.BaseRecord;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.UnionStatement;
 import com.arcadedb.query.opencypher.executor.CypherVariableUsage;
+import com.arcadedb.query.opencypher.executor.LazyRecordLoader;
 import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -40,6 +45,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -645,17 +651,37 @@ class CypherUnionTest {
         });
     }
 
-    /** A row that holds a record already gone when its branch answers it does not fail the statement. */
+    /** A record already gone when its row is produced does not fail the statement: only who reads its content is told. */
     @Test
-    void aRecordItsOwnBranchDeletedDoesNotFailTheStatement() {
-      final List<Object> read = new ArrayList<>();
+    void aRecordAlreadyGoneFailsOnlyWhenItIsRead() {
       database.begin();
       try {
-        read.addAll(values("MATCH (a:A {id: 4})-[:R]->(n) DETACH DELETE n RETURN n AS i UNION ALL MATCH (d:A {id: 1}) DETACH DELETE d RETURN 1 AS i"));
+        final RID rid = ((Document) values("MATCH (n:A {id: 5}) RETURN n AS i").getFirst()).getIdentity();
+        final Document lazy = (Document) database.lookupByRID(rid, false);
+        assertThat(((BaseRecord) lazy).getLoadedSize()).isZero();
+        database.command("opencypher", DELETE_NODE).close();
+
+        final ResultInternal row = new ResultInternal();
+        row.setProperty("i", lazy);
+        new LazyRecordLoader(WorkGuard.forCommandDeadline(null)).load(row);
+        assertThatThrownBy(lazy::propertiesAsMap).isInstanceOf(RecordNotFoundException.class);
       } finally {
         database.rollback();
       }
-      assertThat(read).hasSize(2);
+    }
+
+    @Test
+    void aValueNestedToAnyDepthIsWalked() {
+      Object nested = 1;
+      for (int i = 0; i < 100_000; i++)
+        nested = i % 2 == 0 ? Collections.singletonList(nested) : Collections.singletonMap("k", nested);
+      final Map<String, Object> parameters = Map.of("nested", nested);
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher",
+            "RETURN $nested AS i UNION ALL CREATE (:A {id: 100}) RETURN null AS i", parameters)) {
+          assertThat(rs.stream().count()).isEqualTo(2);
+        }
+      });
     }
 
     private void assertAnswers(final String statement, final String expected) {
