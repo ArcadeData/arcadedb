@@ -126,6 +126,9 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
   private ConsoleLogger          logger;
   private CompressedRID2RIDIndex ridIndex;
 
+  // Rows written before ALTER PROPERTY can exceed the current length or have more fractional digits.
+  private final List<DeferredModifier> deferredModifiers = new ArrayList<>();
+
   // Issue #6460: LINK / LIST-of-LINK / MAP-of-LINK property values are remapped through ridIndex as soon as they are
   // loaded (loadProperties() below). A value that cannot be resolved yet - it references a record appearing LATER in
   // the source stream - is a forward reference: the referenced record's old-to-new RID mapping does not exist yet.
@@ -250,9 +253,6 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
 
   /** The property defaults of the schema line, set after the records by {@link #restoreDeferredDefaults} (issue #14642). */
   private final List<DeferredDefault> deferredDefaults = new ArrayList<>();
-
-  // Rows written before ALTER PROPERTY can exceed the current length or have more fractional digits.
-  private final List<DeferredModifier> deferredModifiers = new ArrayList<>();
 
   private record DeferredDefault(String type, String property, Object value) {
   }
