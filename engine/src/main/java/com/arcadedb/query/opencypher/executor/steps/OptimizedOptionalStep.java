@@ -64,6 +64,9 @@ public class OptimizedOptionalStep extends AbstractExecutionStep {
   private final String[]     memoKey;
   // The runs handed out and not closed yet, see OptimizedSegmentStep
   private final List<Run>    openRuns = new ArrayList<>(1);
+  // The rows matched since one last repeated the row before it. Over all the runs: a subquery body runs the clause again for each outer
+  // row, mostly over one input row
+  private       int          withoutRepeat;
   // Told by PROFILE
   private       long         planRuns;
   private       long         matched;
@@ -261,9 +264,8 @@ public class OptimizedOptionalStep extends AbstractExecutionStep {
     // The key of the last row read that is no repeat
     private boolean         memo = memoKey != null;
     private Object[]        key;
-    // Whether its matches are remembered, and the rows matched since a row last repeated the one before it
+    // Whether its matches are remembered
     private boolean         keyRecorded;
-    private int             withoutRepeat;
     // What each match of the row at the head, or of the last one before it that is no repeat, adds to it. Null when not remembered
     private List<ResultInternal> matches;
     // The next of them to hand out for the repeat at the head, -1 when none is being answered
@@ -467,7 +469,9 @@ public class OptimizedOptionalStep extends AbstractExecutionStep {
             continue;
           }
           key = rowKey;
-          keyRecorded = withoutRepeat++ < MEMO_PROBATION;
+          keyRecorded = withoutRepeat < MEMO_PROBATION;
+          if (keyRecorded)
+            withoutRepeat++;
           hold(row, false, keyRecorded);
           return true;
         }
