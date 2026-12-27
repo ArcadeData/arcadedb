@@ -105,6 +105,13 @@ public class FullTextQueryExecutor {
    */
   static final int PURE_NEGATIVE_WARN_THRESHOLD = 100_000;
 
+  /** {@link RecordCheck#decide}: the record does not match the query. */
+  static final byte NO        = 0;
+  /** {@link RecordCheck#decide}: the record matches the query. */
+  static final byte YES       = 1;
+  /** {@link RecordCheck#decide}: the postings of the record do not tell. */
+  static final byte UNDECIDED = 2;
+
   /** Characters of keys measured against a fuzzy term between two checks of the work guard (see {@link #chargeCharacters}). */
   private static final int GUARD_CHARACTERS_PER_CHECK = 65_536;
 
@@ -412,13 +419,6 @@ public class FullTextQueryExecutor {
     }
     return null;
   }
-
-  /** {@link RecordCheck#decide}: the record does not match the query. */
-  static final byte NO        = 0;
-  /** {@link RecordCheck#decide}: the record matches the query. */
-  static final byte YES       = 1;
-  /** {@link RecordCheck#decide}: the postings of the record do not tell. */
-  static final byte UNDECIDED = 2;
 
   /**
    * What the index would write for one record: the stored keys of its postings, and the indexed values they come from, one array per
