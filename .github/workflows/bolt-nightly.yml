@@ -49,6 +49,21 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # Every e2e container imports this database when it starts, and the server exits when the download fails: one of the
+      # many downloads of a run failing was enough to turn an e2e job red. Downloaded once, kept in the cache from then on,
+      # and handed to the e2e jobs with the image
+      - name: Restore the e2e dataset
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/OpenBeer.gz
+          key: e2e-dataset-openbeer-v1
+
+      - name: Download the e2e dataset
+        run: |
+          gzip -t /tmp/OpenBeer.gz 2>/dev/null || curl -fsSL --retry 8 --retry-all-errors --connect-timeout 20 --max-time 120 \
+            -o /tmp/OpenBeer.gz https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz
+          gzip -t /tmp/OpenBeer.gz
+
       - name: Save docker image
         run: docker save arcadedata/arcadedb:latest > /tmp/arcadedb-image.tar
 
@@ -59,7 +74,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: arcadedb-docker-image
-          path: /tmp/arcadedb-image.tar
+          path: |
+            /tmp/arcadedb-image.tar
+            /tmp/OpenBeer.gz
           retention-days: 1
           # Docker layers are already compressed; a second pass costs minutes and saves almost nothing.
           compression-level: 0
@@ -138,6 +155,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARCADEDB_DOCKER_IMAGE: arcadedata/arcadedb:latest
+          ARCADEDB_E2E_DATASET: /tmp/OpenBeer.gz
       - name: Convert to matrix JSON
         if: success() || failure()
         # Glob (with nullglob) so both a single aggregate report and any
@@ -197,6 +215,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARCADEDB_DOCKER_IMAGE: arcadedata/arcadedb:latest
+          ARCADEDB_E2E_DATASET: /tmp/OpenBeer.gz
       - name: Convert to matrix JSON
         if: success() || failure()
         run: |
@@ -245,6 +264,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARCADEDB_DOCKER_IMAGE: arcadedata/arcadedb:latest
+          ARCADEDB_E2E_DATASET: /tmp/OpenBeer.gz
       - name: Convert to matrix JSON
         if: success() || failure()
         run: |
@@ -296,6 +316,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARCADEDB_DOCKER_IMAGE: arcadedata/arcadedb:latest
+          ARCADEDB_E2E_DATASET: /tmp/OpenBeer.gz
       - name: Convert to matrix JSON
         if: success() || failure()
         run: |
@@ -352,6 +373,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARCADEDB_DOCKER_IMAGE: arcadedata/arcadedb:latest
+          ARCADEDB_E2E_DATASET: /tmp/OpenBeer.gz
       - name: Convert to matrix JSON
         if: success() || failure()
         run: |
