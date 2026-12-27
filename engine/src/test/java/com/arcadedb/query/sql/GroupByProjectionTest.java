@@ -588,6 +588,33 @@ class GroupByProjectionTest {
             .containsExactlyInAnyOrder(102L, 101L);
     }
 
+    // Regression: #15990
+    @Test
+    void letKeyThatIsUnwoundWithoutBeingProjectedKeepsTheValueOfItsGroup() {
+      database.command("sql", "CREATE DOCUMENT TYPE L");
+      database.transaction(() -> database.command("sql", "INSERT INTO L CONTENT [{\"l\":[1,2]},{\"l\":[1,2]},{\"l\":[3]}]"));
+      // THE LIST OF THE LAST RECORD HAS ONE ELEMENT: UNWINDING IT FOR EVERY GROUP RETURNS ONE ROW OF THE FIRST GROUP INSTEAD OF TWO
+      for (final String clause : List.of("UNWIND $x", "ORDER BY c UNWIND $x"))
+        assertThat(column("SELECT count(*) AS c FROM L LET $x = l GROUP BY $x " + clause, "c")).as(clause)
+            .containsExactlyInAnyOrder(2L, 2L, 1L);
+    }
+
+    // Regression: #15990
+    @Test
+    void dollarColumnNamedAsALetVariableKeepsItsOwnValueWithoutAGroupBy() {
+      assertThat(column("SELECT k AS $x FROM P LET $x = g ORDER BY g DESC, k", "$x")).containsExactly(3, 1, 2);
+      assertThat(column("SELECT k AS $x FROM P LET $x = g UNWIND [1] AS u", "$x")).containsExactlyInAnyOrder(1, 2, 3);
+      assertThat(column("SELECT $x FROM P LET $x = [k, k] ORDER BY g DESC, k UNWIND $x", "$x")).containsExactly(3, 3, 1, 1, 2, 2);
+    }
+
+    // Regression: #15990
+    @Test
+    void unwindAliasNamedAsALetVariableKeepsTheUnwoundValue() {
+      assertThat(column("SELECT k FROM P LET $x = g ORDER BY g DESC, k UNWIND [7, 8] AS $x", "$x")).containsExactly(7, 8, 7, 8, 7, 8);
+      assertThat(column("SELECT k, count(*) AS c FROM P LET $x = g GROUP BY k UNWIND [7, 8] AS $x", "$x"))
+          .containsExactlyInAnyOrder(7, 8, 7, 8, 7, 8);
+    }
+
     @Test
     void theCarriedLetKeyIsNotReturned() {
       for (final String clause : List.of("ORDER BY k", "UNWIND k", "ORDER BY k UNWIND [1] AS c"))
