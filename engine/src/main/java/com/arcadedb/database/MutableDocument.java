@@ -25,6 +25,7 @@ import com.arcadedb.exception.ValidationException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalProperty;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.Property;
@@ -722,6 +723,35 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
 
   public MutableDocument modify() {
     return this;
+  }
+
+  /**
+   * This record as it is now, in an immutable record of the same identity that no later change of this one reaches: for who has to
+   * answer the content of this moment while the transaction goes on writing its working copy (issue #16124). The values of the EXTERNAL
+   * properties are in it too, not in a record of the paired bucket a later write can rewrite.
+   * <p>
+   * It is the same record to whoever compares identities, reads its edges or writes to it: {@link #modify()} on it answers the working
+   * copy of the transaction, and never builds on this content, which its bucket may never have held. It is neither cached by the
+   * transaction nor saved.
+   */
+  public ImmutableDocument snapshot() {
+    final boolean dirtyBefore = dirty;
+    final Binary content;
+    try {
+      if (type instanceof LocalDocumentType localType && localType.hasExternalProperties()) {
+        // The buffer names the records of the paired bucket: rendering the decoded properties writes the values instead
+        checkForLazyLoadingProperties();
+        dirty = true;
+      }
+      content = database.getSerializer().serializeForRead(database, this).getNotReusable();
+    } finally {
+      dirty = dirtyBefore;
+    }
+    content.rewind();
+    final ImmutableDocument snapshot = (ImmutableDocument) database.getRecordFactory()
+        .newImmutableRecord(database, type, rid, ListenerRewrittenBinary.of(content, null), null);
+    snapshot.markNotStoredContent();
+    return snapshot;
   }
 
   @Override

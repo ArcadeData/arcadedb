@@ -32,6 +32,9 @@ package com.arcadedb.database;
  * or a reload that runs no listener, replaces the image with it. {@link #copyOfContent()} is not overridden on purpose: a copy of
  * this content that is written to a page, or handed to another record, must not carry the image of a state the slot has left.
  * {@link #copyOf(Binary)} is the explicit way of the one caller that wants it carried, the copy {@code modify()} builds.
+ * <p>
+ * It also carries the content of a {@link MutableDocument#snapshot()}, which its bucket may never have held: there is no stored image
+ * then, as for a record that was not loaded, and whoever needs one reads the slot (issue #16124).
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
@@ -47,7 +50,8 @@ final class ListenerRewrittenBinary extends Binary {
 
   /**
    * @param content     the content the listener returned, serialized, not reusable and not shared with anything else
-   * @param storedImage the image the record was read as, which this keeps as it is: the caller hands over a private copy
+   * @param storedImage the image the record was read as, which this keeps as it is: the caller hands over a private copy. Null when
+   *                    the record was not read as any
    */
   static Binary of(final Binary content, final Binary storedImage) {
     return new ListenerRewrittenBinary(content, storedImage);
@@ -60,7 +64,7 @@ final class ListenerRewrittenBinary extends Binary {
   static Binary copyOf(final Binary content) {
     final Binary copy = content.copyOfContent();
     return content instanceof ListenerRewrittenBinary rewritten ? new ListenerRewrittenBinary(copy,
-        rewritten.storedImage.copyOfContent()) : copy;
+        rewritten.storedImage != null ? rewritten.storedImage.copyOfContent() : null) : copy;
   }
 
   Binary getStoredImage() {

@@ -3040,7 +3040,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
             + "and its delete. Please retry the operation");
       // THE COPY DETACHES THE IMAGE FROM A PAGE THAT CHANGED UNDER THE CALLER'S; A RECORD READ HERE FIRST IS A VIEW, AS ANY READ IS
       stored = readImage == null ? current : current.copyOfContent();
-    } else if ((document instanceof MutableDocument mutable && mutable.isDirty()) || base.isContentRewrittenByListener()) {
+    } else if (readImage != null && ((document instanceof MutableDocument mutable && mutable.isDirty())
+        || base.isContentRewrittenByListener())) {
       // A RECORD A LISTENER REWROTE ANSWERS WHAT THE LISTENER RETURNED, WHICH IS NOT WHAT THE INDEXES AND THE EXTERNAL VALUES WERE
       // WRITTEN FROM: THE STORED IMAGE IS (ISSUE #12579)
       readImage.rewind();
