@@ -159,6 +159,15 @@ public class AlterTypeStatement extends DDLStatement {
   }
 
   /**
+   * A part of the statement that is applied, or taken back, as a whole: the items from {@code from} to {@code to}, excluded, and then the
+   * edge type settings, null when the part has none.
+   *
+   * @param inOneFrame whether the caller holds one schema frame, and so the database write lock, around the whole part
+   */
+  private record Part(int from, int to, Boolean lightweight, Boolean unique, boolean inOneFrame) {
+  }
+
+  /**
    * the name of the class
    */
   public Identifier name;
@@ -326,19 +335,20 @@ public class AlterTypeStatement extends DDLStatement {
     final Boolean unique = uniqueRequested;
     final Deque<Runnable> undoBeforeFrame = new ArrayDeque<>();
     if (frameStart > 0) {
-      final RuntimeException refusal = applyChanges(context, type, customValues, 0, frameStart, null, null, result, undoBeforeFrame, false);
+      final RuntimeException refusal = applyChanges(context, type, customValues, new Part(0, frameStart, null, null, false), result,
+          undoBeforeFrame);
       if (refusal != null)
         throw refusal;
     }
     if (frameStart < items.size() || lightweight != null || unique != null) {
+      final Part framed = new Part(frameStart, items.size(), lightweight, unique, true);
       final RuntimeException[] refusal = new RuntimeException[1];
       // The async quiescence is taken outside the frame, because the workers need the write lock to commit their batch, and only for
       // what asks for it inside: the link of a super type and the shape of an edge type
       try (final AsyncQuiesce asyncPaused = lightweight != null || unique != null || lastItem("supertype") >= frameStart ?
           context.getDatabase().quiesceAsync() : NOTHING_TO_QUIESCE) {
         context.getDatabase().getSchema().getEmbedded().recordTypeAlteration(
-            () -> refusal[0] = applyChanges(context, type, customValues, frameStart, items.size(), lightweight, unique, result,
-                new ArrayDeque<>(), true));
+            () -> refusal[0] = applyChanges(context, type, customValues, framed, result, new ArrayDeque<>()));
         if (refusal[0] != null)
           throw refusal[0];
       } catch (final RuntimeException e) {
@@ -401,7 +411,11 @@ public class AlterTypeStatement extends DDLStatement {
     return resultSet;
   }
 
-  /** The position of the last item that alters {@code property}, -1 when there is none. */
+  /**
+   * The position of the last item that alters {@code property}, -1 when there is none.
+   *
+   * @param property a value of {@link Item#property}: the keyword of the {@code alterTypeItem} arm in SQLParser.g4
+   */
   private int lastItem(final String property) {
     for (int i = items.size() - 1; i >= 0; i--)
       if (property.equalsIgnoreCase(items.get(i).property))
@@ -410,27 +424,24 @@ public class AlterTypeStatement extends DDLStatement {
   }
 
   /**
-   * Applies the items from {@code from} to {@code to}, excluded, and then the edge type settings, and takes back what it applied when one
-   * of them is refused.
+   * Applies the items and the edge type settings of {@code part}, and takes back what it applied when one of them is refused.
    *
-   * @param undo       receives what takes each applied change back, the last one on top (issue #15441): a refusal that only the item
-   *                   itself can give (the stored records, a strategy the type cannot take, a name an index or a per-type permission
-   *                   refuses) used to leave the items in front of it applied and published
-   * @param inOneFrame whether the caller holds one schema frame, and so the database write lock, around the whole call
+   * @param undo receives what takes each applied change back, the last one on top (issue #15441): a refusal that only the item
+   *             itself can give (the stored records, a strategy the type cannot take, a name an index or a per-type permission
+   *             refuses) used to leave the items in front of it applied and published
    *
    * @return the refusal of a statement that had changes to take back, for the caller to throw once the frame has saved and, under HA,
    * replicated the type as it is now: thrown through the frame it would leave the change and its take-back on this node only. A
    * refusal that comes before any change is thrown from here instead: there is nothing to save nor to replicate
    */
   private RuntimeException applyChanges(final CommandContext context, final DocumentType type, final Object[] customValues,
-      final int from, final int to, final Boolean lightweight, final Boolean unique, final ResultInternal result,
-      final Deque<Runnable> undo, final boolean inOneFrame) {
+      final Part part, final ResultInternal result, final Deque<Runnable> undo) {
     // What the items change besides what they name
     final BucketSelectionStrategy strategyBefore = type.getBucketSelectionStrategy();
     final boolean needsRepartitionBefore = type.isNeedsRepartition();
     final List<Integer> bucketIdsBefore = new ArrayList<>(type.getBucketIds(false));
     // The write lock keeps every other thread from choosing a bucket, but only with locking on (arcadedb.backup.enabled)
-    final boolean canLowerTheFlag = inOneFrame && !needsRepartitionBefore
+    final boolean canLowerTheFlag = part.inOneFrame() && !needsRepartitionBefore
         && context.getDatabase().getConfiguration().getValueAsBoolean(GlobalConfiguration.BACKUP_ENABLED);
     // The last step of a take-back: neither the strategy nor the flag is part of what the items put back
     final Runnable restoreStrategy = () -> restoreStrategy(type, strategyBefore, bucketIdsBefore, canLowerTheFlag);
@@ -441,7 +452,7 @@ public class AlterTypeStatement extends DDLStatement {
       // The CUSTOM items next to each other are set together, in one copy of the type's map and one schema frame: set one by one, each
       // copied the values before it and saved the schema, under the write lock (#14831). A later item sees them all applied
       Map<String, Object> customRun = null;
-      for (int i = from; i < to; i++) {
+      for (int i = part.from(); i < part.to(); i++) {
         final Item item = items.get(i);
         if (item.property == null) {
           if (customRun == null)
@@ -461,7 +472,7 @@ public class AlterTypeStatement extends DDLStatement {
       if (customRun != null)
         setCustomValues(type, customRun, undo);
 
-      if (lightweight != null || unique != null) {
+      if (part.lightweight() != null || part.unique() != null) {
         // An edge type: refused by the caller, before the items, when it is not one
         final LocalEdgeType edgeType = (LocalEdgeType) type;
 
@@ -469,11 +480,11 @@ public class AlterTypeStatement extends DDLStatement {
         // change in separate critical sections, with a window between them for a concurrent DROP INDEX of the very index
         // the alter was about to create. Order inside it matters when both arrive in one statement - the storage shape
         // decides how UNIQUE is enforced, so it is settled first. A refusal leaves the shape as it was, and takes the items back
-        LocalEdgeType.alterShape(context.getDatabase().getSchema().getEmbedded(), edgeType, lightweight, unique);
-        if (lightweight != null)
-          result.setProperty("lightweight", lightweight);
-        if (unique != null)
-          result.setProperty("unique", unique);
+        LocalEdgeType.alterShape(context.getDatabase().getSchema().getEmbedded(), edgeType, part.lightweight(), part.unique());
+        if (part.lightweight() != null)
+          result.setProperty("lightweight", part.lightweight());
+        if (part.unique() != null)
+          result.setProperty("unique", part.unique());
       }
       undo.addLast(restoreStrategy);
       return null;
