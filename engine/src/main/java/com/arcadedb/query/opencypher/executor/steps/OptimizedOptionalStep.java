@@ -51,7 +51,7 @@ import java.util.NoSuchElementException;
  */
 public class OptimizedOptionalStep extends AbstractExecutionStep {
   private static final int FIRST_PART             = 16;
-  /** Below the sources from which a fused chain over an analytical view walks in parallel, which would mix the rows of the input. */
+  /** Bounds the input rows held at once. Also below the 8,192 sources from which a walk over an analytical view runs in parallel, out of order. */
   static final         int MAX_PART               = 4096;
   /** Past this many matches of one input row nothing is remembered: the memory of the memo stays bounded. */
   private static final int MAX_REMEMBERED_MATCHES = 10_000;
@@ -178,6 +178,8 @@ public class OptimizedOptionalStep extends AbstractExecutionStep {
       final long begin = ctx.isProfiling() ? System.nanoTime() : 0;
       try {
         next = fetch();
+        if (next == null)
+          close();
       } finally {
         if (ctx.isProfiling()) {
           if (cost < 0)
