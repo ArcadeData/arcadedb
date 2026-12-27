@@ -18,10 +18,12 @@
  */
 package com.arcadedb.index.fulltext;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database.TRANSACTION_ISOLATION_LEVEL;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.log.Logger;
@@ -58,7 +60,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * Issue #16049: another transaction commits while the answer of a CONTAINSTEXT search is read. The records that still match, as the
  * full-text index matches, stay in the answer, and a record that does not match is not answered. Issue #16074: the same for the
- * answer of SEARCH_INDEX() and SEARCH_FIELDS(), whose query has the whole Lucene syntax.
+ * answer of SEARCH_INDEX() and SEARCH_FIELDS(), whose query has the whole Lucene syntax. Issue #16121: the same for the answer of
+ * SEARCH_INDEX_MORE() and SEARCH_FIELDS_MORE(), whose terms are selected from the source records.
  */
 class FullTextSearchOverlapTest extends TestHelper {
   private static final int    NOTES    = 1_000;
@@ -587,6 +590,302 @@ class FullTextSearchOverlapTest extends TestHelper {
     assertThat(logger.unchecked.getFirst()).isInstanceOf(IndexException.class);
   }
 
+  private static final String MORE_OPTIONS = "{'minTermFreq': 1, 'minDocFreq': 1}";
+  private static final String INDEX_MORE   = "SEARCH_INDEX_MORE('%1$s', [%2$s], " + MORE_OPTIONS + ")";
+  private static final String BODY_MORE    = "SEARCH_FIELDS_MORE(['body'], [%2$s], " + MORE_OPTIONS + ")";
+
+  /** The notes similar to the note 0, which holds the values of all the others: %1$s is the name of the index, %2$s the RID of note 0. */
+  private static final List<Search> MORE_SEARCHES = List.of(
+      function("SEARCH_INDEX_MORE", "(body) FULL_TEXT", INDEX_MORE, body("Java and SQL"), body("cobol")),
+      function("SEARCH_FIELDS_MORE", "(body) FULL_TEXT", BODY_MORE, body("Java and SQL"), body("cobol")),
+      function("BM25", "(body) FULL_TEXT" + BM25, INDEX_MORE, body("java Java sql"), body("javascript")),
+      function("CLASSIC", "(body) FULL_TEXT" + CLASSIC, INDEX_MORE, body("java Java sql"), body("javascript")),
+      function("CLASSIC fields", "(body) FULL_TEXT" + CLASSIC, BODY_MORE, body("java Java sql"), body("javascript")),
+      function("two properties", "(title, body) FULL_TEXT", INDEX_MORE, Map.of("title", "Java", "body", "Java SQL"),
+          Map.of("title", "cobol", "body", "fortran")),
+      function("one of two properties", "(title, body) FULL_TEXT" + CLASSIC, BODY_MORE, Map.of("title", "Java", "body", "Java SQL"),
+          Map.of("title", "cobol", "body", "fortran")),
+      // a token that reads as a qualified key is stored escaped
+      function("escaped token", "(title, body) FULL_TEXT" + WHITESPACE, INDEX_MORE, Map.of("title", "db", "body", "title:java"),
+          Map.of("title", "java", "body", "cobol")),
+      function("stemming", "(body) FULL_TEXT" + ENGLISH, INDEX_MORE, body("running"), body("cobol")),
+      // the analyzer keeps the case and the index folds it: two terms selected, stored under one key
+      function("COLLATE CI", "(body COLLATE CI) FULL_TEXT" + WHITESPACE, INDEX_MORE, body("Java JAVA sql"), body("cobol")),
+      function("items of a list", "(tags BY ITEM) FULL_TEXT", INDEX_MORE, Map.of("tags", List.of("db", "Java", "java sql")),
+          Map.of("tags", List.of("cobol", "fortran"))));
+
+  static Stream<Arguments> moreSearchesAndLevels() {
+    return MORE_SEARCHES.stream()
+        .flatMap(search -> Stream.of(TRANSACTION_ISOLATION_LEVEL.values()).map(level -> Arguments.of(search, level)));
+  }
+
+  static Stream<Search> moreFunctions() {
+    return MORE_SEARCHES.stream().limit(2);
+  }
+
+  static Stream<Arguments> moreFunctionsAndLevels() {
+    return moreSearchesAndLevels().limit(2L * TRANSACTION_ISOLATION_LEVEL.values().length);
+  }
+
+  /** Issue #16121: the note that took the place of a similar one is not similar, and the others keep the score of the search. */
+  @ParameterizedTest(name = "{0}, {1}")
+  @MethodSource("moreSearchesAndLevels")
+  void aReplacedNoteGoesFromAMoreLikeThisSearch(final Search search, final TRANSACTION_ISOLATION_LEVEL level) throws Exception {
+    createNotes(search.index(), search.match());
+    final String sql = "SELECT n, $score AS score, $similarity AS similarity FROM Note WHERE " + moreLikeNoteZero(search) + " = true";
+
+    final Map<Integer, List<Float>> expected = scoresOverlappedBy(level, sql, () -> {
+    });
+    assertThat(expected).containsOnlyKeys(notes(n -> n != 0).toArray(Integer[]::new));
+
+    final long checked = MoreLikeThisRecordCheck.getChecksForTesting();
+    final Map<Integer, List<Float>> answer = scoresOverlappedBy(level, sql, () -> replace(REPLACED, search.other()));
+
+    expected.remove(REPLACED);
+    assertThat(answer).isEqualTo(expected);
+    assertThat(MoreLikeThisRecordCheck.getChecksForTesting()).as("the rows read after the commit are checked").isGreaterThan(checked);
+  }
+
+  /** The note that takes the place of a similar one and holds some of the terms is similar by those, not by the terms of the deleted one. */
+  @ParameterizedTest(name = "{0}, {1}")
+  @MethodSource("moreFunctionsAndLevels")
+  void aReplacedNoteThatHoldsATermIsScoredByItsOwnTerms(final Search search, final TRANSACTION_ISOLATION_LEVEL level) throws Exception {
+    createNotes(search.index(), body("java sql graph tutorial"));
+
+    final Map<Integer, List<Float>> answer = scoresOverlappedBy(level,
+        "SELECT n, $score AS score, $similarity AS similarity FROM Note WHERE " + moreLikeNoteZero(search) + " = true",
+        () -> replace(REPLACED, body("cobol Java")));
+
+    assertThat(answer).containsOnlyKeys(notes(n -> n != 0).toArray(Integer[]::new)).containsEntry(REPLACED, List.of(1f, 0.25f));
+    answer.remove(REPLACED);
+    assertThat(answer.values()).containsOnly(List.of(4f, 1f));
+  }
+
+  @ParameterizedTest(name = "{0}, {1}")
+  @MethodSource("moreFunctionsAndLevels")
+  void aNoteThatLostTheTermsGoesFromAMoreLikeThisSearch(final Search search, final TRANSACTION_ISOLATION_LEVEL level) throws Exception {
+    createNotes(search.index(), body("Java"));
+
+    final List<Integer> answer = searchOverlappedBy(level, "SELECT n FROM Note WHERE " + moreLikeNoteZero(search) + " = true", () -> {
+      inAnotherThread(() -> database.command("sql", "UPDATE Note SET body = 'cobol' WHERE n = 800"));
+      inAnotherThread(() -> database.command("sql", "UPDATE Note SET body = 'still JAVA' WHERE n = 850"));
+      inAnotherThread(() -> database.command("sql", "DELETE FROM Note WHERE n = 950"));
+    });
+
+    assertThat(answer).containsExactlyElementsOf(notes(n -> n != 0 && n != 800 && n != 950));
+  }
+
+  /** In a projection the function answers every row: the replaced note is a row, no match, with no score. */
+  @ParameterizedTest(name = "{0}, {1}")
+  @MethodSource("moreFunctionsAndLevels")
+  void aReplacedNoteIsNoMatchOfAProjectedMoreLikeThisSearch(final Search search, final TRANSACTION_ISOLATION_LEVEL level)
+      throws Exception {
+    createNotes(search.index(), search.match());
+
+    final Map<Integer, List<Object>> answer = new LinkedHashMap<>();
+    database.begin(level);
+    try (final ResultSet rows = database.query("sql", "SELECT n, body, " + moreLikeNoteZero(search)
+        + " AS hit, $score AS score, $similarity AS similarity FROM Note")) {
+      while (rows.hasNext()) {
+        final var row = rows.next();
+        answer.put(row.getProperty("n"),
+            List.of(row.getProperty("body"), row.getProperty("hit"), row.getProperty("score"), row.getProperty("similarity")));
+        if (answer.size() == 1)
+          replace(REPLACED, search.other());
+      }
+    } finally {
+      database.rollback();
+    }
+    assertThat(answer).hasSize(NOTES).containsEntry(REPLACED, List.of("cobol", false, 0f, 0f));
+    assertThat(answer.entrySet().stream().filter(row -> row.getValue().get(1).equals(false)).map(Map.Entry::getKey).toList())
+        .containsExactly(0, REPLACED);
+  }
+
+  /** Each type of a logical index selects its own terms: a record is held to the ones of its type. */
+  @ParameterizedTest
+  @EnumSource(TRANSACTION_ISOLATION_LEVEL.class)
+  void theTypesOfALogicalIndexAreCheckedByAMoreLikeThisSearch(final TRANSACTION_ISOLATION_LEVEL level) throws Exception {
+    database.command("sql", "CREATE VERTEX TYPE Article BUCKETS 1");
+    database.command("sql", "CREATE VERTEX TYPE Post BUCKETS 1");
+    database.command("opencypher", "CREATE FULLTEXT INDEX docs FOR (n:Article|Post) ON EACH [n.body]");
+    readLittleAhead();
+    final AtomicReference<RID> source = new AtomicReference<>();
+    database.transaction(() -> {
+      // the only article that holds sql, a term the posts do not hold: it is selected for the articles alone
+      source.set(database.newVertex("Article").set("n", -1, "body", "Java sql").save().getIdentity());
+      for (int n = 0; n < 2 * NOTES; n++)
+        database.newVertex(n % 2 == 0 ? "Article" : "Post").set("n", n, "body", "Java", "padding", PADDING).save();
+    });
+
+    for (final String type : List.of("Article", "Post")) {
+      final int parity = "Article".equals(type) ? 0 : 1;
+      final List<Integer> answer = searchOverlappedBy(level,
+          "SELECT n FROM " + type + " WHERE SEARCH_INDEX_MORE('docs', [" + source.get() + "], " + MORE_OPTIONS + ") = true", () -> {
+            inAnotherThread(() -> database.command("sql", "UPDATE " + type + " SET body = 'cobol' WHERE n >= 1994"));
+            inAnotherThread(() -> database.command("sql", "UPDATE " + type + " SET body = 'sql' WHERE n IN [1990, 1991]"));
+          });
+      // sql is a term searched among the articles only
+      assertThat(answer).as(type).containsExactlyElementsOf(
+          IntStream.range(0, 1_994).filter(n -> n % 2 == parity && n != 1_991).boxed().toList());
+    }
+  }
+
+  /** A search no commit overlaps checks no record: its rows cost what they did. */
+  @ParameterizedTest
+  @MethodSource("moreFunctions")
+  void aMoreLikeThisSearchNoCommitOverlapsChecksNoRecord(final Search search) {
+    createNotes(search.index(), search.match());
+    final String sql = "SELECT n FROM Note WHERE " + moreLikeNoteZero(search) + " = true";
+
+    final long checked = MoreLikeThisRecordCheck.getChecksForTesting();
+    assertThat(search(sql)).containsExactlyElementsOf(notes(n -> n != 0));
+    database.transaction(() -> assertThat(search(sql)).containsExactlyElementsOf(notes(n -> n != 0)));
+    assertThat(MoreLikeThisRecordCheck.getChecksForTesting()).isEqualTo(checked);
+  }
+
+  @ParameterizedTest(name = "{0}, {1}")
+  @MethodSource("moreFunctionsAndLevels")
+  void theChangesOfTheTransactionItselfCountInAMoreLikeThisSearch(final Search search, final TRANSACTION_ISOLATION_LEVEL level)
+      throws Exception {
+    createNotes(search.index(), body("Java"));
+    final String sql = "SELECT n FROM Note WHERE " + moreLikeNoteZero(search) + " = true";
+
+    final List<Integer> answer = new ArrayList<>();
+    database.begin(level);
+    try {
+      database.command("sql", "UPDATE Note SET body = 'cobol' WHERE n = 5");
+      database.command("sql", "UPDATE Note SET body = 'JAVA again' WHERE n = 6");
+      newNote(NOTES, body("Java")).save();
+      try (final ResultSet rows = database.query("sql", sql)) {
+        answer.add(rows.next().getProperty("n"));
+        inAnotherThread(() -> database.newDocument("Note").set("n", -1, "body", "cobol").save());
+        while (rows.hasNext())
+          answer.add(rows.next().getProperty("n"));
+      }
+    } finally {
+      database.rollback();
+    }
+    assertThat(answer).containsExactlyInAnyOrderElementsOf(IntStream.rangeClosed(1, NOTES).filter(n -> n != 5).boxed().toList());
+  }
+
+  /** A record the analyzer fails on cannot be checked: it stays in the answer, and the log tells it once for the search, not per record. */
+  @Test
+  void aNoteThatCannotBeCheckedStaysInAMoreLikeThisSearchAndIsLogged() throws Exception {
+    createNotes("(body) FULL_TEXT METADATA {\"analyzer\": \"" + FailingAnalyzer.class.getName() + "\"}", body("java"));
+
+    final CapturingLogger logger = new CapturingLogger();
+    final Logger replaced = LogManager.instance().getLogger();
+    LogManager.instance().setLogger(logger);
+    try {
+      final List<Integer> answer = searchOverlappedBy(TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED,
+          "SELECT n FROM Note WHERE " + moreLikeNoteZero(MORE_SEARCHES.getFirst()) + " = true", () -> {
+            replace(REPLACED, body("cobol"));
+            replace(REPLACED - 1, body("cobol"));
+            FailingAnalyzer.failing = true;
+          });
+
+      assertThat(answer).containsExactlyElementsOf(notes(n -> n != 0));
+    } finally {
+      FailingAnalyzer.failing = false;
+      LogManager.instance().setLogger(replaced);
+    }
+    assertThat(logger.unchecked).hasSize(1);
+    assertThat(logger.unchecked.getFirst()).isInstanceOf(IndexException.class);
+  }
+
+  static Stream<Search> functionsOnRids() {
+    // CLASSIC: the rows are not scored from the records themselves
+    return Stream.concat(moreFunctions(),
+        Stream.of(function("SEARCH_INDEX", "(body) FULL_TEXT" + CLASSIC, "SEARCH_INDEX('%1$s', 'java')", body("Java and SQL"), body("cobol"))));
+  }
+
+  /**
+   * The records of a list of RIDs are fetched without their content: a row answered as a match has the values it was a match by, not
+   * the ones of a note that takes its place before the row is read.
+   */
+  @ParameterizedTest
+  @MethodSource("functionsOnRids")
+  void aRowOfAListOfRidsKeepsTheValuesItMatchedBy(final Search search) throws Exception {
+    createNotes(search.index(), search.match());
+    final List<RID> rids = new ArrayList<>();
+    try (final ResultSet rows = database.query("sql", "SELECT FROM Note WHERE n IN [997, 998, 999]")) {
+      rows.forEachRemaining(row -> rids.add(row.getIdentity().orElseThrow()));
+    }
+
+    database.begin(TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+    try (final ResultSet rows = database.query("sql", "SELECT FROM " + rids + " WHERE " + moreLikeNoteZero(search) + " = true")) {
+      final var first = rows.next();
+      replace(997, search.other());
+      replace(998, search.other());
+      assertThat(first.<Integer>getProperty("n")).isEqualTo(997);
+      assertThat(first.<String>getProperty("body")).isEqualTo("Java and SQL");
+
+      final List<Integer> others = new ArrayList<>();
+      while (rows.hasNext())
+        others.add(rows.next().getProperty("n"));
+      assertThat(others).containsExactly(999);
+    } finally {
+      database.rollback();
+    }
+  }
+
+  /** A record an after-read listener filters away is no row of a list of RIDs, as it is none of a scan. */
+  @ParameterizedTest
+  @MethodSource("functionsOnRids")
+  void aNoteAListenerFiltersAwayIsNoMatchOnAListOfRids(final Search search) {
+    createNotes(search.index(), search.match());
+    final String function = moreLikeNoteZero(search);
+    final List<RID> rids = new ArrayList<>();
+    try (final ResultSet rows = database.query("sql", "SELECT FROM Note WHERE n IN [997, 998, 999]")) {
+      rows.forEachRemaining(row -> rids.add(row.getIdentity().orElseThrow()));
+    }
+
+    final AfterRecordReadListener listener = record -> rids.get(1).equals(record.getIdentity()) ? null : record;
+    database.getEvents().registerListener(listener);
+    database.begin(TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+    try {
+      assertThat(search("SELECT n FROM " + rids + " WHERE " + function + " = true")).containsExactly(997, 999);
+    } finally {
+      database.rollback();
+      database.getEvents().unregisterListener(listener);
+    }
+  }
+
+  /**
+   * The rows of a More Like This search are the ones of a scan, which reads up to 1024 records ahead: with this it reads the last notes
+   * after the commits.
+   */
+  private void readLittleAhead() {
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_BATCH_MAX_BYTES, 1_024L);
+  }
+
+  /** The call of a More Like This search whose source is the note 0. */
+  private String moreLikeNoteZero(final Search search) {
+    readLittleAhead();
+    try (final ResultSet rows = database.query("sql", "SELECT FROM Note WHERE n = 0")) {
+      return search.where().formatted(database.getSchema().getType("Note").getAllIndexes(false).iterator().next().getName(),
+          rows.next().getIdentity().orElseThrow());
+    }
+  }
+
+  /** The score and the similarity of the rows by their n, the first one read before the changes. */
+  private Map<Integer, List<Float>> scoresOverlappedBy(final TRANSACTION_ISOLATION_LEVEL level, final String sql, final Changes changes)
+      throws Exception {
+    final Map<Integer, List<Float>> answer = new LinkedHashMap<>();
+    database.begin(level);
+    try (final ResultSet rows = database.query("sql", sql)) {
+      while (rows.hasNext()) {
+        final var row = rows.next();
+        answer.put(row.getProperty("n"), List.of(row.getProperty("score"), row.getProperty("similarity")));
+        if (answer.size() == 1)
+          changes.run();
+      }
+    } finally {
+      database.rollback();
+    }
+    return answer;
+  }
+
   /** The condition of a search, with the name of the one index of the notes where it asks for it. */
   private String condition(final Search search) {
     return search.where().formatted(database.getSchema().getType("Note").getAllIndexes(false).iterator().next().getName());
@@ -620,7 +919,7 @@ class FullTextSearchOverlapTest extends TestHelper {
     }
   }
 
-  /** Keeps the exceptions {@link FullTextKeyCheck} and {@link FullTextRecordCheck} log. */
+  /** Keeps the exceptions {@link FullTextKeyCheck}, {@link FullTextRecordCheck} and {@link MoreLikeThisRecordCheck} log. */
   private static final class CapturingLogger implements Logger {
     private final List<Throwable> unchecked = new CopyOnWriteArrayList<>();
 
@@ -639,7 +938,8 @@ class FullTextSearchOverlapTest extends TestHelper {
     }
 
     private void keep(final Object requester, final Level level, final Throwable exception) {
-      if ((requester instanceof FullTextKeyCheck || requester instanceof FullTextRecordCheck) && level == Level.FINE)
+      if ((requester instanceof FullTextKeyCheck || requester instanceof FullTextRecordCheck
+          || requester instanceof MoreLikeThisRecordCheck) && level == Level.FINE)
         unchecked.add(exception);
     }
 
