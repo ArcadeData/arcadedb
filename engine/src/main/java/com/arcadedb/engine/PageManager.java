@@ -884,7 +884,8 @@ public class PageManager extends LockContext {
     PageManagerFlushThread.DrainOutcome drained;
     while ((drained = thread.waitBacklogOfDatabaseIsFlushed(database, true)) == PageManagerFlushThread.DrainOutcome.SUSPENDED)
       // Another suspender came first while this thread was draining: its pages are deferred until it leaves, so waiting for them would
-      // only run into the timeout (issue #16014). Joined as in the fast path, or drained again if it left meanwhile
+      // only run into the timeout (issue #16014). Joined as in the fast path, or drained again if it left meanwhile.
+      // No spinning: the join is refused only once the suspension ended or is being resumed, and the drain then parks again
       if (joinActiveSuspension(thread, database)) {
         runAlreadySuspended(thread, database, callback);
         return;

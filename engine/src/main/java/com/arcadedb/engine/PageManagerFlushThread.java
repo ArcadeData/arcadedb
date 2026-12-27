@@ -293,7 +293,8 @@ public class PageManagerFlushThread extends Thread {
    * {@link #removeAllPagesOfDatabase} (close/drop) - one bounded entry per open database, not a leak.
    * <p>
    * READ ONLY through the counter a batch carries (issue #6303, item 1), never looked up per page: the key compares
-   * by database PATH, and a batch can outlive its database. See {@link PagesToFlush#flushProgress}.
+   * by database PATH, and a batch can outlive its database. See {@link PagesToFlush#flushProgress}. For a waiter the same comparison is
+   * what makes a wrapper resolve the counter of its embedded database, as in every other map of this class keyed by database.
    */
   final ConcurrentHashMap<BasicDatabase, AtomicLong> flushedPagesPerDatabase = new ConcurrentHashMap<>();
 

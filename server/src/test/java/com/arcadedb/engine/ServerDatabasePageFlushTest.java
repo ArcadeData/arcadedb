@@ -18,18 +18,23 @@
  */
 package com.arcadedb.engine;
 
+import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.engine.PageManagerFlushThread.DrainOutcome;
 import com.arcadedb.exception.PageSnapshotException;
 import com.arcadedb.server.BaseGraphServerTest;
 import com.arcadedb.server.ServerDatabase;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -108,6 +113,34 @@ class ServerDatabasePageFlushTest extends BaseGraphServerTest {
       wrapper.getConfiguration().setValue(GlobalConfiguration.FLUSH_ALL_PAGES_TIMEOUT, timeout);
     }
     pageManager.openSnapshot(wrapper).close();
+  }
+
+  /** The progress of the flush is credited to the embedded database: the wrapper reads the same counter, and its drain ends on it. */
+  @Test
+  @Timeout(120)
+  void theDrainAskedThroughTheWrapperEndsUnderCommitsThatNeverPause() {
+    // Not started: the test plays both the flush and the commits
+    final PageManagerFlushThread notStarted = new PageManagerFlushThread(pageManager, new ContextConfiguration());
+    notStarted.backlogSettleMaxMillis = 50L;
+    final AtomicLong flushed = notStarted.flushedPagesPerDatabase.computeIfAbsent(embedded, k -> new AtomicLong());
+    assertThat(notStarted.flushedPagesPerDatabase.get(wrapper)).isSameAs(flushed);
+
+    final AtomicBoolean committing = new AtomicBoolean(true);
+    notStarted.pageIndex.put(page(new PageId(embedded, 999_888, 0)));
+    final Thread commits = new Thread(() -> {
+      for (int i = 1; committing.get(); i++) {
+        notStarted.pageIndex.put(page(new PageId(embedded, 999_888, i)));
+        notStarted.pageIndex.remove(new PageId(embedded, 999_888, i - 1));
+        flushed.incrementAndGet();
+      }
+    });
+    commits.start();
+    try {
+      assertThat(notStarted.waitBacklogOfDatabaseIsFlushed(wrapper, false)).isEqualTo(DrainOutcome.DRAINED);
+      assertThat(notStarted.hasPendingPagesOfDatabase(wrapper)).isTrue();
+    } finally {
+      committing.set(false);
+    }
   }
 
   @Test

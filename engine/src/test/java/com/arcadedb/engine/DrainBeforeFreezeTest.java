@@ -80,8 +80,10 @@ class DrainBeforeFreezeTest extends TestHelper {
     try {
       insertDocument();
       reader.start();
-      // Only gives a reader that does not wait the time to go ahead: the assertions hold whatever the delay
-      reader.join(300);
+      // Until it is parked in the drain, or it ended because it did not wait
+      while (reader.isAlive() && !isInTheDrain(reader))
+        Thread.sleep(5);
+      assertThat(reader.isAlive()).as("the snapshot must wait for the other reader").isTrue();
     } finally {
       suspended.set(false);
       flush.setSuspended(db, false);
@@ -149,7 +151,7 @@ class DrainBeforeFreezeTest extends TestHelper {
     boolean suspended = false;
     try {
       // Parked in the drain: the page being written keeps it there
-      while (reader.getState() != Thread.State.TIMED_WAITING && reader.isAlive())
+      while (reader.isAlive() && !isInTheDrain(reader))
         Thread.sleep(5);
 
       flush.setSuspended(db, true);
@@ -195,6 +197,13 @@ class DrainBeforeFreezeTest extends TestHelper {
     } finally {
       committing.set(false);
     }
+  }
+
+  private static boolean isInTheDrain(final Thread thread) {
+    for (final StackTraceElement frame : thread.getStackTrace())
+      if (frame.getMethodName().equals("waitBacklogOfDatabaseIsFlushed"))
+        return thread.getState() == Thread.State.TIMED_WAITING;
+    return false;
   }
 
   private MutablePage page(final int pageNumber) {
