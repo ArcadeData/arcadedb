@@ -61,7 +61,8 @@ public class UnionStep extends AbstractExecutionStep {
   private final boolean removeDuplicates;
   // RUNS THE BRANCH OF THE GIVEN INDEX: NULL FOR A STATEMENT-LEVEL UNION, WHICH RUNS IT ON THIS STEP'S CONTEXT
   private final IntFunction<ResultSet> branchRunner;
-  // THE BRANCHES, FROM THE FIRST, WHOSE ROWS ARE READ AFTER A LATER WRITE: THEIR RECORDS ARE LOADED AS THE ROWS LEAVE (ISSUE #16027)
+  // THE BRANCHES, FROM THE FIRST, WHOSE ROWS ARE READ AFTER A LATER WRITE: THEIR RECORDS ARE KEPT AS THEY ARE AS THE ROWS LEAVE
+  // (ISSUES #16027, #16124)
   private final int branchesToLoad;
   private final QueryStatistics aggregatedStatistics = new QueryStatistics();
 
@@ -75,7 +76,8 @@ public class UnionStep extends AbstractExecutionStep {
    * @param queryPlans       execution plans for each subquery
    * @param removeDuplicates true for UNION (dedup), false for UNION ALL
    * @param branchesToLoad   how many branches, from the first, answer rows that are read after a later write: the records these rows
-   *                         hold are loaded before that write runs (issue #16027). 0 when nothing writes after a row is produced
+   *                         hold are loaded (issue #16027), and the working copies among them replaced by a copy of their own
+   *                         (issue #16124), before that write runs. 0 when nothing writes after a row is produced
    * @param context          command context
    */
   public UnionStep(final List<CypherExecutionPlan> queryPlans, final boolean removeDuplicates, final int branchesToLoad,
@@ -109,7 +111,8 @@ public class UnionStep extends AbstractExecutionStep {
       private int bufferIndex = 0;
       private final Set<List<Object>> seenResults = removeDuplicates ? new HashSet<>() : null;
       private final OperationHeapLimit distinctLimit = removeDuplicates ? distinctHeapLimit(context, "UNION") : null;
-      private final LazyRecordLoader recordLoader = branchesToLoad > 0 ? new LazyRecordLoader(guard) : null;
+      // One per branch: what it remembers of a record holds only until the next branch writes
+      private LazyRecordLoader recordLoader = null;
       private boolean finished = false;
       private static final int LINING_PER_ROW  = 0;
       private static final int LINING_IN_ORDER = 1;
@@ -167,6 +170,7 @@ public class UnionStep extends AbstractExecutionStep {
             // instead of freezing one of its own (issue #7052).
             final CypherExecutionPlan branch = queryPlans.get(currentQueryIndex);
             lining = liningOf(branch);
+            recordLoader = currentQueryIndex < branchesToLoad ? new LazyRecordLoader(guard) : null;
             currentResultSet = branchRunner != null ? branchRunner.apply(currentQueryIndex) : branch.execute(context);
             currentQueryIndex++;
           }
@@ -191,8 +195,7 @@ public class UnionStep extends AbstractExecutionStep {
 
               buffer.add(result);
 
-              // The index is already past the branch being read
-              if (currentQueryIndex <= branchesToLoad) {
+              if (recordLoader != null) {
                 recordLoader.load(result);
                 // Handed out one at a time: who holds the rows charges what this one loaded before the next one loads more
                 return;

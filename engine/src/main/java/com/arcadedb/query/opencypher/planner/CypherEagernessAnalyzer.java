@@ -2080,10 +2080,17 @@ public final class CypherEagernessAnalyzer {
   private final class WholeEntityReadCollector implements CypherExpressionWalker.Visitor {
     private final boolean     nested;
     private final Set<String> shadowed;
+    // the names the bodies around the expression bind themselves, see withBoundBy()
+    private final Set<String> bodyBound;
 
     private WholeEntityReadCollector(final boolean nested, final Set<String> shadowed) {
+      this(nested, shadowed, Set.of());
+    }
+
+    private WholeEntityReadCollector(final boolean nested, final Set<String> shadowed, final Set<String> bodyBound) {
       this.nested = nested;
       this.shadowed = shadowed;
+      this.bodyBound = bodyBound;
     }
 
     @Override
@@ -2091,6 +2098,9 @@ public final class CypherEagernessAnalyzer {
       if (!(expression instanceof VariableExpression variable))
         return;
       final String name = variable.getVariableName();
+      // a value of the outer query a body imports and does not bind again holds no record in the body either (issue #16131)
+      if (nested && name != null && !shadowed.contains(name) && !bodyBound.contains(name) && nonRecordVariables.contains(name))
+        return;
       final boolean known = !nested && name != null && !shadowed.contains(name);
       observePropertyRead(pendingPropertyReads, known ? name : null, null, null);
       if (!known || !nonRecordVariables.contains(name))
@@ -2099,14 +2109,14 @@ public final class CypherEagernessAnalyzer {
 
     @Override
     public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement statement) {
-      return new WholeEntityReadCollector(true, shadowed);
+      return new WholeEntityReadCollector(true, shadowed, withBoundBy(bodyBound, statement));
     }
 
     @Override
     public CypherExpressionWalker.Visitor forLocalBindings(final String... variables) {
       final Set<String> local = new HashSet<>(shadowed);
       local.addAll(Arrays.asList(variables));
-      return new WholeEntityReadCollector(nested, local);
+      return new WholeEntityReadCollector(nested, local, bodyBound);
     }
 
     @Override
@@ -2114,7 +2124,7 @@ public final class CypherEagernessAnalyzer {
       if (entry.getType() == ClauseEntry.ClauseType.FOREACH) {
         final Set<String> local = new HashSet<>(shadowed);
         local.add(((ForeachClause) entry.getClause()).getVariable());
-        return new WholeEntityReadCollector(nested, local);
+        return new WholeEntityReadCollector(nested, local, bodyBound);
       }
       return this;
     }
@@ -2405,10 +2415,17 @@ public final class CypherEagernessAnalyzer {
     if (!(value instanceof Collection<?> rows))
       return false;
     for (final Object row : rows)
-      if (row != null && !(row instanceof String) && !(row instanceof Number) && !(row instanceof Boolean)
-          && (!(row instanceof Map) || row instanceof Identifiable))
+      if (row != null && !isScalar(row) && (!(row instanceof Map) || row instanceof Identifiable))
         return false;
     return true;
+  }
+
+  private boolean isScalarParameter(final ParameterExpression parameter) {
+    return parameters != null && isScalar(parameters.get(parameter.getParameterName()));
+  }
+
+  private static boolean isScalar(final Object value) {
+    return value instanceof String || value instanceof Number || value instanceof Boolean;
   }
 
   /**
@@ -2791,9 +2808,11 @@ public final class CypherEagernessAnalyzer {
 
   /**
    * Whether {@code expression} is built from literals alone (a literal list, {@code range(1, 10)}), or from the answer of a function
-   * that is a scalar whatever it is handed ({@code id(r)}, {@code size(l)}), so it cannot evaluate to a record.
+   * that is a scalar whatever it is handed ({@code id(r)}, {@code size(l)}), so it cannot evaluate to a record. A parameter whose
+   * value is a scalar in the execution being planned counts as the literal it stands for: from its second execution on, the literals
+   * of a statement are parameters (issue #16131).
    */
-  private static boolean cannotHoldRecord(final Expression expression) {
+  private boolean cannotHoldRecord(final Expression expression) {
     final boolean[] reachesRecord = { false };
     // what a function that answers a scalar is handed does not change that its answer holds no record
     final ScalarOperands scalars = new ScalarOperands(true);
@@ -2802,7 +2821,8 @@ public final class CypherEagernessAnalyzer {
       public void visit(final Expression nested) {
         if (scalars.isSpared(nested))
           return;
-        if (nested instanceof VariableExpression || nested instanceof PropertyReadExpression || nested instanceof ParameterExpression)
+        if (nested instanceof VariableExpression || nested instanceof PropertyReadExpression
+            || (nested instanceof ParameterExpression parameter && !isScalarParameter(parameter)))
           reachesRecord[0] = true;
       }
 

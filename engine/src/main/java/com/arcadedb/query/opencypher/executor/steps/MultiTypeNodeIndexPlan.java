@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.engine.Bucket;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
@@ -170,6 +171,27 @@ public final class MultiTypeNodeIndexPlan {
             return false;
     }
     return true;
+  }
+
+  /**
+   * Whether the plan walks the buckets of a seek its values key: a FLOAT against the DOUBLE keys of an index with no key order equals
+   * several of them, which such an index cannot find ({@link MultiTypeNodeLookup#lookupByKey}, #15884).
+   */
+  public boolean walksForALooseKey(final Map<String, Object> pinned) {
+    try {
+      for (int p = 0; p < parts.size(); p++) {
+        final Part part = parts.get(p);
+        if (part.isSeek())
+          for (int i = 0; i < part.propertyNames().length; i++)
+            if (FloatingKeyBound.canBeLoose(part.keyTypes()[i])
+                && FloatingKeyBound.isLoose(part.keyTypes()[i].getBinaryType(), pinned.get(part.propertyNames()[i]))
+                && !part.index().supportsOrderedIterations())
+              return true;
+      }
+      return false;
+    } catch (final IndexException e) {
+      return true; // dropped or rebuilt since the plan named it: its buckets are walked
+    }
   }
 
   /** {@link #seeksAreKeyableBy} for the keys of a list: every key can be keyed by every seek. */

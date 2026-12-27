@@ -126,6 +126,8 @@ public class SubqueryStep extends AbstractExecutionStep {
   private boolean streamBody;
   // SET BY THE PLANNER WHEN A LATER CLAUSE READS WHAT THE BODY WRITES: THE BODY RUNS FOR EVERY ROW BEFORE THE FIRST ONE IS HANDED ON
   private boolean drainInput;
+  // SET BY THE PLANNER WHEN A LATER CLAUSE WRITES TOO AND NONE READS WHAT THE BODY WRITES
+  private boolean oneRowAtATime;
   // THE BODY RESULT SET BEING STREAMED, CLOSED WHEN IT ENDS OR WHEN THE CONSUMER STOPS EARLY
   private ResultSet streamedBody;
   // THE BODY'S PLAN, BUILT ON THE FIRST OUTER ROW AND RUN FOR EVERY LATER ONE (ISSUE #12136)
@@ -327,6 +329,15 @@ public class SubqueryStep extends AbstractExecutionStep {
     this.drainInput = true;
   }
 
+  /**
+   * Called when no clause after this one reads what the body writes but one of them writes too: the rows are handed out one at a
+   * time, so the body of a row and the writes the clauses after it make for that row run before the body of the next row, as in
+   * Neo4j (issue #16131).
+   */
+  public void streamRowsOneAtATime() {
+    this.oneRowAtATime = true;
+  }
+
   @Override
   public ResultSet syncPull(final CommandContext context, final int nRecords) throws TimeoutException {
     // What an earlier pull of this step still holds goes back before this one counts its own rows
@@ -370,7 +381,7 @@ public class SubqueryStep extends AbstractExecutionStep {
         if (finished)
           return false;
         try {
-          fetchMore(nRecords);
+          fetchMore(oneRowAtATime ? 1 : nRecords);
         } catch (final RuntimeException | Error e) {
           // A failed drain hands out nothing: its rows go with their charge
           if (drainInput)
