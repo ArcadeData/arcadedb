@@ -22,8 +22,11 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
+import com.arcadedb.database.async.DatabaseAsyncTask;
 import com.arcadedb.database.async.ErrorCallback;
 import com.arcadedb.engine.Bucket;
+import com.arcadedb.event.AfterRecordReadListener;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
@@ -36,6 +39,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -310,6 +314,228 @@ class AsyncNewEdgeTest extends TestHelper {
     // count(@rid) SCANS THE RECORDS: count(*) READS A CACHED COUNTER AND WOULD NOT SAY HOW MANY EDGE RECORDS THERE ARE
     try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS n FROM F")) {
       assertThat(rs.next().<Long>getProperty("n")).isEqualTo((long) edges);
+    }
+  }
+
+  // Regression: #15856
+  @Test
+  @Timeout(120)
+  void anEdgeRolledBackWithItsBatchLeavesNoIncomingEntry() throws Exception {
+    createCrossSlotSchema();
+    database.command("sql", "CREATE PROPERTY F.w INTEGER (MANDATORY TRUE)").close();
+    final RID a = newVertexInSlot(0);
+    final RID b = newVertexInSlot(1);
+    final AtomicInteger reported = new AtomicInteger();
+    final AtomicInteger errors = new AtomicInteger();
+    async.onError((ErrorCallback) e -> errors.incrementAndGet());
+
+    // The source's worker is held until both tasks are queued, and its batch fails at the second one
+    final CountDownLatch release = hold(0);
+    async.newEdge(a.asVertex(), "F", b, false, (edge, createdSource, createdDestination) -> reported.incrementAndGet(), "w", 1);
+    async.scheduleTask(0, sleeping(300), true, 0);
+    async.newEdge(a.asVertex(), "F", b, false, (edge, createdSource, createdDestination) -> reported.incrementAndGet());
+    release.countDown();
+    async.waitCompletion();
+
+    assertThat(errors.get()).isEqualTo(1);
+    assertThat(reported.get()).as("an edge that was never stored is not reported").isZero();
+    assertThat(b.asVertex().countEdges(Vertex.DIRECTION.IN, "F")).isZero();
+    assertThat(a.asVertex().countEdges(Vertex.DIRECTION.OUT, "F")).isZero();
+    assertCheckDatabaseClean();
+  }
+
+  // Regression: #15856
+  @Test
+  @Timeout(120)
+  void aDestinationDeletedMeanwhileDoesNotCostTheOtherEdgesOfTheBatch() throws Exception {
+    createCrossSlotSchema();
+    final RID a = newVertexInSlot(0);
+    final RID b = newVertexInSlot(1);
+    final RID gone = newVertexInSlot(1);
+    final RID c = newVertexInSlot(1);
+    final List<RID> reported = new CopyOnWriteArrayList<>();
+    final AtomicInteger errors = new AtomicInteger();
+    async.onError((ErrorCallback) e -> errors.incrementAndGet());
+
+    final CountDownLatch release = hold(1);
+    for (final RID to : List.of(b, gone, c))
+      async.newEdge(a.asVertex(), "F", to, false, (edge, createdSource, createdDestination) -> reported.add(edge.getIn()));
+    waitForCommittedEdges(3);
+    database.transaction(() -> gone.asVertex().delete());
+    release.countDown();
+    async.waitCompletion();
+
+    assertThat(errors.get()).isEqualTo(1);
+    assertThat(reported).containsExactly(b, c);
+    assertThat(inEdges(b, "F")).hasSize(1);
+    assertThat(inEdges(c, "F")).hasSize(1);
+    assertThat(outEdges(a, "F")).as("the edge to the deleted vertex goes with it").hasSize(2);
+    assertCheckDatabaseClean();
+  }
+
+  // Regression: #15856
+  @Test
+  @Timeout(120)
+  void anEdgeDeletedBeforeItsIncomingSideIsWiredGetsNone() throws Exception {
+    createCrossSlotSchema();
+    final RID a = newVertexInSlot(0);
+    final RID b = newVertexInSlot(1);
+
+    final CountDownLatch release = hold(1);
+    async.newEdge(a.asVertex(), "F", b, false, null);
+    waitForCommittedEdges(1);
+    database.transaction(() -> outEdges(a, "F").getFirst().asEdge().delete());
+    release.countDown();
+    async.waitCompletion();
+
+    assertThat(b.asVertex().countEdges(Vertex.DIRECTION.IN, "F")).isZero();
+    assertCheckDatabaseClean();
+  }
+
+  // Regression: #12655
+  @Test
+  @Timeout(120)
+  void aConflictWhileWiringTheIncomingSideIsRetried() {
+    createCrossSlotSchema();
+    final RID a = newVertexInSlot(0);
+    final RID b = newVertexInSlot(1);
+    final AtomicInteger conflicts = new AtomicInteger();
+    final AtomicInteger reported = new AtomicInteger();
+    final AtomicInteger errors = new AtomicInteger();
+    async.onError((ErrorCallback) e -> errors.incrementAndGet());
+
+    // The worker of the destination reads each edge right before it wires it: the second edge conflicts in the first two attempts
+    final AtomicInteger reads = new AtomicInteger();
+    final AfterRecordReadListener conflict = record -> {
+      if (reads.incrementAndGet() % 2 == 0 && conflicts.get() < 2) {
+        conflicts.incrementAndGet();
+        throw new ConcurrentModificationException("conflict");
+      }
+      return record;
+    };
+    database.getSchema().getType("F").getEvents().registerListener(conflict);
+    try {
+      for (int i = 0; i < 3; i++)
+        async.newEdge(a.asVertex(), "F", b, false, (edge, createdSource, createdDestination) -> reported.incrementAndGet());
+      async.waitCompletion();
+    } finally {
+      database.getSchema().getType("F").getEvents().unregisterListener(conflict);
+    }
+
+    assertThat(conflicts.get()).as("the conflicts were hit").isEqualTo(2);
+    assertThat(errors.get()).isZero();
+    assertThat(reported.get()).as("each edge is reported once, whatever the attempts").isEqualTo(3);
+    assertThat(inEdges(b, "F")).hasSize(3).doesNotHaveDuplicates();
+    assertCheckDatabaseClean();
+  }
+
+  // Regression: #15856, #12655
+  @Test
+  @Timeout(120)
+  void aFailingCallbackLeavesEveryEdgeWired() {
+    createCrossSlotSchema();
+    final RID a = newVertexInSlot(0);
+    final RID b = newVertexInSlot(1);
+    final AtomicInteger reported = new AtomicInteger();
+    final AtomicInteger errors = new AtomicInteger();
+    async.onError((ErrorCallback) e -> errors.incrementAndGet());
+
+    for (int i = 0; i < 3; i++)
+      async.newEdge(a.asVertex(), "F", b, false, (edge, createdSource, createdDestination) -> {
+        if (reported.incrementAndGet() == 2)
+          throw new IllegalStateException("callback");
+      });
+    async.waitCompletion();
+
+    assertThat(reported.get()).isEqualTo(3);
+    assertThat(errors.get()).isEqualTo(1);
+    assertThat(inEdges(b, "F")).hasSize(3).doesNotHaveDuplicates();
+    assertCheckDatabaseClean();
+  }
+
+  // Regression: #15856
+  @Test
+  @Timeout(120)
+  void whatACallbackWritesIsCommitted() {
+    createCrossSlotSchema();
+    final RID a = newVertexInSlot(0);
+    final RID b = newVertexInSlot(1);
+    async.newEdge(a.asVertex(), "F", b, false, (edge, createdSource, createdDestination) -> database.newVertex("V").save());
+    async.waitCompletion();
+    assertThat(database.countType("V", true)).isEqualTo(3L);
+  }
+
+  // Regression: #15856
+  @Test
+  @Timeout(120)
+  void closingTheDatabaseWiresTheEdgesOfTheLastBatch() {
+    createCrossSlotSchema();
+    final RID a = newVertexInSlot(0);
+    final RID b = newVertexInSlot(1);
+    for (int i = 0; i < 20; i++) {
+      async.newEdge(a.asVertex(), "F", b, false, null);
+      async.newEdge(b.asVertex(), "F", a, false, null);
+    }
+    reopenDatabase();
+
+    for (final RID rid : List.of(a, b)) {
+      assertThat(database.lookupByRID(rid, true).asVertex().countEdges(Vertex.DIRECTION.OUT, "F")).isEqualTo(20L);
+      assertThat(database.lookupByRID(rid, true).asVertex().countEdges(Vertex.DIRECTION.IN, "F")).isEqualTo(20L);
+    }
+    assertCheckDatabaseClean();
+  }
+
+  /** Keeps the worker of {@code slot} busy until the latch is released. */
+  private CountDownLatch hold(final int slot) throws InterruptedException {
+    final CountDownLatch held = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    async.scheduleTask(slot, task(() -> {
+      held.countDown();
+      release.await();
+    }), true, 0);
+    held.await();
+    return release;
+  }
+
+  private static DatabaseAsyncTask sleeping(final long ms) {
+    return task(() -> Thread.sleep(ms));
+  }
+
+  private static DatabaseAsyncTask task(final Callable body) {
+    return new DatabaseAsyncTask() {
+      @Override
+      public void execute(final DatabaseAsyncExecutorImpl.AsyncThread worker, final DatabaseInternal db) {
+        try {
+          body.run();
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+
+      @Override
+      public boolean requiresActiveTx() {
+        return false;
+      }
+
+      @Override
+      public boolean writesToSharedBatch() {
+        return false;
+      }
+    };
+  }
+
+  private interface Callable {
+    void run() throws InterruptedException;
+  }
+
+  /** The batch of an idle worker is committed by itself. */
+  private void waitForCommittedEdges(final long expected) throws InterruptedException {
+    while (true) {
+      try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS n FROM F")) {
+        if (rs.next().<Long>getProperty("n") == expected)
+          return;
+      }
+      Thread.sleep(20);
     }
   }
 
