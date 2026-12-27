@@ -601,8 +601,7 @@ class WholeNumberArgumentsTest {
         Map.entry("function/sql/graph/SQLFunctionAstar#internalExecute: l2i", 1),
         Map.entry("function/sql/vector/SQLFunctionVectorDiscover#execute: l2i", 1),
         // a float score of the index turned into the int score of the cursor entry
-        Map.entry("function/sql/text/SQLFunctionSearchFieldsMore#execute: f2i", 1),
-        Map.entry("function/sql/text/SQLFunctionSearchIndexMore#execute: f2i", 1),
+        Map.entry("function/sql/text/MoreLikeThisFunctionSearch#allMatches: java/lang/Float.intValue", 1),
         // produce quantized codes from values the function computed itself (bits packed into bytes, round() in [0, 255])
         Map.entry("function/sql/vector/SQLFunctionVectorQuantizeBinary#execute: i2b", 1),
         Map.entry("function/sql/vector/SQLFunctionVectorQuantizeInt8#execute: i2b", 1),
