@@ -553,6 +553,194 @@ class CypherUnionTest {
   }
 
   /**
+   * Issue #16026: a braced UNION is a query like any other, so it can be a branch of the UNION that is the body of a subquery. Every
+   * rule about a branch holds for the queries the braced UNION combines, at any depth.
+   */
+  @Nested
+  class BracedUnionBranch extends TestHelper {
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> database.command("opencypher", "CREATE (:P {id: 1}), (:P {id: 2})"));
+    }
+
+    @Test
+    void theBracedUnionIsTheFirstTheMiddleOrTheLastBranch() {
+      assertThat(values("CALL { { RETURN 1 AS i UNION ALL RETURN 2 AS i } UNION RETURN 3 AS i } RETURN i")).containsExactly(1L, 2L, 3L);
+      assertThat(values("CALL { RETURN 1 AS i UNION { RETURN 2 AS i UNION ALL RETURN 3 AS i } UNION RETURN 4 AS i } RETURN i"))
+          .containsExactly(1L, 2L, 3L, 4L);
+      assertThat(values("CALL { RETURN 1 AS i UNION { RETURN 2 AS i UNION ALL RETURN 3 AS i } } RETURN i")).containsExactly(1L, 2L, 3L);
+    }
+
+    @Test
+    void bracedUnionsNestAtAnyDepth() {
+      assertThat(values("""
+          CALL {
+            { { RETURN 1 AS i UNION ALL RETURN 2 AS i } UNION ALL { RETURN 3 AS i UNION ALL RETURN 4 AS i } } UNION ALL RETURN 5 AS i
+          } RETURN i""")).containsExactly(1L, 2L, 3L, 4L, 5L);
+    }
+
+    @Test
+    void eachUnionRemovesTheDuplicatesOfItsOwnBranchesOnly() {
+      assertThat(values("CALL { { RETURN 1 AS i UNION ALL RETURN 1 AS i } UNION RETURN 1 AS i } RETURN i")).containsExactly(1L);
+      assertThat(values("CALL { { RETURN 1 AS i UNION RETURN 1 AS i } UNION ALL RETURN 1 AS i } RETURN i")).containsExactly(1L, 1L);
+    }
+
+    @Test
+    void aScopeClauseImportsIntoEveryQuery() {
+      assertThat(values("UNWIND [10, 20] AS x CALL (x) { { RETURN x AS i UNION ALL RETURN x + 1 AS i } UNION RETURN x + 2 AS i } RETURN i"))
+          .containsExactly(10L, 11L, 12L, 20L, 21L, 22L);
+      assertThat(values("UNWIND [10] AS x CALL (*) { { RETURN x AS i UNION ALL RETURN x + 1 AS i } UNION RETURN x + 2 AS i } RETURN i"))
+          .containsExactly(10L, 11L, 12L);
+    }
+
+    @Test
+    void everyQueryImportsWithItsOwnWith() {
+      assertThat(values("""
+          UNWIND [1, 2] AS x WITH x, x * 10 AS y
+          CALL {
+            RETURN 0 AS i UNION ALL { WITH x RETURN x AS i UNION ALL { WITH y RETURN y AS i UNION ALL WITH * RETURN x + y AS i } }
+            UNION ALL WITH y RETURN y + 5 AS i
+          } RETURN i""")).containsExactly(0L, 1L, 10L, 11L, 15L, 0L, 2L, 20L, 22L, 25L);
+    }
+
+    /** The x of the second query is its own: seeded with what its sibling imports, the MATCH was held to the outer node. */
+    @Test
+    void aQueryDoesNotSeeWhatOnlyItsSiblingImports() {
+      assertThat(values("""
+          MATCH (x:P {id: 1})
+          CALL {
+            { WITH x RETURN x.id + 100 AS i UNION ALL MATCH (x:P) RETURN x.id AS i ORDER BY i } UNION ALL RETURN 7 AS i
+          } RETURN i""")).containsExactly(101L, 1L, 2L, 7L);
+    }
+
+    @Test
+    void anOuterVariableNotImportedIsUndefined() {
+      for (final String query : List.of(
+          "UNWIND [1] AS x CALL { { RETURN 1 AS i UNION ALL RETURN x AS i } UNION RETURN 3 AS i } RETURN i",
+          "UNWIND [1] AS x CALL { { WITH x RETURN x AS i UNION ALL RETURN x AS i } UNION RETURN 3 AS i } RETURN i",
+          "UNWIND [1] AS x WITH x, 2 AS y CALL (y) { { RETURN y AS i UNION ALL RETURN x AS i } UNION RETURN 3 AS i } RETURN i",
+          "RETURN COUNT { { RETURN 1 AS i UNION ALL RETURN x AS i } UNION RETURN 3 AS i } AS i"))
+        assertThatThrownBy(() -> values(query)).as(query).isInstanceOf(CommandParsingException.class)
+            .hasMessageContaining("UndefinedVariable").hasMessageContaining("'x'");
+    }
+
+    @Test
+    void aStarReturnsTheScopeOfTheFirstQuery() {
+      assertThat(values("CALL { { UNWIND [1, 2] AS i RETURN * UNION ALL RETURN 3 AS i } UNION RETURN 4 AS i } RETURN i"))
+          .containsExactly(1L, 2L, 3L, 4L);
+      assertThat(values("CALL { { UNWIND [1, 2] AS i RETURN * UNION ALL RETURN 3 AS i } UNION RETURN 4 AS i } RETURN *"))
+          .containsExactly(1L, 2L, 3L, 4L);
+      assertThat(values("{ UNWIND [1, 2] AS i RETURN * UNION ALL RETURN 3 AS i } UNION RETURN 4 AS i")).containsExactly(1L, 2L, 3L, 4L);
+    }
+
+    @Test
+    void aStarThatHandsBackAnOuterNameNeedsEveryQueryToImportIt() {
+      assertThat(values("UNWIND [1] AS i CALL { { WITH i RETURN * UNION ALL WITH i RETURN * } UNION ALL WITH i RETURN * } RETURN i"))
+          .containsExactly(1L, 1L, 1L);
+      assertThatThrownBy(() -> values(
+          "UNWIND [1] AS i CALL { { WITH i RETURN * UNION ALL UNWIND [5] AS i RETURN * } UNION ALL WITH i RETURN * } RETURN i"))
+          .isInstanceOf(CommandParsingException.class).hasMessageContaining("VariableAlreadyBound");
+    }
+
+    @Test
+    void anOptionalCallThatAnswersNothingBindsTheColumnsToNull() {
+      final List<Result> rows = rows(
+          "OPTIONAL CALL { { UNWIND [] AS i RETURN * UNION ALL UNWIND [] AS i RETURN i } UNION UNWIND [] AS i RETURN i } RETURN *");
+      assertThat(rows).hasSize(1);
+      assertThat(rows.getFirst().getPropertyNames()).containsExactly("i");
+      assertThat(rows.getFirst().<Object>getProperty("i")).isNull();
+    }
+
+    @Test
+    void theQueriesWriteTheNodesTheyImport() {
+      database.transaction(() -> assertThat(commandValues("""
+          MATCH (a:P {id: 1}), (b:P {id: 2})
+          CALL {
+            { WITH a SET a.v = 10 RETURN a.v AS i UNION ALL WITH b SET b.v = 20 RETURN b.v AS i } UNION ALL CREATE (:Q {v: 30}) RETURN 30 AS i
+          } RETURN i""")).containsExactly(10L, 20L, 30L));
+      assertThat(values("MATCH (n:P) RETURN n.v AS i ORDER BY i")).containsExactly(10L, 20L);
+      assertThat(values("MATCH (n:Q) RETURN n.v AS i")).containsExactly(30L);
+    }
+
+    @Test
+    void aUnitBodyKeepsTheOuterRows() {
+      database.transaction(() -> assertThat(commandValues(
+          "UNWIND [1, 2] AS i CALL (i) { { CREATE (:Q {v: i}) UNION ALL CREATE (:Q {v: i * 10}) } UNION ALL CREATE (:Q {v: i * 100}) } RETURN i"))
+          .containsExactly(1L, 2L));
+      assertThat(values("MATCH (n:Q) RETURN n.v AS i ORDER BY i")).containsExactly(1L, 2L, 10L, 20L, 100L, 200L);
+    }
+
+    @Test
+    void aStatementOfUnitQueriesRuns() {
+      database.transaction(
+          () -> database.command("opencypher", "{ CREATE (:Q {v: 1}) UNION ALL CREATE (:Q {v: 2}) } UNION ALL CREATE (:Q {v: 3})").close());
+      assertThat(values("MATCH (n:Q) RETURN n.v AS i ORDER BY i")).containsExactly(1L, 2L, 3L);
+    }
+
+    @Test
+    void theSubqueryExpressionsTakeABracedUnion() {
+      assertThat(values("MATCH (n:P) RETURN COUNT { { RETURN n.id AS v UNION ALL RETURN 7 AS v } UNION RETURN 2 AS v } AS i ORDER BY i"))
+          .containsExactly(2L, 3L);
+      assertThat(rows("MATCH (n:P) RETURN COLLECT { { RETURN n.id AS v UNION ALL RETURN 7 AS v } UNION ALL RETURN 8 AS v } AS i ORDER BY n.id")
+          .getFirst().<List<Object>>getProperty("i")).extracting(v -> ((Number) v).longValue()).containsExactly(1L, 7L, 8L);
+      assertThat(values("""
+          MATCH (n:P)
+          WHERE EXISTS { { MATCH (m:P) WHERE m.id = n.id AND m.id = 2 RETURN m.id AS v UNION ALL MATCH (m:None) RETURN m.id AS v }
+                         UNION MATCH (m:None) RETURN m.id AS v }
+          RETURN n.id AS i""")).containsExactly(2L);
+    }
+
+    /** What the queries return is typed at run time, so IN compares it as a one-element list, as it does without the braces. */
+    @Test
+    void inOverAReturnedStoredValue() {
+      final String tail = " RETURN 1 IN x AS i";
+      final List<Object> braced = rows(
+          "MATCH (n:P) CALL (n) { { RETURN n.id AS x UNION ALL RETURN n.id AS x } UNION ALL RETURN n.id AS x }" + tail).stream()
+          .map(row -> row.getProperty("i")).toList();
+      final List<Object> flat = rows(
+          "MATCH (n:P) CALL (n) { RETURN n.id AS x UNION ALL RETURN n.id AS x UNION ALL RETURN n.id AS x }" + tail).stream()
+          .map(row -> row.getProperty("i")).toList();
+      assertThat(braced).containsExactlyInAnyOrder(true, true, true, false, false, false).isEqualTo(flat);
+    }
+
+    @Test
+    void theFirstQueryNamesTheColumnOrderEvenWhenItAnswersNoRow() {
+      final String union = "{ UNWIND [] AS i RETURN 1 AS x, 2 AS y UNION ALL UNWIND [] AS i RETURN 1 AS x, 2 AS y } "
+          + "UNION ALL RETURN 20 AS y, 10 AS x";
+      assertThat(rows(union).getFirst().getPropertyNames()).containsExactly("x", "y");
+    }
+
+    @Test
+    void everyQueryAnswersTheSameColumns() {
+      for (final String union : List.of("{ RETURN 1 AS x UNION ALL RETURN 2 AS x } UNION RETURN 3 AS y",
+          "{ RETURN 1 AS x UNION ALL RETURN 2 AS y } UNION RETURN 3 AS x"))
+        for (final String query : List.of(union, "CALL { " + union + " } RETURN 1 AS i"))
+          assertThatThrownBy(() -> rows(query)).as(query).isInstanceOf(CommandParsingException.class)
+              .hasMessageContaining("same return column names");
+    }
+
+    private List<Long> values(final String query) {
+      return longs(rows(query));
+    }
+
+    private List<Long> commandValues(final String command) {
+      try (final ResultSet resultSet = database.command("opencypher", command)) {
+        return longs(resultSet.stream().toList());
+      }
+    }
+
+    private static List<Long> longs(final List<Result> rows) {
+      return rows.stream().map(row -> row.<Number>getProperty("i").longValue()).toList();
+    }
+
+    private List<Result> rows(final String query) {
+      try (final ResultSet resultSet = database.query("opencypher", query)) {
+        return resultSet.stream().toList();
+      }
+    }
+  }
+
+  /**
    * Issue #16027: a row of an earlier branch answers its nodes and relationships as that branch read them, whatever a later branch
    * deletes or writes, and whether the earlier branch happened to load their records or not.
    */
@@ -614,6 +802,19 @@ class CypherUnionTest {
           assertAnswers("UNWIND [1] AS k CALL (k) { " + statement + " } RETURN i", expected);
         }
       }
+    }
+
+    /** The earlier branch, or the one that deletes, can be a braced UNION (issue #16026). */
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "{ MATCH (a:A)-[:R]->(n) RETURN n AS i UNION ALL RETURN 2 AS i } UNION ALL " + DELETE_NODE,
+        "MATCH (a:A)-[:R]->(n) RETURN n AS i UNION ALL { RETURN 2 AS i UNION ALL " + DELETE_NODE + " }",
+        "{ MATCH (a:A)-[:R]->(n) RETURN n AS i UNION ALL " + DELETE_NODE + " } UNION ALL RETURN 2 AS i" })
+    void answersWhatALaterBranchDeletesWithABracedUnion(final String statement) {
+      assertAnswers(statement, NODE);
+      assertAnswers("PROFILE " + statement, NODE);
+      assertAnswers("CALL { " + statement + " } RETURN i", NODE);
+      assertAnswers("UNWIND [1] AS k CALL (k) { " + statement + " } RETURN i", NODE);
     }
 
     /** The content a later branch wrote is not the one the earlier branch read, once the transaction is committed either. */
