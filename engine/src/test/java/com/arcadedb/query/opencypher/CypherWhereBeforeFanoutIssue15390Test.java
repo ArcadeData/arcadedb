@@ -111,8 +111,8 @@ class CypherWhereBeforeFanoutIssue15390Test extends TestHelper {
 
   @Test
   void anOptionalMatchKeepsItsRowsWhenTheConjunctFails() {
-    // the WHERE of an OPTIONAL MATCH decides which rows are matched, not which input rows survive: it is not moved
-    final List<Object> rows = probed(SOURCES * FANOUT,
+    // the WHERE of an OPTIONAL MATCH decides which rows are matched, not which input rows survive: a row it refuses comes back with nulls
+    final List<Object> rows = probed(SOURCES,
         "MATCH (w:W) WITH w OPTIONAL MATCH (w)-[:L]->(c:C) WHERE " + PROBE + "(w.ok) RETURN w.n AS n, c.m AS m ORDER BY n, m");
     assertThat(rows).hasSize(SOURCES / 2 * FANOUT + SOURCES / 2);
   }

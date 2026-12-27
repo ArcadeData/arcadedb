@@ -95,7 +95,7 @@ class BothPathsTest extends TestHelper {
 
   @Test
   void reportsNotOptimized() {
-    assertThat(BothPaths.compare((DatabaseInternal) database, "OPTIONAL MATCH (n) RETURN n", Map.of()).verdict())
+    assertThat(BothPaths.compare((DatabaseInternal) database, "MATCH p = (n) RETURN p", Map.of()).verdict())
         .isEqualTo(Verdict.NOT_OPTIMIZED);
   }
 
@@ -320,7 +320,7 @@ class BothPathsTest extends TestHelper {
 
   @Test
   void aWriteTheOptimizerDoesNotPlanIsNotOptimized() {
-    assertThat(BothPaths.compareWrites(BothPathsTest::pairs, "OPTIONAL MATCH (a:A) SET a.x = 1", Map.of()).verdict())
+    assertThat(BothPaths.compareWrites(BothPathsTest::pairs, "MATCH p = (a:A) SET a.x = 1", Map.of()).verdict())
         .isEqualTo(Verdict.NOT_OPTIMIZED);
   }
 

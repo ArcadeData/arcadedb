@@ -249,7 +249,7 @@ public class CypherOptimizer {
   public static CypherOptimizer forSegment(final DatabaseInternal database, final CypherStatement statement,
       final MatchSegment segment, final Map<String, Object> parameters, final boolean readsViews) {
     final List<MatchClause> matches = statement.getMatchClauses();
-    final boolean whole = !segment.readsInputRows() && matches != null && segment.matches().size() == matches.size();
+    final boolean whole = !segment.readsInputRows() && !segment.isOptional() && matches != null && segment.matches().size() == matches.size();
     return new CypherOptimizer(database, statement, parameters, whole ? null : segment, readsViews);
   }
 
@@ -266,12 +266,15 @@ public class CypherOptimizer {
       plan.setEstimatedForItsUser(statisticsProvider.isEstimatedForItsUser());
     if (plan != null && !statement.isReadOnly())
       readRangesFirstWhereWritten(plan.getRootOperator(), CypherEagernessAnalyzer.ofPropertyWrites(statement.getClausesInOrder()));
-    if (plan != null && segment != null && segment.seeded())
+    if (plan != null && segment != null && (segment.seeded() || segment.isOptional() && segment.readsInputRows()))
       keepJoinTables(plan.getRootOperator());
     return plan;
   }
 
-  /** The plan of a subquery body runs again for every row of the enclosing statement: its hash joins keep their tables (#15593). */
+  /**
+   * The plan of a subquery body runs again for every row of the enclosing statement, and the one of an OPTIONAL MATCH for every part of
+   * its input rows: its hash joins keep their tables (#15593).
+   */
   private static void keepJoinTables(final PhysicalOperator operator) {
     if (operator == null)
       return;
@@ -2269,7 +2272,7 @@ public class CypherOptimizer {
         direction, reverseResultPath, relationship.getPathMode());
     // The hop's ends as written, whichever of them the plan starts from: the rule is the same in both directions. It holds for a
     // statement that is one MATCH and its RETURN, which the body of a subquery may be too: its row binds the ends or nothing (#15593)
-    final boolean distinctEndpoints = (segment == null || segment.seeded()) && VariableLengthDistinctEndpoints.applies(statement, null, relationship.getPattern(),
+    final boolean distinctEndpoints = (segment == null || segment.seeded() && !segment.isOptional()) && VariableLengthDistinctEndpoints.applies(statement, null, relationship.getPattern(),
         relationship.getSourceVariable(), relationship.getTargetVariable(), relationship.getPathVariable());
 
     // A reachability search the view can answer alone walks its adjacency instead of the edge lists (issue #10548)

@@ -183,7 +183,7 @@ public class CypherExecutionPlanner {
    * that shares no node with the others, where the order of its clauses alone would have refused it for that: connected is a property
    * of the patterns of one run, which {@link #segmentRoute} judges for each run on its own, and so is what the filter of a relationship
    * reads, a name an earlier run bound being one of the input row (#15593). A statement refused for the shape of one
-   * of its clauses (an OPTIONAL MATCH, a path variable, ...) keeps its steps, every run of it.
+   * of its clauses (a path variable, a quantified path, ...) keeps its steps, every run of it.
    */
   private boolean plansBySegments(final LegacyRoute route) {
     final LegacyRoute orderRoute = (route == LegacyRoute.DISCONNECTED_MULTI_HOP || route == LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN)
@@ -481,7 +481,8 @@ public class CypherExecutionPlanner {
         // Validate ordering before updating state
         if (seenRowSource && mutating)
           return LegacyRoute.WRITE_AFTER_ROW_SOURCE;
-        if (seenNonMatch && type == ClauseEntry.ClauseType.MATCH)
+        // An OPTIONAL MATCH is planned on its own wherever it stands: its WHERE may not reach the rows of the other clauses
+        if (type == ClauseEntry.ClauseType.MATCH && (seenNonMatch || clause.<MatchClause>getTypedClause().isOptional()))
           return LegacyRoute.MATCH_AFTER_NON_MATCH;
 
         switch (type) {
@@ -598,7 +599,6 @@ public class CypherExecutionPlanner {
 
     // For Phase 4: Start with simple queries only
     // Disable optimizer for queries with features not yet fully integrated:
-    // - OPTIONAL MATCH (needs special handling)
     // - Complex write operations after MATCH
     // - Variable-length forms without a native physical capability
 
@@ -626,11 +626,7 @@ public class CypherExecutionPlanner {
               return LegacyRoute.REPEATED_RELATIONSHIP_VARIABLE;
           }
 
-    // Check for OPTIONAL MATCH and disconnected patterns
     for (final MatchClause match : matches) {
-      if (match.isOptional())
-        return LegacyRoute.OPTIONAL_MATCH; // Not yet supported in optimizer
-
       // Independently planned relationship components cannot evaluate an inline edge expression
       // that may read a sibling component's bindings. Keep that combined shape on the ordered
       // traditional evaluator until correlated component planning exists.
