@@ -52,7 +52,6 @@ import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
-import com.arcadedb.serializer.BinaryTypes;
 import com.arcadedb.utility.ScanPressureReporter;
 
 import java.math.BigInteger;
@@ -993,30 +992,18 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
       upperBound = mapped;
       upperInclusive = true;
     }
-    // A DOUBLE or FLOAT bound on a DECIMAL key is equal to every decimal that narrows to it, which the index holds under keys of their
-    // own: the range reads the decimals next to the bound too, inclusive, and the comparison of the query evaluated on each vertex
-    // keeps the ones it selects (issue #14700)
-    if (keyTypes != null && keyTypes.length > 0 && keyTypes[0] == Type.DECIMAL) {
-      if (lowerBound != null && FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, lowerBound)) {
-        lowerBound = FloatingKeyBound.below(BinaryTypes.TYPE_DECIMAL, lowerBound);
+    // A DOUBLE or FLOAT bound on a DECIMAL key is equal to every decimal that narrows to it (issue #14700), and a FLOAT bound on a
+    // DOUBLE key to every double (issue #12664), which the index holds under keys of their own on both sides of the one the bound
+    // converts to: the range reads the keys next to the bound too, inclusive, and the comparison of the query evaluated on each vertex
+    // keeps the ones it selects. Read as the one key, n.d >= $float lost the doubles just below the float, which the comparison accepts
+    if (keyTypes != null && keyTypes.length > 0 && FloatingKeyBound.canBeLoose(keyTypes[0])) {
+      final byte keyType = keyTypes[0].getBinaryType();
+      if (FloatingKeyBound.isLoose(keyType, lowerBound)) {
+        lowerBound = FloatingKeyBound.below(keyType, lowerBound);
         lowerInclusive = true;
       }
-      if (upperBound != null && FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, upperBound)) {
-        upperBound = FloatingKeyBound.above(BinaryTypes.TYPE_DECIMAL, upperBound);
-        upperInclusive = true;
-      }
-    }
-    // A FLOAT bound on a DOUBLE key is equal to every double that narrows to it, which the index holds under keys of their own on
-    // both sides of the one the bound widens to: the range reads the doubles up to the floats next to the bound, inclusive, and
-    // the comparison of the query evaluated on each vertex keeps the ones it selects. Read as the one key, n.d >= $float lost the
-    // doubles just below the float, which the comparison accepts (issue #12664)
-    if (keyTypes != null && keyTypes.length > 0 && keyTypes[0] == Type.DOUBLE) {
-      if (lowerBound instanceof Float lower && Float.isFinite(lower)) {
-        lowerBound = (double) Math.nextDown(lower);
-        lowerInclusive = true;
-      }
-      if (upperBound instanceof Float upper && Float.isFinite(upper)) {
-        upperBound = (double) Math.nextUp(upper);
+      if (FloatingKeyBound.isLoose(keyType, upperBound)) {
+        upperBound = FloatingKeyBound.above(keyType, upperBound);
         upperInclusive = true;
       }
     }
