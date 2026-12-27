@@ -7031,6 +7031,10 @@ public class TransactionContext implements Transaction {
     if (!createdEdgeOfIndexedType && !(createdEdge
         && database.getTransactionManager().getIndexRegistrationSequence() != indexRegistrationSequenceAtBegin))
       return;
+    IndexMaintenanceReads.runWithoutPermissions(database, this::markCreatedRelationships);
+  }
+
+  private void markCreatedRelationships() {
     final LocalSchema schema = database.getSchema().getEmbedded();
     DocumentType lastType = null;
     TypeIndex[] lastIndexes = null;

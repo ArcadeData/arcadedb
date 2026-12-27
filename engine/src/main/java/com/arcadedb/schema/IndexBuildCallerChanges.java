@@ -23,6 +23,7 @@ import com.arcadedb.database.CommittedReadScope;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.DocumentIndexer;
+import com.arcadedb.database.IndexMaintenanceReads;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
@@ -118,13 +119,16 @@ final class IndexBuildCallerChanges {
         final Document pending = readDocument(database, tx, rid);
 
         try {
-          if (before == null) {
-            if (pending != null)
-              indexer.addToIndex(index, rid, pending);
-          } else if (pending == null)
-            indexer.removeFromIndex(index, rid, before);
-          else
-            indexer.updateDocument(before, pending, thisIndex);
+          // The keys are read here, the ones of EXTERNAL values from another bucket
+          IndexMaintenanceReads.runWithoutPermissions(database, () -> {
+            if (before == null) {
+              if (pending != null)
+                indexer.addToIndex(index, rid, pending);
+            } else if (pending == null)
+              indexer.removeFromIndex(index, rid, before);
+            else
+              indexer.updateDocument(before, pending, thisIndex);
+          });
         } catch (final IllegalArgumentException e) {
           // A value the caller's transaction wrote that the key type cannot read is refused as the one of a committed record is,
           // naming the record (issue #15035): the indexer hands the keys to the index, whose conversion raised it
@@ -136,7 +140,7 @@ final class IndexBuildCallerChanges {
         // A record the caller wrote is updated again from here on against what the indexes hold for it now, not against what the
         // committed buffer says: the next update must remove the entry queued above, not the one the buffer implies
         if (pending != null)
-          indexer.snapshotAfterBuild(tx, pending, index);
+          IndexMaintenanceReads.runWithoutPermissions(database, () -> indexer.snapshotAfterBuild(tx, pending, index));
       }
     }
   }

@@ -18,6 +18,8 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.security.SecurityDatabaseUser;
+
 import java.util.function.Supplier;
 
 /**
@@ -63,6 +65,22 @@ public final class IndexMaintenanceReads {
       return body.get();
     } finally {
       context.setIndexMaintenanceRead(previous);
+    }
+  }
+
+  /**
+   * As {@link #run(DatabaseInternal, Runnable)}, asking no permission either: for a body that reads what is already stored to keep an
+   * index in step with it, and hands it to nobody. The values kept outside the record are read when they are asked for, so the body
+   * is where they are decoded too.
+   */
+  public static void runWithoutPermissions(final DatabaseInternal database, final Runnable body) {
+    final DatabaseContext.DatabaseContextTL context = contextOf(database);
+    final SecurityDatabaseUser user = context.getCurrentUser();
+    context.setCurrentUser(null);
+    try {
+      run(database, body);
+    } finally {
+      context.setCurrentUser(user);
     }
   }
 

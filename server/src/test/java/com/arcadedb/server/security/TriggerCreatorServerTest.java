@@ -276,6 +276,30 @@ class TriggerCreatorServerTest extends BaseGraphServerTest {
   }
 
   @Test
+  void theCommitTakesOutTheEntryOfAnExternalValueABodyReplaced() throws Exception {
+    database.command("sql", "CREATE PROPERTY Log.name STRING (EXTERNAL true)").close();
+    security.updateSchema(database);
+    as(null, "INSERT INTO Log SET name = 'before'");
+    asCreator("CREATE TRIGGER U AFTER CREATE ON TYPE Source EXECUTE SQL 'UPDATE Log SET name = $record.name'");
+    bind(writer());
+    try {
+      database.begin();
+      database.command("sql", "INSERT INTO Source SET name = 'after'").close();
+      final Thread other = new Thread(() -> database.command("sql", "CREATE INDEX ON Log (name) NOTUNIQUE").close());
+      other.start();
+      other.join();
+      database.commit();
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+      bind(null);
+    }
+    assertThat(database.getSchema().existsIndex("Log[name]")).isTrue();
+    assertThat(database.lookupByKey("Log", "name", "after").hasNext()).isTrue();
+    assertThat(database.lookupByKey("Log", "name", "before").hasNext()).isFalse();
+  }
+
+  @Test
   void theCommitReadsTheKeyOfARelationshipABodyCreated() {
     database.command("sql", "CREATE VERTEX TYPE Node").close();
     database.command("sql", "CREATE EDGE TYPE Link").close();
