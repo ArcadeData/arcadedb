@@ -20,6 +20,7 @@ package com.arcadedb.postgres;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.utility.StallAwareStopwatch;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
@@ -155,6 +156,19 @@ class PostgresLanguageLiteralsTest extends TestHelper {
     assertThat(PostgresLanguageLiterals.toEngineLiterals("cypher", "RETURN 'a\\nb'", true)).isEqualTo("RETURN 'a\\\\nb'");
     assertThat(PostgresLanguageLiterals.toEngineLiterals("cypher", "RETURN 'a\\nb'", false)).isEqualTo("RETURN 'a\\nb'");
     assertThat(PostgresLanguageLiterals.toEngineLiterals("cypher", "RETURN E'a\\nb'", true)).isEqualTo("RETURN  'a\\nb'");
+  }
+
+  /** Each of these tokens asks whether a quote follows: the answer must not cost a read of the rest of the text every time. */
+  @Test
+  void manyUnclearTokensAreReadInOnePass() {
+    final StallAwareStopwatch pass = StallAwareStopwatch.start();
+    for (final String unclear : new String[] { "a\n/ 2;", "$/ ", "\"${{}\" " }) {
+      final String text = "g.inject('x'); " + unclear.repeat(400_000);
+      assertThat(PostgresLanguageLiterals.toEngineLiterals("gremlin", text, true)).isEqualTo(text);
+    }
+    assertThat(PostgresQuotedIdentifierRewriter.splitStatements("SELECT 'x';" + "{gremlin}a\n/ 2;".repeat(200_000), true, true))
+        .hasSize(200_001);
+    pass.assertStayedUnder(10_000, "the cost of a text is proportional to its length");
   }
 
   @Test

@@ -4499,6 +4499,9 @@ public class PostgresNetworkExecutor extends Thread {
           refuseParseInAbortedTransaction(portalName);
           return;
         }
+        // Not left for a Bind to find, as below for a statement refused later
+        if (portalName.isEmpty())
+          dropPreparedStatement(portalName);
         throw refusal;
       }
 

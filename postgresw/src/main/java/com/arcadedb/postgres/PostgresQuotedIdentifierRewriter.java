@@ -141,7 +141,8 @@ public class PostgresQuotedIdentifierRewriter {
     int statementStart = 0;
     int braceDepth = 0;
     int bracketDepth = 0;
-    int i = skipStatementOfAnotherLanguage(sql, 0, standardConformingStrings);
+    final int lastQuote = sql.lastIndexOf('\'');
+    int i = skipStatementOfAnotherLanguage(sql, 0, lastQuote, standardConformingStrings);
     while (i < len) {
       final char c = sql.charAt(i);
       switch (c) {
@@ -178,7 +179,7 @@ public class PostgresQuotedIdentifierRewriter {
         if (braceDepth == 0 && bracketDepth == 0) {
           statements = addStatement(sql, statementStart, i, statements);
           statementStart = i + 1;
-          i = skipStatementOfAnotherLanguage(sql, statementStart, standardConformingStrings);
+          i = skipStatementOfAnotherLanguage(sql, statementStart, lastQuote, standardConformingStrings);
         } else
           i++;
       }
@@ -193,14 +194,15 @@ public class PostgresQuotedIdentifierRewriter {
    * The end of the statement starting at {@code start} when its marker selects a language {@link PostgresLanguageLiterals} reads,
    * otherwise {@code start}.
    */
-  private static int skipStatementOfAnotherLanguage(final String sql, final int start, final boolean standardConformingStrings) {
+  private static int skipStatementOfAnotherLanguage(final String sql, final int start, final int lastQuote,
+      final boolean standardConformingStrings) {
     final int marker = PostgresQueryLanguages.firstTokenOffset(sql, start);
     final int markerEnd = PostgresQueryLanguages.endOfMarker(sql, marker);
     if (markerEnd < 0)
       return start;
     final String language = sql.substring(marker + 1, markerEnd);
     return PostgresLanguageLiterals.handles(language) ?
-        PostgresLanguageLiterals.endOfStatement(language, sql, markerEnd + 1, standardConformingStrings) :
+        PostgresLanguageLiterals.endOfStatement(language, sql, markerEnd + 1, lastQuote, standardConformingStrings) :
         start;
   }
 

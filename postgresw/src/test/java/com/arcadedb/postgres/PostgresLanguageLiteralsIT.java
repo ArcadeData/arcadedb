@@ -223,6 +223,39 @@ class PostgresLanguageLiteralsIT extends PostgresWireProtocolTestBase {
     });
   }
 
+  @Test
+  void aRefusedParseLeavesNoUnnamedStatementBehind() throws Exception {
+    onRawConnection((out, in) -> {
+      for (final String refused : new String[] { "{cypher}RETURN 'open AS v", "{nolanguage}RETURN 1" }) {
+        sendParse(out, "", "{cypher}RETURN 'previous' AS v");
+        sendParse(out, "named", "{cypher}RETURN 'named' AS v");
+        sendSync(out);
+        assertThat(messageTypesOf(readUntilReadyForQuery(in))).containsExactly('1', '1', 'Z');
+
+        // discarded with the rest of a pipeline that failed: it replaces nothing
+        sendBind(out, "", "missing");
+        sendParse(out, "", refused);
+        sendSync(out);
+        assertThat(messageTypesOf(readUntilReadyForQuery(in))).containsExactly('E', 'Z');
+        assertThat(execute(out, in, "")).isEqualTo("previous");
+
+        sendParse(out, "", refused);
+        sendSync(out);
+        assertThat(messageTypesOf(readUntilReadyForQuery(in))).as(refused).containsExactly('E', 'Z');
+        sendBind(out, "", "");
+        sendExecute(out, "");
+        sendSync(out);
+        final List<WireMessage> gone = readUntilReadyForQuery(in);
+        assertThat(messageTypesOf(gone)).as(refused).containsExactly('E', 'Z');
+        assertThat(sqlStateOf(gone)).isEqualTo("26000");
+
+        assertThat(execute(out, in, "named")).isEqualTo("named");
+        sendSimpleQuery(out, "DEALLOCATE named");
+        readUntilReadyForQuery(in);
+      }
+    });
+  }
+
   private static String execute(final DataOutputStream out, final DataInputStream in, final String statement) throws Exception {
     sendBind(out, "", statement);
     sendExecute(out, "");

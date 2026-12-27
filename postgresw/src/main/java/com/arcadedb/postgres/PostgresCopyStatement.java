@@ -182,7 +182,7 @@ public final class PostgresCopyStatement {
     if (statement.charAt(pos) == '(') {
       final int close = PostgresLanguageLiterals.handles(language) ?
           PostgresLanguageLiterals.closingParenthesis(language, statement, pos, standardConformingStrings) :
-          matchingParenthesis(statement, pos);
+          matchingParenthesis(statement, pos, standardConformingStrings);
       if (close < 0)
         throw neverClosed();
       query = statement.substring(pos + 1, close).trim();
@@ -408,11 +408,12 @@ public final class PostgresCopyStatement {
 
   /**
    * The index of the {@code )} closing the {@code (} at {@code open}, read past nested parentheses, string
-   * literals (with {@code ''} and, in {@code E'...'}, backslash escapes), quoted identifiers of either kind -
+   * literals (with {@code ''} and, in {@code E'...'} or in any with {@code standard_conforming_strings} off, backslash escapes),
+   * quoted identifiers of either kind -
    * each with its OWN escaping, the back-tick's backslash and the double quote's doubled quote - and comments:
    * anything the query inside may legitimately hold a stray parenthesis in.
    */
-  static int matchingParenthesis(final String text, final int open) {
+  static int matchingParenthesis(final String text, final int open, final boolean standardConformingStrings) {
     int depth = 0;
     int i = open;
     final int length = text.length();
@@ -424,7 +425,7 @@ public final class PostgresCopyStatement {
         if (--depth == 0)
           return i;
       } else if (c == '\'') {
-        final boolean escapes = i > 0 && (text.charAt(i - 1) == 'E' || text.charAt(i - 1) == 'e')
+        final boolean escapes = !standardConformingStrings || i > 0 && (text.charAt(i - 1) == 'E' || text.charAt(i - 1) == 'e')
             && (i < 2 || !Character.isLetterOrDigit(text.charAt(i - 2)));
         i++;
         while (i < length) {

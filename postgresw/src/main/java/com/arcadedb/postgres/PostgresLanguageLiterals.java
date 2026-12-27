@@ -71,24 +71,28 @@ final class PostgresLanguageLiterals {
    */
   static String toEngineLiterals(final String language, final String text, final boolean standardConformingStrings) {
     final Dialect dialect = text == null ? null : dialectOf(language);
-    if (dialect == null || text.indexOf('\'') < 0)
+    final int lastQuote = dialect == null ? -1 : text.lastIndexOf('\'');
+    if (lastQuote < 0)
       return text;
     final StringBuilder out = new StringBuilder(text.length() + 8);
-    scan(dialect, text, 0, standardConformingStrings, out, END_OF_TEXT);
+    scan(dialect, text, 0, lastQuote, standardConformingStrings, out, END_OF_TEXT);
     return out.toString();
   }
 
   /**
    * The index of the {@code ;} ending the statement in {@code language} that starts at {@code from}, or the length of the text:
    * the first one outside a token, a map and a list, each read as {@link #toEngineLiterals} reads it.
+   *
+   * @param lastQuote the index of the last single quote of the text, which the caller finds once for all its statements
    */
-  static int endOfStatement(final String language, final String text, final int from, final boolean standardConformingStrings) {
-    return scan(dialectOf(language), text, from, standardConformingStrings, null, ';');
+  static int endOfStatement(final String language, final String text, final int from, final int lastQuote,
+      final boolean standardConformingStrings) {
+    return scan(dialectOf(language), text, from, lastQuote, standardConformingStrings, null, ';');
   }
 
   /** The index of the {@code )} closing the {@code (} at {@code open}, or -1, reading the text between as {@link #toEngineLiterals}. */
   static int closingParenthesis(final String language, final String text, final int open, final boolean standardConformingStrings) {
-    final int close = scan(dialectOf(language), text, open, standardConformingStrings, null, ')');
+    final int close = scan(dialectOf(language), text, open, text.lastIndexOf('\''), standardConformingStrings, null, ')');
     return close < text.length() ? close : -1;
   }
 
@@ -105,10 +109,11 @@ final class PostgresLanguageLiterals {
    * The one pass behind the three operations above, so they cannot disagree on where a token ends. Returns the index it stopped
    * at: the {@code stop} character outside any token at the outer level, or the length of the text.
    *
-   * @param out receives the text with its literals translated, null when only the end is asked for
+   * @param lastQuote the index of the last single quote of the text, or -1: whether one follows a token is asked for many of them
+   * @param out       receives the text with its literals translated, null when only the end is asked for
    */
-  private static int scan(final Dialect dialect, final String text, final int from, final boolean standardConformingStrings,
-      final StringBuilder out, final char stop) {
+  private static int scan(final Dialect dialect, final String text, final int from, final int lastQuote,
+      final boolean standardConformingStrings, final StringBuilder out, final char stop) {
     final int len = text.length();
     int depth = 0;
     int parentheses = 0;
@@ -147,7 +152,7 @@ final class PostgresLanguageLiterals {
       case '"' -> {
         if (dialect == Dialect.MONGO)
           checkStartsAValue(text, i, from);
-        end = dialect == Dialect.GREMLIN ? endOfGroovyString(text, i, len) : endOfBackslashQuoted(text, i, len);
+        end = dialect == Dialect.GREMLIN ? endOfGroovyString(text, i, len, lastQuote) : endOfBackslashQuoted(text, i, len);
         string = true;
       }
       case '`' -> {
@@ -170,8 +175,8 @@ final class PostgresLanguageLiterals {
           brokenSince = true;
           continue;
         }
-        if (dialect == Dialect.GREMLIN && opensSlashyString(text, i, last, lastIsString, brokenSince)) {
-          end = endOfGroovyDelimited(text, i + 1, len, "/");
+        if (dialect == Dialect.GREMLIN && opensSlashyString(text, i, last, lastIsString, brokenSince, lastQuote)) {
+          end = endOfGroovyDelimited(text, i + 1, len, "/", lastQuote);
           string = true;
         }
       }
@@ -184,7 +189,7 @@ final class PostgresLanguageLiterals {
       case '$' -> {
         if (dialect == Dialect.GREMLIN && i + 1 < len && text.charAt(i + 1) == '/' && (i == 0 || !Character.isJavaIdentifierPart(
             text.charAt(i - 1))))
-          refuseBeforeAQuote(text, i, "a dollar-slashy string");
+          refuseBeforeAQuote(i, lastQuote, "a dollar-slashy string");
       }
       case '{', '[' -> depth++;
       case '}', ']' -> {
@@ -243,13 +248,13 @@ final class PostgresLanguageLiterals {
   }
 
   /** The index after the {@code "..."} or {@code """..."""} string opened at {@code start}. */
-  private static int endOfGroovyString(final String text, final int start, final int len) {
+  private static int endOfGroovyString(final String text, final int start, final int len, final int lastQuote) {
     if (!text.startsWith("\"\"\"", start))
-      return endOfGroovyDelimited(text, start + 1, len, "\"");
-    final int end = endOfGroovyDelimited(text, start + 3, len, "\"\"\"");
+      return endOfGroovyDelimited(text, start + 1, len, "\"", lastQuote);
+    final int end = endOfGroovyDelimited(text, start + 3, len, "\"\"\"", lastQuote);
     if (end < len && text.charAt(end) == '"')
       // THE STRING MAY END WITH A QUOTE OF ITS OWN OR BE FOLLOWED BY ANOTHER STRING
-      refuseBeforeAQuote(text, end, "a \"\"\" string ending with a double quote");
+      refuseBeforeAQuote(end, lastQuote, "a \"\"\" string ending with a double quote");
     return end;
   }
 
@@ -258,7 +263,7 @@ final class PostgresLanguageLiterals {
    * character, only the delimiter in a slashy string. An interpolated {@code ${expression}} is part of the string for both
    * lexers as long as the expression holds nothing that quotes or nests.
    */
-  private static int endOfGroovyDelimited(final String text, final int from, final int len, final String delimiter) {
+  private static int endOfGroovyDelimited(final String text, final int from, final int len, final String delimiter, final int lastQuote) {
     final boolean slashy = "/".equals(delimiter);
     int i = from;
     while (i < len) {
@@ -272,7 +277,7 @@ final class PostgresLanguageLiterals {
         while (k < len && "}'\"/{$\\`\n\r".indexOf(text.charAt(k)) < 0)
           k++;
         if (k >= len || text.charAt(k) != '}')
-          refuseBeforeAQuote(text, i, "a string or a block inside a ${...} expression");
+          refuseBeforeAQuote(i, lastQuote, "a string or a block inside a ${...} expression");
         i += 2;
       } else
         i++;
@@ -285,7 +290,7 @@ final class PostgresLanguageLiterals {
    * a name or a closing bracket makes it a division.
    */
   private static boolean opensSlashyString(final String text, final int i, final int last, final boolean lastIsString,
-      final boolean brokenSince) {
+      final boolean brokenSince, final int lastQuote) {
     if (last < 0)
       return true;
     final char c = text.charAt(last);
@@ -297,7 +302,7 @@ final class PostgresLanguageLiterals {
       unclear = brokenSince || word && GROOVY_KEYWORDS.contains(wordEndingAt(text, last));
     }
     if (unclear)
-      refuseBeforeAQuote(text, i, "a '/' that is either a division or a slashy string");
+      refuseBeforeAQuote(i, lastQuote, "a '/' that is either a division or a slashy string");
     return false;
   }
 
@@ -317,8 +322,8 @@ final class PostgresLanguageLiterals {
       throw new CommandParsingException("a quote inside a value without quotes is not supported on this protocol: quote the value");
   }
 
-  private static void refuseBeforeAQuote(final String text, final int i, final String what) {
-    if (text.indexOf('\'', i) >= 0)
+  private static void refuseBeforeAQuote(final int i, final int lastQuote, final String what) {
+    if (lastQuote >= i)
       throw new CommandParsingException(what + " cannot be followed by a '...' literal on this protocol: use a \"...\" string or a "
           + "bind parameter");
   }
