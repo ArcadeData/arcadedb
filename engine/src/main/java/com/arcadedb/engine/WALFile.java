@@ -113,14 +113,14 @@ public class WALFile extends LockContext {
     public int    changesTo;
     /** The bytes of the delta. Can be a view of the entry it came with: read through {@link #writeTo}, not from its whole array. */
     public Binary currentContent;
+    public int    currentPageVersion;
+    public int    currentPageSize;
 
     /** Writes the delta to the page it belongs to. */
     public void writeTo(final MutablePage page) {
       page.writeByteArray(changesFrom - BasePage.PAGE_HEADER_SIZE, currentContent.getContent(), currentContent.getContentBeginOffset(),
           currentContent.size());
     }
-    public int    currentPageVersion;
-    public int    currentPageSize;
 
     @Override
     public String toString() {

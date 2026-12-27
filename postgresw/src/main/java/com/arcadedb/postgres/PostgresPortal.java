@@ -33,6 +33,11 @@ import java.util.Map;
 public class PostgresPortal {
   public String                    query;
   public String                    language;
+  /**
+   * How the literals of {@link #query} are read: {@code standard_conforming_strings} as it stood when the statement was parsed. A
+   * SET between the Parse and an Execute does not change what a text already received means.
+   */
+  boolean                          standardConformingStrings = true;
   public Statement                 sqlStatement;
   public List<Long>                parameterTypes;
   public List<Integer>             parameterFormats;
@@ -242,6 +247,7 @@ public class PostgresPortal {
    */
   public static PostgresPortal bindFrom(final PostgresPortal template) {
     final PostgresPortal portal = new PostgresPortal(template.query, template.language);
+    portal.standardConformingStrings = template.standardConformingStrings;
     portal.sqlStatement = template.sqlStatement;
     portal.parameterTypes = template.parameterTypes;
     portal.ignoreExecution = template.ignoreExecution;

@@ -67,6 +67,15 @@ public class MCPHttpHandler extends AbstractServerHttpHandler {
   }
 
   /**
+   * This endpoint validates the origin itself, in {@link #execute}: it has its own list of origins, accepts the loopback ones, and
+   * answers with a JSON-RPC error.
+   */
+  @Override
+  protected boolean isOriginAccepted(final HttpServerExchange exchange) {
+    return true;
+  }
+
+  /**
    * A JSON-RPC batch is a top-level JSON array, so this endpoint opts in to the array-body support of the base
    * handler (issue #5415) instead of re-parsing the raw body itself.
    */

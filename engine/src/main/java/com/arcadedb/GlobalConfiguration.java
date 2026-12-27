@@ -2374,6 +2374,21 @@ public enum GlobalConfiguration {
       and its transaction as they were (issue #9798). Default is true""",
       Boolean.class, true),
 
+  SERVER_HTTP_ALLOWED_ORIGINS("arcadedb.server.httpAllowedOrigins", SCOPE.SERVER,
+      """
+      Comma-separated list of the web origins, besides the server's own, whose pages may send requests to the HTTP and \
+      WebSocket API: scheme, host and port as the browser's address bar shows them, without a path, for example \
+      'https://app.example.com,http://localhost:3000'. A browser tells the server which page a request comes from \
+      (the Origin and Sec-Fetch-Site headers), and a request from a page of another origin is refused with HTTP 403 \
+      unless that origin is listed here. Studio needs no entry, and neither do the clients that are not a browser, \
+      which send no such header. List the address the browser uses when a reverse proxy in front of the server changes \
+      the Host header or its port and requests are refused; a proxy that passes the Host header of the browser unchanged \
+      needs no entry and is the recommended setup, because the address in that header is accepted as the server's own. '*' accepts every origin. The server sends no CORS \
+      header: a page of a listed origin that reads the answers still needs a proxy that adds them. The MCP endpoint \
+      has its own list, 'allowedOrigins' in its configuration. Applied to the next request when changed at runtime. \
+      Empty by default""",
+      String.class, ""),
+
   SERVER_HTTP_CONTENT_SECURITY_POLICY("arcadedb.server.httpContentSecurityPolicy", SCOPE.SERVER,
       """
       Content-Security-Policy sent with Studio's HTML pages and the Swagger UI page at /api/v1/docs (issue #9681). The \
@@ -3828,6 +3843,12 @@ public enum GlobalConfiguration {
 
   GRPC_MAX_METADATA_SIZE("arcadedb.grpc.maxMetadataSize", SCOPE.SERVER,
       "Maximum inbound gRPC metadata (headers) size, in kilobytes (minimum 1). Default is 16", Integer.class, 16),
+
+  GRPC_MAX_CONCURRENT_CALLS_PER_CONNECTION("arcadedb.grpc.maxConcurrentCallsPerConnection", SCOPE.SERVER, """
+      Maximum number of gRPC calls one connection may have open at the same time, each stream counting as one call until it \
+      ends. The server announces it when the connection opens, and a client with more to do keeps the rest waiting on its side \
+      until one ends, rather than have them refused, so it matters to an application that sends all its calls over one channel. \
+      Read when the server starts. A non-positive value disables the bound. Default is 1000""", Integer.class, 1000),
 
   GRPC_MAX_CONCURRENT_TRANSACTIONS("arcadedb.grpc.maxConcurrentTransactions", SCOPE.SERVER,
       "Maximum number of gRPC transactions open at the same time. A non-positive value disables the bound. Default is 1000",

@@ -703,6 +703,11 @@ public class ApiTokenConfiguration {
     return null;
   }
 
+  /** Whether {@code token}, a document this class answered, is still the one in force: neither replaced, nor revoked, nor expired. */
+  boolean isInForce(final JSONObject token) {
+    return tokens.get(token.getString("tokenHash")) == token && !isExpired(token, System.currentTimeMillis());
+  }
+
   public List<JSONObject> listTokens() {
     return new ArrayList<>(tokens.values());
   }

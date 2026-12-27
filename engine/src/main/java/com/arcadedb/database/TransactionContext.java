@@ -60,12 +60,14 @@ import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
+import com.arcadedb.schema.CreatorScope;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.FullTextIndexMetadata;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.VertexType;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.IntHashSet;
 import com.arcadedb.utility.IntIntHashMap;
@@ -78,6 +80,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
@@ -576,6 +579,9 @@ public class TransactionContext implements Transaction {
   // WITH GRAPHS WHERE EDGES ARE CREATED AND CHUNKS ARE UPDATED MULTIPLE TIMES IN THE SAME TX
   // TODO: OPTIMIZE modifiedRecordsCache STRUCTURE, MAYBE JOIN IT WITH UPDATED RECORDS?
   private       Map<RID, Record>                     updatedRecords              = null;
+  // Who queued the updates made by the body of a trigger, which runs as its creator: the commit writes them after the body has ended, and
+  // writes them as that user. The other updates are not in it: they are written as the user who commits. See noteWhoQueuesTheUpdate()
+  private       Map<RID, SecurityDatabaseUser>       updatesOfTriggerBodies      = null;
   // #4935: snapshot of the last in-transaction indexed state per RID (indexed property values only). When the
   // same record is updated more than once inside one transaction, the second+ update must diff its index change
   // against the previous in-transaction value, not the committed buffer (which stays frozen until commit because
@@ -1556,6 +1562,17 @@ public class TransactionContext implements Transaction {
     }
   }
 
+  void restoreUpdateUser(final RID rid, final SecurityDatabaseUser previous) {
+    if (previous == null) {
+      if (updatesOfTriggerBodies != null)
+        updatesOfTriggerBodies.remove(rid);
+    } else {
+      if (updatesOfTriggerBodies == null)
+        updatesOfTriggerBodies = new HashMap<>();
+      updatesOfTriggerBodies.put(rid, previous);
+    }
+  }
+
   void restoreOffPageFingerprint(final RID rid, final Long previous) {
     if (previous == null) {
       if (offPageFingerprints != null)
@@ -1993,6 +2010,7 @@ public class TransactionContext implements Transaction {
     newPages = null;
     updatedRecords = null;
     updatedRecordsIndexSnapshot = null;
+    updatesOfTriggerBodies = null;
     readonlyValuesOfDeferredWrites = null;
 
     // #11498: what the commit locks protect is gone from here on - the pages and the index replay were dropped above - so they
@@ -2641,6 +2659,8 @@ public class TransactionContext implements Transaction {
       throw new ConcurrentModificationException("Record " + rid + " was modified by a concurrent transaction after it was "
           + "read in this transaction. Please retry the operation");
 
+    noteWhoQueuesTheUpdate(rid);
+
     if (updatedRecords == null)
       updatedRecords = new HashMap<>();
 
@@ -2704,6 +2724,61 @@ public class TransactionContext implements Transaction {
    */
   private boolean isEdgeListOnlyWrite(final Record record) {
     return slotMerge && !edgeListHeadMergeRefused && record instanceof MutableVertex vertex && !vertex.arePropertiesAssigned();
+  }
+
+  /**
+   * An update made by the body of a trigger is checked here against the creator of the trigger, an edge list too, and is written at the
+   * commit as that user, whoever commits. One the transaction had already queued stays with who queued it first, and one the
+   * transaction makes again out of a body goes back to the user who commits: what that user wrote is always checked against them.
+   */
+  private void noteWhoQueuesTheUpdate(final RID rid) {
+    if (database.getSecurity() == null)
+      return;
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+    final SecurityDatabaseUser user = context != null ? context.getCurrentUser() : null;
+    if (CreatorScope.isOfTrigger(user)) {
+      database.checkPermissionsOnFile(rid.getBucketId(), SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
+      if (!isUpdateQueued(rid)) {
+        if (updatesOfTriggerBodies == null)
+          updatesOfTriggerBodies = new HashMap<>();
+        final SecurityDatabaseUser previous = updatesOfTriggerBodies.put(rid, user);
+        if (statement != null)
+          statement.updateUserChanged(rid, previous);
+      }
+    } else if (updatesOfTriggerBodies != null) {
+      final SecurityDatabaseUser previous = updatesOfTriggerBodies.remove(rid);
+      if (previous != null && statement != null)
+        statement.updateUserChanged(rid, previous);
+    }
+  }
+
+  /** Runs a step of the commit about the update queued for {@code rid} as the user {@link #noteWhoQueuesTheUpdate} noted, if any. */
+  private <T> T asWhoQueuedTheUpdate(final RID rid, final Callable<T> step) throws IOException {
+    final SecurityDatabaseUser user = updatesOfTriggerBodies != null ? updatesOfTriggerBodies.get(rid) : null;
+    final DatabaseContext.DatabaseContextTL context = user != null ? DatabaseContext.INSTANCE.getContext(database.getDatabasePath()) : null;
+    final SecurityDatabaseUser previous = user != null ? context.getCurrentUser() : null;
+    if (user != null)
+      context.setCurrentUser(user);
+    try {
+      return step.call();
+    } catch (final RuntimeException | IOException e) {
+      throw e;
+    } catch (final Exception e) {
+      throw new TransactionException("Error on writing the record " + rid, e);
+    } finally {
+      if (user != null)
+        context.setCurrentUser(previous);
+    }
+  }
+
+  private void writeQueuedUpdate(final RID queuedAs, final Record record) throws IOException {
+    if (updatesOfTriggerBodies == null)
+      database.updateRecordNoLock(record, false);
+    else
+      asWhoQueuedTheUpdate(queuedAs, () -> {
+        database.updateRecordNoLock(record, false);
+        return null;
+      });
   }
 
   /**
@@ -3512,7 +3587,8 @@ public class TransactionContext implements Transaction {
       // aborting the tx.
       final MutableEdgeSegment segment;
       try {
-        segment = new MutableEdgeSegment(database, segmentRID, bucket.getRecord(segmentRID).copyOfContent());
+        segment = new MutableEdgeSegment(database, segmentRID,
+            asWhoQueuedTheUpdate(segmentRID, () -> bucket.getRecord(segmentRID)).copyOfContent());
       } catch (final RecordNotFoundException e) {
         throw new ConcurrentModificationException(
             "Edge-append rebase not possible: chunk " + segmentRID + " no longer exists. Please retry the operation");
@@ -3542,7 +3618,7 @@ public class TransactionContext implements Transaction {
       else
         // Immediate synchronous page write: updatedRecords was already drained earlier in commit1stPhase, so the
         // deferred updateRecord path would never be flushed.
-        database.updateRecordNoLock(segment, false);
+        writeQueuedUpdate(segmentRID, segment);
     }
 
     final MutablePage rebased = modifiedPages.get(pageId);
@@ -5143,6 +5219,7 @@ public class TransactionContext implements Transaction {
     offPageFingerprints = null;
     updatedRecords = null;
     updatedRecordsIndexSnapshot = null;
+    updatesOfTriggerBodies = null;
     readonlyValuesOfDeferredWrites = null;
     newPageCounters.clear();
     immutablePages.clear();
@@ -5450,7 +5527,7 @@ public class TransactionContext implements Transaction {
       if (updatedRecords != null) {
         for (final Record rec : updatedRecords.values())
           try {
-            database.updateRecordNoLock(rec, false);
+            writeQueuedUpdate(rec.getIdentity(), rec);
           } catch (final RecordNotFoundException e) {
             // #4959: the record vanished between the in-tx update and the commit (deleted by a concurrent
             // transaction whose effect this tx's page was loaded after, so the MVCC page-version check cannot
@@ -6484,6 +6561,7 @@ public class TransactionContext implements Transaction {
     offPageFingerprints = null;
     updatedRecords = null;
     updatedRecordsIndexSnapshot = null;
+    updatesOfTriggerBodies = null;
     readonlyValuesOfDeferredWrites = null;
     newPageCounters.clear();
     modifiedRecordsCache = clearOrReplace(modifiedRecordsCache, RECORDS_CACHE_CAPACITY);
@@ -7012,6 +7090,10 @@ public class TransactionContext implements Transaction {
     if (!createdEdgeOfIndexedType && !(createdEdge
         && database.getTransactionManager().getIndexRegistrationSequence() != indexRegistrationSequenceAtBegin))
       return;
+    IndexMaintenanceReads.runWithoutPermissions(database, this::markCreatedRelationships);
+  }
+
+  private void markCreatedRelationships() {
     final LocalSchema schema = database.getSchema().getEmbedded();
     DocumentType lastType = null;
     TypeIndex[] lastIndexes = null;
@@ -7093,10 +7175,13 @@ public class TransactionContext implements Transaction {
     return false;
   }
 
-  /** The relationship at {@code rid} as the transaction wrote it to its page, or null when it is not there. */
+  /**
+   * The relationship at {@code rid} as the transaction wrote it to its page, or null when it is not there. Only its key is used, so no
+   * permission is asked: who commits may not read what the body of a trigger created.
+   */
   private Edge writtenEdge(final RID rid, final DocumentType type) {
     try {
-      final Binary written = ((LocalBucket) database.getSchema().getBucketById(rid.getBucketId())).getRecord(rid);
+      final Binary written = ((LocalBucket) database.getSchema().getBucketById(rid.getBucketId())).getRecordWithoutEvents(rid);
       return written != null && database.getRecordFactory().newImmutableRecord(database, type, rid, written, null) instanceof Edge edge ?
           edge :
           null;
@@ -7247,7 +7332,7 @@ public class TransactionContext implements Transaction {
         throw new ConcurrentModificationException(
             "Record " + rid + " was modified by a concurrent transaction. Please retry the operation");
 
-      final byte[] merged = mergedEdgeListImage(vertex, base, committed);
+      final byte[] merged = asWhoQueuedTheUpdate(rid, () -> mergedEdgeListImage(vertex, base, committed));
       // Not dirty: the vertex is written as the merged image, byte for byte, its properties untouched
       ((MutableDocument) vertex).restoreContent(new Binary(merged), false, false);
 
@@ -7435,7 +7520,10 @@ public class TransactionContext implements Transaction {
           throw new ConcurrentModificationException(
               "Edge-append rebase not possible: chunk " + segmentRID + " filled up concurrently. Please retry the operation");
       overflow.setPrevious(previousHead != null ? previousHead : NO_PREVIOUS_SEGMENT);
-      database.createRecord(overflow, bucket.getName());
+      asWhoQueuedTheUpdate(segmentRID, () -> {
+        database.createRecord(overflow, bucket.getName());
+        return null;
+      });
 
       // The chunk keeps what it has on the committed page: this transaction no longer writes it
       updatedRecords.remove(segmentRID);
@@ -7459,6 +7547,8 @@ public class TransactionContext implements Transaction {
           mergedEdgeListBases = new HashMap<>();
         mergedEdgeListBases.put(owner, ownerImage);
         updatedRecords.put(owner, ownerVertex);
+        if (updatesOfTriggerBodies != null && updatesOfTriggerBodies.get(segmentRID) instanceof SecurityDatabaseUser queuer)
+          updatesOfTriggerBodies.put(owner, queuer);
         updateRecordInCache(ownerVertex);
       }
 
@@ -7536,7 +7626,7 @@ public class TransactionContext implements Transaction {
       final RID segmentRID = firstPutInFront.getIdentity();
       if (updatedRecords.get(segmentRID) != firstPutInFront)
         // not queued (the instance the transaction holds is written by the loop that follows): written now
-        database.updateRecordNoLock(firstPutInFront, false);
+        writeQueuedUpdate(vertex.getIdentity(), firstPutInFront);
     }
 
     writeEdgeListHeadAt(merged, offset, ownHead);
@@ -7835,6 +7925,9 @@ public class TransactionContext implements Transaction {
       DocumentIndexer indexer = null;
       for (final Record rec : updatedRecords.values())
         if (rec instanceof MutableDocument document && document.isAssignedAfterSave()) {
+          // what was assigned after the save of the body of a trigger is not the body's: checked against the user who commits
+          if (updatesOfTriggerBodies != null)
+            updatesOfTriggerBodies.remove(rec.getIdentity());
           if (document.isDirty()) {
             // validate() loads the properties of a record whose content is not decoded yet, which tells whether it is complete
             document.validate();

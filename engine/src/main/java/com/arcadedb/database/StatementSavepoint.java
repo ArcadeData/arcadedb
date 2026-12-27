@@ -28,6 +28,7 @@ import com.arcadedb.index.fulltext.FullTextCorpusDeltas;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.FullTextIndexMetadata;
 import com.arcadedb.schema.LocalDocumentType;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.IntHashSet;
 import com.arcadedb.utility.RidHashSet;
 
@@ -84,6 +85,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
   private static final byte OP_EDGE_LIST_OWNER = 13;
   private static final byte OP_IMMEDIATE_WRITE = 14;
   private static final byte OP_SNAPSHOT        = 15;
+  private static final byte OP_UPDATE_USER     = 16;
 
   /** Larger log buffers are not kept for the next statement. */
   static final         int  MAX_RETAINED_JOURNAL = 4096;
@@ -142,6 +144,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
   private List<Binary> pendingBuffers   = new ArrayList<>();
   private boolean[]    pendingDirty     = new boolean[8];
   private boolean[]    pendingAssigned  = new boolean[8];
+  private boolean[]    pendingUnsaved   = new boolean[8];
 
   private PageUndoLog[] logs = new PageUndoLog[8];
   private int           logCount;
@@ -363,6 +366,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
       if (index == pendingDirty.length) {
         pendingDirty = Arrays.copyOf(pendingDirty, index << 1);
         pendingAssigned = Arrays.copyOf(pendingAssigned, index << 1);
+        pendingUnsaved = Arrays.copyOf(pendingUnsaved, index << 1);
       }
       if (segment) {
         pendingSnapshots.add(((MutableEdgeSegment) record).snapshotContent());
@@ -376,6 +380,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
         pendingBuffers.add(document.getBuffer());
         pendingDirty[index] = document.isDirty();
         pendingAssigned[index] = document.arePropertiesAssigned();
+        pendingUnsaved[index] = document.isAssignedAfterSave();
       }
       pendingRecords.add(record);
     } catch (final RuntimeException e) {
@@ -407,6 +412,11 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
 
   void indexSnapshotChanged(final RID rid, final Document previous) {
     add(OP_INDEX_SNAPSHOT, rid, previous, null, 0, 0);
+  }
+
+  /** The user the queued update of the record is written as was {@code previous}, null for the one who commits. */
+  void updateUserChanged(final RID rid, final SecurityDatabaseUser previous) {
+    add(OP_UPDATE_USER, rid, previous, null, 0, 0);
   }
 
   void offPageFingerprintChanged(final RID rid, final Long previous) {
@@ -558,6 +568,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
       case OP_BUCKET_DELTA -> tx.updateBucketRecordDelta((int) n[i], -(int) m[i]);
       case OP_LIGHT_EDGE -> tx.restoreLightEdgeCounter((TransactionContext.LightEdgeEntry) a[i], (int) n[i], (int) m[i]);
       case OP_INDEX_SNAPSHOT -> tx.restoreIndexSnapshot((RID) a[i], (Document) b[i]);
+      case OP_UPDATE_USER -> tx.restoreUpdateUser((RID) a[i], (SecurityDatabaseUser) b[i]);
       case OP_OFF_PAGE -> tx.restoreOffPageFingerprint((RID) a[i], (Long) b[i]);
       case OP_UNIDIR_TARGET -> {
         if (unidirectional == null)
@@ -618,7 +629,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
         directory.restoreContent(pendingSnapshots.get(i));
       else
         ((MutableDocument) record).restoreQueuedContent(pendingSnapshots.get(i), pendingBuffers.get(i), pendingDirty[i],
-            pendingAssigned[i]);
+            pendingAssigned[i], pendingUnsaved[i]);
     }
 
     // A record the statement changed in place, or read clean and left dirty, holds content that never reached a page
@@ -689,6 +700,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
       pendingBuffers = new ArrayList<>();
       pendingDirty = new boolean[8];
       pendingAssigned = new boolean[8];
+      pendingUnsaved = new boolean[8];
     } else {
       pendingRecords.clear();
       pendingSnapshots.clear();

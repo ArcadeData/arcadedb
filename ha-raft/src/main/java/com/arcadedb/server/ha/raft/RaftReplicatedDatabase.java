@@ -987,7 +987,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * The WAL record of a commit as an array nobody writes any more. The record is built in a buffer of its exact size, whose array is
    * handed over as it is; one that does not fill its array is copied.
    */
-  private static byte[] walBytes(final TransactionContext.TransactionPhase1 phase1) {
+  static byte[] walBytes(final TransactionContext.TransactionPhase1 phase1) {
     return phase1.result.getNotReusable().getContent();
   }
 
