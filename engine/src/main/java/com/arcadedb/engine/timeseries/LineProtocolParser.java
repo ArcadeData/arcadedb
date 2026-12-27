@@ -331,7 +331,7 @@ public class LineProtocolParser {
 
   /**
    * The end of the measurement name that starts at {@code from} in {@code text}: the first ',' or ' ' that is not escaped, or
-   * {@code limit}. A backslash escapes the character after it, when there is one before {@code limit}.
+   * {@code limit}. The character after a backslash is skipped whatever it is: one that is not escaped does not end a name either.
    */
   private static int measurementEnd(final String text, final int from, final int limit) {
     int pos = from;
@@ -348,6 +348,14 @@ public class LineProtocolParser {
     return pos;
   }
 
+  /**
+   * Whether a backslash before {@code c} escapes it in a measurement, a key or a tag value. Before any other character it is an
+   * ordinary one, as in InfluxDB.
+   */
+  private static boolean isEscapable(final char c) {
+    return c == ',' || c == '=' || c == ' ' || c == '\\';
+  }
+
   /** The part {@code [from, to)} of {@code text} with each backslash that escapes a character removed. */
   private static String unescape(final String text, final int from, final int to) {
     int pos = from;
@@ -359,7 +367,7 @@ public class LineProtocolParser {
     final StringBuilder decoded = new StringBuilder(to - from).append(text, from, pos);
     while (pos < to) {
       final char c = text.charAt(pos);
-      if (c == '\\' && pos + 1 < to) {
+      if (c == '\\' && pos + 1 < to && isEscapable(text.charAt(pos + 1))) {
         decoded.append(text.charAt(pos + 1));
         pos += 2;
       } else {
@@ -482,7 +490,7 @@ public class LineProtocolParser {
     int pos = start;
     while (pos < line.length()) {
       final char c = line.charAt(pos);
-      if (c == '\\' && pos + 1 < line.length()) {
+      if (c == '\\' && pos + 1 < line.length() && isEscapable(line.charAt(pos + 1))) {
         sb.append(line.charAt(pos + 1));
         pos += 2;
         continue;
@@ -506,7 +514,7 @@ public class LineProtocolParser {
     int pos = start;
     while (pos < line.length()) {
       final char c = line.charAt(pos);
-      if (c == '\\' && pos + 1 < line.length()) {
+      if (c == '\\' && pos + 1 < line.length() && isEscapable(line.charAt(pos + 1))) {
         sb.append(line.charAt(pos + 1));
         pos += 2;
         continue;
@@ -553,7 +561,8 @@ public class LineProtocolParser {
       boolean closed = false;
       while (pos < line.length()) {
         final char c = line.charAt(pos);
-        if (c == '\\' && pos + 1 < line.length()) {
+        // Inside quotes a backslash escapes only the quote and itself
+        if (c == '\\' && pos + 1 < line.length() && (line.charAt(pos + 1) == '"' || line.charAt(pos + 1) == '\\')) {
           if (sb.length() >= TimeSeriesBucket.MAX_STRING_BYTES)
             throw new IllegalArgumentException(
                 "Quoted field value exceeds maximum length of " + TimeSeriesBucket.MAX_STRING_BYTES + " bytes");
