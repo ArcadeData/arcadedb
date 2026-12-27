@@ -1287,6 +1287,12 @@ final class CypherStepBuilder {
         // Nothing in a statement that cannot write needs the body's reads finished before the next clause: its rows stream,
         // so a LIMIT after the CALL stops the body too (issue #11082)
         subqueryStep.setStreamBody(statement.isReadOnly());
+        // The rows wait for the body to have run for every one of them when a later clause reads what it writes, on the terms of a
+        // SET (issue #16085). With one row there is no later run
+        if (subqueryRunsPerRow && CypherEagernessAnalyzer.writesExistingRecords(subqueryBody)
+            && (GraphReadAnalysis.graphReadFollows(clausesInOrder, entryIndex)
+            || CypherEagernessAnalyzer.writeIsReadLater(statement, clausesInOrder, entryIndex, parameters)))
+          subqueryStep.drainInput();
         if (EagerBarriers.subqueryReadsGraphPerRow(subqueryBody, subqueryRunsPerRow))
           subqueryReadsPerRow = true;
         if (currentStep != null) {
