@@ -58,6 +58,7 @@ import com.arcadedb.server.http.IdempotencyCache;
 import com.arcadedb.server.http.RequestRefusedBeforeExecutionException;
 import com.arcadedb.server.http.RequestStillInFlightException;
 import com.arcadedb.server.http.RequestBodyTooLargeException;
+import com.arcadedb.server.http.RequestOriginPolicy;
 import com.arcadedb.server.http.ResultSetTooLargeException;
 import com.arcadedb.server.http.RetryLaterException;
 import com.arcadedb.server.http.UnsupportedContentEncodingException;
@@ -84,6 +85,7 @@ import io.undertow.util.AttachmentKey;
 import io.undertow.util.HeaderValues;
 import io.undertow.util.Headers;
 import io.undertow.util.HttpString;
+import io.undertow.util.Methods;
 import io.undertow.util.PathTemplateMatch;
 import io.undertow.util.Protocols;
 import io.undertow.util.StatusCodes;
@@ -826,6 +828,13 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
         correlationRequestId = generateCorrelationId();
       exchange.getResponseHeaders().put(REQUEST_ID_HEADER, correlationRequestId);
       exchange.getResponseHeaders().put(REPLAY_PROTECTION_HEADER, IdempotencyCache.PROCESS_ID);
+      // Ahead of the authentication: the answer does not depend on who the browser says the user is
+      if (!isOriginAccepted(exchange)) {
+        exchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/json");
+        new ExecutionResponse(403,
+            error2json(RequestOriginPolicy.REFUSAL, RequestOriginPolicy.REFUSAL_DETAIL, null, null, null)).send(exchange);
+        return;
+      }
       // A retry that was told about another server process: the entry of the write it repeats died with that process, and running it
       // again could apply it twice. Refused before anything runs (issue #8526).
       final String replayInstance = exchange.getRequestHeaders().getFirst(IdempotencyCache.HEADER_REPLAY_INSTANCE);
@@ -2756,6 +2765,19 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final byte[] aBytes = a.getBytes(DatabaseFactory.getDefaultCharset());
     final byte[] bBytes = b.getBytes(DatabaseFactory.getDefaultCharset());
     return MessageDigest.isEqual(aBytes, bBytes);
+  }
+
+  /**
+   * Whether this handler accepts the request from the web page that sent it: the server's {@link RequestOriginPolicy}. A handler
+   * whose GET only returns a page answers it from anywhere with {@link #isPageRequest}, so a link on another site opens it.
+   */
+  protected boolean isOriginAccepted(final HttpServerExchange exchange) {
+    return httpServer.getRequestOriginPolicy().isAccepted(exchange);
+  }
+
+  /** Whether the request only asks for a page or one of its assets, on a handler that serves nothing else. */
+  protected static boolean isPageRequest(final HttpServerExchange exchange) {
+    return Methods.GET.equals(exchange.getRequestMethod()) || Methods.HEAD.equals(exchange.getRequestMethod());
   }
 
   /**
