@@ -944,7 +944,9 @@ public class CypherExecutionPlan {
         // ...and the nodes and relationships the statement created, which its outer clauses may still write (issue #14551)
         CreatedReadonlyRecords.inherit(ctx, outerContext);
       }
-      final UnionStep unionStep = new UnionStep(branchPlans, removeDuplicates,
+      // The body runs again for the next outer row: a branch that writes then writes after the rows of every branch of this run
+      final int branchesToLoad = statement.isReadOnly() ? 0 : branchPlans.size();
+      final UnionStep unionStep = new UnionStep(branchPlans, removeDuplicates, branchesToLoad,
           i -> branchPlans.get(i).executeWithSeedRow(branchSeedRows == null ? seedRow : branchSeedRows[i], outerContext, batchSize), ctx);
       return unionStep.syncPull(ctx, batchSize);
     }
@@ -1329,8 +1331,7 @@ public class CypherExecutionPlan {
     inheritGraphViewPins(context, outerContext);
     SubqueryPlans.install(context, outerContext, statement, bodyPlanner);
 
-    final UnionStep unionStep =
-        new UnionStep(unionSubqueryPlans, unionRemoveDuplicates, context);
+    final UnionStep unionStep = newUnionStep(context);
 
     if (profile != null) {
       profile.rootStep = unionStep;
@@ -1362,6 +1363,12 @@ public class CypherExecutionPlan {
     // mirroring the non-union write path above.
     rows.setStatistics(unionStep.getAggregatedStatistics());
     return rows;
+  }
+
+  /** The step that runs the branches of this statement-level UNION. */
+  private UnionStep newUnionStep(final CommandContext context) {
+    final int branchesToLoad = statement instanceof UnionStatement union ? union.lastWritingBranch() : 0;
+    return new UnionStep(unionSubqueryPlans, unionRemoveDuplicates, branchesToLoad, context);
   }
 
   /**
@@ -1740,8 +1747,7 @@ public class CypherExecutionPlan {
       // around the statement rolls back what was written before it. It used to be caught into the profile text, which
       // answered a failed write with no rows and no error and let its writes commit (issue #10252); Neo4j's PROFILE fails too
       if (unionSubqueryPlans != null && !unionSubqueryPlans.isEmpty()) {
-        final UnionStep unionStep =
-            new UnionStep(unionSubqueryPlans, unionRemoveDuplicates, context);
+        final UnionStep unionStep = newUnionStep(context);
         if (!statement.isReadOnly())
           shareLabelReplacementsWithBranches(context, null);
         try (final ResultSet resultSet = unionStep.syncPull(context, AbstractExecutionStep.DEFAULT_FETCH_RECORDS_PER_PULL)) {

@@ -22,6 +22,7 @@ import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.function.DistinctNumericKey;
 import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
 import com.arcadedb.query.opencypher.executor.LabelReplacements;
+import com.arcadedb.query.opencypher.executor.LazyRecordLoader;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.HeapEstimator;
@@ -60,6 +61,8 @@ public class UnionStep extends AbstractExecutionStep {
   private final boolean removeDuplicates;
   // RUNS THE BRANCH OF THE GIVEN INDEX: NULL FOR A STATEMENT-LEVEL UNION, WHICH RUNS IT ON THIS STEP'S CONTEXT
   private final IntFunction<ResultSet> branchRunner;
+  // THE BRANCHES, FROM THE FIRST, WHOSE ROWS ARE READ AFTER A LATER WRITE: THEIR RECORDS ARE LOADED AS THE ROWS LEAVE (ISSUE #16027)
+  private final int branchesToLoad;
   private final QueryStatistics aggregatedStatistics = new QueryStatistics();
 
   // THE KEYS A DISTINCT REMEMBERS, UNDER THE PER-OPERATION CAP AND THE HEAP BUDGET OF ALL THE QUERIES (ISSUES #8585,
@@ -71,11 +74,13 @@ public class UnionStep extends AbstractExecutionStep {
    *
    * @param queryPlans       execution plans for each subquery
    * @param removeDuplicates true for UNION (dedup), false for UNION ALL
+   * @param branchesToLoad   how many branches, from the first, answer rows that are read after a later write: the records these rows
+   *                         hold are loaded before that write runs (issue #16027). 0 when nothing writes after a row is produced
    * @param context          command context
    */
-  public UnionStep(final List<CypherExecutionPlan> queryPlans, final boolean removeDuplicates,
+  public UnionStep(final List<CypherExecutionPlan> queryPlans, final boolean removeDuplicates, final int branchesToLoad,
                    final CommandContext context) {
-    this(queryPlans, removeDuplicates, null, context);
+    this(queryPlans, removeDuplicates, branchesToLoad, null, context);
   }
 
   /**
@@ -85,11 +90,12 @@ public class UnionStep extends AbstractExecutionStep {
    *
    * @param branchRunner runs the branch of the given index in {@code queryPlans}, or null to run it on this step's context
    */
-  public UnionStep(final List<CypherExecutionPlan> queryPlans, final boolean removeDuplicates,
+  public UnionStep(final List<CypherExecutionPlan> queryPlans, final boolean removeDuplicates, final int branchesToLoad,
                    final IntFunction<ResultSet> branchRunner, final CommandContext context) {
     super(context);
     this.queryPlans = queryPlans;
     this.removeDuplicates = removeDuplicates;
+    this.branchesToLoad = branchesToLoad;
     this.branchRunner = branchRunner;
   }
 
@@ -103,6 +109,7 @@ public class UnionStep extends AbstractExecutionStep {
       private int bufferIndex = 0;
       private final Set<List<Object>> seenResults = removeDuplicates ? new HashSet<>() : null;
       private final OperationHeapLimit distinctLimit = removeDuplicates ? distinctHeapLimit(context, "UNION") : null;
+      private final LazyRecordLoader recordLoader = branchesToLoad > 0 ? new LazyRecordLoader() : null;
       private boolean finished = false;
       private static final int LINING_PER_ROW  = 0;
       private static final int LINING_IN_ORDER = 1;
@@ -181,6 +188,10 @@ public class UnionStep extends AbstractExecutionStep {
                   continue; // Skip duplicate
                 distinctLimit.add(seenResults.size(), resultKey, HeapEstimator.HASH_ENTRY_BYTES);
               }
+
+              // The index is already past the branch being read
+              if (currentQueryIndex <= branchesToLoad)
+                recordLoader.load(result);
 
               buffer.add(result);
             } finally {
