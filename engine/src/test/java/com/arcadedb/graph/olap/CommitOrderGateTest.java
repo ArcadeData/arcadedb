@@ -28,7 +28,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
@@ -336,7 +335,7 @@ class CommitOrderGateTest {
     // Issue #16088: the waiting thread takes the line over and delivers the change ahead of its own; if the view raises an
     // Error on that change, the waiting thread's own change must still be delivered before the Error is thrown to it, because
     // the caller ahead has already seen its place handled and left
-    final AtomicLong waitMs = new AtomicLong(30_000L);
+    final java.util.concurrent.atomic.AtomicLong waitMs = new java.util.concurrent.atomic.AtomicLong(30_000L);
     final CommitOrderGate gate = new CommitOrderGate(waitMs::get);
     final TxDelta blocker = new TxDelta();
     final TxDelta first = new TxDelta();
