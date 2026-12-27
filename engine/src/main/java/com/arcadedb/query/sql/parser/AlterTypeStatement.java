@@ -20,7 +20,9 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.async.AsyncQuiesce;
 import com.arcadedb.database.bucketselectionstrategy.BucketSelectionStrategy;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.AlreadyExistsException;
@@ -45,6 +47,10 @@ import java.util.logging.Level;
 import java.util.stream.Collectors;
 
 public class AlterTypeStatement extends DDLStatement {
+  /** What a statement that neither links a super type nor changes the shape of an edge type holds in place of a quiescence. */
+  private static final AsyncQuiesce NOTHING_TO_QUIESCE = () -> {
+  };
+
   /**
    * One {@code alterTypeItem} from the grammar: a single property to alter, with whatever operand its arm carries.
    * <p>
@@ -299,64 +305,46 @@ public class AlterTypeStatement extends DDLStatement {
     // items in front cannot change (issue #15441)
     checkItemsResolve(context.getDatabase().getSchema(), type);
 
-    // What takes each applied change back, the last one on top (issue #15441): a refusal that only the item itself can give (the
-    // stored records, a strategy the type cannot take, a name an index or a per-type permission refuses) used to leave the items in
-    // front of it applied and published
-    final Deque<Runnable> undo = new ArrayDeque<>();
-    // The first one pushed, so the last one run: what the items change besides what they name
-    final BucketSelectionStrategy strategyBefore = type.getBucketSelectionStrategy();
-    final boolean needsRepartitionBefore = type.isNeedsRepartition();
-    final List<Integer> bucketIdsBefore = new ArrayList<>(type.getBucketIds(false));
-    undo.push(() -> restoreStrategy(type, strategyBefore, needsRepartitionBefore, bucketIdsBefore));
+    // Computed before the write lock, which must not wait on a user expression. A value that cannot be computed refuses the statement
+    // before its first change
+    final Object[] customValues = new Object[items.size()];
+    for (int i = 0; i < customValues.length; i++) {
+      final Item item = items.get(i);
+      if (item.property == null && item.customValue != null)
+        customValues[i] = PropertyAttributeValues.evaluateConstant(item.customValue, context);
+    }
 
-    try {
-      // Every item, in the order written. This used to apply the LAST one only and answer "OK" regardless, because
-      // the statement held one property rather than a list (issue #7920).
-      // The CUSTOM items next to each other are set together, in one copy of the type's map and one schema frame: set one by one, each
-      // copied the values before it and saved the schema, under the write lock (#14831). A later item sees them all applied
-      Map<String, Object> customRun = null;
-      for (final Item item : items) {
-        if (item.property == null) {
-          if (customRun == null)
-            customRun = new LinkedHashMap<>();
-          final String key = item.customKey.getStringValue();
-          final Object value = item.customValue != null ? PropertyAttributeValues.evaluateConstant(item.customValue, context) : null;
-          // A key written twice takes its last value, as setting them one by one did
-          customRun.put(key, value);
-          result.setProperty("custom", key + "=" + value);
-          continue;
-        }
-        if (customRun != null) {
-          setCustomValues(type, customRun, undo);
-          customRun = null;
-        }
-        applyItem(context, type, item, result, undo);
+    // Everything after the last NAME item runs in one schema frame, that is one hold of the database write lock, from the first change
+    // to the last one or to the last step of the take-back (issue #16013). Each item used to be a frame of its own, and a record
+    // created between two of them was placed by a strategy or a list of buckets the refusal then took back, with needsRepartition
+    // lowered over it: the lookups by key missed it. Under HA the frame is one entry too, so no follower sees the type between two items.
+    // Not the items up to the last NAME: a rename takes the rename lock of the type, and the locks of the files of a TIMESERIES type,
+    // BEFORE the database write lock (see LocalDocumentType.renameLock), so it must not run in a frame of ours. Each of them is a
+    // schema change of its own, and taking one back leaves needsRepartition raised
+    final int frameStart = lastItem("name") + 1;
+    final Boolean lightweight = lightweightRequested;
+    final Boolean unique = uniqueRequested;
+    final Deque<Runnable> undoBeforeFrame = new ArrayDeque<>();
+    if (frameStart > 0) {
+      final RuntimeException refusal = applyChanges(context, type, customValues, 0, frameStart, null, null, result, undoBeforeFrame, false);
+      if (refusal != null)
+        throw refusal;
+    }
+    if (frameStart < items.size() || lightweight != null || unique != null) {
+      final RuntimeException[] refusal = new RuntimeException[1];
+      // The async quiescence is taken outside the frame, because the workers need the write lock to commit their batch, and only for
+      // what asks for it inside: the link of a super type and the shape of an edge type
+      try (final AsyncQuiesce asyncPaused = lightweight != null || unique != null || lastItem("supertype") >= frameStart ?
+          context.getDatabase().quiesceAsync() : NOTHING_TO_QUIESCE) {
+        context.getDatabase().getSchema().getEmbedded().recordTypeAlteration(
+            () -> refusal[0] = applyChanges(context, type, customValues, frameStart, items.size(), lightweight, unique, result,
+                new ArrayDeque<>(), true));
+        if (refusal[0] != null)
+          throw refusal[0];
+      } catch (final RuntimeException e) {
+        takeBack(type, undoBeforeFrame, e);
+        throw e;
       }
-      if (customRun != null)
-        setCustomValues(type, customRun, undo);
-
-      if (lightweightRequested != null || uniqueRequested != null) {
-        // An edge type: refused above, before the items, when it is not one
-        final LocalEdgeType edgeType = (LocalEdgeType) type;
-
-        // One schema change for the storage shape, the UNIQUE flag and the index that enforces it (issue #9848): they used to
-        // change in separate critical sections, with a window between them for a concurrent DROP INDEX of the very index
-        // the alter was about to create. Order inside it matters when both arrive in one statement - the storage shape
-        // decides how UNIQUE is enforced, so it is settled first. A refusal leaves the shape as it was, and takes the items back
-        LocalEdgeType.alterShape(((DatabaseInternal) context.getDatabase()).getSchema().getEmbedded(), edgeType,
-            lightweightRequested, uniqueRequested);
-        if (lightweightRequested != null)
-          result.setProperty("lightweight", lightweightRequested);
-        if (uniqueRequested != null)
-          result.setProperty("unique", uniqueRequested);
-        // No bare save here: the session above saves and, under HA, replicates the schema. A bare save rewrote the
-        // leader's file only (issue #9747)
-      }
-    } catch (final RuntimeException e) {
-      // Only a RuntimeException, as LocalSchema.bulkChange: an Error can strike in the middle of a change, and says nothing of
-      // what the schema holds
-      takeBack(type, undo, e);
-      throw e;
     }
 
     if (repartitionRequested) {
@@ -411,6 +399,94 @@ public class AlterTypeStatement extends DDLStatement {
     resultSet.add(result);
 
     return resultSet;
+  }
+
+  /** The position of the last item that alters {@code property}, -1 when there is none. */
+  private int lastItem(final String property) {
+    for (int i = items.size() - 1; i >= 0; i--)
+      if (property.equalsIgnoreCase(items.get(i).property))
+        return i;
+    return -1;
+  }
+
+  /**
+   * Applies the items from {@code from} to {@code to}, excluded, and then the edge type settings, and takes back what it applied when one
+   * of them is refused.
+   *
+   * @param undo       receives what takes each applied change back, the last one on top (issue #15441): a refusal that only the item
+   *                   itself can give (the stored records, a strategy the type cannot take, a name an index or a per-type permission
+   *                   refuses) used to leave the items in front of it applied and published
+   * @param inOneFrame whether the caller holds one schema frame, and so the database write lock, around the whole call
+   *
+   * @return the refusal of a statement that had changes to take back, for the caller to throw once the frame has saved and, under HA,
+   * replicated the type as it is now: thrown through the frame it would leave the change and its take-back on this node only. A
+   * refusal that comes before any change is thrown from here instead: there is nothing to save nor to replicate
+   */
+  private RuntimeException applyChanges(final CommandContext context, final DocumentType type, final Object[] customValues,
+      final int from, final int to, final Boolean lightweight, final Boolean unique, final ResultInternal result,
+      final Deque<Runnable> undo, final boolean inOneFrame) {
+    // What the items change besides what they name
+    final BucketSelectionStrategy strategyBefore = type.getBucketSelectionStrategy();
+    final boolean needsRepartitionBefore = type.isNeedsRepartition();
+    final List<Integer> bucketIdsBefore = new ArrayList<>(type.getBucketIds(false));
+    // The write lock keeps every other thread from choosing a bucket, but only with locking on (arcadedb.backup.enabled)
+    final boolean canLowerTheFlag = inOneFrame && !needsRepartitionBefore
+        && context.getDatabase().getConfiguration().getValueAsBoolean(GlobalConfiguration.BACKUP_ENABLED);
+    // The last step of a take-back: neither the strategy nor the flag is part of what the items put back
+    final Runnable restoreStrategy = () -> restoreStrategy(type, strategyBefore, bucketIdsBefore, canLowerTheFlag);
+
+    try {
+      // Every item, in the order written. This used to apply the LAST one only and answer "OK" regardless, because
+      // the statement held one property rather than a list (issue #7920).
+      // The CUSTOM items next to each other are set together, in one copy of the type's map and one schema frame: set one by one, each
+      // copied the values before it and saved the schema, under the write lock (#14831). A later item sees them all applied
+      Map<String, Object> customRun = null;
+      for (int i = from; i < to; i++) {
+        final Item item = items.get(i);
+        if (item.property == null) {
+          if (customRun == null)
+            customRun = new LinkedHashMap<>();
+          final String key = item.customKey.getStringValue();
+          // A key written twice takes its last value, as setting them one by one did
+          customRun.put(key, customValues[i]);
+          result.setProperty("custom", key + "=" + customValues[i]);
+          continue;
+        }
+        if (customRun != null) {
+          setCustomValues(type, customRun, undo);
+          customRun = null;
+        }
+        applyItem(context, type, item, result, undo);
+      }
+      if (customRun != null)
+        setCustomValues(type, customRun, undo);
+
+      if (lightweight != null || unique != null) {
+        // An edge type: refused by the caller, before the items, when it is not one
+        final LocalEdgeType edgeType = (LocalEdgeType) type;
+
+        // One schema change for the storage shape, the UNIQUE flag and the index that enforces it (issue #9848): they used to
+        // change in separate critical sections, with a window between them for a concurrent DROP INDEX of the very index
+        // the alter was about to create. Order inside it matters when both arrive in one statement - the storage shape
+        // decides how UNIQUE is enforced, so it is settled first. A refusal leaves the shape as it was, and takes the items back
+        LocalEdgeType.alterShape(context.getDatabase().getSchema().getEmbedded(), edgeType, lightweight, unique);
+        if (lightweight != null)
+          result.setProperty("lightweight", lightweight);
+        if (unique != null)
+          result.setProperty("unique", unique);
+      }
+      undo.addLast(restoreStrategy);
+      return null;
+    } catch (final RuntimeException e) {
+      // Only a RuntimeException, as LocalSchema.bulkChange: an Error can strike in the middle of a change, and says nothing of
+      // what the schema holds
+      final boolean nothingApplied = undo.isEmpty();
+      undo.addLast(restoreStrategy);
+      takeBack(type, undo, e);
+      if (nothingApplied)
+        throw e;
+      return e;
+    }
   }
 
   /**
@@ -608,7 +684,7 @@ public class AlterTypeStatement extends DDLStatement {
    * whole or leaves the type as it found it (issue #15441). {@link #checkItemsResolve} refuses what it can before the first change;
    * this is for the refusals only the items can give.
    * <p>
-   * Each step is a schema change of its own, as the one it undoes was: there is no schema rollback to lean on. A step that fails
+   * Each step is a schema change, as the one it undoes was, and there is no schema rollback to lean on. A step that fails
    * does not stop the ones after it, travels with the refusal as a suppressed exception and is logged, because the type is then
    * left between the two states. A bucket or a super type the statement removed goes back where it was in the type's list, not at
    * its end: the place of a bucket is what a partitioned strategy maps a key by, and the order of the super types is the order
@@ -628,14 +704,18 @@ public class AlterTypeStatement extends DDLStatement {
 
   /**
    * The last step of {@link #takeBack}: the strategy the type had, which a {@code BUCKETSELECTIONSTRATEGY} item replaces and a new
-   * super type can replace with its own, and the repartition flag those and the bucket items raise. The flag is lowered only when
-   * the buckets are back in the order the strategy maps them by.
+   * super type can replace with its own, and the repartition flag those and the bucket items raise.
+   * <p>
+   * The flag is lowered only when the buckets are back in the order the strategy maps them by and the caller says it may be: it was not
+   * raised before the statement, and no record was created since the first change (issue #16013). A record created meanwhile is where
+   * the strategy or the buckets taken back placed it, also when its transaction is still open, so the flag stays raised for it and the
+   * queries read every bucket until the type is rebuilt.
    */
   private static void restoreStrategy(final DocumentType type, final BucketSelectionStrategy strategyBefore,
-      final boolean needsRepartitionBefore, final List<Integer> bucketIdsBefore) {
+      final List<Integer> bucketIdsBefore, final boolean canLowerTheFlag) {
     if (type.getBucketSelectionStrategy() != strategyBefore)
       type.setBucketSelectionStrategy(strategyBefore);
-    if (!needsRepartitionBefore && type.isNeedsRepartition() && type instanceof LocalDocumentType local
+    if (canLowerTheFlag && type.isNeedsRepartition() && type instanceof LocalDocumentType local
         && bucketIdsBefore.equals(type.getBucketIds(false)))
       local.setNeedsRepartition(false);
   }
