@@ -61,6 +61,7 @@ class TransactionContextStatementStateTest {
     CLASSIFICATION.put("modifiedRecordsCache", JOURNALED);
     CLASSIFICATION.put("updatedRecords", JOURNALED);
     CLASSIFICATION.put("updatedRecordsIndexSnapshot", JOURNALED);
+    CLASSIFICATION.put("updatesOfTriggerBodies", JOURNALED);
     CLASSIFICATION.put("offPageFingerprints", JOURNALED);
     CLASSIFICATION.put("deletedRecordsInTx", JOURNALED);
     CLASSIFICATION.put("modifiedPages", JOURNALED);
