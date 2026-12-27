@@ -1192,9 +1192,9 @@ public class MatchNodeStep extends AbstractExecutionStep {
     // the keys around a DOUBLE or FLOAT value are read as the prefix is: up to MAX_ENTRIES whole, the rest streamed unless the
     // statement writes a column of the index, bound or not
     final boolean readWhole = propertyWrites.writesAColumnOf(index);
-    final Iterator<Identifiable> seek = FloatingKeyBound.hasLossyDecimal(index.getKeyTypes(), propertyValues) ?
-        lookup.rangeSeek(index, label, FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, false),
-            FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, true), readWhole) :
+    final Iterator<Identifiable> seek = FloatingKeyBound.hasLooseSlot(index.getKeyTypes(), propertyValues) ?
+        lookup.rangeSeek(index, label, FloatingKeyBound.widenedKey(index.getKeyTypes(), propertyValues, false),
+            FloatingKeyBound.widenedKey(index.getKeyTypes(), propertyValues, true), readWhole) :
         lookup.prefixSeek(index, label, propertyValues, readWhole);
     if (seek != null)
       usedIndexName = index.getTypeName() + "[" + String.join(", ", index.getPropertyNames()) + "], prefix: "

@@ -237,15 +237,16 @@ public class TypeIndex implements RangeIndex, IndexInternal {
    * Costs memory proportional to the entries of the prefix, one RID each: meant for a reader that needs every match anyway (a
    * MERGE holds them all to decide whether to create). A reader that can stop early streams {@link #range} instead.
    * <p>
-   * A DOUBLE or FLOAT value of a DECIMAL column reads the keys around it, since it is equal to every decimal that narrows to it (issue
-   * #15849): the entries are then a superset, and the caller compares the records. {@code prefix} can be a whole key for that.
+   * A DOUBLE or FLOAT value of a DECIMAL column, or a FLOAT one of a DOUBLE column, reads the keys around it, since it is equal to
+   * every key that narrows to it (issues #15849 and #15884): the entries are then a superset, and the caller compares the records.
+   * {@code prefix} can be a whole key for that.
    */
   public IndexCursor prefixForQuery(final Object[] prefix) {
     final long changesBefore = changesBeforeQuery();
     final Type[] keyTypes = getKeyTypes();
-    final boolean widened = FloatingKeyBound.hasLossyDecimal(keyTypes, prefix);
-    final Object[] from = widened ? FloatingKeyBound.widenedDecimals(keyTypes, prefix, false) : prefix;
-    final Object[] to = widened ? FloatingKeyBound.widenedDecimals(keyTypes, prefix, true) : prefix;
+    final boolean widened = FloatingKeyBound.hasLooseSlot(keyTypes, prefix);
+    final Object[] from = widened ? FloatingKeyBound.widenedKey(keyTypes, prefix, false) : prefix;
+    final Object[] to = widened ? FloatingKeyBound.widenedKey(keyTypes, prefix, true) : prefix;
     final List<IndexCursorEntry> entries = new ArrayList<>();
     try (final IndexCursor cursor = range(true, from, true, to, true)) {
       while (cursor.hasNext()) {

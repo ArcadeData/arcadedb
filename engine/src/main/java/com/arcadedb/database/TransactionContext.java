@@ -1141,6 +1141,18 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * Adds to {@code target} every record that existed before this transaction and that it is about to write with a property assigned
+   * (issue #16084): the instances the commit writes, whose buffers hold the committed content after it. A record queued for its
+   * edge-list heads only is left out. Costs one pass over the updated records.
+   */
+  public void collectRecordsWithAssignedProperties(final List<Document> target) {
+    if (updatedRecords != null)
+      for (final Record record : updatedRecords.values())
+        if (record instanceof MutableDocument document && document.arePropertiesAssigned())
+          target.add(document);
+  }
+
+  /**
    * Adds to {@code target} the identity of every vertex this transaction created, has not deleted since and has not committed
    * yet, in creation order (issue #14803). Costs one pass over the records the transaction created.
    */

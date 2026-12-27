@@ -5380,7 +5380,7 @@ public class SelectExecutionPlanner {
           else
             filterClusterIds = typez.getBucketIds(true);
 
-          subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds, decimalScanFor(bestIndex, typez, filterClusters)));
+          subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds, looseScanFor(bestIndex, typez, filterClusters)));
           if (bestIndex.requiresDistinctStep()) {
             subPlan.chain(new DistinctExecutionStep(context));
           }
@@ -7106,9 +7106,9 @@ public class SelectExecutionPlanner {
       }
       final boolean indexOrderApplied = orderAsc != null && info.orderBy != null && !info.subTypesConcatenated
           && fullySorted(info, (AndBlock) desc.keyCondition, desc.getIndex(), context);
-      final GetValueFromIndexEntryStep.ScanFallback decimalScan = decimalScanFor(desc, clazz, filterClusters);
+      final GetValueFromIndexEntryStep.ScanFallback looseScan = looseScanFor(desc, clazz, filterClusters);
       result.add(new GetValueFromIndexEntryStep(context, filterClusterIds,
-          decimalScan != null || indexOrderApplied ? decimalScan : scanFallbackFor(desc, clazz, filterClusters, info, context),
+          looseScan != null || indexOrderApplied ? looseScan : scanFallbackFor(desc, clazz, filterClusters, info, context),
           readsEveryEntry(info, indexOrderApplied) ? planIndexIntersection(desc, clazz, info, context) : null));
       if (desc.requiresDistinctStep()) {
         result.add(new DistinctExecutionStep(context));
@@ -7250,22 +7250,33 @@ public class SelectExecutionPlanner {
 
   /** Whether the entries of a search come in the order of the ORDER BY, so that no sort step is needed. */
   private boolean fullySorted(final QueryPlanningInfo info, final AndBlock conditions, final Index idx, final CommandContext context) {
-    return keysCoverSort(info, conditions, idx) && !readsSeveralKeysOfAnEquality(conditions, idx, context);
+    return keysCoverSort(info, conditions, idx) && !readsSeveralKeysOfAnEquality(info, conditions, idx, context);
   }
 
   /**
-   * Whether an equality of the key can select more than one key: a DOUBLE or a FLOAT looked up in a DECIMAL key equals every decimal that
-   * narrows to it (issue #14700). The slots after it are then in order only within each of those keys, and so are the entries of a list of
-   * values looked up after it (issue #15882). It depends on the value, so a plan made for a parameter is not reused for another one.
+   * Whether the entries of a search whose key covers the sort ({@link #keysCoverSort}) are out of order all the same, because an equality
+   * of the key selects several keys ({@link FloatingKeyBound#isLoose}): a DOUBLE or a FLOAT looked up in a DECIMAL key (issue #14700), a
+   * FLOAT in a DOUBLE one (issue #15884). The slots after it are then in order only within each of those keys, and so are the entries of a
+   * list of values looked up after it (issue #15882). It depends on the value, so a plan made for a parameter is not reused for another
+   * one. An equality on the property sorted on, or after it, is not asked when the search is a single lookup: the entries of that lookup
+   * are in the order of the key, however many keys it selects, and the plan stays in the cache.
    */
-  private boolean readsSeveralKeysOfAnEquality(final AndBlock conditions, final Index idx, final CommandContext context) {
+  private boolean readsSeveralKeysOfAnEquality(final QueryPlanningInfo info, final AndBlock conditions, final Index idx,
+      final CommandContext context) {
     final Type[] keyTypes = idx instanceof IndexInternal internal ? internal.getKeyTypes() : null;
-    if (!FetchFromIndexStep.holdsDecimal(keyTypes))
+    if (!FetchFromIndexStep.holdsLooseKeyType(keyTypes))
       return false;
     final List<BooleanExpression> slots = conditions.getSubBlocks();
+    // only the last slot can be anything but an equality here: a comparison is a range of one lookup, a list is a lookup for each value
+    final boolean singleLookup = !slots.isEmpty() && slots.getLast() instanceof BinaryCondition
+        && !IndexSearchDescriptor.hasExpandedProperty(idx.getPropertyNames());
+    final String firstSorted = orderByPropertyName(info.orderBy.getItems().getFirst(), info);
     for (int i = 0; i < slots.size() && i < keyTypes.length; i++) {
-      if (keyTypes[i] != Type.DECIMAL || !(slots.get(i) instanceof BinaryCondition condition)
-          || !(condition.getOperator() instanceof EqualsCompareOperator))
+      if (!(slots.get(i) instanceof BinaryCondition condition) || !(condition.getOperator() instanceof EqualsCompareOperator))
+        continue;
+      if (singleLookup && condition.getLeft().toString().equals(firstSorted))
+        return false;
+      if (!FloatingKeyBound.canBeLoose(keyTypes[i]))
         continue;
       final Expression right = condition.getRight();
       if (!right.isLiteral()) {
@@ -7274,7 +7285,7 @@ public class SelectExecutionPlanner {
           return true;
         planDependsOnInputParameters = true;
       }
-      if (FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, right.execute((Result) null, context)))
+      if (FloatingKeyBound.isLoose(keyTypes[i].getBinaryType(), right.execute((Result) null, context)))
         return true;
     }
     return false;
@@ -7390,7 +7401,7 @@ public class SelectExecutionPlanner {
       if (filterClusters != null)
         filterClusterIds = BucketIdSet.idsOf(filterClusters, context.getDatabase().getSchema());
 
-      subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds, decimalScanFor(desc, type, filterClusters)));
+      subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds, looseScanFor(desc, type, filterClusters)));
       if (desc.requiresMultipleIndexLookups()) {
         subPlan.chain(new DistinctExecutionStep(context));
       }
@@ -7488,14 +7499,15 @@ public class SelectExecutionPlanner {
 
   /**
    * The scan that answers a lookup of a hash index with a DECIMAL key when the value looked up turns out to be a DOUBLE or a FLOAT (issue
-   * #15853), or null for any other index. Such a value is equal to every decimal that narrows to it, and an index with no key order finds
+   * #15853), or with a DOUBLE key when it is a FLOAT (issue #15884), null for any other index. Such a value is equal to every key that
+   * narrows to it, and an index with no key order finds
    * only the one it converts to. The value can be a parameter of a cached plan, so the step decides when it runs. A scan filtered by the
    * key conditions answers what a key index does, see {@link #withoutKeyIndexes()}, and a hash index serves no order to keep.
    */
-  private static GetValueFromIndexEntryStep.ScanFallback decimalScanFor(final IndexSearchDescriptor desc, final DocumentType type,
+  private static GetValueFromIndexEntryStep.ScanFallback looseScanFor(final IndexSearchDescriptor desc, final DocumentType type,
       final Set<String> filterBuckets) {
     if (!(desc.getIndex() instanceof IndexInternal index) || index.getType() != Schema.INDEX_TYPE.HASH
-        || !FetchFromIndexStep.holdsDecimal(index.getKeyTypes()))
+        || !FetchFromIndexStep.holdsLooseKeyType(index.getKeyTypes()))
       return null;
     final AndBlock keyFilter = new AndBlock();
     for (final BooleanExpression block : desc.getSubBlocks())

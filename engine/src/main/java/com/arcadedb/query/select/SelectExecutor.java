@@ -40,7 +40,6 @@ import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.BinaryComparator;
-import com.arcadedb.serializer.BinaryTypes;
 import com.arcadedb.utility.IntHashSet;
 import com.arcadedb.utility.MultiIterator;
 import com.arcadedb.utility.Pair;
@@ -747,10 +746,11 @@ public class SelectExecutor {
       }
     }
 
-    // #15881: A DOUBLE OR FLOAT LOOKED UP IN A DECIMAL COLUMN IS EQUAL TO SEVERAL KEYS OF IT, SO THE LOOKUP READS THE KEYS AROUND IT AND
-    // evaluateWhere() DROPS THE ONES THAT ARE NOT EQUAL. THE PREFIX THEN SPANS MORE THAN ONE KEY: WHAT FOLLOWS IT IS NOT IN ORDER
+    // #15881, #15884: A DOUBLE OR FLOAT LOOKED UP IN A DECIMAL COLUMN, OR A FLOAT IN A DOUBLE ONE, IS EQUAL TO SEVERAL KEYS OF IT, SO THE
+    // LOOKUP READS THE KEYS AROUND IT AND evaluateWhere() DROPS THE ONES THAT ARE NOT EQUAL. THE PREFIX THEN SPANS MORE THAN ONE KEY: WHAT
+    // FOLLOWS IT IS NOT IN ORDER
     final Type[] keyTypes = bestIndex.getKeyTypes();
-    final boolean widened = FloatingKeyBound.hasLossyDecimal(keyTypes, keys);
+    final boolean widened = FloatingKeyBound.hasLooseSlot(keyTypes, keys);
 
     final boolean orderByElided = !widened && select.orderBy != null && select.orderBy.size() == 1 && trailingProperty != null
         && select.orderBy.getFirst().getFirst().equals(trailingProperty) && !SelectExecutionPlanner.keysOrderOtherThanValues(bestIndex);
@@ -763,7 +763,7 @@ public class SelectExecutor {
     readingIndex(bestIndex);
     final IndexCursor cursor;
     if (widened)
-      cursor = rangeAroundDecimals(bestIndex, keyTypes, keys);
+      cursor = rangeAroundKey(bestIndex, keyTypes, keys);
     else
       cursor = fullKeyMatch ? bestIndex.get(keys) : bestIndex.range(ascendingOrder, keys, true, keys, true);
 
@@ -1008,12 +1008,13 @@ public class SelectExecutor {
         // LOOKUP ALREADY ANSWERED (#8888)
         final Set<Object> probed = new HashSet<>();
         final List<Object> keys = new ArrayList<>(collection.size());
-        final boolean decimalKey = leadingKeyType(node.index) == BinaryTypes.TYPE_DECIMAL;
+        final byte keyType = leadingKeyType(node.index);
         boolean widened = false;
         for (final Object item : collection) {
-          // #15881: A DOUBLE OR FLOAT IS EQUAL TO SEVERAL DECIMAL KEYS, SO IT IS PROBED AS IT IS, FOR THE KEYS AROUND IT, AND NOT AS THE ONE
-          // DECIMAL IT CONVERTS TO. ITS PROBE CAN OVERLAP ANOTHER ONE: THE MERGE BELOW RETURNS EACH RECORD ONCE
-          if (decimalKey && FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, item)) {
+          // #15881, #15884: A DOUBLE OR FLOAT IS EQUAL TO SEVERAL DECIMAL KEYS, AND A FLOAT TO SEVERAL DOUBLE ONES, SO IT IS PROBED AS IT IS,
+          // FOR THE KEYS AROUND IT, AND NOT AS THE ONE KEY IT CONVERTS TO. ITS PROBE CAN OVERLAP ANOTHER ONE: THE MERGE BELOW RETURNS EACH
+          // RECORD ONCE
+          if (FloatingKeyBound.isLoose(keyType, item)) {
             widened = true;
             if (probed.add(item))
               keys.add(item);
@@ -1196,8 +1197,8 @@ public class SelectExecutor {
         if (propertyIndex != null && RANGE_OPERATORS.contains(node.operator)
             && (!propertyIndex.supportsOrderedIterations() || SelectExecutionPlanner.keysOrderOtherThanValues(propertyIndex)))
           propertyIndex = null;
-        // A HASH index finds one DECIMAL key for a DOUBLE or FLOAT, which is equal to several, and cannot read the ones around it: the
-        // scan answers it (#15881). Decided here, on the value, for an OR sibling not to take the leaf for an indexed one
+        // A HASH index finds one key for a DOUBLE or FLOAT that is equal to several (#15881, #15884), and cannot read the ones around it: the
+        // scan answers it. Decided here, on the value, for an OR sibling not to take the leaf for an indexed one
         if (propertyIndex != null && !propertyIndex.supportsOrderedIterations() && hasLossyBound(node, propertyIndex))
           propertyIndex = null;
 
@@ -1288,18 +1289,19 @@ public class SelectExecutor {
   }
 
   /**
-   * The entries of the keys {@code value} can be equal to: those of its key, or those around it for a DOUBLE or FLOAT looked up in a
-   * DECIMAL key (issue #15881). {@link #isTheNodeFullyIndexed} keeps the latter away from an index that cannot be read by range.
+   * The entries of the keys {@code value} can be equal to: those of its key, or those around it when it equals several of them
+   * ({@link FloatingKeyBound#isLoose}, issues #15881 and #15884). {@link #isTheNodeFullyIndexed} keeps the latter away from an index that
+   * cannot be read by range.
    */
   private static IndexCursor lookup(final TypeIndex index, final Object value) {
     final Object[] key = { value };
     final Type[] keyTypes = index.getKeyTypes();
-    return FloatingKeyBound.hasLossyDecimal(keyTypes, key) ? rangeAroundDecimals(index, keyTypes, key) : index.get(key);
+    return FloatingKeyBound.hasLooseSlot(keyTypes, key) ? rangeAroundKey(index, keyTypes, key) : index.get(key);
   }
 
-  private static IndexCursor rangeAroundDecimals(final TypeIndex index, final Type[] keyTypes, final Object[] key) {
-    return index.range(true, FloatingKeyBound.widenedDecimals(keyTypes, key, false), true,
-        FloatingKeyBound.widenedDecimals(keyTypes, key, true), true);
+  private static IndexCursor rangeAroundKey(final TypeIndex index, final Type[] keyTypes, final Object[] key) {
+    return index.range(true, FloatingKeyBound.widenedKey(keyTypes, key, false), true,
+        FloatingKeyBound.widenedKey(keyTypes, key, true), true);
   }
 
   public static Object evaluateValue(final Document record, final Object value) {

@@ -139,6 +139,11 @@ public class PageManagerFlushThread extends Thread {
    */
   long                                                                          flushWaitPollMillis = DEFAULT_FLUSH_WAIT_POLL_MILLIS;
   /**
+   * How long {@link #waitBacklogOfDatabaseIsFlushed} goes on waiting for an empty pipeline once the backlog it found is written, while
+   * commits keep feeding it. Per instance for the reason {@link #flushWaitPollMillis} is.
+   */
+  long                                                                          backlogSettleMaxMillis = 5_000L;
+  /**
    * Fallback wake-up interval of {@link #reserveQueueSlot}. Every slot the flush thread frees is signalled, so this
    * only bounds how often a parked committer re-reads the one condition that is NOT signalled - the shutdown flag -
    * and how long a lost notification would cost.
@@ -288,7 +293,8 @@ public class PageManagerFlushThread extends Thread {
    * {@link #removeAllPagesOfDatabase} (close/drop) - one bounded entry per open database, not a leak.
    * <p>
    * READ ONLY through the counter a batch carries (issue #6303, item 1), never looked up per page: the key compares
-   * by database PATH, and a batch can outlive its database. See {@link PagesToFlush#flushProgress}.
+   * by database PATH, and a batch can outlive its database. See {@link PagesToFlush#flushProgress}. For a waiter the same comparison is
+   * what makes a wrapper resolve the counter of its embedded database, as in every other map of this class keyed by database.
    */
   final ConcurrentHashMap<BasicDatabase, AtomicLong> flushedPagesPerDatabase = new ConcurrentHashMap<>();
 
@@ -299,6 +305,11 @@ public class PageManagerFlushThread extends Thread {
    * reason {@link #flushedPagesPerDatabase} is, and dropped with it by {@link #removeAllPagesOfDatabase(Database, boolean)}.
    */
   private final ConcurrentHashMap<BasicDatabase, BatchProgress> batchProgressPerDatabase = new ConcurrentHashMap<>();
+
+  /** How a drain ended, see {@link #waitBacklogOfDatabaseIsFlushed}. */
+  enum DrainOutcome {
+    DRAINED, SUSPENDED, GAVE_UP
+  }
 
   /** How many times {@link #waitBatchesInTheQueue} looks again at once before it parks: the end of a batch follows its last page closely. */
   private final static int BATCH_END_SPINS = 1_000;
@@ -779,19 +790,53 @@ public class PageManagerFlushThread extends Thread {
    *     the WAL files and the lock file are preserved so the next open replays the unflushed pages.
    */
   protected boolean waitAllPagesOfDatabaseAreFlushed(final Database database) {
+    return waitPagesOfDatabaseAreFlushed(database, false, Long.MAX_VALUE) == DrainOutcome.DRAINED;
+  }
+
+  /**
+   * The bulk drain of a reader about to hold the files still (a snapshot barrier, a flush suspension), which finishes the job with the
+   * commits excluded. It differs from {@link #waitAllPagesOfDatabaseAreFlushed} in what it does not wait for (issue #16014):
+   * <ul>
+   * <li>commits that keep the pipeline from ever being empty: once the pages pending at the call are written it goes on for at most
+   * {@link #backlogSettleMaxMillis}, or a database written without a pause would hold the reader for as long as it is written;</li>
+   * <li>with {@code stopWhenSuspended}, a suspension somebody else holds: the pages deferred by it are not written before it ends, and
+   * the caller can join it instead.</li>
+   * </ul>
+   */
+  DrainOutcome waitBacklogOfDatabaseIsFlushed(final Database database, final boolean stopWhenSuspended) {
+    return waitPagesOfDatabaseAreFlushed(database, stopWhenSuspended, backlogSettleMaxMillis);
+  }
+
+  private DrainOutcome waitPagesOfDatabaseAreFlushed(final Database database, final boolean stopWhenSuspended,
+      final long settleMaxMillis) {
     final long timeoutMs = database.getConfiguration().getValueAsLong(GlobalConfiguration.FLUSH_ALL_PAGES_TIMEOUT);
     int lastPending = Integer.MAX_VALUE;
     final AtomicLong flushedCounter = flushedPagesPerDatabase.computeIfAbsent(database, k -> new AtomicLong());
     long lastFlushed = flushedCounter.get();
+    final long backlogFlushed = lastFlushed + Math.max(0, pageIndex.pendingOf(database));
+    long backlogFlushedAt = -1;
     long lastProgressAt = System.currentTimeMillis();
     while (true) {
       final int pending = pageIndex.pendingOf(database);
 
       if (pending <= 0)
-        return waitBatchesInTheQueue(database, timeoutMs);
+        return waitBatchesInTheQueue(database, timeoutMs) ? DrainOutcome.DRAINED : DrainOutcome.GAVE_UP;
+
+      final boolean deferring = isDeferring(database);
+      if (stopWhenSuspended && deferring)
+        return DrainOutcome.SUSPENDED;
 
       final long now = System.currentTimeMillis();
       final long flushed = flushedCounter.get();
+      if (deferring)
+        // What is left waits for the end of the suspension, not for commits to pause: only the timeout below bounds that
+        backlogFlushedAt = -1;
+      else if (flushed >= backlogFlushed) {
+        if (backlogFlushedAt < 0)
+          backlogFlushedAt = now;
+        else if (now - backlogFlushedAt > settleMaxMillis)
+          return waitBatchesInTheQueue(database, timeoutMs) ? DrainOutcome.DRAINED : DrainOutcome.GAVE_UP;
+      }
       if (pending < lastPending || flushed > lastFlushed) {
         // The flush is making progress ON THIS DATABASE. Two signals on purpose: on LIVE callers (rename,
         // backup-suspend, compaction shipping) sustained commits can keep the pending count from ever
@@ -805,7 +850,7 @@ public class PageManagerFlushThread extends Thread {
         LogManager.instance().log(this, Level.SEVERE,
             "No flush progress for %d ms with %d pages of database '%s' still pending: giving up the wait. The caller preserves the WAL so the next open recovers the unflushed pages",
             null, timeoutMs, pending, database.getName());
-        return false;
+        return DrainOutcome.GAVE_UP;
       }
 
       try {
@@ -816,7 +861,7 @@ public class PageManagerFlushThread extends Thread {
         pageIndex.awaitDrain(database, flushWaitPollMillis);
       } catch (final InterruptedException e) {
         Thread.currentThread().interrupt();
-        return false;
+        return DrainOutcome.GAVE_UP;
       }
     }
   }
@@ -1140,15 +1185,18 @@ public class PageManagerFlushThread extends Thread {
    * sleep would burn a core under a JVM-wide lock to improve the average without touching the worst case.
    * {@link #RESIDUAL_DRAIN_WAIT_POLL_MILLIS} survives as the bound on a hypothetical lost notification, which is why
    * it stays at the 1 ms this used to sleep: the worst case is unchanged, the common case is immediate.
+   * <p>
+   * <b>It does not wait while the flush is suspended (issue #16014)</b>: the pages left are deferred until that suspension ends, so the
+   * wait would only spend its whole deadline with every committer of the JVM behind the lock.
    *
-   * @return {@code true} when the pipeline emptied, {@code false} when the deadline expired first (the caller
-   *     proceeds with a t0 that may sit slightly behind the last committed transaction, and says so).
+   * @return {@code true} when the pipeline emptied, {@code false} when the deadline expired first or the flush is suspended (the
+   *     caller proceeds with a t0 that may sit slightly behind the last committed transaction, and says so).
    */
   boolean waitPendingPagesOfDatabaseUntil(final Database database, final long deadlineMillis)
       throws InterruptedException {
     while (hasPendingPagesOfDatabase(database)) {
       final long remaining = deadlineMillis - System.currentTimeMillis();
-      if (remaining <= 0)
+      if (remaining <= 0 || isDeferring(database))
         return false;
       pageIndex.awaitDrain(database, Math.min(remaining, RESIDUAL_DRAIN_WAIT_POLL_MILLIS));
     }
@@ -1629,6 +1677,14 @@ public class PageManagerFlushThread extends Thread {
   public boolean isSuspended(final Database database) {
     final Integer count = suspended.get(database);
     return count != null && count > 0;
+  }
+
+  /**
+   * Whether the pending pages of the database stay where they are until somebody else ends a suspension. False while the last suspender
+   * resumes, since it is writing them. A look without the lock: {@link #tryJoinActiveSuspension} is what decides to join.
+   */
+  private boolean isDeferring(final Database database) {
+    return isSuspended(database) && !resumingDatabases.contains(database);
   }
 
   /** Returns the stable per-database monitor used to serialize the suspend check/defer against unsuspend. */
@@ -2182,9 +2238,9 @@ public class PageManagerFlushThread extends Thread {
     // THIS scan match the reopened instance's own still-pending batch too - discarding pages that were never
     // written or acked, permanently stranding the reopened instance's WALFile.pagesToFlush counter and hanging
     // its own close()/drop() for TransactionManager's whole retry budget. Only the EXACT instance being closed
-    // may have its pages removed here.
+    // may have its pages removed here. A wrapper of it is that instance too (issue #16014).
     for (final PagesToFlush pagesToFlush : queue.stream().toList())
-      if (pagesToFlush.database == database) {
+      if (FlushPageIndex.isSameInstance(pagesToFlush.database, database)) {
         synchronized (pagesToFlush.pages) {
           // removeIfSame (via abandonBatch's removeFromFlushIndex), NOT pageIndex.remove(page.getPageId()) (issue #6440
           // review, fourth pass): that single-key overload is a plain, equals()-based pages.remove(), which collides
@@ -2215,8 +2271,9 @@ public class PageManagerFlushThread extends Thread {
 
     // Failed copies go with the instance, by reference identity for the same reason as above. Their WAL acks stay
     // withheld: on a close they are what the next open replays (#4928). A copy of any other instance that is closed goes too
-    // (#12857): nothing retries or serves it, and a copy whose PageId carries a wrapper of the instance is not matched by identity.
-    failedFlushPages.values().removeIf(page -> page.getPageId().getDatabase() == database || !isOfOpenInstance(page));
+    // (#12857): nothing retries or serves it.
+    failedFlushPages.values()
+        .removeIf(page -> FlushPageIndex.isSameInstance(page.getPageId().getDatabase(), database) || !isOfOpenInstance(page));
 
     // Forget the per-database suspend bookkeeping so the dropped Database instance (and the resources it
     // pins) can be garbage collected instead of being retained for the flush thread's lifetime as a map key.
@@ -2301,7 +2358,8 @@ public class PageManagerFlushThread extends Thread {
 
     for (final MutablePage page : failedFlushPages.values()) {
       final PageId pageId = page.getPageId();
-      if (pageId.getFileId() == fileId && pageId.getDatabase() == database && failedFlushPages.remove(pageId, page))
+      if (pageId.getFileId() == fileId && FlushPageIndex.isSameInstance(pageId.getDatabase(), database)
+          && failedFlushPages.remove(pageId, page))
         ackWalFileOfAbandonedPage(page);
     }
   }
@@ -2362,7 +2420,8 @@ public class PageManagerFlushThread extends Thread {
 
       // A copy whose flush failed is pending too: it is the baseline the caller's write goes on top of
       final MutablePage failed = failedFlushPages.get(pageId);
-      if (failed != null && failed.getPageId().getDatabase() == database && failedFlushPages.remove(pageId, failed))
+      if (failed != null && FlushPageIndex.isSameInstance(failed.getPageId().getDatabase(), database)
+          && failedFlushPages.remove(pageId, failed))
         detached.add(failed);
 
       // Iterated directly rather than through a snapshot: LinkedBlockingQueue's iterator is weakly consistent and
@@ -2492,7 +2551,8 @@ public class PageManagerFlushThread extends Thread {
   private void forgetSyncWrites(final Database database, final int fileId) {
     if (!syncWrittenVersions.isEmpty())
       syncWrittenVersions.keySet()
-          .removeIf(pageId -> pageId.getDatabase() == database && (fileId < 0 || pageId.getFileId() == fileId));
+          .removeIf(pageId -> (fileId < 0 || pageId.getFileId() == fileId)
+              && FlushPageIndex.isSameInstance(pageId.getDatabase(), database));
   }
 
   private static boolean containsInstance(final List<MutablePage> pages, final MutablePage page) {
@@ -2541,7 +2601,7 @@ public class PageManagerFlushThread extends Thread {
     // pages that were never written - releasing their WAL acks on the way out, so there is not even a WAL entry
     // left to replay them from: a silent write loss. Only the EXACT instance whose file was dropped may have its
     // batches purged here.
-    if (pagesToFlush.pages == null || pagesToFlush.database != database)
+    if (pagesToFlush.pages == null || !FlushPageIndex.isSameInstance(pagesToFlush.database, database))
       return 0;
 
     long removedBytes = 0;

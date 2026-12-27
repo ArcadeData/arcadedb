@@ -26,6 +26,8 @@ import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.QueryHeapBudgetTestSupport;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -139,6 +141,27 @@ class CypherWriteResultHeapLimitTest extends TestHelper {
   @Test
   void aWriteUnionThatOutgrowsTheHeapBudgetIsRefusedAndGivesItsHeapBack() {
     assertRefusedByTheBudget(UNION_BIG);
+  }
+
+  /** The nodes a relationship reaches are loaded as the rows of an earlier branch leave it: their content is charged (issue #16027). */
+  @ParameterizedTest
+  @ValueSource(strings = { "MATCH (h:N {id: 0})-[:K]->(p) RETURN p AS r", "MATCH q = (h:N {id: 0})-[:K]->(p) RETURN q AS r",
+      "MATCH (h:N {id: 0})-[:K]->(p) RETURN {node: p} AS r" })
+  void theRecordsLoadedForARowOfAnEarlierBranchAreChargedToTheHeapBudget(final String branch) {
+    database.command("sql", "CREATE EDGE TYPE K").close();
+    database.transaction(() -> database.command("opencypher", "MATCH (h:N {id: 0}), (p:P) CREATE (h)-[:K]->(p)").close());
+    QueryHeapBudgetTestSupport.awaitNoReservationLeft();
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, -1L);
+
+    final String union = branch + " UNION ALL CREATE (:W) RETURN 1 AS r";
+    for (final String statement : new String[] { union, "PROFILE " + union, "UNWIND [1] AS k CALL (k) { " + union + " } RETURN r" }) {
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", statement)) {
+          assertThat(QueryHeapBudget.getReservedBytes()).as(statement).isGreaterThan((long) BIG_ROWS * FILLER.length());
+        }
+      });
+      assertThat(QueryHeapBudget.getReservedBytes()).as(statement).isZero();
+    }
   }
 
   @Test
