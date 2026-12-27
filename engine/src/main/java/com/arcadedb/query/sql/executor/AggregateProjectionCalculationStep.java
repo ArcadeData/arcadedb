@@ -222,7 +222,7 @@ public class AggregateProjectionCalculationStep extends ProjectionCalculationSte
         // AN AGGREGATE THAT KEEPS EVERY VALUE (list(), percentile()) CHARGES THEM TO THE OPERATION OF THE GROUPS
         group = evaluator.newGroup(key, 0L, context, groupsLimit);
         aggregateResults.put(group, group);
-        groupsLimit.chargeElement(group.keyValues, groupOverhead);
+        chargeGroup(groupsLimit, group, groupOverhead);
       }
 
       evaluator.accumulate(group, context);
@@ -244,10 +244,16 @@ public class AggregateProjectionCalculationStep extends ProjectionCalculationSte
     groupsLimit.check(groups + 1);
   }
 
+  /** Charges a new group: its key, the values of its columns that are not a key (issue #16012), and {@code groupOverhead}. */
+  private static void chargeGroup(final OperationHeapLimit heapLimit, final Group group, final int groupOverhead) {
+    if (heapLimit.isCharging())
+      heapLimit.chargeElement(group.heldValues(), groupOverhead);
+  }
+
   /**
-   * What a group holds besides the values of its key, which are charged on their own: its key and its entry in the map
-   * of the groups, the row of its non-aggregate projections - most often the key values again - and one state per
-   * aggregate. What an aggregate that keeps every value gathers (list(), percentile()) is charged as it grows.
+   * What a group holds besides the values of its key and of its other columns, which are charged on their own
+   * ({@link Group#heldValues()}): its key and its entry in the map of the groups, the row of its non-aggregate projections
+   * and one state per aggregate. What an aggregate that keeps every value gathers (list(), percentile()) is charged as it grows.
    */
   private static int groupOverheadBytes(final Projection projection) {
     return HeapEstimator.HASH_ENTRY_BYTES + 24 + HeapEstimator.RESULT_BYTES
@@ -431,13 +437,17 @@ public class AggregateProjectionCalculationStep extends ProjectionCalculationSte
         shared.handOverHeap(groupsLimit);
       if (exchanged != null)
         exchanged.handOverHeap(groupsLimit);
-      long kept = 0L;
-      for (int i = 0; i < size; i++)
-        kept += HeapEstimator.estimate(groups.get(i).keyValues) + groupOverhead;
-      if (kept < groupsLimit.getChargedBytes())
-        groupsLimit.release(groupsLimit.getChargedBytes() - kept);
-      else
-        groupsLimit.charge(kept - groupsLimit.getChargedBytes());
+      if (groupsLimit.isCharging()) {
+        long kept = 0L;
+        // A LARGE LIST EVERY GROUP HOLDS (A LET VARIABLE) IS COUNTED ONCE, AS IT WAS WHEN THE GROUPS WERE CHARGED
+        final HeapEstimator.Shared counted = new HeapEstimator.Shared();
+        for (int i = 0; i < size; i++)
+          kept += counted.add(groups.get(i).heldValues()) + groupOverhead;
+        if (kept < groupsLimit.getChargedBytes())
+          groupsLimit.release(groupsLimit.getChargedBytes() - kept);
+        else
+          groupsLimit.charge(kept - groupsLimit.getChargedBytes());
+      }
       return result;
 
     } finally {
@@ -655,7 +665,7 @@ public class AggregateProjectionCalculationStep extends ProjectionCalculationSte
         // NO OPERATION FOR THE AGGREGATES: ONLY THE ONES THAT MERGE PARTIALS RUN IN THE WORKERS (count, sum, avg, min, max),
         // AND NONE KEEPS THE VALUES IT AGGREGATES, SO NOTHING OUTSIDE THE MONITOR BELOW EVER CHARGES THIS WORKER'S OPERATION
         group = evaluator.newGroup(key, position, context, null);
-        chargeNewGroup(group.keyValues, context);
+        chargeNewGroup(group, context);
         partition.put(group, group);
         ++groupCount;
         if (++createdGroups >= exchangeMinGroups && !exchanging)
@@ -675,12 +685,12 @@ public class AggregateProjectionCalculationStep extends ProjectionCalculationSte
      * what it holds, which hands its charge over and releases the duplicates, and asks again. A refusal that persists is
      * the budget really being exceeded by the groups alone, and propagates.
      */
-    private void chargeNewGroup(final Object[] keyValues, final CommandContext context) {
+    private void chargeNewGroup(final Group group, final CommandContext context) {
       try {
         synchronized (this) {
           // THE MONITOR IS UNCONTENDED BUT FOR A CANCELLED WORKER: TAKEN PER NEW GROUP, NOT PER ROW
           if (!heapReleased)
-            heapLimit.chargeElement(keyValues, groupOverhead);
+            chargeGroup(heapLimit, group, groupOverhead);
         }
       } catch (final CommandExecutionException e) {
         if (workerFlushBytes <= 0 || groupCount == 0)
@@ -688,7 +698,7 @@ public class AggregateProjectionCalculationStep extends ProjectionCalculationSte
         flushToShared(context);
         synchronized (this) {
           if (!heapReleased) {
-            heapLimit.chargeElement(keyValues, groupOverhead);
+            chargeGroup(heapLimit, group, groupOverhead);
             // ASKED NOW: A CHARGE BELOW THE FORWARDING THRESHOLD WOULD PASS WITHOUT THE BUDGET EVER ANSWERING, AND THE
             // REFUSAL THIS RETRY EXISTS TO CONFIRM WOULD NEVER COME
             heapLimit.settle();
@@ -774,14 +784,12 @@ public class AggregateProjectionCalculationStep extends ProjectionCalculationSte
             group = new Group(key.keyValues, key, rows.columnValues[r], states, position);
             synchronized (this) {
               if (!heapReleased)
-                heapLimit.chargeElement(key.keyValues, groupOverhead);
+                chargeGroup(heapLimit, group, groupOverhead);
             }
             groups.put(group, group);
             exchangeGroupCount.incrementAndGet();
-          } else if (position < group.firstSeen) {
-            group.firstSeen = position;
-            group.columnValues = rows.columnValues[r];
-          }
+          } else if (position < group.firstSeen)
+            replaceFirstRow(group, rows.columnValues[r], position);
           final Object[][] arguments = rows.arguments[r];
           for (int i = 0; i < arguments.length; i++)
             // A BUILT-IN AGGREGATE (canExchange()), WHICH READS NOTHING OF THE ROW
@@ -790,9 +798,26 @@ public class AggregateProjectionCalculationStep extends ProjectionCalculationSte
       }
     }
 
+    /** #16012, the exchange: the group takes the column values of an earlier row, and the charge follows what it holds. */
+    private void replaceFirstRow(final Group group, final Object[] columnValues, final long position) {
+      if (!heapLimit.isCharging()) {
+        group.takeFirstRow(columnValues, position);
+        return;
+      }
+      final Object[] before = group.heldValues();
+      group.takeFirstRow(columnValues, position);
+      final Object[] after = group.heldValues();
+      // THE SAME ARRAY, THE KEY VALUES, WHEN NEITHER ROW HAS A COLUMN CHARGED BESIDES THEM
+      if (before != after)
+        synchronized (this) {
+          if (!heapReleased)
+            heapLimit.replace(before, after);
+        }
+    }
+
     /** Folds one partition of another worker's groups into this one: the aggregations merge, the earliest first row wins. */
     void mergeFrom(final PartialAggregation other, final int partition) {
-      mergePartition(partitions[partition], other.partitions[partition], null);
+      mergePartition(partitions[partition], other.partitions[partition], null, null);
     }
 
     /**
@@ -800,11 +825,13 @@ public class AggregateProjectionCalculationStep extends ProjectionCalculationSte
      *
      * @param duplicateBytes when not null, receives in [0] the estimated bytes of the groups of {@code source} whose key
      *                       was in {@code groups} already, which the caller had charged and now gives back
+     * @param discarded      the large containers the groups given back share, each counted once as it was charged; null
+     *                       when {@code duplicateBytes} is
      *
      * @return the number of groups of {@code source} that {@code groups} adopted
      */
     private int mergePartition(final HashMap<GroupByKey, Group> groups, final HashMap<GroupByKey, Group> source,
-        final long[] duplicateBytes) {
+        final long[] duplicateBytes, final HeapEstimator.Shared discarded) {
       int adopted = 0;
       for (final Map.Entry<GroupByKey, Group> entry : source.entrySet()) {
         final Group theirs = entry.getValue();
@@ -814,7 +841,8 @@ public class AggregateProjectionCalculationStep extends ProjectionCalculationSte
           continue;
         }
         if (duplicateBytes != null)
-          duplicateBytes[0] += HeapEstimator.estimate(theirs.keyValues) + groupOverhead;
+          // THE GROUP LEFT OVER HOLDS THE COLUMNS OF THE EARLIEST FIRST ROW: THE OTHER ROW'S ARE THE ONES THAT GO
+          duplicateBytes[0] += discarded.add((theirs.firstSeen < ours.firstSeen ? ours : theirs).heldValues()) + groupOverhead;
         ours.merge(theirs);
       }
       return adopted;
@@ -854,11 +882,12 @@ public class AggregateProjectionCalculationStep extends ProjectionCalculationSte
       }
 
       final long[] duplicateBytes = new long[1];
+      final HeapEstimator.Shared discarded = new HeapEstimator.Shared();
       int adopted = 0;
       for (int p = 0; p < partitions.length; p++) {
         final HashMap<GroupByKey, Group> groups = target.partitions[p];
         synchronized (groups) {
-          adopted += mergePartition(groups, partitions[p], duplicateBytes);
+          adopted += mergePartition(groups, partitions[p], duplicateBytes, discarded);
         }
         partitions[p] = new HashMap<>();
       }
