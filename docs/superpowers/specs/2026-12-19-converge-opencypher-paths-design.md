@@ -186,7 +186,9 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
    - the step feeds the plan its input rows in parts of 16 to 4,096. Each row carries its place in the part under a name no query can write, so a row the plan returns nothing for is found and handed on with nulls, in the order of the input;
    - the matches of a row are reused for the rows after it that hold the same values, up to 10,000 matches, as on the steps;
    - a chain of hops over a graph view is not fused when the `OPTIONAL MATCH` has input rows, as the place of the row is a name from outside the chain;
-   - the `WHERE` of the clause is tested once per input row when it reads only that row.
+   - the `WHERE` of the clause is tested once per input row when it reads only that row;
+   - the names the planner makes up for anonymous nodes and relationships hold the position of the run in the statement. They used to start again at 0 in each run, so a variable-length hop to an anonymous node took the node of an earlier clause for its own and lost rows. This was wrong before for `MATCH (a)-[:R]->() WITH * MATCH (a)-[:R*1..2]->()`;
+   - a filter above a product of two sides is tested on each pair before a row is made of it, as the steps did.
 
    Still on the steps, with or without `OPTIONAL`: path variables, `RELATIONSHIP_BOUND_BEFORE`, `RANGE_FROM_THE_INPUT_ROW`, `MATCH_AFTER_WRITE`, and whatever else `legacyRoute()` refuses for the pattern. `OptionalMatchStep` answers those.
 5. Path variables (line 287). Deletes `ExpandPathStep` and `ZeroLengthPathStep`.
