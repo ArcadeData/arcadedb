@@ -181,15 +181,19 @@ final class PostgresLanguageLiterals {
         }
       }
       case '#' -> {
-        if (dialect == Dialect.MONGO) {
+        // Groovy skips a first line starting with #!
+        if (dialect == Dialect.MONGO || dialect == Dialect.GREMLIN && last < 0 && text.startsWith("#!", i)) {
           i = copy(text, i, endOfLine(text, i, len), out);
           continue;
         }
       }
       case '$' -> {
         if (dialect == Dialect.GREMLIN && i + 1 < len && text.charAt(i + 1) == '/' && (i == 0 || !Character.isJavaIdentifierPart(
-            text.charAt(i - 1))))
+            text.charAt(i - 1)))) {
           refuseBeforeAQuote(i, lastQuote, "a dollar-slashy string");
+          end = endOfDollarSlashy(text, i, len);
+          string = true;
+        }
       }
       case '{', '[' -> depth++;
       case '}', ']' -> {
@@ -283,6 +287,19 @@ final class PostgresLanguageLiterals {
         i++;
     }
     return unterminated(slashy ? "slashy string" : "double-quoted string");
+  }
+
+  /** The index after the {@code $/.../$} string opened at {@code start}, where a dollar escapes a dollar and a slash. */
+  private static int endOfDollarSlashy(final String text, final int start, final int len) {
+    int i = start + 2;
+    while (i + 1 < len) {
+      final char c = text.charAt(i);
+      final char next = text.charAt(i + 1);
+      if (c == '/' && next == '$')
+        return i + 2;
+      i += c == '$' && (next == '$' || next == '/') ? 2 : 1;
+    }
+    return unterminated("dollar-slashy string");
   }
 
   /**

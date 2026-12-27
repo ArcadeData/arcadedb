@@ -158,11 +158,37 @@ class PostgresLanguageLiteralsTest extends TestHelper {
     assertThat(PostgresLanguageLiterals.toEngineLiterals("cypher", "RETURN E'a\\nb'", true)).isEqualTo("RETURN  'a\\nb'");
   }
 
+  @Test
+  void aDollarSlashyStringIsOneToken() {
+    database.getConfiguration().setValue(GlobalConfiguration.GREMLIN_ENGINE, "groovy");
+    for (final String body : new String[] { "a;b", "a)b", "$$;", "$/$;)", "/ /; \\", "\"", "}" }) {
+      final String query = "g.inject($/" + body + "/$)";
+      assertThat(gremlin(query)).isEqualTo(body.replace("$$", "$").replace("$/", "/"));
+      assertThat(PostgresQuotedIdentifierRewriter.splitStatements("{gremlin}" + query + "; SELECT 1", true, true))
+          .containsExactly("{gremlin}" + query, " SELECT 1");
+      assertThat(PostgresCopyStatement.parse("COPY (" + query + ") TO STDOUT", "gremlin", true).getQuery()).isEqualTo(query);
+      assertThat(PostgresLanguageLiterals.toEngineLiterals("gremlin", "g.inject('a''b', $/" + body + "/$)", true))
+          .isEqualTo("g.inject('a\\'b', $/" + body + "/$)");
+    }
+    assertThatThrownBy(() -> PostgresQuotedIdentifierRewriter.splitStatements("{gremlin}g.inject($/a); SELECT 1", true, true))
+        .isInstanceOf(CommandParsingException.class).hasMessageContaining("unterminated");
+  }
+
+  @Test
+  void theFirstLineOfAGroovyScriptMayBeAComment() {
+    database.getConfiguration().setValue(GlobalConfiguration.GREMLIN_ENGINE, "groovy");
+    final String script = "#! don't; (read\ng.inject('a''b')";
+    assertThat(gremlin(PostgresLanguageLiterals.toEngineLiterals("gremlin", script, true))).isEqualTo("a'b");
+    assertThat(PostgresLanguageLiterals.toEngineLiterals("gremlin", script, true)).isEqualTo("#! don't; (read\ng.inject('a\\'b')");
+    assertThat(PostgresQuotedIdentifierRewriter.splitStatements("{gremlin}" + script + "; SELECT 1", true, true))
+        .containsExactly("{gremlin}" + script, " SELECT 1");
+  }
+
   /** Each of these tokens asks whether a quote follows: the answer must not cost a read of the rest of the text every time. */
   @Test
   void manyUnclearTokensAreReadInOnePass() {
     final StallAwareStopwatch pass = StallAwareStopwatch.start();
-    for (final String unclear : new String[] { "a\n/ 2;", "$/ ", "\"${{}\" " }) {
+    for (final String unclear : new String[] { "a\n/ 2;", "$/ x /$ ", "\"${{}\" " }) {
       final String text = "g.inject('x'); " + unclear.repeat(400_000);
       assertThat(PostgresLanguageLiterals.toEngineLiterals("gremlin", text, true)).isEqualTo(text);
     }
@@ -182,6 +208,12 @@ class PostgresLanguageLiteralsTest extends TestHelper {
           .isInstanceOf(CommandParsingException.class).hasMessageContaining("on this protocol");
     assertThatThrownBy(() -> PostgresLanguageLiterals.toEngineLiterals("mongo", "{ a: it's, b: 'x' }", true))
         .isInstanceOf(CommandParsingException.class).hasMessageContaining("on this protocol");
+  }
+
+  private Object gremlin(final String text) {
+    try (final ResultSet result = database.command("gremlin", text)) {
+      return result.next().getProperty("result");
+    }
   }
 
   private void roundTrip(final String language, final Function<String, String> statement, final String column) {
