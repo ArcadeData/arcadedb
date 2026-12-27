@@ -48,16 +48,16 @@ import java.util.logging.Level;
  * credentials in the request, and those of the health and reflection services, which ask for none. A data-plane call is not
  * concerned: its headers are checked before anything of its request is read.
  * <p>
- * Such a call takes a slot when it starts. Four groups of calls have slots of their own, so that one being full never refuses the
- * others: the administrative calls, the probes (every health method, which is what an orchestrator asks), the health watches, and
- * reflection. In each group one client, by its remote address, gets at most a quarter of the slots, or half for reflection.
+ * Such a call takes a slot when it starts. Five groups of calls have slots of their own, so that one being full never refuses the
+ * others: the administrative calls, the probes (every health method, which is what an orchestrator asks), the health watches whose
+ * request has not arrived yet, those that are open, and reflection. In each group one client, by its remote address, gets at most a quarter of the slots, or half for reflection.
  * <ul>
  * <li>an administrative call gives its slot back once its request arrived and its credentials were checked: from there on it is
  * the call of a known user, however long it runs;</li>
  * <li>a probe gives it back when it is answered;</li>
- * <li>a health watch takes the slot of a probe while its request arrives, then one of the watches, which it holds as long as it is
- * open: it is meant to stay open;</li>
- * <li>a reflection stream holds it until it ends.</li>
+ * <li>a health watch takes a slot of the pending ones while its request arrives, then one of the open ones, which it holds as long as
+ * it is open: it is meant to stay open;</li>
+ * <li>a reflection stream holds it until it ends, and its turn for a large request only until that request is handled.</li>
  * </ul>
  * A call that ends otherwise, cancelled or with its connection, gives its slot back then. The request must arrive within
  * {@link Limits#requestTimeoutMs()}.
@@ -116,6 +116,7 @@ final class GrpcUnauthenticatedCallLimit implements ServerInterceptor, AutoClose
 
   private final Group                       admin;
   private final Group                       probes;
+  private final Group                       pendingWatches;
   private final Group                       watches;
   private final Group                       reflection;
   private final long                        requestTimeoutMs;
@@ -127,6 +128,8 @@ final class GrpcUnauthenticatedCallLimit implements ServerInterceptor, AutoClose
   GrpcUnauthenticatedCallLimit(final Limits limits) {
     this.admin = new Group("administrative", limits.admin);
     this.probes = new Group("health", limits.probes);
+    // As many as the probes, and none of theirs
+    this.pendingWatches = new Group("pending health watch", limits.probes);
     this.watches = new Group("health watch", limits.watches);
     this.reflection = new Group("reflection", limits.reflection);
     this.requestTimeoutMs = limits.requestTimeoutMs;
@@ -169,6 +172,11 @@ final class GrpcUnauthenticatedCallLimit implements ServerInterceptor, AutoClose
     if (!fullMethodName.startsWith(HealthGrpc.SERVICE_NAME))
       return Kind.REFLECTION;
     return fullMethodName.equals(HealthGrpc.getWatchMethod().getFullMethodName()) ? Kind.WATCH : Kind.PROBE;
+  }
+
+  /** The health watches whose request has not arrived yet. */
+  int pendingWatches() {
+    return pendingWatches.open();
   }
 
   /** The calls of {@code fullMethodName} holding a slot now, with those of the methods that share its slots. */
@@ -214,6 +222,8 @@ final class GrpcUnauthenticatedCallLimit implements ServerInterceptor, AutoClose
           // The credentials were checked under the call above, and either the call was closed or it is the call of a known user
           if (limited.kind == Kind.ADMIN)
             limited.release();
+          else
+            limited.releaseLargeRequest();
         }
       }
 
@@ -378,7 +388,8 @@ final class GrpcUnauthenticatedCallLimit implements ServerInterceptor, AutoClose
       this.client = clientKey(call.getAttributes().get(Grpc.TRANSPORT_ATTR_REMOTE_ADDR));
       if (!moveTo(switch (kind) {
         case ADMIN -> admin;
-        case PROBE, WATCH -> probes;
+        case PROBE -> probes;
+        case WATCH -> pendingWatches;
         case REFLECTION -> reflection;
       }))
         return false;
@@ -442,12 +453,17 @@ final class GrpcUnauthenticatedCallLimit implements ServerInterceptor, AutoClose
       cancelTimeout();
       if (slotOf == null)
         return;
+      releaseLargeRequest();
+      slotOf.giveBack(client);
+      slotOf = null;
+    }
+
+    /** Gives back the turn for a large request: more of the next one takes another. */
+    private synchronized void releaseLargeRequest() {
       if (largeRequest) {
         largeRequest = false;
         slotOf.giveBackLargeRequest();
       }
-      slotOf.giveBack(client);
-      slotOf = null;
     }
   }
 

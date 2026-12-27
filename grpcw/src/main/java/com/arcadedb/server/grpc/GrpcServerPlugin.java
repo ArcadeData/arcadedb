@@ -659,6 +659,11 @@ public class GrpcServerPlugin implements ServerPlugin {
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       LogManager.instance().log(this, Level.SEVERE, "Interrupted while shutting down gRPC server", e);
+      // No time left for what is still open, and no other call of this method will end it
+      if (grpcServer != null)
+        grpcServer.shutdownNow();
+      if (xdsServer != null)
+        xdsServer.shutdownNow();
     } finally {
       unauthenticatedCallLimit.close();
     }

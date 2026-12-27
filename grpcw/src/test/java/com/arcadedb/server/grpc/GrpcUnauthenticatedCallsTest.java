@@ -199,6 +199,20 @@ public class GrpcUnauthenticatedCallsTest extends BaseGrpcServerTest {
   }
 
   @Test
+  void anInterruptedStopEndsTheOpenCalls() throws Exception {
+    startPlugin(LONG);
+    final HeldCall held = hold(connect(), PING, 1).getFirst();
+    awaitOpen(PING, 1);
+    Thread.currentThread().interrupt();
+    try {
+      plugin.stopService();
+    } finally {
+      assertThat(Thread.interrupted()).isTrue();
+    }
+    assertThat(held.status().getCode()).isNotEqualTo(Status.Code.OK);
+  }
+
+  @Test
   void aReflectionStreamStaysOpenOnceItAsked() throws Exception {
     startPlugin(SHORT);
     final HeldCall stream = hold(connect(), REFLECTION, 1).getFirst();

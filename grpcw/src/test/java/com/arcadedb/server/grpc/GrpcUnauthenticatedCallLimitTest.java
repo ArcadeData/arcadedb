@@ -101,13 +101,13 @@ class GrpcUnauthenticatedCallLimitTest {
   }
 
   @Test
-  void aWatchLeavesTheSlotOfAProbeOnceItsRequestIsComplete() {
+  void aWatchTakesASlotOfTheWatchesOnceItsRequestIsComplete() {
     final TestCall<?, ?> watch = start(WATCH, "10.0.0.1");
-    assertThat(open(CHECK)).isEqualTo(1);
+    assertThat(limit.pendingWatches()).isEqualTo(1);
     assertThat(open(WATCH)).isZero();
 
     watch.listener.onHalfClose();
-    assertThat(open(CHECK)).isZero();
+    assertThat(limit.pendingWatches()).isZero();
     assertThat(open(WATCH)).isEqualTo(1);
     assertThat(watch.halfClosed).isTrue();
 
@@ -117,10 +117,40 @@ class GrpcUnauthenticatedCallLimitTest {
     assertThat(second.status.getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
     assertThat(second.halfClosed).isFalse();
     second.listener.onComplete();
-    assertThat(open(CHECK)).isZero();
+    assertThat(limit.pendingWatches()).isZero();
 
     watch.listener.onCancel();
     assertThat(open(WATCH)).isZero();
+  }
+
+  @Test
+  void watchesThatSendNoRequestRefuseNoProbe() {
+    start(WATCH, "10.0.0.1");
+    start(WATCH, "10.0.0.1");
+    assertThat(start(WATCH, "10.0.0.1").status.getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+    assertThat(open(CHECK)).isZero();
+    assertThat(start(CHECK, "10.0.0.1").status).isNull();
+    assertThat(start(CHECK, "10.0.0.1").status).isNull();
+  }
+
+  @Test
+  void aReflectionStreamKeepsItsTurnForALargeRequestOnlyUntilItIsHandled() {
+    final TestCall<?, ?> stream = start(REFLECTION, "10.0.0.1");
+    stream.tracer.inboundWireSize(SMALL_REQUEST_BYTES);
+    final TestCall<?, ?> refused = start(REFLECTION, "10.0.0.2");
+    refused.tracer.inboundWireSize(SMALL_REQUEST_BYTES);
+    assertThat(refused.status.getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+
+    stream.tracer.inboundMessageRead(0, -1, -1);
+    stream.listener.onMessage(null);
+    assertThat(open(REFLECTION)).as("the streams still hold their slots").isEqualTo(2);
+    final TestCall<?, ?> other = start(REFLECTION, "10.0.0.3");
+    other.tracer.inboundWireSize(SMALL_REQUEST_BYTES);
+    assertThat(other.status).isNull();
+
+    // the turn went back once: the stream has to wait for another one
+    stream.tracer.inboundWireSize(SMALL_REQUEST_BYTES);
+    assertThat(stream.status.getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
   }
 
   @Test
