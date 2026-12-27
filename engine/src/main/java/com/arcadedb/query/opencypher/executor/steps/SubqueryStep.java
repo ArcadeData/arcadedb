@@ -360,8 +360,6 @@ public class SubqueryStep extends AbstractExecutionStep {
       private boolean finished = false;
       private Iterator<Result> currentInnerResults = null;
       private Result currentOuterRow = null;
-      // Where the rows of the last run of the body start in the buffer: no later run wrote what they hold
-      private int lastRunStart = 0;
 
       @Override
       public boolean hasNext() {
@@ -432,6 +430,8 @@ public class SubqueryStep extends AbstractExecutionStep {
           }
         }
 
+        // Where the rows of the last run of the body start in the buffer: no later run wrote what they hold
+        int lastRunStart = 0;
         // The drain is one region the statement-level deadline check cannot reach
         final WorkGuard guard = drainInput ? WorkGuard.forCommandDeadline(context) : null;
         while (drainInput || buffer.size() < n) {
