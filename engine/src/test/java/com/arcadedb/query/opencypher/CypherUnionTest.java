@@ -19,27 +19,41 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.BaseRecord;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.Document;
+import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.UnionStatement;
 import com.arcadedb.query.opencypher.executor.CypherVariableUsage;
+import com.arcadedb.query.opencypher.executor.LazyRecordLoader;
 import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
+import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -535,6 +549,181 @@ class CypherUnionTest {
       try (final ResultSet resultSet = database.query("opencypher", query)) {
         return resultSet.stream().toList();
       }
+    }
+  }
+
+  /**
+   * Issue #16027: a row of an earlier branch answers its nodes and relationships as that branch read them, whatever a later branch
+   * deletes or writes, and whether the earlier branch happened to load their records or not.
+   */
+  @Nested
+  class Issue16027RowsOfAnEarlierBranch {
+    private static final String DELETE_NODE = "MATCH (d:A {id: 5}) DETACH DELETE d RETURN 1 AS i";
+    private static final String STEPS       = "CALL { RETURN 1 AS one } ";
+    private static final String NODE        = "{id=5, v=50}";
+    private static final String EDGE        = "{w=4}";
+
+    private Database database;
+
+    @BeforeEach
+    void setUp() {
+      final DatabaseFactory factory = new DatabaseFactory("./target/databases/testissue16027");
+      if (factory.exists())
+        factory.open().drop();
+      database = factory.create();
+      database.command("sql", "CREATE VERTEX TYPE A").close();
+      database.command("sql", "CREATE EDGE TYPE R").close();
+      database.transaction(() -> {
+        database.command("opencypher", "UNWIND range(0, 9) AS k CREATE (:A {id: k, v: k * 10})").close();
+        database.command("opencypher", "MATCH (a:A), (b:A) WHERE b.id = a.id + 1 CREATE (a)-[:R {w: a.id}]->(b)").close();
+      });
+    }
+
+    @AfterEach
+    void tearDown() {
+      if (database != null) {
+        database.drop();
+        database = null;
+      }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "MATCH (n:A) RETURN n AS i",
+        "MATCH (a:A)-[:R]->(n) WHERE n.v > 0 RETURN n AS i",
+        "MATCH (a:A)-[:R]->(n) RETURN n AS i",
+        "MATCH (a:A)-[:R]->(b)-[:R]->(n) RETURN n AS i",
+        "MATCH (a:A {id: 4})-[:R*1..3]->(n) RETURN n AS i",
+        "MATCH (a:A)-[:R]->(n) RETURN collect(n) AS i",
+        "MATCH (a:A)-[:R]->(n) RETURN {node: n, nested: [[n]]} AS i",
+        "MATCH (a:A)-[:R]->(n) WITH collect(n) AS ns UNWIND range(1, 250) AS x RETURN {x: x, ns: ns} AS i",
+        "MATCH p = (a:A)-[:R]->(n) RETURN p AS i",
+        "MATCH (a:A)-[r:R]->() RETURN r AS i",
+        "MATCH (a:A)-[r:R]->() RETURN collect(r) AS i",
+        "MATCH (a:A)-[:R]->(n) RETURN n AS i UNION ALL RETURN 2 AS i" })
+    void answersWhatALaterBranchDeletes(final String branch) {
+      final String expected = branch.contains("[r:R]") ? EDGE : NODE;
+      for (final String union : List.of(" UNION ALL ", " UNION ")) {
+        if (union.equals(" UNION ") && branch.contains("UNION ALL"))
+          continue;
+        for (final String start : List.of("", STEPS)) {
+          final String statement = start + branch + union + DELETE_NODE;
+          assertAnswers(statement, expected);
+          assertAnswers("PROFILE " + statement, expected);
+          assertAnswers("CALL { " + statement + " } RETURN i", expected);
+          assertAnswers("UNWIND [1] AS k CALL (k) { " + statement + " } RETURN i", expected);
+        }
+      }
+    }
+
+    /** The content a later branch wrote is not the one the earlier branch read, once the transaction is committed either. */
+    @Test
+    void answersWhatTheBranchReadWhenALaterOneSetsAProperty() {
+      for (final String start : List.of("", STEPS)) {
+        final List<Object> read = new ArrayList<>();
+        rollingBack(start + "MATCH (a:A)-[:R]->(n) RETURN n AS i UNION ALL MATCH (d:A {id: 5}) SET d.v = -1 RETURN 1 AS i", read);
+        assertThat(render(read)).contains(NODE).doesNotContain("v=-1");
+      }
+      final List<Object> kept = new ArrayList<>();
+      database.transaction(() -> kept.addAll(
+          values("MATCH (a:A)-[:R]->(n) RETURN n AS i UNION ALL MATCH (d:A {id: 5}) SET d.v = -1 RETURN 1 AS i")));
+      assertThat(render(kept)).contains(NODE).doesNotContain("v=-1");
+    }
+
+    /** The body of a CALL runs again for the next outer row: what it writes then does not change the rows of the run before. */
+    @Test
+    void answersWhatALaterRunOfTheBodyDeletes() {
+      for (final String body : List.of(
+          "MATCH (d:A {id: k}) DETACH DELETE d RETURN 1 AS i UNION ALL MATCH (a:A)-[:R]->(n) RETURN n AS i",
+          "MATCH (a:A)-[:R]->(n) RETURN n AS i UNION ALL MATCH (d:A {id: k}) DETACH DELETE d RETURN 1 AS i"))
+        assertAnswers("UNWIND [8, 5] AS k CALL (k) { " + body + " } RETURN i", NODE);
+    }
+
+    /** A UNION that only reads, and the rows no later branch can change, keep loading their records when they are asked for. */
+    @Test
+    void loadsNothingAheadWhenNoLaterBranchWrites() {
+      for (final String statement : List.of(
+          "MATCH (a:A)-[:R]->(n) RETURN n AS i UNION ALL MATCH (a:A)<-[:R]-(n) RETURN n AS i",
+          "MATCH (d:A {id: 0}) SET d.v = -1 RETURN 1 AS i UNION ALL MATCH (a:A)-[:R]->(n) RETURN n AS i"))
+        database.transaction(() -> {
+          final List<Object> nodes = values(statement).stream().filter(BaseRecord.class::isInstance).toList();
+          assertThat(nodes).isNotEmpty().allMatch(node -> ((BaseRecord) node).getLoadedSize() == 0);
+        });
+    }
+
+    /** A record already gone when its row is produced does not fail the statement: only who reads its content is told. */
+    @Test
+    void aRecordAlreadyGoneFailsOnlyWhenItIsRead() {
+      database.begin();
+      try {
+        final RID rid = ((Document) values("MATCH (n:A {id: 5}) RETURN n AS i").getFirst()).getIdentity();
+        final Document lazy = (Document) database.lookupByRID(rid, false);
+        assertThat(((BaseRecord) lazy).getLoadedSize()).isZero();
+        database.command("opencypher", DELETE_NODE).close();
+
+        final ResultInternal row = new ResultInternal();
+        row.setProperty("i", lazy);
+        new LazyRecordLoader(WorkGuard.forCommandDeadline(null)).load(row);
+        assertThatThrownBy(lazy::propertiesAsMap).isInstanceOf(RecordNotFoundException.class);
+      } finally {
+        database.rollback();
+      }
+    }
+
+    @Test
+    void aValueNestedToAnyDepthIsWalked() {
+      Object nested = 1;
+      for (int i = 0; i < 100_000; i++)
+        nested = i % 2 == 0 ? Collections.singletonList(nested) : Collections.singletonMap("k", nested);
+      final Map<String, Object> parameters = Map.of("nested", nested);
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher",
+            "RETURN $nested AS i UNION ALL CREATE (:A {id: 100}) RETURN null AS i", parameters)) {
+          assertThat(rs.stream().count()).isEqualTo(2);
+        }
+      });
+    }
+
+    private void assertAnswers(final String statement, final String expected) {
+      final List<Object> read = new ArrayList<>();
+      assertThatCode(() -> rollingBack(statement, read)).as(statement).doesNotThrowAnyException();
+      assertThat(render(read)).as(statement).contains(expected);
+    }
+
+    /** Runs the statement to its end and only then reads what its rows hold, in the same transaction. */
+    private void rollingBack(final String statement, final List<Object> read) {
+      database.begin();
+      try {
+        for (final Object value : values(statement))
+          read.add(render(value));
+      } finally {
+        database.rollback();
+      }
+    }
+
+    private List<Object> values(final String statement) {
+      try (final ResultSet rs = database.command("opencypher", statement)) {
+        final List<Object> values = new ArrayList<>();
+        while (rs.hasNext())
+          values.add(rs.next().getProperty("i"));
+        return values;
+      }
+    }
+
+    private static String render(final Object value) {
+      if (value instanceof Document document)
+        return new TreeMap<>(document.propertiesAsMap()).toString();
+      if (value instanceof TraversalPath path)
+        return render(path.getVertices()) + render(path.getEdges());
+      if (value instanceof Map<?, ?> map)
+        return render(new ArrayList<>(map.values()));
+      if (value instanceof List<?> list) {
+        final StringBuilder elements = new StringBuilder();
+        for (final Object element : list)
+          elements.append(render(element)).append(' ');
+        return elements.toString();
+      }
+      return String.valueOf(value);
     }
   }
 }

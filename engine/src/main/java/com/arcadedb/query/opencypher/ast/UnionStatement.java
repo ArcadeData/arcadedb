@@ -84,6 +84,17 @@ public class UnionStatement implements CypherStatement {
   }
 
   /**
+   * The position of the last branch that writes, or 0 when none does: the rows of the branches before it are read after a write that
+   * comes later than them (issue #16027).
+   */
+  public int lastWritingBranch() {
+    for (int i = queries.size() - 1; i > 0; i--)
+      if (!queries.get(i).isReadOnly())
+        return i;
+    return 0;
+  }
+
+  /**
    * Returns the UNION ALL flags.
    * unionAllFlags[i] is true if the union between queries[i] and queries[i+1] is UNION ALL.
    */
