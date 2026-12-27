@@ -20,6 +20,7 @@ package com.arcadedb.index;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DeferredReadEvents;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
@@ -114,10 +115,31 @@ public final class ConsistentKeyLookup {
 
   private static List<IndexCursorEntry> lookup(final DatabaseInternal database, final Index index, final List<Object[]> keys,
       final boolean forQuery, final boolean prefix) {
-    final List<IndexCursorEntry> entries = lookupConsistently(database, index, keys, forQuery, prefix);
+    // The read events run code of the application, which may commit: not while the lookup compares commits or holds them off
+    final DeferredReadEvents events = new DeferredReadEvents(database);
+    final List<IndexCursorEntry> loaded;
+    events.begin();
+    try {
+      loaded = lookupConsistently(database, index, keys, forQuery, prefix);
+    } finally {
+      events.end();
+    }
+    final List<IndexCursorEntry> entries = loaded == null || events.isEmpty() ? loaded : fireReadEvents(events, loaded);
     final Runnable observer = afterLookupObserver;
     if (observer != null && entries != null)
       observer.run();
+    return entries;
+  }
+
+  private static List<IndexCursorEntry> fireReadEvents(final DeferredReadEvents events, final List<IndexCursorEntry> loaded) {
+    final List<IndexCursorEntry> entries = new ArrayList<>(loaded.size());
+    for (final IndexCursorEntry entry : loaded) {
+      final Record record = events.fire((Record) entry.record);
+      if (record == entry.record)
+        entries.add(entry);
+      else if (record != null)
+        entries.add(new IndexCursorEntry(entry.keys, record, entry.score));
+    }
     return entries;
   }
 
@@ -281,6 +303,17 @@ public final class ConsistentKeyLookup {
    * @param indexName names the index in the message of the conflict
    */
   public static <T> T readConsistently(final DatabaseInternal database, final String indexName, final Supplier<T> read) {
+    // What the read loads is for the index alone: no event fires for it, neither now nor later
+    final DeferredReadEvents events = new DeferredReadEvents(database);
+    events.begin();
+    try {
+      return readUntilConsistent(database, indexName, read);
+    } finally {
+      events.end();
+    }
+  }
+
+  private static <T> T readUntilConsistent(final DatabaseInternal database, final String indexName, final Supplier<T> read) {
     final PageManager pageManager = database.getPageManager();
     for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       final long before = pageManager.awaitPublicationEnd(PUBLICATION_WAIT_NANOS);
