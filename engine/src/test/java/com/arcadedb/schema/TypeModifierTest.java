@@ -61,6 +61,17 @@ class TypeModifierTest extends TestHelper {
   }
 
   @Test
+  void aLegacyModifierCannotAcquireANewMeaningByRetyping() {
+    final VertexType type = database.getSchema().createVertexType("Product");
+    final AbstractProperty code = (AbstractProperty) type.createProperty("code", Type.INTEGER);
+    code.replaceCustomValue(TypeModifier.CUSTOM_KEY, "3");
+    assertThatThrownBy(() -> database.command("opencypher", "CREATE CONSTRAINT FOR (n:Product) REQUIRE n.code IS :: STRING"))
+        .hasStackTraceContaining(TypeModifier.CUSTOM_KEY);
+    assertThat(type.getProperty("code")).isSameAs(code);
+    assertThat(code.getCustomValue(TypeModifier.CUSTOM_KEY)).isEqualTo("3");
+  }
+
+  @Test
   void overflowAfterSaveRollsBackWithTheSameExceptionAsAtSave() {
     database.getSchema().createVertexType("Product").createProperty("price", Type.DECIMAL)
         .setCustomValue(TypeModifier.CUSTOM_KEY, "5,2");

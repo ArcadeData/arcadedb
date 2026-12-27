@@ -67,6 +67,30 @@ class Issue14642JsonlImportDefaultsTest {
   }
 
   @Test
+  void existingRecordsKeepTheirValuesWhenTheLimitCameLater() {
+    try (final Database source = new DatabaseFactory(SOURCE_PATH).create()) {
+      source.command("sql", "CREATE DOCUMENT TYPE Doc");
+      source.command("sql", "CREATE PROPERTY Doc.label STRING");
+      source.command("sql", "CREATE PROPERTY Doc.price DECIMAL");
+      source.transaction(() -> source.command("sql", "INSERT INTO Doc SET label = 'longer', price = 1.125"));
+      source.command("sql", "ALTER PROPERTY Doc.label CUSTOM arcadedb_typeModifier = '3'");
+      source.command("sql", "ALTER PROPERTY Doc.price CUSTOM arcadedb_typeModifier = '5,2'");
+    }
+    export();
+
+    try (final Database target = new DatabaseFactory(TARGET_PATH).create()) {
+      target.command("sql", "IMPORT DATABASE file://" + new File(EXPORT).getAbsolutePath());
+      final Document before = first(target, "SELECT FROM Doc");
+      assertThat(before.getString("label")).isEqualTo("longer");
+      assertThat(before.get("price").toString()).isEqualTo("1.125");
+      assertThatThrownBy(() -> target.transaction(() -> target.command("sql", "INSERT INTO Doc SET label = 'longer'")))
+          .hasStackTraceContaining("too long");
+      target.transaction(() -> target.command("sql", "INSERT INTO Doc SET label = 'new', price = 1.125"));
+      assertThat(first(target, "SELECT FROM Doc WHERE label = 'new'").get("price").toString()).isEqualTo("1.13");
+    }
+  }
+
+  @Test
   void aRecordWithoutTheDefaultedPropertyComesBackWithoutIt() {
     try (final Database source = new DatabaseFactory(SOURCE_PATH).create()) {
       source.command("sql", "CREATE DOCUMENT TYPE Doc");
@@ -133,6 +157,7 @@ class Issue14642JsonlImportDefaultsTest {
       source.command("sql", "CREATE DOCUMENT TYPE Doc");
       source.command("sql", "CREATE PROPERTY Doc.status STRING (DEFAULT 'new')");
       source.transaction(() -> source.command("sql", "INSERT INTO Doc SET k = 1, status = 'done'"));
+      source.command("sql", "ALTER PROPERTY Doc.status CUSTOM arcadedb_typeModifier = '3'");
     }
     export();
     appendLine("{\"t\":\"d\",\"c\":{\"@type\":\"NoSuchType\",\"@rid\":\"#999:0\",\"@cat\":\"d\"}}");
@@ -143,6 +168,7 @@ class Issue14642JsonlImportDefaultsTest {
 
       final Property status = target.getSchema().getType("Doc").getProperty("status");
       assertThat(status.getDefaultValue()).isEqualTo("new");
+      assertThat(status.getCustomValue("arcadedb_typeModifier")).isEqualTo("3");
     }
   }
 

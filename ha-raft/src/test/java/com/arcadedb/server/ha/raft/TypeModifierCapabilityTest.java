@@ -102,6 +102,20 @@ class TypeModifierCapabilityTest {
   }
 
   @Test
+  void alteringAPropertyInAScriptProbesOutsideTheSchemaWriteLock() {
+    replicated(List.of("peer-old"));
+    raft.on("peersMissingCapabilityNow", args -> {
+      assertThat(db.isWriteLockedByCurrentThread()).as("script holds the database write lock").isFalse();
+      return List.of("peer-old");
+    });
+    assertThatThrownBy(() -> db.command("sqlscript", """
+        CREATE PROPERTY P.label STRING;
+        ALTER PROPERTY P.label CUSTOM arcadedb_typeModifier = '5';
+        """)).hasStackTraceContaining("peer-old");
+    assertThat(db.getSchema().getType("P").getProperty("label").getCustomValue(TypeModifier.CUSTOM_KEY)).isNull();
+  }
+
+  @Test
   void settingAnUnchangedLimitDoesNotNeedThePeersAgain() {
     replicated(List.of()).getSchema().getType("P").getProperty("name").setCustomValue(TypeModifier.CUSTOM_KEY, "5");
     final var property = replicated(List.of("peer-old")).getSchema().getType("P").getProperty("name");

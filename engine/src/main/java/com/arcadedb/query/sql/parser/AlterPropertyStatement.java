@@ -34,6 +34,7 @@ import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
+import com.arcadedb.schema.TypeModifier;
 
 import java.util.List;
 import java.util.Locale;
@@ -66,7 +67,8 @@ public class AlterPropertyStatement extends DDLStatement {
    */
   @Override
   public boolean isBulkSchemaScopeSafe(final DatabaseInternal database) {
-    return true;
+    // The modifier can require a network probe, which must precede the script-wide schema lock.
+    return customPropertyName == null || !TypeModifier.CUSTOM_KEY.equals(customPropertyName.getStringValue());
   }
 
   @Override

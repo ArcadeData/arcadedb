@@ -1238,8 +1238,12 @@ public class OpenCypherQueryEngine implements QueryEngine {
 
     // Refuse before dropping the property. Restoring a dropped modifier would need all peers to answer again.
     final Object modifier = existing.getCustomValue(TypeModifier.CUSTOM_KEY);
-    if (modifier != null && TypeModifier.parse(newType, modifier) == null)
-      notCarried.add(TypeModifier.CUSTOM_KEY + " (not applicable to " + newType + ")");
+    if (modifier != null) {
+      if (TypeModifier.parse(oldType, modifier) == null)
+        notCarried.add(TypeModifier.CUSTOM_KEY + " (remove the invalid declaration on " + oldType + " first)");
+      else if (TypeModifier.parse(newType, modifier) == null)
+        notCarried.add(TypeModifier.CUSTOM_KEY + " (not applicable to " + newType + ")");
+    }
 
     // the element type of a LIST is the value type of a MAP and nothing else: no other type has elements to constrain
     if (!replacesOfType && existing.getOfType() != null && !(hasElementType(oldType) && hasElementType(newType)))
