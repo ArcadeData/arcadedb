@@ -75,6 +75,11 @@ import java.util.concurrent.atomic.AtomicInteger;
  * creating (or finding) the wrong instance's entry on insertion is exactly as wrong as {@link #removeAllOfDatabase}
  * retiring the wrong instance's entry on removal, and a {@code ConcurrentHashMap} keyed directly on
  * {@code BasicDatabase} cannot tell two {@code equals()}-equal instances apart at either end.
+ * <p>
+ * <b>The instance is the EMBEDDED database, whoever asks (issue #16014).</b> The pages carry the {@code LocalDatabase}, while on a
+ * server the callers hold a wrapper of it. A wrapper is the same open database, so every comparison here resolves it first, see
+ * {@link #embeddedOf}: compared as it is, it never had a counter, and a drain or a snapshot barrier asking through it saw an empty
+ * pipeline.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -107,7 +112,7 @@ class FlushPageIndex {
     private final BasicDatabase database;
 
     IdentityKey(final BasicDatabase database) {
-      this.database = database;
+      this.database = embeddedOf(database);
     }
 
     @Override
@@ -213,7 +218,7 @@ class FlushPageIndex {
    * Whether the two are one open database, and not two instances of the same path, which are {@code equals()}. A {@link PageId} can
    * carry the embedded database or a wrapper of it: a mark lost between the two would let a snapshot hold half a transaction.
    */
-  private static boolean isSameInstance(final BasicDatabase a, final BasicDatabase b) {
+  static boolean isSameInstance(final BasicDatabase a, final BasicDatabase b) {
     return a == b || embeddedOf(a) == embeddedOf(b);
   }
 
@@ -306,7 +311,7 @@ class FlushPageIndex {
     // the exact aliasing this method exists to prevent, just reached one layer down. MutablePage.getPageId() is
     // the value's OWN field, set when that specific page object was created, so it always names whichever
     // instance most recently indexed the CURRENT value - immune to which key object the map happened to retain.
-    pages.entrySet().removeIf(entry -> entry.getValue().getPageId().getDatabase() == database);
+    pages.entrySet().removeIf(entry -> isSameInstance(entry.getValue().getPageId().getDatabase(), database));
     // Dropped AFTER the pages, never before: the other order would let a page indexed in between survive with a
     // fresh counter that the purge then empties, leaving a count above zero that hangs the close forever.
     //
@@ -357,7 +362,7 @@ class FlushPageIndex {
     // the map happened to retain.
     for (final MutablePage page : pages.values()) {
       final PageId pageId = page.getPageId();
-      if (pageId.getFileId() == fileId && pageId.getDatabase() == database)
+      if (pageId.getFileId() == fileId && isSameInstance(pageId.getDatabase(), database))
         removeIfSame(page);
     }
   }
@@ -402,7 +407,7 @@ class FlushPageIndex {
     if (!hasPendingOf(database))
       return false;
     for (final MutablePage page : pages.values())
-      if (page.isMissingFromFile() && page.getPageId().getDatabase() == database)
+      if (page.isMissingFromFile() && isSameInstance(page.getPageId().getDatabase(), database))
         return true;
     return false;
   }
@@ -428,7 +433,7 @@ class FlushPageIndex {
   int scanPendingOf(final BasicDatabase database) {
     int count = 0;
     for (final MutablePage page : pages.values())
-      if (page.getPageId().getDatabase() == database)
+      if (isSameInstance(page.getPageId().getDatabase(), database))
         ++count;
     return count;
   }
