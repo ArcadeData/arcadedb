@@ -74,6 +74,7 @@ public final class GraphViewPins {
   /**
    * Called when this statement has committed and goes on, as {@code CALL { } IN TRANSACTIONS} does after each batch: what starts from
    * here on reads the views as they are now (issue #15593). What is running already keeps the pins it has.
+   * Only the thread that runs the statement calls it, between two batches: never a worker that reads for the statement in parallel.
    */
   public void statementCommitted() {
     lastCommit.pins = new ConcurrentHashMap<>(4);
