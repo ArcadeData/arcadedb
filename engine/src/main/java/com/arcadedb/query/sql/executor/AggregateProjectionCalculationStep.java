@@ -808,7 +808,7 @@ public class AggregateProjectionCalculationStep extends ProjectionCalculationSte
       group.takeFirstRow(columnValues, position);
       final Object[] after = group.heldValues();
       // THE SAME ARRAY, THE KEY VALUES, WHEN NEITHER ROW HAS A COLUMN CHARGED BESIDES THEM
-      if (before != after)
+      if (before != after) // NOPMD: by identity, the array of the key values itself is what is asked for
         synchronized (this) {
           if (!heapReleased)
             heapLimit.replace(before, after);

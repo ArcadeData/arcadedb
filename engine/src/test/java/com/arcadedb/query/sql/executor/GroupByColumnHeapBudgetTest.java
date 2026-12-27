@@ -36,7 +36,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * Issue #16012: a GROUP BY keeps, for each group, the values of the columns that are not a key, and charges them to the heap
  * budget with the key. 1,000 groups with a value of about 10 KB each hold about 10 MB; each key has 4 rows, so the values of
- * all the rows are about 40 MB.
+ * all the rows are about 40 MB. What a query is expected to hold is asserted as 8 to 14 MB: the 10 MB held once, less the part a query
+ * holds without a reservation, plus the chunks it reserves ahead, and under the 20 MB of values charged twice.
  *
  * @author robfrank (ro.franchini@gmail.com)
  */
