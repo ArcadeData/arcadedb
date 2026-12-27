@@ -341,10 +341,15 @@ final class FullTextFunctionSearch {
 
     /** {@link #keeps(Record)} for the record the plan evaluates the condition on, which another step may have read. */
     private boolean keeps(final Identifiable currentRecord) {
+      // before the state is asked for: the plan can have fetched the record without its content
+      final Record record = load(currentRecord);
+      if (record == null)
+        // gone since the plan fetched it: a match no more
+        return false;
       if (isOneState())
         return true;
-      // gone since the plan fetched it, or changed in memory and not saved yet: answered as before
-      final Document document = indexedValues(currentRecord);
+      // changed in memory and not saved yet: answered as before
+      final Document document = indexedValues(record);
       return document == null || matches(document, false);
     }
 
@@ -432,7 +437,7 @@ final class FullTextFunctionSearch {
         if (!scorer.covers(rid))
           continue;
         if (document == null) {
-          document = CommitOverlap.indexedValues(currentRecord);
+          document = CommitOverlap.indexedValues(CommitOverlap.load(currentRecord));
           if (document == null)
             return Float.NaN;
         }

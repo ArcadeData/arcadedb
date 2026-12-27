@@ -22,6 +22,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.Record;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexCursorEntry;
@@ -95,7 +96,7 @@ final class MoreLikeThisFunctionSearch {
       return allMatches();
 
     final Float found = scores.get(currentRecord.getIdentity());
-    final float score = found == null ? 0f : overlap.isOneState() ? found : currentScore(currentRecord, found);
+    final float score = found == null ? 0f : currentScore(currentRecord, found);
     context.setVariable("$score", score);
     // a record that changed after the search can hold more of the terms than the best match had
     context.setVariable("$similarity", score > 0f ? Math.min(1f, score / maxScore) : 0f);
@@ -103,14 +104,24 @@ final class MoreLikeThisFunctionSearch {
   }
 
   /**
-   * The score of a record whose RID the search matched, from the terms the record holds now: 0 when it holds none, and the one the
-   * search gave when the record cannot tell. One record at a time: the rows of a statement can be evaluated by more than one thread,
-   * and the check is not thread-safe.
+   * The score of a record whose RID the search matched: the one the search gave when no commit overlapped it, or when the record
+   * cannot tell, and otherwise the terms the record holds now, 0 when it holds none or is gone.
    */
-  private synchronized float currentScore(final Identifiable currentRecord, final float found) {
-    final Document document = CommitOverlap.indexedValues(currentRecord);
-    final int terms = document != null ? check.countTerms(document) : MoreLikeThisRecordCheck.UNKNOWN;
+  private float currentScore(final Identifiable currentRecord, final float found) {
+    // before the state is asked for: the plan can have fetched the record without its content
+    final Record record = CommitOverlap.load(currentRecord);
+    if (record == null)
+      return 0f;
+    if (overlap.isOneState())
+      return found;
+    final Document document = CommitOverlap.indexedValues(record);
+    final int terms = document != null ? countTerms(document) : MoreLikeThisRecordCheck.UNKNOWN;
     return terms == MoreLikeThisRecordCheck.UNKNOWN ? found : terms;
+  }
+
+  /** One record at a time: the rows of a statement can be evaluated by more than one thread, and the check is not thread-safe. */
+  private synchronized int countTerms(final Document document) {
+    return check.countTerms(document);
   }
 
   private IndexCursor allMatches() {

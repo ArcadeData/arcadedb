@@ -21,6 +21,7 @@ package com.arcadedb.function.sql.text;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
@@ -60,20 +61,28 @@ class CommitOverlap {
   }
 
   /**
-   * The record whose values the index holds postings for, or null when they may not be: a document changed in memory and not
-   * saved yet, a record gone since the plan fetched it, or no document.
+   * The record with its content read, or null when it is gone since the plan fetched it. The fetch of a list of RIDs hands out, under
+   * READ_COMMITTED, records that read their content on the first access: to be called BEFORE {@link #isOneState()}, so that the
+   * content is of the state that answers for.
    */
-  static Document indexedValues(final Identifiable currentRecord) {
-    final Record record;
+  static Record load(final Identifiable currentRecord) {
     try {
-      record = currentRecord instanceof final Record loaded ? loaded : currentRecord.getRecord(true);
+      final Record record = currentRecord instanceof final Record loaded ? loaded : currentRecord.getRecord(true);
+      if (record instanceof final ImmutableDocument document)
+        document.loadContent();
+      return record;
     } catch (final RecordNotFoundException e) {
       return null;
     }
-    if (!(record instanceof final Document document))
-      return null;
-    if (document instanceof final MutableDocument mutable && mutable.isDirty())
-      return null;
-    return document;
+  }
+
+  /**
+   * The record as the document whose values the index holds postings for, or null when they may not be: a document changed in memory
+   * and not saved yet, or no document.
+   */
+  static Document indexedValues(final Record record) {
+    return record instanceof final Document document && !(document instanceof final MutableDocument mutable && mutable.isDirty()) ?
+        document :
+        null;
   }
 }

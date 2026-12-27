@@ -792,6 +792,42 @@ class FullTextSearchOverlapTest extends TestHelper {
     assertThat(logger.unchecked.getFirst()).isInstanceOf(IndexException.class);
   }
 
+  static Stream<Search> functionsOnRids() {
+    // CLASSIC: the rows are not scored from the records themselves
+    return Stream.concat(moreFunctions(),
+        Stream.of(function("SEARCH_INDEX", "(body) FULL_TEXT" + CLASSIC, "SEARCH_INDEX('%1$s', 'java')", body("Java and SQL"), body("cobol"))));
+  }
+
+  /**
+   * The records of a list of RIDs are fetched without their content: a row answered as a match has the values it was a match by, not
+   * the ones of a note that takes its place before the row is read.
+   */
+  @ParameterizedTest
+  @MethodSource("functionsOnRids")
+  void aRowOfAListOfRidsKeepsTheValuesItMatchedBy(final Search search) throws Exception {
+    createNotes(search.index(), search.match());
+    final List<RID> rids = new ArrayList<>();
+    try (final ResultSet rows = database.query("sql", "SELECT FROM Note WHERE n IN [997, 998, 999]")) {
+      rows.forEachRemaining(row -> rids.add(row.getIdentity().orElseThrow()));
+    }
+
+    database.begin(TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+    try (final ResultSet rows = database.query("sql", "SELECT FROM " + rids + " WHERE " + moreLikeNoteZero(search) + " = true")) {
+      final var first = rows.next();
+      replace(997, search.other());
+      replace(998, search.other());
+      assertThat(first.<Integer>getProperty("n")).isEqualTo(997);
+      assertThat(first.<String>getProperty("body")).isEqualTo("Java and SQL");
+
+      final List<Integer> others = new ArrayList<>();
+      while (rows.hasNext())
+        others.add(rows.next().getProperty("n"));
+      assertThat(others).containsExactly(999);
+    } finally {
+      database.rollback();
+    }
+  }
+
   /**
    * The rows of a More Like This search are the ones of a scan, which reads up to 1024 records ahead: with this it reads the last notes
    * after the commits.
