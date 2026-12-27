@@ -201,6 +201,25 @@ sql_expect "CREATE PROPERTY" 'location' "CREATE PROPERTY SmokePlace.location STR
 sql_expect "GEOSPATIAL index" 'SmokePlace' "CREATE INDEX ON SmokePlace (location) GEOSPATIAL"
 sql_expect "GEOSPATIAL insert" 'Rome' "INSERT INTO SmokePlace SET name = 'Rome', location = 'POINT (12.4964 41.9028)'"
 sql_expect "GEOSPATIAL query" 'Rome' "SELECT name FROM SmokePlace WHERE geo.within(location, geo.geomFromText('POLYGON ((12 41, 13 41, 13 42, 12 42, 12 41))')) = true"
+# The distances of a native image are C, linked into it by VectorKernelsFeature. 40 dimensions are one full step of its loop and a rest of 8.
+# Of the six vectors, every similarity finds another one, and a sum without the loop or without the rest finds a wrong one.
+echo "[exercise] vector search"
+fill() { printf "$1,%.0s" $(seq 1 36); }
+ones="$(fill 1)" threes="$(fill 3)" quarters="$(fill 0.25)"
+for expected in COSINE:short EUCLIDEAN:near DOT_PRODUCT:long; do
+  similarity="${expected%:*}" found="${expected#*:}" type="SmokeVec_${expected%:*}"
+  sql_expect "CREATE TYPE" "$type" "CREATE DOCUMENT TYPE $type"
+  sql_expect "CREATE PROPERTY" 'v' "CREATE PROPERTY $type.v ARRAY_OF_FLOATS"
+  sql_expect "vector index" "$type" "CREATE INDEX ON $type (v) LSM_VECTOR METADATA {dimensions: 40, similarity: '$similarity'}"
+  sql_expect "vector insert" 'near-left' "INSERT INTO $type SET name = 'near-left', v = [5,0,${ones}0,5]"
+  sql_expect "vector insert" 'near-right' "INSERT INTO $type SET name = 'near-right', v = [0,5,${ones}5,0]"
+  sql_expect "vector insert" 'long-left' "INSERT INTO $type SET name = 'long-left', v = [5,0,${threes}0,20]"
+  sql_expect "vector insert" 'long-right' "INSERT INTO $type SET name = 'long-right', v = [0,20,${threes}5,0]"
+  sql_expect "vector insert" 'short-left' "INSERT INTO $type SET name = 'short-left', v = [1,0,${quarters}0,0.25]"
+  sql_expect "vector insert" 'short-right' "INSERT INTO $type SET name = 'short-right', v = [0,0.25,${quarters}1,0]"
+  sql_expect "$similarity search" "$found-left" "SELECT name FROM (SELECT expand(vector.neighbors('$type[v]', [4,0,${ones}1,0], 1)))"
+  sql_expect "$similarity search" "$found-right" "SELECT name FROM (SELECT expand(vector.neighbors('$type[v]', [1,0,${ones}4,0], 1)))"
+done
 
 echo "[exercise] Cypher round-trip"
 OUT="$(req -X POST "http://$HOST:$HTTP/api/v1/command/$DB" \
