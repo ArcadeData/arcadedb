@@ -243,6 +243,54 @@ class TriggerCreatorServerTest extends BaseGraphServerTest {
   }
 
   @Test
+  void theCommitIndexesWhatABodyWroteBeforeTheIndexWasCreated() throws Exception {
+    database.command("sql", "CREATE PROPERTY Log.name STRING").close();
+    asCreator("CREATE TRIGGER I AFTER CREATE ON TYPE Source EXECUTE SQL 'INSERT INTO Log SET name = $record.name'");
+    final ServerSecurityUser writer = writer();
+    assertThatThrownBy(() -> readAs(writer, "Log")).hasStackTraceContaining("apitoken:writer");
+    as(null, "INSERT INTO Log SET name = 'before'");
+    as(null, "CREATE TRIGGER R AFTER READ ON TYPE Log EXECUTE SQL 'INSERT INTO Restricted SET name = \"read\"'");
+    bind(writer);
+    try {
+      database.begin();
+      database.command("sql", "INSERT INTO Source SET name = 'a'").close();
+      final Thread other = new Thread(() -> database.command("sql", "CREATE INDEX ON Log (name) NOTUNIQUE").close());
+      other.start();
+      other.join();
+      bind(null);
+      final long before = count("Restricted");
+      bind(writer);
+      database.commit();
+      bind(null);
+      // the commit is no reader: it fires no trigger
+      assertThat(count("Restricted")).isEqualTo(before);
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+      bind(null);
+    }
+    as(null, "DROP TRIGGER R");
+    assertThat(database.getSchema().existsIndex("Log[name]")).isTrue();
+    for (final String name : List.of("before", "a"))
+      assertThat(database.lookupByKey("Log", "name", name).hasNext()).as(name).isTrue();
+  }
+
+  @Test
+  void theCommitReadsTheKeyOfARelationshipABodyCreated() {
+    database.command("sql", "CREATE VERTEX TYPE Node").close();
+    database.command("sql", "CREATE EDGE TYPE Link").close();
+    database.command("sql", "CREATE PROPERTY Link.tags LIST").close();
+    database.command("sql", "CREATE INDEX ON Link (tags) NOTUNIQUE").close();
+    security.updateSchema(database);
+    as(null, "CREATE VERTEX Node SET name = 'x'");
+    as(null, "CREATE VERTEX Node SET name = 'y'");
+    asCreator("CREATE TRIGGER E AFTER CREATE ON TYPE Source EXECUTE SQL "
+        + "'CREATE EDGE Link FROM (SELECT FROM Node WHERE name = \"x\") TO (SELECT FROM Node WHERE name = \"y\") SET tags = [\"a\"]'");
+    as(writer(), "INSERT INTO Source SET name = 'a'");
+    assertThat(((Number) single("SELECT count(@rid) AS n FROM Link", "n")).intValue()).isEqualTo(1);
+  }
+
+  @Test
   void whatIsAssignedToARecordAfterTheBodySavedItIsWrittenAsWhoCommits() {
     as(null, "INSERT INTO Log SET name = 'total', n = 0");
     final RID total = (RID) single("SELECT @rid AS r FROM Log", "r");
@@ -506,7 +554,7 @@ class TriggerCreatorServerTest extends BaseGraphServerTest {
   }
 
   private long count(final String type) {
-    return ((Number) single("SELECT count(*) AS n FROM " + type, "n")).longValue();
+    return ((Number) single("SELECT count(@rid) AS n FROM " + type, "n")).longValue();
   }
 
   private Object single(final String query, final String property) {

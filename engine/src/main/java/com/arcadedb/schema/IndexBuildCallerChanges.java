@@ -18,6 +18,7 @@
  */
 package com.arcadedb.schema;
 
+import com.arcadedb.database.Binary;
 import com.arcadedb.database.CommittedReadScope;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
@@ -25,6 +26,7 @@ import com.arcadedb.database.DocumentIndexer;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
@@ -143,6 +145,9 @@ final class IndexBuildCallerChanges {
    * The document at {@code rid} as the calling thread sees it, or null when there is none. With {@code tx} given the
    * transaction's own written copy comes first: an update is parked on it until the commit and the page still holds the old
    * content.
+   * <p>
+   * The engine reads it to index it and hands it to nobody, so neither a permission is asked nor a listener is told: who commits may
+   * not read what the body of a trigger wrote.
    */
   private static Document readDocument(final DatabaseInternal database, final TransactionContext tx, final RID rid) {
     if (tx != null) {
@@ -151,7 +156,11 @@ final class IndexBuildCallerChanges {
         return document;
     }
     try {
-      return database.lookupByRID(rid, true) instanceof Document document ? document : null;
+      final Binary content = ((LocalBucket) database.getSchema().getBucketById(rid.getBucketId())).getRecordWithoutEvents(rid);
+      if (content == null)
+        return null;
+      final DocumentType type = database.getSchema().getTypeByBucketId(rid.getBucketId());
+      return database.getRecordFactory().newImmutableRecord(database, type, rid, content, null) instanceof Document document ? document : null;
     } catch (final RecordNotFoundException e) {
       // Only the absence of the record is read as "none": a record the caller created has no committed version, and one it
       // deleted has no pending one. Any other failure of the read is not caught and fails the build, which drops the index

@@ -7112,10 +7112,13 @@ public class TransactionContext implements Transaction {
     return false;
   }
 
-  /** The relationship at {@code rid} as the transaction wrote it to its page, or null when it is not there. */
+  /**
+   * The relationship at {@code rid} as the transaction wrote it to its page, or null when it is not there. Only its key is used, so no
+   * permission is asked: who commits may not read what the body of a trigger created.
+   */
   private Edge writtenEdge(final RID rid, final DocumentType type) {
     try {
-      final Binary written = ((LocalBucket) database.getSchema().getBucketById(rid.getBucketId())).getRecord(rid);
+      final Binary written = ((LocalBucket) database.getSchema().getBucketById(rid.getBucketId())).getRecordWithoutEvents(rid);
       return written != null && database.getRecordFactory().newImmutableRecord(database, type, rid, written, null) instanceof Edge edge ?
           edge :
           null;

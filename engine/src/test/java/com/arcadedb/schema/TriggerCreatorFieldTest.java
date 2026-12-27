@@ -19,6 +19,7 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
@@ -54,6 +55,8 @@ class TriggerCreatorFieldTest extends TestHelper {
     reopenDatabase();
     assertThat(database.getSchema().getTrigger("T").getCreator()).isNull();
     database.transaction(() -> database.newDocument("S").set("name", "a").save());
-    assertThat(database.countType("Log", false)).isEqualTo(1);
+    try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS n FROM Log")) {
+      assertThat(rs.next().<Number>getProperty("n").intValue()).isEqualTo(1);
+    }
   }
 }
