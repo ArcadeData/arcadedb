@@ -251,11 +251,11 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
   /** The property defaults of the schema line, set after the records by {@link #restoreDeferredDefaults} (issue #14642). */
   private final List<DeferredDefault> deferredDefaults = new ArrayList<>();
 
-  private record DeferredDefault(String type, String property, Object value) {
-  }
-
   // Rows written before ALTER PROPERTY can exceed the current length or have more fractional digits.
   private final List<DeferredModifier> deferredModifiers = new ArrayList<>();
+
+  private record DeferredDefault(String type, String property, Object value) {
+  }
 
   private record DeferredModifier(String type, String property, Object value) {
   }
