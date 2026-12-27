@@ -23,7 +23,10 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.exception.DatabaseIsClosedException;
+import com.arcadedb.exception.LinkedRecordsNotSupportedException;
 import com.arcadedb.exception.DatabaseIsReopeningException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.TransactionException;
@@ -35,6 +38,7 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ForwardedRequestIdContext;
 import com.arcadedb.server.HAReadConsistency;
 import com.arcadedb.server.HAReplicatedDatabase;
+import com.arcadedb.server.UndeclaredLinkedRIDs;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.HttpSession;
 import com.arcadedb.server.http.HttpSessionEndedException;
@@ -53,6 +57,9 @@ import java.util.logging.Level;
 
 public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler {
   private static final HttpString SESSION_ID_HEADER = new HttpString(HttpSessionManager.ARCADEDB_SESSION_ID);
+
+  /** Sent by a client that reads the RIDs of linked databases, {@code #link:bucket:position} (issue #15819). */
+  public static final String LINKED_RIDS_HEADER = "X-ArcadeDB-Linked-RIDs";
 
   /**
    * Response header naming a session id this server could not resolve, on a request that ran ANYWAY (issue
@@ -120,6 +127,42 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
 
   protected DatabaseAbstractHandler(final HttpServer httpServer) {
     super(httpServer);
+  }
+
+  /**
+   * Whether {@code json}, part of an answer, must be refused: the client did not declare that it reads the RIDs of linked databases, and it
+   * holds one. Asked after the command ran, which can be the one that created the first link. The rows for a client with typed values are
+   * checked one by one before they become JSON, see {@link UndeclaredLinkedRIDs#checked}.
+   */
+  protected static boolean refusesLinkedRIDs(final Database database, final Object json) {
+    return UndeclaredLinkedRIDs.isSet() && !UndeclaredLinkedRIDs.isTyped() && hasLinks(database) && DatabaseLinks.containsLinkedRID(json.toString());
+  }
+
+  private static boolean hasLinks(final Database database) {
+    try {
+      return DatabaseLinks.hasLinks(database);
+    } catch (final DatabaseIsClosedException e) {
+      // THIS COPY IS BEING REPLACED, AND THE ANSWER CAN BE THE ONE OF THE LEADER
+      return true;
+    }
+  }
+
+  /** Checks the answer inside the transaction of the request, so a refused command writes nothing. A streamed one checks each row. */
+  private ExecutionResponse executeForClient(final HttpServerExchange exchange, final ServerSecurityUser user, final Database database,
+      final JSONObject payload) throws Exception {
+    final String declared = exchange.getRequestHeaders().getFirst(LINKED_RIDS_HEADER);
+    if (database == null || "true".equalsIgnoreCase(declared))
+      return execute(exchange, user, database, payload);
+    if (UndeclaredLinkedRIDs.REFUSE_TYPED.equals(declared))
+      return UndeclaredLinkedRIDs.callTyped(() -> execute(exchange, user, database, payload));
+
+    // WHETHER THE DATABASE HAS LINKS OR NOT: THE COMMAND CAN CREATE THE FIRST ONE, AND A REPLICA MAY NOT HAVE APPLIED IT YET
+    return UndeclaredLinkedRIDs.call(() -> {
+      final ExecutionResponse response = execute(exchange, user, database, payload);
+      if (response != null && response.getResponse() != null && refusesLinkedRIDs(database, response.getResponse()))
+        throw LinkedRecordsNotSupportedException.undeclared(LINKED_RIDS_HEADER);
+      return response;
+    });
   }
 
   protected abstract ExecutionResponse execute(HttpServerExchange exchange, ServerSecurityUser user, Database database,
@@ -306,7 +349,7 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
             if (finalAtomicTransaction)
               executeInTransaction(exchange, user, database, payload, response, retries);
             else
-              response.set(execute(exchange, user, database, payload));
+              response.set(executeForClient(exchange, user, database, payload));
             return null;
           }, rollsBackSessionTransactionOnFailure(), endsSession(), participatesInSessionTransaction());
         } catch (final HttpSessionEndedException e) {
@@ -320,7 +363,7 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
         if (finalAtomicTransaction)
           executeInTransaction(exchange, user, database, payload, response, retries);
         else
-          response.set(execute(exchange, user, database, payload));
+          response.set(executeForClient(exchange, user, database, payload));
       }
 
       if (database != null && atomicTransaction && database.isTransactionActive())
@@ -506,7 +549,7 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
       // deduplicated there against the attempt that may already have applied it (issue #8323).
       ForwardedRequestIdContext.restartOrdinals();
       try {
-        response.set(execute(exchange, user, database, payload));
+        response.set(executeForClient(exchange, user, database, payload));
       } catch (final RuntimeException e) {
         throw e;
       } catch (final Exception e) {

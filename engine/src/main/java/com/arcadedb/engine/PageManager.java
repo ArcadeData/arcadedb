@@ -689,6 +689,35 @@ public class PageManager extends LockContext {
   }
 
   /**
+   * Whether a committed page of the database is missing from its file because its write failed (issue #15918). Such a page is not
+   * part of the backlog {@link #waitPagesPendingNowOfDatabaseAreFlushed} waits for, so a reader of the files that only wants to know
+   * whether they are complete asks this too (issue #15924). One emptiness check in the steady state.
+   */
+  public boolean hasFailedFlushOf(final Database database) {
+    final PageManagerFlushThread thread = flushThread;
+    return thread != null && thread.hasFailedFlushOf(database);
+  }
+
+  /**
+   * Gives the retry of the pages of the database whose write failed up to {@code maxWaitMillis} to put them in their files (issue
+   * #15924). Returns at once when there is none, and when the flush of the database is suspended, since nothing is retried then.
+   *
+   * @return {@code true} when no failed page is left, {@code false} when one still is at the bound or the calling thread was
+   *     interrupted (its interrupt flag is restored)
+   */
+  public boolean waitFailedFlushesOfDatabase(final Database database, final long maxWaitMillis) {
+    final PageManagerFlushThread thread = flushThread;
+    if (thread == null)
+      return true;
+    try {
+      return thread.waitFailedFlushesOfDatabaseUntil(database, System.currentTimeMillis() + Math.max(0L, maxWaitMillis));
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return false;
+    }
+  }
+
+  /**
    * Makes the pages a writer committed WITHOUT the WAL durable, for a writer that must not report its work done before it
    * is (issue #11238): such a commit only hands its pages to the asynchronous flush, so a process killed before the flush
    * wrote them leaves the file without them, and the first WAL-logged change of one of those pages then leaves recovery a
@@ -2333,6 +2362,7 @@ public class PageManager extends LockContext {
   }
 
   public void overwritePage(final MutablePage page) throws IOException {
+    page.clearWrittenSynchronously();
     final int stripe = beginVersionPublication(page.pageId);
     try {
       readCache.remove(page.pageId);
@@ -2418,7 +2448,7 @@ public class PageManager extends LockContext {
       // read cache evicts it a reader and the next version probe get the older file image. Its WAL ack, and those of the older
       // copies, stay withheld, so the WAL still replays them
       if (!thread.tryRegisterFailedFlush(mostRecent))
-        thread.pageIndex.put(mostRecent);
+        thread.pageIndex.putBackFailed(mostRecent);
       throw e;
     }
 
@@ -2868,6 +2898,7 @@ public class PageManager extends LockContext {
       if (asyncFlush) {
         int i = 0;
         for (final MutablePage page : updatedPages) {
+          page.clearWrittenSynchronously();
           stripes[i] = beginVersionPublication(page.getPageId());
           started = i + 1;
           putPageInReadCache(new CachedPage(page, true));
@@ -2921,6 +2952,7 @@ public class PageManager extends LockContext {
     // disk and in the read cache: a write that fails leaves the pipeline exactly as it was, and no read can fall
     // back to the file's older image in between.
     final boolean pending = thread != null && thread.hasPendingCopy(page.pageId);
+    page.clearWrittenSynchronously();
     final boolean written = flushPage(page, pending ? thread : null);
     // ADD THE PAGE IN TO READ CACHE. FROM THIS POINT THE PAGE IS NEVER MODIFIED, SO IT CAN BE CACHED
     putPageInReadCache(new CachedPage(page, false));
@@ -3080,6 +3112,9 @@ public class PageManager extends LockContext {
           if (page.isSupersededOnDisk())
             return;
           if (recordSyncWriteIn == null) {
+            if (page.isWrittenSynchronously())
+              // This very image is in the file already, and its writer may have forced the file since (issue #16081)
+              return;
             // A synchronous write already put a newer image there (issue #13441): a copy the flush thread held between
             // poll and publication, out of reach of the detach. Skipped like a detached one, and released here, since
             // no writer has it in its list: the newer image is already on disk
@@ -3094,8 +3129,10 @@ public class PageManager extends LockContext {
           }
           final int written = file.write(page);
           totalPagesWrittenSize.addAndGet(written);
-          if (recordSyncWriteIn != null)
+          if (recordSyncWriteIn != null) {
             recordSyncWriteIn.recordSyncWrite(page);
+            page.markWrittenSynchronously();
+          }
         });
       } catch (final IllegalArgumentException | FileNotFoundException e) {
         // The two - and only two - ways PaginatedComponentFile.write() reports "the file went away under me",
@@ -3125,6 +3162,10 @@ public class PageManager extends LockContext {
         // A synchronous commit took this copy out of the pipeline (issue #13441), whether or not it was written above:
         // the newer image is on disk or about to be, and its writer releases this copy's WAL ack once it is
         return false;
+
+      if (recordSyncWriteIn == null && page.isWrittenSynchronously())
+        // On disk through the synchronous write (issue #16081), which updates the page count and releases the WAL ack itself
+        return true;
 
       try {
         final PaginatedComponent component = (PaginatedComponent) database.getSchema().getFileByIdIfExists(fileId);

@@ -615,11 +615,8 @@ public class PaginatedComponentFile extends ComponentFile {
         if (!complete)
           throw new IOException("Unexpected EOF calculating checksum at page " + i + " of file '" + getFileName() + "'");
 
-        buffer.rewind();
-        for (int j = 0; j < pageSize; j++) {
-          final int read = buffer.get(j);
-          crc.update(read);
-        }
+        // The whole page in one call: CRC32 is an intrinsic over an array, where one call per byte is not
+        crc.update(buffer.array(), 0, pageSize);
       }
 
       return crc.getValue();

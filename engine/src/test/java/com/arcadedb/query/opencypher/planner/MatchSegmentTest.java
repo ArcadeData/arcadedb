@@ -155,6 +155,25 @@ class MatchSegmentTest extends TestHelper {
     }
   }
 
+  /** The body of a subquery starts from a row of the enclosing statement, whose names its first MATCH finds bound (#15593). */
+  @Test
+  void aBodyStartsFromTheNamesOfItsSeed() {
+    final CypherStatement body = parse("MATCH (a)-[:R]->(b) WITH b MATCH (b)-[:S]->(a) RETURN a");
+
+    final List<MatchSegment> global = MatchSegment.ofBody(body, Set.of("a", "x"), true);
+    assertThat(global).hasSize(2).allMatch(MatchSegment::readsInputRows);
+    assertThat(global.get(0).boundNodes()).containsExactly("a");
+    assertThat(global.get(0).boundNames()).containsExactlyInAnyOrder("a", "x");
+    // A WITH that does not list a global name leaves it readable, one after an importing WITH drops it
+    assertThat(global.get(1).boundNames()).containsExactlyInAnyOrder("a", "x", "b");
+    assertThat(global.get(1).boundNodes()).containsExactlyInAnyOrder("a", "b");
+    assertThat(MatchSegment.ofBody(body, Set.of("a", "x"), false).get(1).boundNodes()).containsExactly("b");
+
+    // With no name to read either, its rows still come from the seed row
+    assertThat(MatchSegment.ofBody(parse("MATCH (a:A) RETURN a"), Set.of(), false).getFirst().readsInputRows()).isTrue();
+    assertThat(MatchSegment.of(parse("MATCH (a:A) RETURN a")).getFirst().readsInputRows()).isFalse();
+  }
+
   /** The route of the first segment of a statement that writes (#15799). */
   static Stream<Arguments> routesOfAWrite() {
     return Stream.of(//

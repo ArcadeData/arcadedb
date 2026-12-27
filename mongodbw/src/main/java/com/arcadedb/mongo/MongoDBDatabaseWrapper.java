@@ -165,6 +165,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     this.database = database;
     this.plugin = plugin;
     this.backend = backend;
+    // the plugin asks for it when the server registers the database: this is for the "mongo" query language, which runs without it
+    MongoKeys.keepOnEveryWrite(database);
   }
 
   /**
@@ -187,6 +189,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         return;
       // FORGOTTEN BEFORE THE NEW INSTANCE IS PUBLISHED: A REQUEST THAT SEES IT MUST NOT TAKE AN _id INDEX LOCK THIS THEN DISCARDS
       MongoDBCollectionWrapper.forgetIdIndexes(previous);
+      MongoKeys.keepOnEveryWrite(live);
       database = live;
       // CLEARED AFTER: A COLLECTION WRAPPER CACHED MEANWHILE WAS BUILT AROUND ONE OF THE TWO, AND GOES EITHER WAY
       collections.clear();
@@ -1135,8 +1138,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       // their keys first, under the collection's exclusive lock so no write of the plugin goes in between
       // before the exclusive lock is asked for: building an index is a schema change, as it is for the other indexes
       ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
-      final Lock lock = MongoDBCollectionWrapper.idIndexLock(database, collectionName).writeLock();
-      lock.lock();
+      final List<Lock> locks = MongoDBCollectionWrapper.lockToBuild(database, collectionName);
       try {
         // the unique index of the _id is the one every collection has, built on its own key
         if (propertyNames.length == 1 && "_id".equals(propertyNames[0]))
@@ -1144,7 +1146,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         else
           MongoDBCollectionWrapper.ensureUniqueKeyIndex(database, collectionName, propertyNames);
       } finally {
-        lock.unlock();
+        MongoDBCollectionWrapper.unlock(locks);
       }
       return;
     }
@@ -1178,7 +1180,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     final Document queryObject = documentField(document, "query");
     // read first: an invalid option is an error whether or not the collection exists
     final long limit = getOptionalLong(document, "limit", -1L);
-    final long skip = getOptionalLong(document, "skip", 0L);
+    final long skip = nonNegative("skip", getOptionalLong(document, "skip", 0L));
 
     final Document response = responseOk();
     if (getCollection(collectionName) instanceof MongoDBCollectionWrapper collection)
@@ -1201,7 +1203,9 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     final Document sort = documentField(document, "sort");
     // A missing/0 limit means "no limit" (a -1 sentinel here would be interpreted as a legacy single-batch limit of 1)
     final int limit = this.getOptionalNumber(document, "limit", 0);
-    final int skip = this.getOptionalNumber(document, "skip", 0);
+    // read as the int64 it is on the wire and checked before it is narrowed: narrowed first, -4294967296 is 0 and gets through, and
+    // 2147483648 is negative and is refused with a value the client never sent. A skip past the int range skips every document
+    final int skip = (int) Math.min(nonNegative("skip", getOptionalLong(document, "skip", 0L)), Integer.MAX_VALUE);
     final String collectionName = (String) document.get("find");
     final long batchSize = cursorBatchSize("find", document);
     // a negative limit is the legacy way to ask for one batch and no cursor
@@ -1274,6 +1278,13 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       throw new MongoServerError(ErrorCode.BadValue.getValue(), ErrorCode.BadValue.name(),
           "BSON field '" + command + ".batchSize' value must be >= 0, actual value '" + size + "'");
     return size;
+  }
+
+  /** A skip below zero is refused as mongod refuses it (it was ignored: every document came back). */
+  private static long nonNegative(final String field, final long value) {
+    if (value < 0L)
+      throw new MongoServerError(51024, "Location51024", "BSON field '" + field + "' value must be >= 0, actual value '" + value + "'");
+    return value;
   }
 
   // ---- the cursors a find leaves open between its batches
@@ -1599,6 +1610,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     if (database.getSchema().existsType(collectionName) && deletes != null) {
       // before the lock of the unique indexes is taken and before any record is read
       MongoDBCollectionWrapper.checkAccess(database, collectionName, SecurityDatabaseUser.ACCESS.DELETE_RECORD);
+      MongoDBCollectionWrapper.reconcileKeysIfNeeded(database, collectionName);
       final Lock indexLock = MongoDBCollectionWrapper.idIndexLock(database, collectionName).readLock();
       indexLock.lock();
       try {
@@ -1751,6 +1763,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       }
       // before the lock of the unique indexes is taken and before any record is read
       MongoDBCollectionWrapper.checkAccess(database, collectionName, SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
+      MongoDBCollectionWrapper.reconcileKeysIfNeeded(database, collectionName);
       // a schema change cannot happen inside the transaction: an upsert creates the collection with its _id index up front
       final boolean upserts = prepareUpsertIdIndex(collectionName, updates);
 
@@ -2099,24 +2112,20 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     // in turn: only identities are held on the heap, not every matching document. An update of one record selects again, a few times,
     // when its candidate stopped matching since the selection while another record still matches. A candidate that still matched
     // but whose update a listener vetoed is not retried: selecting again would find it again and ask the listener again
-    final List<MongoKeys.UniqueKey> unique = MongoKeys.uniquePaths(database.getSchema().getType(collectionName));
     UpdateCount count = UpdateCount.NONE;
     for (int attempt = 0; attempt < (multi ? 1 : SINGLE_RECORD_ATTEMPTS); attempt++) {
       final List<RID> rids = filter.select(database, collectionName, multi ? 0 : 1);
-      count = updateRecords(rids, filter, u, unique);
+      count = updateRecords(rids, filter, u);
       if (count.matched() > 0 || rids.isEmpty())
         break;
     }
     return count;
   }
 
-  private UpdateCount updateRecords(final List<RID> rids, final MongoFilter filter, final Document u, final List<MongoKeys.UniqueKey> unique) {
+  private UpdateCount updateRecords(final List<RID> rids, final MongoFilter filter, final Document u) {
     final boolean replacement = isReplacement(u);
     // the top-level properties the operators touch: only their values can change
     final String[] touched = replacement ? null : touchedProperties(u);
-    // an operator never changes the _id, so only the keys of the createIndexes unique indexes can change, and only when the update
-    // writes a field they are made of (issue #12073): any other update skips converting the document
-    final boolean keysAffected = !replacement && !unique.isEmpty() && MongoKeys.affects(unique, touched);
     int vanished = 0;
     int modified = 0;
     for (final RID rid : rids) {
@@ -2135,11 +2144,21 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       }
       final boolean changed;
       if (replacement) {
+        // the replacement removes the derived keys with every other property, and the save writes the ones of the new fields: they are
+        // no part of what changed, and a record left as it was is not saved, so it takes them back
         final Map<String, Object> before = record.toMap(false);
+        final Map<String, Object> keys = new HashMap<>();
+        for (final Iterator<Map.Entry<String, Object>> it = before.entrySet().iterator(); it.hasNext(); ) {
+          final Map.Entry<String, Object> property = it.next();
+          if (MongoKeys.isKeyProperty(property.getKey())) {
+            keys.put(property.getKey(), property.getValue());
+            it.remove();
+          }
+        }
         replaceContent(record, u);
-        // the replacement removed the derived keys with every other property: they follow the new fields (issue #12073)
-        MongoKeys.setKeys(record, MongoDBToSqlTranslator.convertDocumentToMongoDB(record), unique);
         changed = !sameValue(before, record.propertiesAsMap());
+        if (!changed)
+          keys.forEach(record::set);
       } else {
         final Object storedId = checkIdUntouched(record, u) ? record.get("_id") : null;
         final Object[] before = new Object[touched.length];
@@ -2156,13 +2175,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       }
       // matched, but modified only when the update changed the document, as on mongod (issue #11445): a document left as it was is not
       // written at all. And only if the engine applied it: an update a BeforeRecordUpdateListener vetoed is not (issue #9974)
-      if (changed) {
-        // the derived keys follow the fields they are made of
-        if (keysAffected)
-          MongoKeys.setKeys(record, MongoDBToSqlTranslator.convertDocumentToMongoDB(record), unique);
-        if (record.saveReportingVeto())
-          ++modified;
-      }
+      if (changed && MongoKeys.save(record))
+        ++modified;
     }
     return new UpdateCount(rids.size() - vanished, modified);
   }
@@ -2274,9 +2288,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     if (!record.has("_id"))
       record.set("_id", MongoBsonValues.toStored("_id", new ObjectId()));
     moveIdFirst(record);
-    MongoKeys.setKeys(record, MongoDBToSqlTranslator.convertDocumentToMongoDB(record), MongoKeys.uniquePaths(record.getType()));
 
-    if (!record.saveReportingVeto())
+    if (!MongoKeys.save(record))
       return UPSERT_VETOED;
 
     // the stored _id tells an ObjectId from a String with the same hex (issue #12073): read back as a find would answer it
@@ -2410,6 +2423,13 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * path, so the order cannot change the result.
    */
   private void applyOperatorsToDocument(final MutableDocument record, final Document u) {
+    // Asked of the document as it is stored, before any operator: an update that sets an element past the end of an array fills the
+    // ones in between with nulls, and another path of the same update may go through one of those
+    for (final String op : new String[] { "$set", "$inc" })
+      if (u.get(op) instanceof Document operand)
+        for (final String path : operand.keySet())
+          requireNoStoredNull(record, path);
+
     for (final Map.Entry<String, Object> entry : u.entrySet()) {
       final String op = entry.getKey();
       final Document operand = (Document) entry.getValue();
@@ -2433,6 +2453,19 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       default -> throw new UnsupportedOperationException("Unsupported update operator '" + op + "'");
       }
     }
+  }
+
+  /**
+   * Refuses a path that goes through a stored {@code null}, as MongoDB does: a null is a value, and a field cannot be created in it
+   * without destroying it, where the documents on the way that are missing are created.
+   */
+  private static void requireNoStoredNull(final MutableDocument record, final String path) {
+    for (int dot = path.indexOf('.'); dot >= 0; dot = path.indexOf('.', dot + 1))
+      if (getPath(record, path.substring(0, dot)) == null) {
+        final int next = path.indexOf('.', dot + 1);
+        throw new MongoServerError(PATH_NOT_VIABLE, "PathNotViable",
+            "Cannot create field '" + path.substring(dot + 1, next < 0 ? path.length() : next) + "' in an element of type null");
+      }
   }
 
   /**

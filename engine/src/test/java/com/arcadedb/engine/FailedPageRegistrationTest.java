@@ -139,6 +139,49 @@ class FailedPageRegistrationTest extends TestHelper {
     theReplayKeepsThePageItCannotWrite(new IllegalArgumentException("simulated failure"), true);
   }
 
+  /**
+   * Issue #16001: a writer the replay does not exclude indexes a newer copy while the replay holds the detached one. The one put back
+   * must not replace it: the newer copy leaves the index by identity, so the older one would stay there for good.
+   */
+  @Test
+  void aPageTheReplayPutsBackDoesNotReplaceANewerCopy() throws Exception {
+    createFlushThread();
+    final DatabaseInternal db = (DatabaseInternal) database;
+    final PageManager pageManager = db.getPageManager();
+    final PageManagerFlushThread databaseFlush = pageManager.getFlushThread();
+    final PageId pageId = pageBeyondTheEnd(0);
+    final MutablePage newer = page(pageId, 2);
+    final IllegalArgumentException failure = new IllegalArgumentException("simulated failure");
+
+    databaseFlush.setSuspended(db, true);
+    try {
+      databaseFlush.pageIndex.put(page(pageId, 1));
+      PageManager.setPageWriteFaultInjector(id -> {
+        if (pageId.equals(id))
+          throw failure;
+      });
+      databaseFlush.testHookBeforeAFailedFlushIsKept = () -> {
+        databaseFlush.pageIndex.put(newer);
+        throw new InternalError("simulated failure of the registration");
+      };
+
+      assertThatThrownBy(() -> pageManager.materializePendingFlushOfPage(db, pageId)).isSameAs(failure);
+
+      assertThat(databaseFlush.pageIndex.get(pageId)).isSameAs(newer);
+      assertThat(databaseFlush.pageIndex.hasMissingFromFileOf(db)).as("the file misses the older image").isTrue();
+      assertThat(databaseFlush.pageIndex.pendingOf(db)).isEqualTo(1);
+
+      databaseFlush.removeFromFlushIndex(newer);
+      assertThat(databaseFlush.getCachedPageFromMutablePageInQueue(pageId)).as("nothing older is left behind").isNull();
+      assertThat(databaseFlush.pageIndex.pendingOf(db)).isZero();
+    } finally {
+      databaseFlush.testHookBeforeAFailedFlushIsKept = null;
+      PageManager.setPageWriteFaultInjector(null);
+      databaseFlush.detachPendingPages(db, pageId);
+      databaseFlush.setSuspended(db, false);
+    }
+  }
+
   /** The registration can fail after the copy is recorded: the retry owns the page then, and an index entry would never go away. */
   @Test
   void aPageRecordedByARegistrationThatThenFailsLeavesTheIndex() throws Exception {

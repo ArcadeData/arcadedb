@@ -244,9 +244,9 @@ public class TypeIndex implements RangeIndex, IndexInternal {
   public IndexCursor prefixForQuery(final Object[] prefix) {
     final long changesBefore = changesBeforeQuery();
     final Type[] keyTypes = getKeyTypes();
-    final boolean widened = FloatingKeyBound.hasLossyDecimal(keyTypes, prefix);
-    final Object[] from = widened ? FloatingKeyBound.widenedDecimals(keyTypes, prefix, false) : prefix;
-    final Object[] to = widened ? FloatingKeyBound.widenedDecimals(keyTypes, prefix, true) : prefix;
+    final boolean widened = FloatingKeyBound.hasLooseSlot(keyTypes, prefix);
+    final Object[] from = widened ? FloatingKeyBound.widenedKey(keyTypes, prefix, false) : prefix;
+    final Object[] to = widened ? FloatingKeyBound.widenedKey(keyTypes, prefix, true) : prefix;
     final List<IndexCursorEntry> entries = new ArrayList<>();
     try (final IndexCursor cursor = range(true, from, true, to, true)) {
       while (cursor.hasNext()) {

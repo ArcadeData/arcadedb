@@ -352,14 +352,14 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
         // A DOUBLE or a FLOAT equals every decimal that narrows to it, and a FLOAT every double (#15884): the keys around it are read and
         // the comparison keeps the equal ones (#15794). An index with no key order, one created again under the name of the one planned on,
         // cannot read them
-        final boolean aroundKey = FloatingKeyBound.hasLossyDecimal(keyTypes, key);
+        final boolean aroundKey = FloatingKeyBound.hasLooseSlot(keyTypes, key);
         if (aroundKey && !index.supportsOrderedIterations())
           return null;
         if (wholeKey && !aroundKey)
           return ConsistentKeyLookup.getForQuery(context.getDatabase(), index, key);
         final IndexCursor range = aroundKey ?
-            index.rangeForQuery(true, FloatingKeyBound.widenedDecimals(keyTypes, key, false), true,
-                FloatingKeyBound.widenedDecimals(keyTypes, key, true), true) :
+            index.rangeForQuery(true, FloatingKeyBound.widenedKey(keyTypes, key, false), true,
+                FloatingKeyBound.widenedKey(keyTypes, key, true), true) :
             index.rangeForQuery(true, key, true, key, true);
         return statementWritesKey ? ReadFirstIndexCursor.of(context, "IndexNestedLoopJoin", range) : range;
       }

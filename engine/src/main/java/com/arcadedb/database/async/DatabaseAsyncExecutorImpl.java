@@ -2322,8 +2322,9 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
     final int sourceSlot = getSlot(sourceVertex.getIdentity().getBucketId());
     final int destinationSlot = getSlot(destinationVertexRID.getBucketId());
 
-    if (sourceSlot == destinationSlot)
-      // BOTH VERTICES HAVE THE SAME SLOT, CREATE THE EDGE USING IT
+    if (sourceSlot == destinationSlot || RID.linkOf(destinationVertexRID.getBucketId()) > 0)
+      // BOTH VERTICES HAVE THE SAME SLOT, CREATE THE EDGE USING IT. SO HAS A VERTEX OF A LINKED DATABASE (#15819), WHOSE SIDE IS WRITTEN BY
+      // THE COMMIT OF THE EDGE
       scheduleTask(sourceSlot,
           new CreateEdgeAsyncTask(sourceVertex, destinationVertexRID, edgeType, properties, light, callback), true,
           backPressurePercentage);

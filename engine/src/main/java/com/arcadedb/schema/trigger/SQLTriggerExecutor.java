@@ -30,6 +30,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.CreatorScope;
 import com.arcadedb.schema.Trigger;
 
 import java.util.HashMap;
@@ -91,8 +92,7 @@ public class SQLTriggerExecutor implements TriggerExecutor {
         bindings.put("$oldRecord", oldRecord);
       }
 
-      final String sql = trigger.getActionCode();
-      return consume(database, sql, sqlEngine(database).command(sql, new ContextConfiguration(), bindings, bindings));
+      return run(database, bindings, record, oldRecord);
     } catch (final UserCodeNesting.UserCodeNestingException e) {
       throw e;
     } catch (final Exception e) {
@@ -124,14 +124,26 @@ public class SQLTriggerExecutor implements TriggerExecutor {
       bindings.put("rid", rid);
       bindings.put("$rid", rid);
 
-      final String sql = trigger.getActionCode();
-      return consume(database, sql, sqlEngine(database).command(sql, new ContextConfiguration(), bindings, bindings));
+      return run(database, bindings, null, null);
     } catch (final UserCodeNesting.UserCodeNestingException e) {
       throw e;
     } catch (final Exception e) {
       LogManager.instance().log(this, TriggerFailures.logLevel(e), "Error executing SQL trigger '%s': %s", e, triggerName,
           e.getMessage());
       throw new TriggerExecutionException("SQL trigger '" + triggerName + "' failed: " + e.getMessage(), e);
+    }
+  }
+
+  /**
+   * Runs the body to its end as the creator of the trigger, whoever fired it (see {@link CreatorScope}). The scope covers the body and
+   * nothing else: the result set is drained inside it, as it is what runs a body that reads.
+   */
+  private boolean run(final Database database, final Map<String, Object> bindings, final Record record, final Record oldRecord) {
+    try (final CreatorScope scope = CreatorScope.openForTrigger(database, trigger.getCreator(), triggerName)) {
+      scope.checkMayReceive(record);
+      scope.checkMayReceive(oldRecord);
+      final String sql = trigger.getActionCode();
+      return consume(database, sql, sqlEngine(database).command(sql, new ContextConfiguration(), bindings, bindings));
     }
   }
 

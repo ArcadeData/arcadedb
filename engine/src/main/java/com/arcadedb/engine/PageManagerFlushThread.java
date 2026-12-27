@@ -2082,13 +2082,14 @@ public class PageManagerFlushThread extends Thread {
   }
 
   /**
-   * The copy {@link #registerFailedFlush} keeps when the page already has one. Same instance: the newer version. Two instances of the
-   * same path (equal {@link PageId}s): the copy of the instance that is still open, whatever the versions say. Without that, a failure
-   * of a closing instance that passed the first open check could replace the copy of the next instance on the path, and the second
-   * check would then take it out by identity, leaving the next instance with no copy and the stale file image. Open state rather than
-   * database identity: a {@link PageId} can carry the embedded database or a wrapper of the same instance.
+   * The copy {@link #registerFailedFlush} and {@link FlushPageIndex#putBackFailed} keep when the page already has one. Same instance:
+   * the newer version. Two instances of the same path (equal {@link PageId}s): the copy of the instance that is still open, whatever
+   * the versions say. Without that, a failure of a closing instance that passed the first open check could replace the copy of the next
+   * instance on the path, and the second check would then take it out by identity, leaving the next instance with no copy and the stale
+   * file image. Open state rather than database identity: a {@link PageId} can carry the embedded database or a wrapper of the same
+   * instance.
    */
-  private static MutablePage newerFailedCopy(final MutablePage current, final MutablePage failed) {
+  static MutablePage newerFailedCopy(final MutablePage current, final MutablePage failed) {
     if (!isOfOpenInstance(current))
       return failed;
     if (!isOfOpenInstance(failed))

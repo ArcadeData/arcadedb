@@ -327,7 +327,7 @@ public final class MultiTypeNodeLookup implements AutoCloseable {
     // keep the equal ones
     final boolean looseKey;
     try {
-      looseKey = FloatingKeyBound.hasLossyDecimal(index.getKeyTypes(), propertyValues);
+      looseKey = FloatingKeyBound.hasLooseSlot(index.getKeyTypes(), propertyValues);
       if (looseKey && !index.supportsOrderedIterations())
         return null;
     } catch (final IndexException e) {
@@ -335,8 +335,8 @@ public final class MultiTypeNodeLookup implements AutoCloseable {
       return null;
     }
     if (looseKey)
-      return rangeSeek(index, label, FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, false),
-          FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, true), true);
+      return rangeSeek(index, label, FloatingKeyBound.widenedKey(index.getKeyTypes(), propertyValues, false),
+          FloatingKeyBound.widenedKey(index.getKeyTypes(), propertyValues, true), true);
     final Iterator<Identifiable> cursor;
     final IndexInternal[] subIndexes = index.getIndexesOnBuckets();
     try {

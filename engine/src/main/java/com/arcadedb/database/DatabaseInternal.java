@@ -605,6 +605,21 @@ public interface DatabaseInternal extends Database {
   }
 
   /**
+   * How this database takes part in a commit over linked databases (issue #15819) when its commits go through a replication layer, or null
+   * when they do not.
+   */
+  default LinkedCommit.Replication getLinkedCommitReplication() {
+    return null;
+  }
+
+  /**
+   * Refuses a link to another database (issue #15819) while a node of the cluster runs a version that would misread the records that use it.
+   */
+  default void checkDatabaseLinksCanBeCreated() {
+    // NOT REPLICATED: ONLY THIS NODE READS THEM
+  }
+
+  /**
    * Whether a sealed TimeSeries block may record the granularity it was downsampled to, in a record a build before issue #12669
    * cannot read. A replicated database ships the sealed files to its peers, so it answers {@code true} only once every one of them
    * reads the record.

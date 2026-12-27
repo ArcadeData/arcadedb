@@ -19,8 +19,10 @@
 package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.DatabaseLinkException;
 import com.arcadedb.function.graph.IdFunction;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.Expression;
@@ -54,15 +56,20 @@ public final class RowIdLookup {
     final String text;
     if (id instanceof Identifiable identifiable)
       text = identifiable.getIdentity().toString();
+    else if (id instanceof Number number && !IdFunction.isRecordId(database, number.longValue()))
+      return null;
     else if (id instanceof Number number)
       text = IdFunction.decodeLongToRidString(number.longValue());
     else
       text = id.toString();
     try {
       final RID rid = database.newRID(text);
-      if (!Labels.matches(database.getSchema().getTypeByBucketId(rid.getBucketId()), labels, labelDisjunction))
+      if (!Labels.matches(DatabaseLinks.typeOf(database, rid), labels, labelDisjunction))
         return null;
       return database.lookupByRID(rid, true);
+    } catch (final DatabaseLinkException e) {
+      // The linked database cannot be read: whether the node exists is not known
+      throw e;
     } catch (final Exception e) {
       // Not a record id, or no record at that address: no node has that id
       return null;

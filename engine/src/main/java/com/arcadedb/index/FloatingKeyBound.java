@@ -149,11 +149,10 @@ public final class FloatingKeyBound {
   }
 
   /**
-   * Whether a slot of {@code key} holds a bound that is {@link #isLoose loose} for the key type {@code keyTypes} gives it, a key an
-   * index with a key order is read around. Named after the DECIMAL key it was written for (issue #14700), it answers for a FLOAT on a DOUBLE
-   * key too (issue #15884).
+   * Whether a slot of {@code key} holds a bound that is {@link #isLoose loose} for the key type {@code keyTypes} gives it: an index with a
+   * key order is then read around the key.
    */
-  public static boolean hasLossyDecimal(final Type[] keyTypes, final Object[] key) {
+  public static boolean hasLooseSlot(final Type[] keyTypes, final Object[] key) {
     if (keyTypes == null || key == null)
       return false;
     for (int i = 0; i < key.length && i < keyTypes.length; i++)
@@ -163,11 +162,11 @@ public final class FloatingKeyBound {
   }
 
   /**
-   * A copy of {@code key} with each slot {@link #hasLossyDecimal} reports replaced by the key {@link #below} or {@link #above} it: the two
+   * A copy of {@code key} with each slot {@link #hasLooseSlot} reports replaced by the key {@link #below} or {@link #above} it: the two
    * ends of a seek that holds every key the bound is equal to. The seek holds others too, so its reader checks the equality on what it
    * finds. A copy, as the array can be the one another seek holds.
    */
-  public static Object[] widenedDecimals(final Type[] keyTypes, final Object[] key, final boolean above) {
+  public static Object[] widenedKey(final Type[] keyTypes, final Object[] key, final boolean above) {
     final Object[] widened = key.clone();
     for (int i = 0; i < key.length && i < keyTypes.length; i++)
       if (canBeLoose(keyTypes[i])) {

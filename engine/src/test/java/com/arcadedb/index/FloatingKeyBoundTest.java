@@ -157,12 +157,12 @@ class FloatingKeyBoundTest {
   void aKeyIsWidenedOnlyInTheDecimalSlotsThatHoldAFloatingBound() {
     final Type[] keyTypes = { Type.DECIMAL, Type.INTEGER, Type.DECIMAL };
     final Object[] key = { 0.3d, 7, new BigDecimal("0.5") };
-    assertThat(FloatingKeyBound.hasLossyDecimal(keyTypes, key)).isTrue();
-    assertThat(FloatingKeyBound.hasLossyDecimal(keyTypes, new Object[] { new BigDecimal("0.3"), 7 })).isFalse();
-    assertThat(FloatingKeyBound.hasLossyDecimal(new Type[] { Type.DOUBLE }, new Object[] { 0.3d })).isFalse();
-    assertThat(FloatingKeyBound.hasLossyDecimal(null, key)).isFalse();
+    assertThat(FloatingKeyBound.hasLooseSlot(keyTypes, key)).isTrue();
+    assertThat(FloatingKeyBound.hasLooseSlot(keyTypes, new Object[] { new BigDecimal("0.3"), 7 })).isFalse();
+    assertThat(FloatingKeyBound.hasLooseSlot(new Type[] { Type.DOUBLE }, new Object[] { 0.3d })).isFalse();
+    assertThat(FloatingKeyBound.hasLooseSlot(null, key)).isFalse();
 
-    final Object[] widened = FloatingKeyBound.widenedDecimals(keyTypes, key, true);
+    final Object[] widened = FloatingKeyBound.widenedKey(keyTypes, key, true);
     assertThat(widened).containsExactly(new BigDecimal(Math.nextUp(0.3d)), 7, new BigDecimal("0.5"));
     assertThat(key[0]).as("a copy").isEqualTo(0.3d);
   }
@@ -208,8 +208,8 @@ class FloatingKeyBoundTest {
   void aKeyIsWidenedInTheDoubleSlotsThatHoldAFloat() {
     final Type[] keyTypes = { Type.DOUBLE, Type.FLOAT, Type.DOUBLE, null };
     final Object[] key = { 0.1f, 0.1f, 0.1d, 0.1f };
-    assertThat(FloatingKeyBound.hasLossyDecimal(keyTypes, key)).isTrue();
-    assertThat(FloatingKeyBound.widenedDecimals(keyTypes, key, false)).containsExactly((double) Math.nextDown(0.1f), 0.1f, 0.1d, 0.1f);
-    assertThat(FloatingKeyBound.widenedDecimals(keyTypes, key, true)).containsExactly((double) Math.nextUp(0.1f), 0.1f, 0.1d, 0.1f);
+    assertThat(FloatingKeyBound.hasLooseSlot(keyTypes, key)).isTrue();
+    assertThat(FloatingKeyBound.widenedKey(keyTypes, key, false)).containsExactly((double) Math.nextDown(0.1f), 0.1f, 0.1d, 0.1f);
+    assertThat(FloatingKeyBound.widenedKey(keyTypes, key, true)).containsExactly((double) Math.nextUp(0.1f), 0.1f, 0.1d, 0.1f);
   }
 }

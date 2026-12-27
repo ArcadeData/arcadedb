@@ -1776,7 +1776,7 @@ public class TransactionManager {
       final WALFile.WALPage segment = tx.pages[k];
       if (segment.changesFrom < 0)
         throw new IllegalArgumentException("Invalid position " + segment.changesFrom);
-      final long end = (long) segment.changesFrom + segment.currentContent.getContent().length;
+      final long end = (long) segment.changesFrom + segment.currentContent.size();
       if (end > physicalPageSize)
         throw new IllegalArgumentException("Cannot write outside the page space (" + end + ">" + physicalPageSize + ")");
     }
@@ -2402,11 +2402,8 @@ public class TransactionManager {
               // PAGE. A FRESH COPY NEEDS NO CHECK: A SEGMENT THAT THROWS DROPS IT, AS BEFORE #12225
               checkSegmentsFitThePage(tx, firstSegment, lastSegment, pendingRepair.getPhysicalSize());
             final MutablePage repaired = pendingRepair != null ? pendingRepair : page.modify();
-            for (int k = firstSegment; k < lastSegment; ++k) {
-              final WALFile.WALPage segment = tx.pages[k];
-              segment.currentContent.rewind();
-              repaired.writeByteArray(segment.changesFrom - BasePage.PAGE_HEADER_SIZE, segment.currentContent.getContent());
-            }
+            for (int k = firstSegment; k < lastSegment; ++k)
+              tx.pages[k].writeTo(repaired);
             repaired.setContentSize(page.getContentSize());
             repaired.updateMetadata();
 
@@ -2489,11 +2486,8 @@ public class TransactionManager {
           modifiedPage = pendingRepair.copy();
         } else
           modifiedPage = page.modify();
-        for (int k = firstSegment; k < lastSegment; ++k) {
-          final WALFile.WALPage segment = tx.pages[k];
-          segment.currentContent.rewind();
-          modifiedPage.writeByteArray(segment.changesFrom - BasePage.PAGE_HEADER_SIZE, segment.currentContent.getContent());
-        }
+        for (int k = firstSegment; k < lastSegment; ++k)
+          tx.pages[k].writeTo(modifiedPage);
         modifiedPage.version = txPage.currentPageVersion;
         modifiedPage.setContentSize(txPage.currentPageSize);
         modifiedPage.updateMetadata();
@@ -2516,8 +2510,9 @@ public class TransactionManager {
           // Then publish the applied image to the read cache rather than evicting the page. A reader that loaded the
           // page from disk just before the write caches its image only after releasing the I/O lock: with the page
           // evicted, the version-monotonic put (#4925) had nothing newer to keep and that older image won, so the next
-          // entry on the page failed with a false WAL version gap. A copy, because the vector index below still reads
-          // modifiedPage.
+          // entry on the page failed with a false WAL version gap. The image is final from here on (the listeners below only read
+          // it, and the next entry on the page starts from a copy), so the cache shares its array, as a commit does (#8492).
+          modifiedPage.markPublished();
           applyPageManager.putPageInReadCache(new CachedPage(modifiedPage, true));
         } finally {
           applyPageManager.endVersionPublication(applyStripe);

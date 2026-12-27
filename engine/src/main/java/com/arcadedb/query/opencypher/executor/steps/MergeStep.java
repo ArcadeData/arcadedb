@@ -1688,7 +1688,7 @@ public class MergeStep extends AbstractExecutionStep {
       // A DOUBLE or a FLOAT is equal to every decimal that narrows to it, and a FLOAT to every double, each under a key of its own: the
       // keys around it are read as a prefix is, and the caller keeps the equal ones. A hash index cannot read them, so the scan answers
       // (issue #15849)
-      final boolean looseKey = FloatingKeyBound.hasLossyDecimal(bestIndex.getKeyTypes(), propertyValues);
+      final boolean looseKey = FloatingKeyBound.hasLooseSlot(bestIndex.getKeyTypes(), propertyValues);
       if (looseKey && !bestIndex.supportsOrderedIterations())
         return null;
       cursor = bestWholeKey && !looseKey ?

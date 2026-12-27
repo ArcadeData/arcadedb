@@ -67,8 +67,8 @@ class ReadOnlyServerIT {
         .withEnv(Map.of(
             "arcadedb.server.rootPassword", PASSWORD,
             "arcadedb.server.defaultDatabaseMode", "read_only"))
-        .withStartupTimeout(Duration.ofSeconds(90))
-        .waitingFor(Wait.forHttp("/api/v1/ready").forPort(2480).forStatusCode(204));
+        // on the wait strategy: set on the container before waitingFor(), the limit would be replaced with the strategy
+        .waitingFor(Wait.forHttp("/api/v1/ready").forPort(2480).forStatusCode(204).withStartupTimeout(Duration.ofSeconds(180)));
     server.start();
   }
 

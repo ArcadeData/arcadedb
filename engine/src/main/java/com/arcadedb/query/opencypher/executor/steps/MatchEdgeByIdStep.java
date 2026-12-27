@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.executor.steps;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -116,7 +117,6 @@ public class MatchEdgeByIdStep extends AbstractExecutionStep {
       private void fetchMore(final int n) {
         buffer.clear();
         bufferIndex = 0;
-        final Schema schema = context.getDatabase().getSchema();
         while (buffer.size() < n && ridIndex < rids.size()) {
           guard.check();
           final long begin = context.isProfiling() ? System.nanoTime() : 0;
@@ -127,7 +127,7 @@ public class MatchEdgeByIdStep extends AbstractExecutionStep {
             final RID rid = rids.get(ridIndex++);
             // The type is read from the bucket of the id: a record that is no relationship of the pattern's types is never loaded, as
             // the walk of the edge lists never meets it
-            final DocumentType type = schema.getTypeByBucketId(rid.getBucketId());
+            final DocumentType type = DatabaseLinks.typeOf(context.getDatabase(), rid);
             if (!(type instanceof EdgeType) || !isOfPatternType(type))
               continue;
             final Record record;

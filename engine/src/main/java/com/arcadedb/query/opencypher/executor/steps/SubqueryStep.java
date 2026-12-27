@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.executor.steps;
 
 import com.arcadedb.query.opencypher.planner.GatelessPlan;
 import com.arcadedb.query.opencypher.planner.CypherPlanningObserver;
+import com.arcadedb.query.opencypher.executor.SubqueryPlans;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DeferredExistenceChecks;
@@ -35,6 +36,7 @@ import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.InternalVariables;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
@@ -614,6 +616,7 @@ public class SubqueryStep extends AbstractExecutionStep {
         final List<List<Result>> innerResultsPerRow = new ArrayList<>(batch.size());
         final String transactionId = String.valueOf(++batchNumber);
         committedWrites = commitStatementWrites(committedWrites);
+        statementCommitted(context);
         final boolean callerTransaction = database.isTransactionActive();
         final int nesting = database.getNestedTransactions();
         // A label the batch writes replaces the node by a new record, noted for the outer rows to follow: a batch that does not
@@ -662,6 +665,7 @@ public class SubqueryStep extends AbstractExecutionStep {
           // and the record can no longer be taken back (issue #13221)
           DeferredExistenceChecks.checkBeforeCommit(database);
           commitBatch();
+          statementCommitted(context);
         } catch (final TimeoutException | HeapLimitExceededException | QueryHeapBudgetExceededException e) {
           // The statement's deadline and the limits of the heap it may hold end it whatever ON ERROR says: it is not a failure of
           // the batch's own work
@@ -777,6 +781,13 @@ public class SubqueryStep extends AbstractExecutionStep {
   public static void inheritInsideBatch(final CommandContext inner, final CommandContext outer) {
     if (outer != null && outer.getCachedValue(INSIDE_BATCH_KEY) != null)
       inner.setCachedValue(INSIDE_BATCH_KEY, Boolean.TRUE);
+  }
+
+  /** The bodies that start from here on read the graph views as this commit left them (issue #15593). */
+  private static void statementCommitted(final CommandContext context) {
+    final GraphViewPins pins = context.getGraphViewPins();
+    if (pins != null)
+      pins.statementCommitted();
   }
 
   /**
@@ -1051,7 +1062,8 @@ public class SubqueryStep extends AbstractExecutionStep {
       // The variables a scope clause imports are global to the body: a WITH of it that does not list them leaves them readable (issue #14315)
       innerPlan = new CypherExecutionPlan(database, subqueryClause.getInnerStatement(), parameters, context.getConfiguration(),
           null, expressionEvaluator).withSeedGlobalToBody(subqueryClause.getScopeVariables() != null);
-      CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.CALL_SUBQUERY_BODY, subqueryClause.getInnerStatement());
+      if (SubqueryPlans.of(context) == null)
+        CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.CALL_SUBQUERY_BODY, subqueryClause.getInnerStatement());
       // A write of the body is checked against the outer predicates the body can see: those reading the variables it imports.
       // A UNION branch sees only its own imports, so it is checked only against the predicates on those (issue #14991)
       if (innerMayWrite) {

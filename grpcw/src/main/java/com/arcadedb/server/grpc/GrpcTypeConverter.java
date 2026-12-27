@@ -292,7 +292,7 @@ class GrpcTypeConverter {
       return temporal;
 
     if (o instanceof RID rid)
-      return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(rid.toString()).build()).setLogicalType("rid")
+      return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(GrpcLinkedRIDsInterceptor.text(rid)).build()).setLogicalType("rid")
           .build();
 
     if (o instanceof BigDecimal v)

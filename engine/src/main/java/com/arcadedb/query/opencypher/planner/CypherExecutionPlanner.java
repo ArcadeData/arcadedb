@@ -65,7 +65,10 @@ public class CypherExecutionPlanner {
   private final String              queryText;
   /** Why the optimizer had no plan, for the {@link CypherPlanningObserver}; null after a plan or when optimize() is overridden. */
   private       OptimizerDecline decline;
-  /** False for a branch of a UNION another branch of which writes: no hop of it is planned over a Graph Analytical View (#15961). */
+  /**
+   * False for a branch of a UNION another branch of which writes: no hop of it is planned over a Graph Analytical View (#15961), and
+   * the steps of its plan take no node from one when they run (#15997).
+   */
   private       boolean          readsViews = true;
 
   public CypherExecutionPlanner(final DatabaseInternal database, final CypherStatement statement,
@@ -128,7 +131,7 @@ public class CypherExecutionPlanner {
       // Each run of MATCH clauses of a statement with a MATCH, or a write, after another clause is planned on its own (#15769, #15799):
       // the plan holds one per run the optimizer plans, the others keep their steps. No fallback: a failure of the optimizer on a run
       // it owns is the answer to the statement
-      physicalPlan = optimizeSegments(observer);
+      physicalPlan = optimizeSegments(MatchSegment.of(statement), observer);
     else if (route == null) {
       try {
         physicalPlan = optimize();
@@ -151,7 +154,27 @@ public class CypherExecutionPlanner {
           physicalPlan == null ? decline : null, optimizerFailure != null, physicalPlan);
 
     return new CypherExecutionPlan(database, statement, parameters, configuration, physicalPlan, expressionEvaluator,
-        optimizerFailure);
+        optimizerFailure).withBodyPlanner(bodyPlanner()).withViewNodes(readsViews);
+  }
+
+  /** Who plans the subquery bodies of the statement as it runs. A test overrides it to keep them on the steps, or to count them. */
+  protected SubqueryBodyPlanner bodyPlanner() {
+    return queryText != null ? SubqueryBodyPlanner.DEFAULT : SubqueryBodyPlanner.UNCACHED;
+  }
+
+  /**
+   * The plan of the statement as the body of a subquery that starts from a row holding {@code seedNames} (#15593): one per run of
+   * MATCH clauses the optimizer plans, none for a run that keeps its steps, so it may hold no plan at all. As for the runs of a
+   * statement, what the optimizer throws is the answer to the statement.
+   *
+   * @param seedsGlobal see {@link MatchSegment#ofBody}
+   * @param readsViews  whether a hop of it may be planned over a Graph Analytical View
+   */
+  PhysicalPlan planAsBody(final Set<String> seedNames, final boolean seedsGlobal, final boolean readsViews) {
+    this.readsViews = readsViews;
+    final PhysicalPlan plan = optimizeSegments(MatchSegment.ofBody(statement, seedNames, seedsGlobal),
+        CypherPlanningObserver.installed());
+    return plan != null ? plan : PhysicalPlan.ofSegments(Map.of());
   }
 
   /**
@@ -180,9 +203,9 @@ public class CypherExecutionPlanner {
    * its route keeps on the steps never reaches the optimizer, and a run the optimizer declines keeps its steps; what the optimizer
    * throws on a run it owns is thrown, whatever the other runs are.
    */
-  private PhysicalPlan optimizeSegments(final CypherPlanningObserver observer) {
+  private PhysicalPlan optimizeSegments(final List<MatchSegment> segments, final CypherPlanningObserver observer) {
     Map<Integer, PhysicalPlan> plans = null;
-    for (final MatchSegment segment : MatchSegment.of(statement)) {
+    for (final MatchSegment segment : segments) {
       final LegacyRoute segmentRoute = segmentRoute(segment);
       PhysicalPlan plan = null;
       decline = null;
@@ -396,7 +419,7 @@ public class CypherExecutionPlanner {
     final List<CypherExecutionPlan> subqueryPlans = new ArrayList<>();
     for (final CypherStatement subquery : unionStatement.getQueries()) {
       final CypherExecutionPlanner branch = branchPlanner(subquery);
-      branch.readsViews = readsViews && !anotherBranchWrites(unionStatement, subquery);
+      branch.readsViews = readsViews && !unionStatement.anotherBranchWrites(subquery);
       subqueryPlans.add(branch.buildExecutionPlan(configuration));
     }
 
@@ -405,21 +428,7 @@ public class CypherExecutionPlanner {
 
     // Return a special execution plan for UNION
     return new CypherExecutionPlan(database, unionStatement, parameters, configuration, null, expressionEvaluator,
-        subqueryPlans, removeDuplicates);
-  }
-
-  /**
-   * Whether a branch of the UNION other than {@code branch} writes (#15961). The branches are all planned before the first one runs, so
-   * a view found for a later branch does not hold what an earlier one wrote; and a row of an earlier branch, kept until the statement
-   * ends, would look its nodes up after a later branch deleted them.
-   */
-  private static boolean anotherBranchWrites(final UnionStatement unionStatement, final CypherStatement branch) {
-    if (unionStatement.isReadOnly())
-      return false;
-    for (final CypherStatement other : unionStatement.getQueries())
-      if (other != branch && !other.isReadOnly()) // NOPMD: by identity, the same text may be written twice
-        return true;
-    return false;
+        subqueryPlans, removeDuplicates).withBodyPlanner(bodyPlanner()).withViewNodes(readsViews);
   }
 
   /** The planner of one branch of a UNION. */

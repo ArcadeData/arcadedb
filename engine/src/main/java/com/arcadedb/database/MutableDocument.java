@@ -777,8 +777,11 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
    * @param readBuffer     the buffer the record held when the snapshot was taken, null if it held none
    * @param dirtyBefore    whether the record was dirty then
    * @param assignedBefore whether a property had been assigned or removed then
+   * @param assignedAfterSaveBefore whether that had happened since the last save. One that had not is as its save left it, and so are the
+   *                                indexes, which the statement gave back: the commit has nothing to compare
    */
-  void restoreQueuedContent(final Binary snapshot, final Binary readBuffer, final boolean dirtyBefore, final boolean assignedBefore) {
+  void restoreQueuedContent(final Binary snapshot, final Binary readBuffer, final boolean dirtyBefore, final boolean assignedBefore,
+      final boolean assignedAfterSaveBefore) {
     // The prefix (the heads of a vertex, the endpoints of an edge) and the properties are read from the snapshot
     restoreContent(snapshot, dirtyBefore, assignedBefore);
     if (readBuffer == null)
@@ -794,8 +797,10 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
       map = null;
       return;
     }
-    if (map != null && undecodableContent == null)
+    if (map != null && undecodableContent == null) {
       buffer = readBuffer;
+      assignedAfterSave = assignedAfterSaveBefore;
+    }
   }
 
   protected void checkForLazyLoadingProperties() {

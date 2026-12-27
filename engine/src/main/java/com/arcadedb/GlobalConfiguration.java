@@ -1111,7 +1111,7 @@ public enum GlobalConfiguration {
   OPENCYPHER_ID_BUCKET_BITS("arcadedb.opencypher.idBucketBits", SCOPE.JVM,
       """
       Number of bits reserved for the bucketId when packing a RID into the numeric value returned by the OpenCypher id() function (and SQL's .asCypherRID() method). \
-      Out of the 63 usable bits (the sign bit is always kept clear to preserve the Neo4j id(n) >= 0 semantics), this many go to the bucketId and the rest to the \
+      Out of the 63 usable bits (the sign bit is set only for a record of a linked database, to preserve the Neo4j id(n) >= 0 semantics), this many go to the bucketId and the rest to the \
       record position within the bucket. The default of 16 allows up to 65536 buckets and ~1.4e14 positions per bucket, covering the vast majority of use cases. \
       Increase it for databases with many buckets, decrease it for buckets holding a very high number of records. Must be between 1 and 31. \
       Changing this value alters the numeric id() output, so encode and decode must use the same setting.""",
@@ -2374,6 +2374,21 @@ public enum GlobalConfiguration {
       and its transaction as they were (issue #9798). Default is true""",
       Boolean.class, true),
 
+  SERVER_HTTP_ALLOWED_ORIGINS("arcadedb.server.httpAllowedOrigins", SCOPE.SERVER,
+      """
+      Comma-separated list of the web origins, besides the server's own, whose pages may send requests to the HTTP and \
+      WebSocket API: scheme, host and port as the browser's address bar shows them, without a path, for example \
+      'https://app.example.com,http://localhost:3000'. A browser tells the server which page a request comes from \
+      (the Origin and Sec-Fetch-Site headers), and a request from a page of another origin is refused with HTTP 403 \
+      unless that origin is listed here. Studio needs no entry, and neither do the clients that are not a browser, \
+      which send no such header. List the address the browser uses when a reverse proxy in front of the server changes \
+      the Host header or its port and requests are refused; a proxy that passes the Host header of the browser unchanged \
+      needs no entry and is the recommended setup, because the address in that header is accepted as the server's own. '*' accepts every origin. The server sends no CORS \
+      header: a page of a listed origin that reads the answers still needs a proxy that adds them. The MCP endpoint \
+      has its own list, 'allowedOrigins' in its configuration. Applied to the next request when changed at runtime. \
+      Empty by default""",
+      String.class, ""),
+
   SERVER_HTTP_CONTENT_SECURITY_POLICY("arcadedb.server.httpContentSecurityPolicy", SCOPE.SERVER,
       """
       Content-Security-Policy sent with Studio's HTML pages and the Swagger UI page at /api/v1/docs (issue #9681). The \
@@ -2446,7 +2461,9 @@ public enum GlobalConfiguration {
       naming this setting, exactly as the gRPC unary ExecuteQuery path answers RESOURCE_EXHAUSTED, rather than \
       silently truncating: a truncated response indistinguishable from a complete one is the defect issue #5711 \
       fixed. A caller that states no limit at all is never refused: 'arcadedb.server.httpQueryDefaultLimit' is \
-      itself lowered to this ceiling, so such a caller gets the ordinary reported truncation instead. Note that \
+      itself lowered to this ceiling, so such a caller gets the ordinary reported truncation instead. A command a follower \
+      forwards to the leader for a caller that is no HTTP client, and that has no LIMIT of its own, is cut at this ceiling too: \
+      the write is applied in full, the follower logs a warning, and its caller gets no flag. Note that \
       this bounds the SIZE of a response, not the peak cost of refusing one - the rows are serialized up to the \
       ceiling before the result is found to exceed it - nor the work a command does before returning: a write \
       that returns its rows applies to every matching record, and is then rolled back with the refusal. Set to \
@@ -2875,6 +2892,18 @@ public enum GlobalConfiguration {
       for throwaway/test clusters that intentionally want ephemeral storage.""",
       Boolean.class, true),
 
+  HA_RAFT_LOG_METADATA("arcadedb.ha.raftLogMetadata", SCOPE.SERVER,
+      """
+      If true (the default), the leader follows each advance of the commit position with one more Raft log entry \
+      that records it, replicated and forced to disk on every node like any other. A node restarted without a \
+      majority can then replay its own log up to the last recorded commit. If false, that entry is not written: \
+      commits are faster and the log is smaller, and acknowledged commits are just as safe on a majority, but a \
+      restarted node replays nothing past its last snapshot marker until a leader is elected. If a power loss or an \
+      OS crash also costs the cluster its majority for good, rebuilding from one surviving node can then lose the \
+      commits made after that marker (see HA_SNAPSHOT_INTERVAL). Only the leader writes these entries, so set the \
+      same value on every node. Read when the server starts; it can be changed with a rolling restart.""",
+      Boolean.class, true),
+
   HA_RAFT_STORAGE_DIRECTORY("arcadedb.ha.raftStorageDirectory", SCOPE.SERVER,
       """
       Parent directory where Raft storage sub-folders (raft-storage-<nodeName>) are created. \
@@ -3148,8 +3177,11 @@ public enum GlobalConfiguration {
       (issue #9763) and is refused by the same interlock, but this setting does NOT switch that refusal off \
       (issue #11195): it can wait for the peer. \
       \
-      A group or API-token document that grants the 'backupDatabase' permission is refused the same way while a peer \
-      has not proved it knows that permission (issue #11334), and this setting switches that refusal off too. \
+      A group or API-token change that adds a grant of the 'backupDatabase' permission is refused the same way while \
+      a peer has not proved it knows that permission (issue #11334), and this setting switches that refusal off too. \
+      A change that adds no such grant is not refused for the grants the document already holds (issue #15977), so a \
+      token can be revoked and access removed from a group; the seed of a joining peer is refused while the documents \
+      grant the permission at all. \
       \
       The peer is asked over POST /api/v1/cluster/capabilities, the #7219 handshake. Every unknown counts as a \
       no: a peer that is unreachable, whose address identifies no single node, or that runs a build without that \
@@ -3811,6 +3843,12 @@ public enum GlobalConfiguration {
 
   GRPC_MAX_METADATA_SIZE("arcadedb.grpc.maxMetadataSize", SCOPE.SERVER,
       "Maximum inbound gRPC metadata (headers) size, in kilobytes (minimum 1). Default is 16", Integer.class, 16),
+
+  GRPC_MAX_CONCURRENT_CALLS_PER_CONNECTION("arcadedb.grpc.maxConcurrentCallsPerConnection", SCOPE.SERVER, """
+      Maximum number of gRPC calls one connection may have open at the same time, each stream counting as one call until it \
+      ends. The server announces it when the connection opens, and a client with more to do keeps the rest waiting on its side \
+      until one ends, rather than have them refused, so it matters to an application that sends all its calls over one channel. \
+      Read when the server starts. A non-positive value disables the bound. Default is 1000""", Integer.class, 1000),
 
   GRPC_MAX_CONCURRENT_TRANSACTIONS("arcadedb.grpc.maxConcurrentTransactions", SCOPE.SERVER,
       "Maximum number of gRPC transactions open at the same time. A non-positive value disables the bound. Default is 1000",

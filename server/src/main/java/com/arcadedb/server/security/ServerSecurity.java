@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
@@ -150,6 +151,8 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
   private static final int                                MAX_TOKEN_FAILURES   = 5;
   private static final long                               TOKEN_LOCKOUT_MS     = 30_000;
   private final        ConcurrentHashMap<String, long[]>  tokenFailures        = new ConcurrentHashMap<>();
+  // The users of the API tokens that views and triggers name as their creator, by user name, see userOfApiTokenNamed()
+  private final        Map<String, TokenUser>             tokenUsers           = new ConcurrentHashMap<>();
   private              Timer                               tokenFailureCleanupTimer;
   private static final int                                MAX_PASSWORD_FAILURES = 5;
   private static final long                               PASSWORD_LOCKOUT_MS   = 30_000;
@@ -1286,6 +1289,8 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
 
       for (final ServerSecurityUser user : users.values())
         user.refreshDatabaseConfiguration(database, groupConfiguration);
+      for (final TokenUser tokenUser : tokenUsers.values())
+        tokenUser.user().refreshDatabaseConfiguration(database, groupConfiguration);
     }
   }
 
@@ -2886,6 +2891,46 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     // Clear failure count on successful authentication
     tokenFailures.remove(attemptKey);
 
+    return userOfApiToken(tokenJson);
+  }
+
+  /**
+   * The user {@code name} on {@code database} with the permissions it has now, one that works through an API token included, or
+   * {@code null} when there is no such user, or no such token or an expired one.
+   */
+  @Override
+  public SecurityDatabaseUser getDatabaseUser(final DatabaseInternal database, final String name) {
+    ServerSecurityUser user = getUser(name);
+    if (user == null && name.startsWith(UserNameCheck.RESERVED_NAME_PREFIX))
+      user = userOfApiTokenNamed(name);
+    return user != null ? user.getDatabaseUser(database) : null;
+  }
+
+  /**
+   * The user of the token in force under {@code name}, built once per token: a SQL trigger created through a token asks at every event.
+   * {@link #updateSchema} keeps its permissions up to date, as it does for {@link #users}.
+   */
+  private ServerSecurityUser userOfApiTokenNamed(final String name) {
+    final TokenUser known = tokenUsers.get(name);
+    if (known != null && apiTokenConfig.isInForce(known.token()))
+      return known.user();
+
+    final JSONObject tokenJson = apiTokenConfig.getTokenByName(name.substring(UserNameCheck.RESERVED_NAME_PREFIX.length()));
+    if (tokenJson == null) {
+      tokenUsers.remove(name);
+      return null;
+    }
+    final TokenUser built = new TokenUser(tokenJson, userOfApiToken(tokenJson));
+    // Reachable by updateSchema() before its permissions on a database are computed
+    tokenUsers.put(name, built);
+    return built.user();
+  }
+
+  /** A token, as the configuration holds it, and the user built from it. */
+  private record TokenUser(JSONObject token, ServerSecurityUser user) {
+  }
+
+  private ServerSecurityUser userOfApiToken(final JSONObject tokenJson) {
     final String database = tokenJson.getString("database");
     final String tokenName = tokenJson.getString("name");
     final String tokenHash = tokenJson.getString("tokenHash");
@@ -2915,7 +2960,7 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
 
     // Build synthetic user configuration
     final JSONObject userConfig = new JSONObject();
-    userConfig.put("name", "apitoken:" + tokenName);
+    userConfig.put("name", UserNameCheck.RESERVED_NAME_PREFIX + tokenName);
     userConfig.put("databases", new JSONObject().put(database, new JSONArray().put(syntheticGroupName)));
 
     final ServerSecurityUser user = new ServerSecurityUser(server, userConfig);
@@ -2994,6 +3039,11 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     @Override
     public void checkBucketDetach(final DatabaseInternal database, final String bucketName, final String typeName) {
       delegate.checkBucketDetach(database, bucketName, typeName);
+    }
+
+    @Override
+    public SecurityDatabaseUser getDatabaseUser(final DatabaseInternal database, final String name) {
+      return delegate.getDatabaseUser(database, name);
     }
 
     /**

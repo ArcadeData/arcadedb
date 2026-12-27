@@ -155,7 +155,7 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
       private List<Object[]> seekKeys = null; // one key per value to seek (IN-list expands to N keys)
       private int seekIndex = 0;
       private boolean wholeKey = false;        // the key covers every index property: single-entry lookup
-      /** A value of a key is read as every DECIMAL key it narrows to: the keys around it are read, see {@link Seek#widened}. */
+      /** A value sought is equal to several keys: the keys around it are read, see {@link Seek#widened}. */
       private boolean widened = false;
       private IndexCursor cursor = null;
       /** The scan of the label that answers in place of the seek, see {@link Seek#scan}. */
@@ -536,7 +536,7 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
    */
   private static boolean hasLooseKey(final Type[] keyTypes, final List<Object[]> keys) {
     for (final Object[] key : keys)
-      if (FloatingKeyBound.hasLossyDecimal(keyTypes, key))
+      if (FloatingKeyBound.hasLooseSlot(keyTypes, key))
         return true;
     return false;
   }
@@ -551,9 +551,9 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
       final Type[] keyTypes = index.getKeyTypes();
       // The keys equal to the value lie between the ones next to it: the equality of the query evaluated on each vertex keeps
       // the ones it is equal to
-      if (FloatingKeyBound.hasLossyDecimal(keyTypes, key))
-        return index.rangeForQuery(true, FloatingKeyBound.widenedDecimals(keyTypes, key, false), true,
-            FloatingKeyBound.widenedDecimals(keyTypes, key, true), true);
+      if (FloatingKeyBound.hasLooseSlot(keyTypes, key))
+        return index.rangeForQuery(true, FloatingKeyBound.widenedKey(keyTypes, key, false), true,
+            FloatingKeyBound.widenedKey(keyTypes, key, true), true);
     }
     return wholeKey ? index.getForQuery(key) : index.rangeForQuery(true, key, true, key, true);
   }

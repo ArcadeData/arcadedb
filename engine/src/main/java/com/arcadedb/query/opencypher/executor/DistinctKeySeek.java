@@ -125,7 +125,7 @@ public final class DistinctKeySeek implements Iterator<Identifiable> {
     if (keyTypes == null || keyTypes.length == 0 || !FloatingKeyBound.canBeLoose(keyTypes[0]))
       return false;
     for (int i = 0; i < keys.size(); i++)
-      if (FloatingKeyBound.hasLossyDecimal(keyTypes, keys.get(i)))
+      if (FloatingKeyBound.hasLooseSlot(keyTypes, keys.get(i)))
         return true;
     return false;
   }
@@ -133,9 +133,9 @@ public final class DistinctKeySeek implements Iterator<Identifiable> {
   /** The entries of one key, or of the keys around it when it is equal to several of them, see {@link FloatingKeyBound#isLoose}. */
   private static IndexCursor openKey(final TypeIndex index, final Object[] key) {
     final Type[] keyTypes = index.getKeyTypes();
-    return FloatingKeyBound.hasLossyDecimal(keyTypes, key) ?
-        index.rangeForQuery(true, FloatingKeyBound.widenedDecimals(keyTypes, key, false), true,
-            FloatingKeyBound.widenedDecimals(keyTypes, key, true), true) :
+    return FloatingKeyBound.hasLooseSlot(keyTypes, key) ?
+        index.rangeForQuery(true, FloatingKeyBound.widenedKey(keyTypes, key, false), true,
+            FloatingKeyBound.widenedKey(keyTypes, key, true), true) :
         index.getForQuery(key);
   }
 

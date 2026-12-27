@@ -1500,7 +1500,7 @@ public class SelectExecutionPlanner {
       info.projectionAfterOrderBy.setItems(new ArrayList<>());
       boolean keepsAll = false;
       for (final ProjectionItem item : info.projection.getItems()) {
-        final ProjectionItem after = projectionFromAlias(new Identifier(item.getProjectionAliasAsString()));
+        final ProjectionItem after = readBackColumn(new Identifier(item.getProjectionAliasAsString()));
         // an excluded column stays excluded, rather than coming back as a null column (#12453)
         after.exclude = item.exclude;
         keepsAll |= item.isAll();
@@ -1518,7 +1518,7 @@ public class SelectExecutionPlanner {
         for (int i = 0; i < info.unwind.getItems().size(); i++) {
           final Identifier alias = info.unwind.getItems().get(i);
           if (info.unwind.getExpression(i) != null && !projectedAliases.contains(alias.getStringValue()))
-            info.projectionAfterOrderBy.getItems().add(projectionFromAlias(alias));
+            info.projectionAfterOrderBy.getItems().add(readBackColumn(alias));
         }
 
       for (final ProjectionItem item : additionalOrderByProjections) {
@@ -1543,11 +1543,28 @@ public class SelectExecutionPlanner {
           info.preAggregateProjection.getItems().add(item);
           info.aggregateProjection.getItems().add(projectionFromAlias(item.getAlias()));
           info.projection.getItems().add(projectionFromAlias(item.getAlias()));
+        } else if (info.groupBy != null && info.aggregateProjection != null) {
+          // THE UNSPLIT GROUP BY: ITS AGGREGATED ROW HOLDS ONLY THE KEYS AND NO LET VARIABLE, SO THE SORT KEY IS COMPUTED ON THE RECORDS
+          // TOO, OR IT IS THE SAME (NULL, OR THE LAST RECORD'S LET VALUE) FOR EVERY GROUP AND THE ROWS ARE NOT SORTED
+          info.aggregateProjection.getItems().add(item);
+          info.projection.getItems().add(projectionFromAlias(item.getAlias()));
         } else {
           info.projection.getItems().add(item);
         }
       }
     }
+  }
+
+  /**
+   * The item by which a projection reads back the column {@code name} that an earlier projection of the same plan wrote. By its name,
+   * except a {@code $} column: a {@code $} name resolves to the context variable before the column of the row, and a row that comes out
+   * of an aggregation carries no LET value of its own, so a LET key answered the last record's value for every group. That one is taken
+   * off the row as it is ({@link ProjectionItem#readsRowColumn}), which also keeps a column that shares its name with a LET variable.
+   */
+  private static ProjectionItem readBackColumn(final Identifier name) {
+    final ProjectionItem result = projectionFromAlias(name);
+    result.readsRowColumn = name.getStringValue().startsWith("$");
+    return result;
   }
 
   /**
@@ -1560,8 +1577,9 @@ public class SelectExecutionPlanner {
    * projection drops: a record attribute ({@code @rid}), a record-level function ({@code out()}), a field read only inside
    * a method or index argument ({@code a[b]}) or a {@code CASE}. Any other operand reads the projected row, and every
    * field it is seen to read is brought into the projection the way a bare field is; when the row is projected from a
-   * record (no aggregation), the projection also carries that record under {@link UnwindStep#RECORD_ALIAS}, and the
+   * record (no split aggregation), the projection also carries that record under {@link UnwindStep#RECORD_ALIAS}, and the
    * UNWIND evaluates the operand on the row laid over it, so a name the row lacks is read off the record (issue #11563).
+   * In a GROUP BY without an aggregate the record is one of the group, the one its other values are taken from.
    */
   private static void addUnwindProjections(final QueryPlanningInfo info, final CommandContext context) {
     if (info.unwind == null || info.unwind.getItems() == null || info.unwind.getItems().isEmpty()
@@ -1575,7 +1593,7 @@ public class SelectExecutionPlanner {
     final List<ProjectionItem> earlyOperandProjections = new ArrayList<>();
     final List<String> unwindAliases = new ArrayList<>();
 
-    // an aggregated row is not a record, so no operand can be evaluated against the record there
+    // the row a split aggregation answers is not a record, so no operand can be evaluated against the record there
     final Set<String> lateNames = info.preAggregateProjection == null ? namesReadOnlyAfterProjection(info, true) : null;
     boolean[] overRecord = null;
 
@@ -1654,7 +1672,7 @@ public class SelectExecutionPlanner {
       info.projectionAfterUnwind.setItems(new ArrayList<>());
       boolean keepsAll = false;
       for (final ProjectionItem item : info.projection.getItems()) {
-        final ProjectionItem after = projectionFromAlias(new Identifier(item.getProjectionAliasAsString()));
+        final ProjectionItem after = readBackColumn(new Identifier(item.getProjectionAliasAsString()));
         // an excluded column stays excluded, rather than coming back as a null column
         after.exclude = item.exclude;
         keepsAll |= item.isAll();
@@ -1670,14 +1688,20 @@ public class SelectExecutionPlanner {
           }
       for (final String alias : unwindAliases)
         if (!allAliases.contains(alias))
-          info.projectionAfterUnwind.getItems().add(projectionFromAlias(new Identifier(alias)));
+          info.projectionAfterUnwind.getItems().add(readBackColumn(new Identifier(alias)));
 
       // Add the UNWIND fields to the current projection
       for (final ProjectionItem item : additionalUnwindProjections) {
         if (info.preAggregateProjection != null) {
           info.preAggregateProjection.getItems().add(item);
-          info.aggregateProjection.getItems().add(projectionFromAlias(item.getAlias()));
-          info.projection.getItems().add(projectionFromAlias(item.getAlias()));
+          // an unwound LET variable the projection does not list (UNWIND $x) is a $ column of the aggregated row too (#15990)
+          info.aggregateProjection.getItems().add(readBackColumn(item.getAlias()));
+          info.projection.getItems().add(readBackColumn(item.getAlias()));
+        } else if (info.groupBy != null && info.aggregateProjection != null) {
+          // the unsplit GROUP BY: its aggregated row holds only the keys, so the aggregation takes what the UNWIND reads from a record
+          // of the group, as it does with an aggregate in the projection, or the UNWIND would read null (#15992)
+          info.aggregateProjection.getItems().add(item);
+          info.projection.getItems().add(readBackColumn(item.getAlias()));
         } else {
           info.projection.getItems().add(item);
         }
@@ -1960,6 +1984,10 @@ public class SelectExecutionPlanner {
     if (expression == null || !expression.isBaseIdentifier())
       return false;
     final String name = expression.getDefaultAlias().getStringValue();
+    // A $ VARIABLE IS READ FROM THE CONTEXT BEFORE THE ROW: ON THE AGGREGATED ROW OF THE UNSPLIT PATH IT ANSWERS THE LAST RECORD'S VALUE
+    // FOR EVERY GROUP, SO IT HAS TO BE COMPUTED PER RECORD BY THE SPLIT, WHATEVER NAME IT IS PROJECTED UNDER
+    if (name.startsWith("$"))
+      return false;
     for (final Expression key : groupBy.getItems())
       if (name.equals(key.getDefaultAlias().getStringValue()))
         return true;
@@ -2751,6 +2779,7 @@ public class SelectExecutionPlanner {
     case "graphanalyticalviews" -> plan.chain(new FetchFromSchemaGraphAnalyticalViewsStep(context));
     case "continuousaggregates" -> plan.chain(new FetchFromSchemaContinuousAggregatesStep(context));
     case "triggers" -> plan.chain(new FetchFromSchemaTriggersStep(context));
+    case "databaselinks" -> plan.chain(new FetchFromSchemaDatabaseLinksStep(context));
     case "stats" -> plan.chain(new FetchFromSchemaStatsStep(context));
     case "dictionary" -> plan.chain(new FetchFromSchemaDictionaryStep(context));
     default -> {
@@ -6290,12 +6319,15 @@ public class SelectExecutionPlanner {
     if (match == AMBIGUOUS_ITEM)
       return null;
     final String resolved = baseIdentifierName(match);
-    if (resolved == null || info.preAggregateProjection == null)
+    // What is computed on the records: the pre-aggregate projection, or the aggregation itself in a GROUP BY that is not split
+    final Projection onRecords = info.preAggregateProjection != null ? info.preAggregateProjection
+        : info.groupBy != null ? info.aggregateProjection : null;
+    if (resolved == null || onRecords == null)
       return resolved;
 
-    // A projection split for the aggregation (GROUP BY) holds the forwarded alias as a bare identifier: it names a column of the
-    // pre-aggregate projection, not a stored property, and only resolves to one through the item that computes it there
-    final ProjectionItem preMatch = uniqueItemByAlias(info.preAggregateProjection, resolved);
+    // The projection of an aggregated row (GROUP BY) holds the forwarded alias as a bare identifier: it names a column of that row,
+    // not a stored property, and only resolves to one through the item that computes it on the records
+    final ProjectionItem preMatch = uniqueItemByAlias(onRecords, resolved);
     return preMatch == null || preMatch == AMBIGUOUS_ITEM ? null : baseIdentifierName(preMatch);
   }
 
@@ -7216,7 +7248,50 @@ public class SelectExecutionPlanner {
     return item.getAlias() != null ? resolveOrderByProperty(item, info) : item.getName();
   }
 
+  /** Whether the entries of a search come in the order of the ORDER BY, so that no sort step is needed. */
   private boolean fullySorted(final QueryPlanningInfo info, final AndBlock conditions, final Index idx, final CommandContext context) {
+    return keysCoverSort(info, conditions, idx) && !readsSeveralKeysOfAnEquality(info, conditions, idx, context);
+  }
+
+  /**
+   * Whether the entries of a search whose key covers the sort ({@link #keysCoverSort}) are out of order all the same, because an equality
+   * of the key selects several keys ({@link FloatingKeyBound#isLoose}): a DOUBLE or a FLOAT looked up in a DECIMAL key (issue #14700), a
+   * FLOAT in a DOUBLE one (issue #15884). The slots after it are then in order only within each of those keys, and so are the entries of a
+   * list of values looked up after it (issue #15882). It depends on the value, so a plan made for a parameter is not reused for another
+   * one. An equality on the property sorted on, or after it, is not asked when the search is a single lookup: the entries of that lookup
+   * are in the order of the key, however many keys it selects, and the plan stays in the cache.
+   */
+  private boolean readsSeveralKeysOfAnEquality(final QueryPlanningInfo info, final AndBlock conditions, final Index idx,
+      final CommandContext context) {
+    final Type[] keyTypes = idx instanceof IndexInternal internal ? internal.getKeyTypes() : null;
+    if (!FetchFromIndexStep.holdsLooseKeyType(keyTypes))
+      return false;
+    final List<BooleanExpression> slots = conditions.getSubBlocks();
+    // only the last slot can be anything but an equality here: a comparison is a range of one lookup, a list is a lookup for each value
+    final boolean singleLookup = !slots.isEmpty() && slots.getLast() instanceof BinaryCondition
+        && !IndexSearchDescriptor.hasExpandedProperty(idx.getPropertyNames());
+    final String firstSorted = orderByPropertyName(info.orderBy.getItems().getFirst(), info);
+    for (int i = 0; i < slots.size() && i < keyTypes.length; i++) {
+      if (!(slots.get(i) instanceof BinaryCondition condition) || !(condition.getOperator() instanceof EqualsCompareOperator))
+        continue;
+      if (singleLookup && condition.getLeft().toString().equals(firstSorted))
+        return false;
+      if (!FloatingKeyBound.canBeLoose(keyTypes[i]))
+        continue;
+      final Expression right = condition.getRight();
+      if (!right.isLiteral()) {
+        if (!isBareInputParameter(right))
+          // known only when the search runs
+          return true;
+        planDependsOnInputParameters = true;
+      }
+      if (FloatingKeyBound.isLoose(keyTypes[i].getBinaryType(), right.execute((Result) null, context)))
+        return true;
+    }
+    return false;
+  }
+
+  private boolean keysCoverSort(final QueryPlanningInfo info, final AndBlock conditions, final Index idx) {
     if (!idx.supportsOrderedIterations() || keysOrderOtherThanValues(idx))
       return false;
 
@@ -7271,9 +7346,7 @@ public class SelectExecutionPlanner {
         overlapping = true; //start overlapping
       } else if (overlapping) {
         return false; //overlapping, but next order item does not match...
-      } else if (equalsSeveralKeys((BinaryCondition) conditions.getSubBlocks().get(orderedFields.size()), idx, orderedFields.size(), context))
-        // the rows are in the order of the rest of the key within each of the keys the value equals, not across them (#15884)
-        return false;
+      }
       orderedFields.add(s);
     }
     orderedFields.addAll(orderItems);
@@ -7292,24 +7365,6 @@ public class SelectExecutionPlanner {
     }
 
     return true;
-  }
-
-  /**
-   * Whether an equality on the key slot {@code slot} of an index can read several keys, see {@link FloatingKeyBound#isLoose}. The value
-   * of a parameter decides, so the plan holds for that value only; any other expression is not evaluated here and is taken for one that
-   * does. Asked for a DOUBLE or DECIMAL slot alone: the plans over the other types stay in the cache.
-   */
-  private boolean equalsSeveralKeys(final BinaryCondition equality, final Index index, final int slot, final CommandContext context) {
-    final Type[] keyTypes = index instanceof IndexInternal internal ? internal.getKeyTypes() : null;
-    if (keyTypes == null || slot >= keyTypes.length || !FloatingKeyBound.canBeLoose(keyTypes[slot]))
-      return false;
-    final Expression value = equality.getRight();
-    if (!value.isLiteral()) {
-      if (!isBareInputParameter(value))
-        return true;
-      planDependsOnInputParameters = true;
-    }
-    return FloatingKeyBound.isLoose(keyTypes[slot].getBinaryType(), value.execute((Result) null, context));
   }
 
   /**

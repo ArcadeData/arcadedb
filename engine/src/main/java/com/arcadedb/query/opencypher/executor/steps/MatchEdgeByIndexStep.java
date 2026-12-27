@@ -264,7 +264,7 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
           wholeKey = !seekKeys.isEmpty() && seekKeys.getFirst().length == index.getPropertyNames().size();
           widened = false;
           for (final Object[] key : seekKeys)
-            if (FloatingKeyBound.hasLossyDecimal(keyTypes, key)) {
+            if (FloatingKeyBound.hasLooseSlot(keyTypes, key)) {
               widened = true;
               break;
             }
@@ -365,11 +365,11 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
        * inline map and the WHERE filter keep the equal ones (issue #14700). The index of a relationship seek is always an ordered one.
        */
       private IndexCursor openKeyCursor(final TypeIndex guardable, final Object[] key) {
-        final boolean widenKey = widened && FloatingKeyBound.hasLossyDecimal(keyTypes, key);
+        final boolean widenKey = widened && FloatingKeyBound.hasLooseSlot(keyTypes, key);
         if (wholeKey && !widenKey)
           return guardable != null ? guardable.getForQuery(key) : index.get(key);
-        final Object[] from = widenKey ? FloatingKeyBound.widenedDecimals(keyTypes, key, false) : key;
-        final Object[] to = widenKey ? FloatingKeyBound.widenedDecimals(keyTypes, key, true) : key;
+        final Object[] from = widenKey ? FloatingKeyBound.widenedKey(keyTypes, key, false) : key;
+        final Object[] to = widenKey ? FloatingKeyBound.widenedKey(keyTypes, key, true) : key;
         return guardable != null ?
             guardable.rangeForQuery(true, from, true, to, true) :
             ((RangeIndex) index).range(true, from, true, to, true);

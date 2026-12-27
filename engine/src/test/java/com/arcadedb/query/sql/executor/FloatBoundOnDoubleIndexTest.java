@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import org.assertj.core.api.SoftAssertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -253,6 +254,31 @@ class FloatBoundOnDoubleIndexTest extends TestHelper {
 
   // Regression: #15884
   @Test
+  void theSortIsDroppedOnlyWhereTheIndexOrderHolds() {
+    final String byNext = "SELECT j FROM IMJ WHERE m = ? ORDER BY j";
+    // one statement text: the plan made for one value must not be reused for the other
+    for (int i = 0; i < 2; i++) {
+      assertThat(sqlProfile(byNext, 0.1d)).contains("FETCH FROM INDEX").doesNotContain("ORDER BY");
+      assertThat(sqlProfile(byNext, 0.1f)).contains("FETCH FROM INDEX").contains("ORDER BY");
+    }
+    // a sort on the key itself does not depend on the value: the plan is kept
+    final String byKey = "SELECT id FROM I WHERE m = ? ORDER BY m";
+    try (final ResultSet rs = database.query("sql", byKey, 0.1f)) {
+      assertThat(rs.stream().count()).isEqualTo(4);
+    }
+    assertThat(((DatabaseInternal) database).getExecutionPlanCache().contains(byKey)).isTrue();
+    // the keys a FLOAT equals are read in their own order, so a sort on them is the index's
+    for (final String direction : new String[] { "ASC", "DESC" })
+      for (final String query : new String[] { "SELECT m FROM %s WHERE m = ? ORDER BY m " + direction,
+          "SELECT m FROM %s WHERE m = ? AND j > -1 ORDER BY m " + direction, "SELECT m FROM %s WHERE m = ? AND j IN [1, 0] ORDER BY m " + direction }) {
+        assertThat(doubles(query.formatted("IMJ"), 0.1f)).as(query).hasSize(4).isEqualTo(doubles(query.formatted("N"), 0.1f));
+        if (!query.contains(" IN "))
+          assertThat(sqlProfile(query.formatted("IMJ"), 0.1f)).contains("FETCH FROM INDEX").doesNotContain("ORDER BY");
+      }
+  }
+
+  // Regression: #15884
+  @Test
   void aHashIndexIsStillReadForADoubleByACachedPlan() {
     final String query = "SELECT id FROM HU WHERE m = ?";
     for (int i = 0; i < 2; i++) {
@@ -343,6 +369,15 @@ class FloatBoundOnDoubleIndexTest extends TestHelper {
     database.command("sql", "CREATE PROPERTY " + type + ".id INTEGER");
     database.command("sql", "CREATE PROPERTY " + type + ".m DOUBLE");
     database.command("sql", "CREATE PROPERTY " + type + ".j INTEGER");
+  }
+
+  private List<Double> doubles(final String query, final Object... parameters) {
+    final List<Double> values = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql", query, parameters)) {
+      while (rs.hasNext())
+        values.add(rs.next().getProperty("m"));
+    }
+    return values;
   }
 
   private int affected(final String command, final Object... parameters) {

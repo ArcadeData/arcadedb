@@ -625,8 +625,19 @@ public class ArcadeStateMachine extends BaseStateMachine {
     BUSY
   }
 
-  /** Per-database bootstrap baseline as it appears in the committed Raft log entry. */
-  public record BootstrapBaseline(String fingerprint, long lastTxId) {
+  /**
+   * Per-database bootstrap baseline as it appears in the committed Raft log entry, and the sample a node takes of its
+   * own copy to compare with it.
+   *
+   * @param settled only a sample can be unsettled (issue #15924): its fingerprint was computed over files that may miss
+   *                a committed page, see {@link BootstrapFingerprint.Sample}. It is then evidence of nothing, and no
+   *                reader concludes a match or a mismatch from it. Neither the Raft entry nor the persisted baseline
+   *                carries it: an unsettled sample is never committed, so a baseline is always settled
+   */
+  public record BootstrapBaseline(String fingerprint, long lastTxId, boolean settled) {
+    public BootstrapBaseline(final String fingerprint, final long lastTxId) {
+      this(fingerprint, lastTxId, true);
+    }
   }
 
   /**
@@ -823,6 +834,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
   final CriticalHaltHandler criticalHalt = new CriticalHaltHandler(this);
   final MaterializedViewRecovery viewRecovery = new MaterializedViewRecovery(this);
   final PendingIndexRebuildRecovery indexRecovery = new PendingIndexRebuildRecovery(this);
+  final LinkedCommitRecovery        linkedCommitRecovery = new LinkedCommitRecovery(this);
 
   public void setServer(final ArcadeDBServer server) {
     this.server = server;
@@ -2650,6 +2662,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
       // again by this leader once it is ready. On a thread of their own, not the lifecycleExecutor: a build is as long as the type
       // is large, and the snapshot downloads queued there would wait for it
       indexRecovery.recoverAsNewLeader(raftHA);
+      linkedCommitRecovery.recoverAsNewLeader();
     }
 
     if (needsSnapshotDownload.compareAndSet(true, false)) {
@@ -4143,8 +4156,18 @@ public class ArcadeStateMachine extends BaseStateMachine {
 
   /** {@link #readLocalBootstrapState(String)} with an explicit flush-settle bound - see {@link BootstrapDivergenceCheck#settleBudget}. */
   BootstrapBaseline readLocalBootstrapState(final String dbName, final long maxSettleMillis) throws Exception {
+    return readLocalBootstrapState(dbName, maxSettleMillis, false);
+  }
+
+  /**
+   * {@link #readLocalBootstrapState(String, long)} for a caller that reads ONE database and decides on the answer at
+   * once: with {@code waitForFailedWrites} the retry of a page whose write failed gets what is left of the bound (issue
+   * #15924).
+   */
+  BootstrapBaseline readLocalBootstrapState(final String dbName, final long maxSettleMillis, final boolean waitForFailedWrites)
+      throws Exception {
     // Never reopens a closed database while the node is shutting down (issue #9568)
-    return localBootstrapState(serverDatabaseFor(dbName), maxSettleMillis);
+    return localBootstrapState(serverDatabaseFor(dbName), maxSettleMillis, waitForFailedWrites);
   }
 
   /**
@@ -4164,17 +4187,27 @@ public class ArcadeStateMachine extends BaseStateMachine {
    * {@code lastTxId} is read after the fingerprint, not atomically with it: a commit landing in between is counted by
    * the id and missing from the digest. Only a database under concurrent writes can see that, and its fingerprint
    * drifts with every commit anyway - the pair is meaningful at the cold-start boundary, where nothing is writing.
+   * <p>
+   * The answer says whether it is {@link BootstrapBaseline#settled() settled} (issue #15924): when the wait gave up, or
+   * the write of a page failed, the files that were hashed miss a committed page while {@code lastTxId} counts it. A
+   * sweep only checks for a failed write, it does not wait for its retry: a page the disk keeps refusing would spend
+   * the shared deadline for the databases that follow.
    */
   static BootstrapBaseline localBootstrapState(final ServerDatabase serverDb) {
     return localBootstrapState(serverDb, BootstrapFingerprint.SETTLE_MAX_WAIT_MILLIS);
   }
 
   static BootstrapBaseline localBootstrapState(final ServerDatabase serverDb, final long maxSettleMillis) {
+    return localBootstrapState(serverDb, maxSettleMillis, false);
+  }
+
+  static BootstrapBaseline localBootstrapState(final ServerDatabase serverDb, final long maxSettleMillis,
+      final boolean waitForFailedWrites) {
     final DatabaseInternal embedded = serverDb.getWrappedDatabaseInstance().getEmbedded();
     if (!(embedded instanceof LocalDatabase localDb))
       return null;
-    return new BootstrapBaseline(BootstrapFingerprint.computeSettled(localDb, maxSettleMillis),
-        localDb.getLastTransactionId());
+    final BootstrapFingerprint.Sample sample = BootstrapFingerprint.sample(localDb, maxSettleMillis, waitForFailedWrites);
+    return new BootstrapBaseline(sample.fingerprint(), localDb.getLastTransactionId(), sample.settled());
   }
 
   // BootstrapDivergenceCheck holds the implementation of these; they stay here for the callers outside this class.
@@ -5109,6 +5142,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
     lifecycleExecutor.shutdownNow();
     snapshotInstallExecutor.shutdownNow();
     indexRecovery.shutdown();
+    linkedCommitRecovery.shutdown();
     seeder.close();
     securityCatchUp.close();
     deleter.close();
@@ -5119,8 +5153,8 @@ public class ArcadeStateMachine extends BaseStateMachine {
     // the same directory in production. The helpers' single workers are waited for too (issue #8364): the deleter
     // goes on removing entries under the database directory, the seeder on submitting security documents
     // cluster-wide and the catch-up on applying them locally, and the rebuild of the indexes a truncate dropped (issue #14339) on
-    // committing an index through the replicated schema. One deadline for all six, so the bound is the whole
-    // wait.
+    // committing an index through the replicated schema, and the one of the linked commits (issue #15819) on commits of its
+    // own. One deadline for all of them, so the bound is the whole wait.
     //
     // shutdownNow() also interrupts the caller when the caller is one of those workers (a task closing its own state
     // machine). That interrupt is taken off for the waits and put back only after the LAST one: left on, or restored
@@ -5137,6 +5171,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
     waitInterrupted |= !ExecutorTermination.await(this, snapshotInstallExecutor, snapshotInstallWorker,
         SNAPSHOT_INSTALL_THREAD_NAME, deadline, DATABASE_DIRECTORY_WRITES);
     waitInterrupted |= !indexRecovery.awaitTermination(deadline);
+    waitInterrupted |= !linkedCommitRecovery.awaitTermination(deadline);
     waitInterrupted |= !seeder.awaitTermination(deadline);
     waitInterrupted |= !securityCatchUp.awaitTermination(deadline);
     waitInterrupted |= !deleter.awaitTermination(deadline);

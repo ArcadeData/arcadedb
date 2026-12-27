@@ -1013,6 +1013,14 @@
       "allDeclaredFields": true
     },
     {
+      "type": "com.arcadedb.query.sql.parser.CreateDatabaseLinkStatement",
+      "allDeclaredFields": true
+    },
+    {
+      "type": "com.arcadedb.query.sql.parser.DropDatabaseLinkStatement",
+      "allDeclaredFields": true
+    },
+    {
       "type": "com.arcadedb.query.sql.parser.DropTriggerStatement",
       "allDeclaredFields": true
     },
