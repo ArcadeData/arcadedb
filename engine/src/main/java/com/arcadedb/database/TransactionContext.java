@@ -5390,8 +5390,9 @@ public class TransactionContext implements Transaction {
           + "began (" + begunUnderWriteRefusal + "). Retry it");
     }
 
-    // Before any lock is taken: the pages could not be published until the read this commit was asked from is over
-    if ((updatedRecords != null || hasChanges()) && database.getPageManager().isHoldingPublications())
+    // Before any lock is taken: the pages could not be published until the read this commit was asked from is over. A before-commit
+    // callback may write too
+    if ((updatedRecords != null || beforeCommitCallbacks != null || hasChanges()) && database.getPageManager().isHoldingPublications())
       throw new TransactionException("Transaction cannot be committed from inside a read that keeps the commits out until it is over");
 
     // Issue #15582: before the before-commit callbacks, which read the changes a view's capture holds

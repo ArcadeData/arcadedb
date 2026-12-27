@@ -51,8 +51,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * newest committed state: two identical index reads of one transaction answered different values, and an update built on the old
  * value passed the version check at commit (a lost update).
  * <p>
- * The overlap is made deterministic with the observer of the records a lookup loads, which needs a read listener to be there: it commits a record of an unrelated type from another thread while
- * the lookup is loading its first record, which is inside the window the lookup samples the publication sequence around.
+ * The overlap is made deterministic with the observer of the records a lookup loads, which needs a read listener to be there: it
+ * commits a record of an unrelated type from another thread while the lookup is loading its first record, which is inside the window
+ * the lookup samples the publication sequence around.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */

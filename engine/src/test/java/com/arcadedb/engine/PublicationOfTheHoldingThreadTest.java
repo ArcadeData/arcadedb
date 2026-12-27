@@ -56,6 +56,10 @@ class PublicationOfTheHoldingThreadTest extends TestHelper {
         Thread.sleep(1);
       assertThatThrownBy(() -> database.transaction(() -> database.newDocument("L").set("x", 2).save(), false, 1))
           .isInstanceOf(TransactionException.class).hasMessageContaining("cannot be committed from inside a read");
+      // Nothing written yet, but a callback of the commit would
+      assertThatThrownBy(() -> database.transaction(() -> ((DatabaseInternal) database).getTransaction()
+          .addBeforeCommitCallbackIfAbsent("test", () -> database.newDocument("L").set("x", 3).save()), false, 1))
+          .isInstanceOf(TransactionException.class).hasMessageContaining("cannot be committed from inside a read");
       // Nothing to publish: nothing to refuse
       database.transaction(() -> database.countType("L", false), false, 1);
       return null;
