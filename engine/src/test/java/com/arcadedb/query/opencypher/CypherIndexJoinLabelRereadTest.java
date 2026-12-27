@@ -110,6 +110,27 @@ class CypherIndexJoinLabelRereadTest extends TestHelper {
     assertThat(recordsRead(query)).isLessThan(4L * LABEL);
   }
 
+  /** A FLOAT that keys the table by float leaves the text a FLOAT declaration reads as an infinity to every vertex. */
+  @Test
+  void aTextPastTheRangeOfAFloatStillFindsTheInfinity() {
+    database.transaction(() -> {
+      for (final String name : new String[] { "FA", "FB" }) {
+        final VertexType type = database.getSchema().createVertexType(name);
+        type.createProperty("m", Type.FLOAT);
+        type.createTypeIndex(Schema.INDEX_TYPE.HASH, false, "m");
+      }
+      database.getSchema().createVertexType("L");
+      for (int i = 0; i < LABEL; i++)
+        database.newVertex(i % 2 == 0 ? "FA" : "FB").set("id", i).set("m", (float) i).save();
+      database.newVertex("FA").set("id", LABEL).set("m", Float.POSITIVE_INFINITY).save();
+      final Object[] values = { "#1:1", 16_777_216f, "1e300", "1e300", Float.NaN, "2" };
+      for (int i = 0; i < values.length; i++)
+        database.newVertex("L").set("id", i).set("g", values[i]).save();
+    });
+    assertThat(assertSameAsFilteredProduct("MATCH (a:L), (n:FA|FB) WHERE n.m = a.g RETURN a.id AS a, n.id AS b"))
+        .contains("2/" + LABEL, "3/" + LABEL, "5/2");
+  }
+
   /** A number against a STRING index reads the label too: it equals the text it is stored as, or one that spells a RID. */
   @Test
   void aNumberAgainstTextsReadsTheLabelTwiceAtMost() {

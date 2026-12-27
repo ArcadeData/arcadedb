@@ -220,7 +220,8 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
         if (lookup.getUsedIndexNames() != null)
           usedIndexes = lookup.getUsedIndexNames();
         lookup.close();
-        plan.close();
+        if (plan.walked != null)
+          plan.walked.close();
         rows.forgetRejected();
         if (leftResults != null) {
           leftResults.close();
@@ -257,11 +258,6 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
       for (int i = 0; i < leftValues.length; i++)
         leftValues[i] = values.get(walkedProperties[i]);
       return walked.candidates(leftValues);
-    }
-
-    private void close() {
-      if (walked != null)
-        walked.close();
     }
 
     /** The plan for any value, null when no index answers the keys, which no value can change. */

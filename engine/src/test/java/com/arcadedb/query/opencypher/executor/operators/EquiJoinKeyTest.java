@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher.executor.operators;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -113,6 +114,10 @@ class EquiJoinKeyTest {
     assertThat((float) pastMidpoint).isNotEqualTo((float) (double) pastMidpoint);
     assertThat(EquiJoinKey.canonicalValue(pastMidpoint, declared)).isSameAs(EquiJoinKey.UNHASHABLE);
     assertThat(EquiJoinKey.canonicalValue("" + pastMidpoint, declared)).isSameAs(EquiJoinKey.UNHASHABLE);
+    // Past the range of a float a text equals the infinity a FLOAT declaration reads it as, and the double a DOUBLE one does
+    for (final Object value : List.of("1e300", "1" + "0".repeat(300), BigInteger.TEN.pow(300)))
+      assertThat(EquiJoinKey.canonicalValue(value, declared)).as("%s", value).isSameAs(EquiJoinKey.UNHASHABLE);
+    assertThat(EquiJoinKey.canonicalValue("Infinity", declared)).isEqualTo(Double.POSITIVE_INFINITY);
     assertThat(EquiJoinKey.canonicalValue(1L << 60, declared)).isEqualTo(EquiJoinKey.canonicalValue((double) (1L << 60), declared));
   }
 

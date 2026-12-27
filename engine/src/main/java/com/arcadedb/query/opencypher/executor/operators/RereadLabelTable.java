@@ -116,21 +116,20 @@ final class RereadLabelTable {
         keyedByFloat = true;
       }
     }
+    // The first row reads the label even when nothing equals its value: that reading refuses a user who may not read it
+    if (!labelRead) {
+      labelRead = true;
+      return null;
+    }
     if (key == EquiJoinKey.NO_MATCH)
       return Collections.emptyIterator();
     // Equal to what no key can tell: every vertex is a candidate
     if (key == EquiJoinKey.UNHASHABLE)
       return null;
 
-    if (entriesByKey == null) {
-      if (!labelRead) {
-        labelRead = true;
-        return null;
-      }
-      if (!build()) {
-        declined = true;
-        return null;
-      }
+    if (entriesByKey == null && !build()) {
+      declined = true;
+      return null;
     }
     return new Candidates(entriesByKey.get(key));
   }
