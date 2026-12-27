@@ -43,6 +43,7 @@ import org.junit.jupiter.api.Test;
 import java.lang.reflect.Field;
 import java.util.AbstractSet;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
@@ -296,7 +297,7 @@ class VectorPrefilterTest {
     }
 
     /**
-     * Direct coverage of {@link LSMVectorIndex#shortfallIsAllowListDriven}, the predicate that decides whether the
+     * Direct coverage of {@link VectorSearch#shortfallIsAllowListDriven}, the predicate that decides whether the
      * issue #3722 shortfall log line comes out at FINE (the allow-list itself made the shortfall unavoidable) or
      * WARNING (the graph may genuinely need attention). Exercised without a real degraded-graph fixture: JVector's
      * graph builder is not guaranteed to produce the same structure run to run, so pinning a specific log level on a
@@ -310,16 +311,16 @@ class VectorPrefilterTest {
       final RID b = new RID(1, 1);
       final RID c = new RID(1, 2);
 
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(Set.of(a, b), 5))
+      assertThat(VectorSearch.shortfallIsAllowListDriven(Set.of(a, b), 5))
           .as("an allow-list narrower than expectedResults is what the pre-filter plan could not fully answer")
           .isTrue();
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(null, 5))
+      assertThat(VectorSearch.shortfallIsAllowListDriven(null, 5))
           .as("no allow-list at all is the original issue #3722 degraded-graph case").isFalse();
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(Set.of(), 5))
+      assertThat(VectorSearch.shortfallIsAllowListDriven(Set.of(), 5))
           .as("an empty allow-list means \"no filter\", not \"filter to nothing\"").isFalse();
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(Set.of(a, b, c), 3))
+      assertThat(VectorSearch.shortfallIsAllowListDriven(Set.of(a, b, c), 3))
           .as("an allow-list at least as wide as expectedResults did not force the shortfall by itself").isFalse();
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(Set.of(a, b, c), 2))
+      assertThat(VectorSearch.shortfallIsAllowListDriven(Set.of(a, b, c), 2))
           .as("wider than expectedResults is the same case, comfortably so").isFalse();
     }
 
@@ -494,7 +495,7 @@ class VectorPrefilterTest {
    * the two plans must agree exactly on both ranking and score for any candidate they can both reach.
    * <ul>
    *   <li>{@link #aNarrowAllowListTakesThePreFilterPlanAndMatchesTheGraphAnswer} - the plan switches on below the
-   *       threshold and answers exactly what the graph walk (forced by disabling the plan) answers.</li>
+   *       threshold and scores each row exactly as the graph walk (forced by disabling the plan) does.</li>
    *   <li>{@link #aWideAllowListStaysOnTheGraphWalk} - above the threshold the graph walk is still used.</li>
    *   <li>{@link #disablingThePlanViaZeroSelectivityAlwaysUsesTheGraphWalk} - the escape hatch still works.</li>
    *   <li>{@link #thePreFilterPlanSeesVectorsStillInTheDeltaBuffer} - a delta-buffered allowed vector is merged in.</li>
@@ -532,17 +533,29 @@ class VectorPrefilterTest {
       assertThat(index.getStats().get("preFilterSearches")).as("the narrow allow-list must take the pre-filter plan")
           .isEqualTo(preFilterBefore + 1);
       assertThat(preFiltered).hasSize(K);
+      final List<Pair<RID, Float>> everyAllowedRow = index.findNeighborsFromVectorApproximate(query, allowed.size(), allowed);
+      assertThat(everyAllowedRow).hasSize(allowed.size());
+      assertThat(distancesIn(preFiltered)).isEqualTo(distancesIn(everyAllowedRow).subList(0, K));
 
       GlobalConfiguration.VECTOR_INDEX_PREFILTER_APPROXIMATE_MAX_SELECTIVITY.setValue(0f);
       try {
-        // The pre-filter plan scores every allowed vector; a filtered walk with a beam of K can step past one of only six
-        // allowed nodes and answer the next one instead. A beam as wide as the graph makes the walk reach all six, so the
-        // comparison is between the two plans' scoring, not the walk's recall. The scores are the same PQ function either way.
+        // The pre-filter plan scores every allowed vector, a walk only those it reaches, and the parallel build can leave a node
+        // that not even a beam as wide as the graph reaches (issue #15909). So the walk is held to the scoring, not to its
+        // recall: a row it answers has the score the pre-filter plan gives it, and it is never nearer, rank by rank.
         final List<Pair<RID, Float>> graphWalked = index.findNeighborsFromVectorApproximate(query, K, VERTICES, 0, allowed,
             WorkGuard.forCommandDeadline(null));
-        assertThat(ridsIn(preFiltered)).as("the pre-filter plan must answer exactly what the graph walk answers")
-            .isEqualTo(ridsIn(graphWalked));
-        assertThat(distancesIn(preFiltered)).isEqualTo(distancesIn(graphWalked));
+        assertThat(ridsIn(graphWalked)).hasSize(K).doesNotHaveDuplicates();
+
+        final Map<RID, Float> scoredByThePlan = new HashMap<>();
+        for (final Pair<RID, Float> row : everyAllowedRow)
+          scoredByThePlan.put(row.getFirst(), row.getSecond());
+        for (int i = 0; i < K; i++) {
+          final Pair<RID, Float> walked = graphWalked.get(i);
+          assertThat(walked.getSecond()).as("both plans must give row %s the same score", walked.getFirst())
+              .isEqualTo(scoredByThePlan.get(walked.getFirst()));
+          assertThat(preFiltered.get(i).getSecond()).as("the pre-filter plan must not miss a row nearer than its rank %d", i)
+              .isLessThanOrEqualTo(walked.getSecond());
+        }
       } finally {
         GlobalConfiguration.VECTOR_INDEX_PREFILTER_APPROXIMATE_MAX_SELECTIVITY.reset();
       }
@@ -1013,7 +1026,7 @@ class VectorPrefilterTest {
 
       assertThat(predicate).isInstanceOf(PredicateRidSet.class);
       assertThat(predicate.size()).as("the reason size cannot decide it").isEqualTo(Integer.MAX_VALUE);
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(predicate, 5)).isTrue();
+      assertThat(VectorSearch.shortfallIsAllowListDriven(predicate, 5)).isTrue();
     }
   }
 

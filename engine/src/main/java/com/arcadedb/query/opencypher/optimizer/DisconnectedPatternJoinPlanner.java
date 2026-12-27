@@ -116,6 +116,7 @@ final class DisconnectedPatternJoinPlanner {
   private final Map<EquiJoinKey, BooleanExpression> keyConjuncts = new IdentityHashMap<>();
   private       Set<String>             allVariables;
   private       Unit                    driver;
+  private       boolean                 subqueryBody = false;
 
   /** One independently matched part of the pattern. */
   static final class Unit {
@@ -295,7 +296,11 @@ final class DisconnectedPatternJoinPlanner {
     JoinChoice seek = null;
     JoinChoice other = null;
     for (final Unit candidate : candidates) {
-      applyLocalConjuncts(candidate);
+      if (subqueryBody && isHashedWhole(left, candidate))
+        // The filter above the join evaluates them on the rows of the key alone
+        candidate.localConjuncts.clear();
+      else
+        applyLocalConjuncts(candidate);
       final JoinChoice fetched = idNestedLoop(left, candidate);
       if (fetched != null) {
         byId = cheaper(byId, fetched);
@@ -395,6 +400,23 @@ final class DisconnectedPatternJoinPlanner {
       best = leftRows <= 1 ? hashJoin : cheaper(best, hashJoin);
     }
     return best;
+  }
+
+  /**
+   * Whether the candidate is a scan of its label that only a hash join on a key relates to the left rows. In the body of a subquery
+   * that join compares the key of every node with the one row the body starts from, so what the WHERE asks of the node alone is asked
+   * after the key, as the steps do: before it, it would be evaluated on every node of the label for each outer row (#15593).
+   */
+  private boolean isHashedWhole(final Unit left, final Unit candidate) {
+    if (candidate.localConjuncts.isEmpty() || !(candidate.operator instanceof NodeByLabelScan) || idNestedLoop(left, candidate) != null)
+      return false;
+    final EquiJoinKey[] keys = equiJoinKeys(left, candidate);
+    return keys.length > 0 && indexNestedLoop(left, candidate, keys) == null && inListNestedLoop(left, candidate) == null;
+  }
+
+  /** Whether the joins planned run in the body of a subquery, once for each row of the enclosing statement (#15593). */
+  void setSubqueryBody(final boolean subqueryBody) {
+    this.subqueryBody = subqueryBody;
   }
 
   /** The part the plan starts from: its anchor is the plan's anchor. */
@@ -520,7 +542,8 @@ final class DisconnectedPatternJoinPlanner {
       for (int i = 0; i < candidate.getPropertyNames().size() && i < keyTypes.length; i++) {
         final String property = candidate.getPropertyNames().get(i);
         EquiJoinKey key = fromLeft.get(property);
-        if (key != null && holdsOtherValuesThan(key.left(), keyTypes[i]))
+        if (key != null && (holdsOtherValuesThan(key.left(), keyTypes[i])
+            || index.getType() != Schema.INDEX_TYPE.LSM_TREE && holdsFloatsAgainstDoubles(key.left(), keyTypes[i])))
           // Every left row would read the label instead of seeking it: the hash join is the one to compare
           key = null;
         if (key != null)
@@ -674,6 +697,9 @@ final class DisconnectedPatternJoinPlanner {
     final Property property = declaredPropertyOf(expression);
     if (property == null)
       return false;
+    if (property.getType() == Type.FLOAT && indexKeyType == Type.DOUBLE)
+      // the doubles a FLOAT equals are found by an ordered index alone (#15884), which these indexes need not be
+      return true;
     final boolean fraction = property.getType() == Type.FLOAT || property.getType() == Type.DOUBLE;
     return kindOf(property.getType()) != kindOf(indexKeyType) || property.getType() == Type.DECIMAL
         || fraction && indexKeyType != Type.FLOAT && indexKeyType != Type.DOUBLE;
@@ -782,6 +808,15 @@ final class DisconnectedPatternJoinPlanner {
   private boolean holdsOtherValuesThan(final Expression expression, final Type indexKeyType) {
     final Property property = declaredPropertyOf(expression);
     return property != null && kindOf(property.getType()) != kindOf(indexKeyType);
+  }
+
+  /**
+   * Whether an expression of the left row is declared to hold FLOATs and is compared with DOUBLE keys: each is equal to every double that
+   * narrows to it, which an index with no key order cannot find, so every left row would read the whole label (#15884).
+   */
+  private boolean holdsFloatsAgainstDoubles(final Expression expression, final Type indexKeyType) {
+    final Property property = declaredPropertyOf(expression);
+    return property != null && property.getType() == Type.FLOAT && indexKeyType == Type.DOUBLE;
   }
 
   /** The declaration of the property an expression reads from a node of one label, null when it is not such an expression. */

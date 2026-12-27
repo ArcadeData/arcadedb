@@ -692,6 +692,14 @@ public class TransactionIndexContext {
     return database.getSchema().existsIndex(laneIndexName(laneName));
   }
 
+  /**
+   * How many operations {@link #addIndexKeyLock} has queued: only the difference across a call is read, to tell whether the call queued
+   * any. Not {@link #getTotalEntries()}, which stays the same when an operation takes the place of another one of its key.
+   */
+  int getQueuedOperations() {
+    return sequence;
+  }
+
   public int getTotalEntries() {
     int total = 0;
     for (final Map<ComparableKey, Map<IndexKey, IndexKey>> entry : indexEntries.values()) {

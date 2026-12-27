@@ -119,10 +119,15 @@ class CypherPlanningObserverTest extends TestHelper {
     write("MATCH (a:A) WITH a SET a.w = 1");
     assertThat(events).containsExactly("segment 0:null:null", "routed:null:null:true");
 
-    // none of its runs planned, the statement keeps the gate's route
+    // a DELETE behind a WITH too (#15960)
     events.clear();
     write("UNWIND [0] AS x MATCH (c:A {id: x}) WITH c DETACH DELETE c");
-    assertThat(events).containsExactly("segment 1:DELETE_BEHIND_A_WITH:null", "routed:MATCH_AFTER_NON_MATCH:null:false");
+    assertThat(events).containsExactly("segment 1:null:null", "routed:null:null:true");
+
+    // none of its runs planned, the statement keeps the gate's route
+    events.clear();
+    write("UNWIND [1] AS x MATCH (c:A {id: x}) FOREACH (y IN [c] | SET y.w = x)");
+    assertThat(events).containsExactly("segment 1:WRITES_IN_A_BODY:null", "routed:MATCH_AFTER_NON_MATCH:null:false");
   }
 
   /** A range the input row bounds on a property an ordered index covers keeps the steps, which read it in the index (#15778). */
@@ -161,13 +166,23 @@ class CypherPlanningObserverTest extends TestHelper {
   @Test
   void hearsACallBody() {
     rows("MATCH (a:A) CALL { WITH a MATCH (a)-->(b) RETURN b } RETURN b");
-    assertThat(events).contains("gateless:CALL_SUBQUERY_BODY");
+    assertThat(events).contains("segment 1:null:null").noneMatch(event -> event.startsWith("gateless"));
+
+    // One that writes too
+    events.clear();
+    write("MATCH (a:A) CALL { WITH a MATCH (a)-->(b) SET b.seen = true RETURN b } RETURN b");
+    assertThat(events).contains("segment 1:null:null").noneMatch(event -> event.startsWith("gateless"));
   }
 
   @Test
   void hearsAnExistsBody() {
     rows("MATCH (a:A) WHERE COUNT { MATCH (a)-->(b) WITH b WHERE b.id >= 0 RETURN b } > 0 RETURN a");
-    assertThat(events).contains("gateless:EXISTS_COUNT_COLLECT_BODY");
+    assertThat(events).contains("segment 0:null:null").noneMatch(event -> event.startsWith("gateless"));
+
+    // In a statement that writes too
+    events.clear();
+    write("MATCH (a:A) WHERE COUNT { MATCH (a)-->(b) WITH b WHERE b.id >= 0 RETURN b } > 0 SET a.seen = true");
+    assertThat(events).contains("segment 0:null:null").noneMatch(event -> event.startsWith("gateless"));
   }
 
   @Test

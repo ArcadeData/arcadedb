@@ -519,6 +519,8 @@ class WholeNumberArgumentsTest {
         Map.entry("function/sql/vector/SQLFunctionVectorAbstract#parseInteger: java/lang/Integer.parseInt", 1),
         Map.entry("function/sql/vector/SQLFunctionVectorAbstract#toInt8Code: i2b", 1),
         Map.entry("function/sql/vector/SQLFunctionVectorAbstract#toInt8Code: l2i", 1),
+        // the group budget of a grouped search scaled down to the candidate cap: computed from the budgets, never from an argument (issue #15727)
+        Map.entry("function/sql/vector/SQLFunctionVectorAbstract#searchGroupedWithStaleTopUp: d2i", 1),
         // the shared option-map reader: a text option parsed by Integer.parseInt, which refuses rather than truncates, and the sign check of a value getInt/getLong already read strictly
         Map.entry("function/sql/FunctionOptions#getInt: java/lang/Integer.parseInt", 1),
         Map.entry("function/sql/FunctionOptions#requireNonNegative: java/lang/Number.longValue", 1),
@@ -619,6 +621,8 @@ class WholeNumberArgumentsTest {
         Map.entry("function/sql/geo/LightweightPoint#hashCode: l2i", 2),
         // the bucket id unpacked from the high bits of an encoded id, not a read of a number
         Map.entry("function/graph/IdFunction#decodeLongToRid: l2i", 1),
+        // the number of the database link unpacked from the 8 bits after the sign
+        Map.entry("function/graph/IdFunction#linkOf: l2i", 1),
         // the canonical key of a value: a double tested to be an exact integer, and a value known to be Long/Integer/Short/Byte
         Map.entry("function/DistinctNumericKey#canonicalDouble: d2l", 1),
         Map.entry("function/DistinctNumericKey#canonicalizeShallow: java/lang/Number.longValue", 1),

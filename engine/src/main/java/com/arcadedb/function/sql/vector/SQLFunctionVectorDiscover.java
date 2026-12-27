@@ -54,7 +54,8 @@ import java.util.Set;
  * Candidate generation: ArcadeDB does not (yet) have a native HNSW exploratory walk that
  * optimises this metric directly, so the function picks a candidate pool by running
  * {@link SQLFunctionVectorNeighbors} against a seed vector built from the pair differences
- * (sum of {@code pos_i - neg_i}), then re-ranks the pool by the discovery score above.
+ * (sum of {@code pos_i - neg_i}), then re-ranks the pool by the discovery score above. When the
+ * differences cancel out, the pool is drawn around the positive examples instead.
  * Over-fetch factor 5x bridges the gap between the seed-vector candidates and the actually-best
  * discovery candidates - increase via the {@code overfetch} option for higher recall on
  * pathological pair distributions.
@@ -182,11 +183,7 @@ public class SQLFunctionVectorDiscover extends SQLFunctionVectorAbstract {
     // margins" semantic is what we intend - normalising would erase the intentional emphasis on
     // pairs whose positive/negative examples are far apart. We therefore deliberately do NOT
     // normalise the seed; downstream KNN sees the difference vector as-is.
-    final float[] seedVector = new float[expectedDim];
-    for (final float[][] pair : resolvedPairs) {
-      for (int i = 0; i < expectedDim; i++)
-        seedVector[i] += pair[0][i] - pair[1][i];
-    }
+    final float[] seedVector = candidateSeed(resolvedPairs, expectedDim);
 
     final SQLFunctionVectorNeighbors neighbors = new SQLFunctionVectorNeighbors();
     final LinkedHashMap<String, Object> innerOpts = new LinkedHashMap<>();
@@ -248,6 +245,36 @@ public class SQLFunctionVectorDiscover extends SQLFunctionVectorAbstract {
     // {@code vector.neighbors} accepts) because the function needs the property name to read
     // example embeddings off the records. Same constraint as {@code vector.recommend}.
     return NAME + "(<Type[property]>, <pairs: list of [pos, neg]>, <k>[, options])";
+  }
+
+  /**
+   * The query of the candidate search: the sum of {@code pos - neg} over the pairs. Pairs whose differences cancel out (two
+   * records carrying the same embedding, mirrored pairs) leave a zero vector, or the rounding residue of one, whose norm a
+   * COSINE search refuses to score although every discovery score is still defined. The candidates are then drawn around the
+   * positives, or around the first example a COSINE search can score when the positives cancel out too (a record may hold a
+   * zero embedding, so not simply the first one). Only when no example can be scored is the seed left as it is, for the index
+   * to accept (EUCLIDEAN, DOT_PRODUCT) or to refuse with its own message (COSINE).
+   */
+  private static float[] candidateSeed(final List<float[][]> pairs, final int dimensions) {
+    final float[] differences = new float[dimensions];
+    for (final float[][] pair : pairs)
+      for (int i = 0; i < dimensions; i++)
+        differences[i] += pair[0][i] - pair[1][i];
+    if (VectorUtils.hasCosineScorableNorm(differences))
+      return differences;
+
+    final float[] positives = new float[dimensions];
+    for (final float[][] pair : pairs)
+      for (int i = 0; i < dimensions; i++)
+        positives[i] += pair[0][i];
+    if (VectorUtils.hasCosineScorableNorm(positives))
+      return positives;
+
+    for (int side = 0; side < 2; side++)
+      for (final float[][] pair : pairs)
+        if (VectorUtils.hasCosineScorableNorm(pair[side]))
+          return pair[side];
+    return differences;
   }
 
   /**

@@ -47,8 +47,8 @@ public enum LegacyRoute {
   QUANTIFIED_PATH,
   /** A relationship property map given as a whole parameter, -[r $props]->. */
   RELATIONSHIP_PROPERTIES_PARAMETER,
-  /** Inline properties or WHERE on a fixed-length relationship (#5093). */
-  FIXED_LENGTH_RELATIONSHIP_FILTER,
+  /** The property map or the WHERE of a fixed-length relationship reads a name another part of the pattern binds (#15593). */
+  RELATIONSHIP_FILTER_READS_THE_PATTERN,
   /** An inline node WHERE or dynamic labels. */
   NODE_WHERE_OR_DYNAMIC_LABELS,
   /** A label conjunction, (n:A:B). */
@@ -82,12 +82,6 @@ public enum LegacyRoute {
    * read after it, a pull batch at a time, depend on what it wrote for the rows before.
    */
   WRITES_IN_A_BODY,
-  /**
-   * A run of MATCH clauses whose nodes or relationships a DELETE behind a later WITH may remove before every row of the run is read
-   * (#15799). The route dates from before such a DELETE waited for the rows after it (#15817). It waits now, whichever path reads the
-   * run, so the route is kept out of caution and not for the answer.
-   */
-  DELETE_BEHIND_A_WITH,
   /** A run of MATCH clauses whose pattern names a relationship or a path an earlier clause bound (#15769). */
   RELATIONSHIP_BOUND_BEFORE,
   /**

@@ -20,7 +20,10 @@ package com.arcadedb.index;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DeferredReadEvents;
+import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.PageManager;
 import com.arcadedb.exception.ConcurrentModificationException;
@@ -51,6 +54,11 @@ import java.util.logging.Level;
  * newest value, and a read-modify-write that had read the old one commit over the newer (#14558). The only page of an earlier
  * statement a lookup releases is one that cannot hold a record an index entry names, because the record was created after the page was
  * pinned (#13159).
+ * <p>
+ * No commit has to overlap a lookup of a REPEATABLE_READ transaction for the entries and the records to be of two states: the index page
+ * can be one the transaction pinned long before, and the bucket page one it reads now. An entry whose record holds another key, because
+ * the slot was given to another record since, is then a stale index page (#15998): the pages of the index are released and the lookup is
+ * read once more, and an entry that still names a record of another key is dropped.
  * <p>
  * A publication is waited out with {@link PageManager#awaitPublicationEnd} and kept off with
  * {@link PageManager#callWithPublicationsHeld}, never with the page-manager lock: the replicated apply of a replica publishes
@@ -107,10 +115,31 @@ public final class ConsistentKeyLookup {
 
   private static List<IndexCursorEntry> lookup(final DatabaseInternal database, final Index index, final List<Object[]> keys,
       final boolean forQuery, final boolean prefix) {
-    final List<IndexCursorEntry> entries = lookupConsistently(database, index, keys, forQuery, prefix);
+    // The read events run code of the application, which may commit: not while the lookup compares commits or holds them off
+    final DeferredReadEvents events = new DeferredReadEvents(database);
+    final List<IndexCursorEntry> loaded;
+    events.begin();
+    try {
+      loaded = lookupConsistently(database, index, keys, forQuery, prefix);
+    } finally {
+      events.end();
+    }
+    final List<IndexCursorEntry> entries = loaded == null || events.isEmpty() ? loaded : fireReadEvents(events, loaded);
     final Runnable observer = afterLookupObserver;
     if (observer != null && entries != null)
       observer.run();
+    return entries;
+  }
+
+  private static List<IndexCursorEntry> fireReadEvents(final DeferredReadEvents events, final List<IndexCursorEntry> loaded) {
+    final List<IndexCursorEntry> entries = new ArrayList<>(loaded.size());
+    for (final IndexCursorEntry entry : loaded) {
+      final Record record = events.fire((Record) entry.record);
+      if (record == entry.record)
+        entries.add(entry);
+      else if (record != null)
+        entries.add(new IndexCursorEntry(entry.keys, record, entry.score));
+    }
     return entries;
   }
 
@@ -119,6 +148,7 @@ public final class ConsistentKeyLookup {
     final PageManager pageManager = database.getPageManager();
     final TransactionContext tx = database.getTransactionIfExists();
     boolean unpinnedForDangling = false;
+    boolean unpinnedForReplaced = false;
     for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       // a commit or a replicated apply is publishing: wait for it to end instead of spending an attempt inside its window (#11755)
       final long before = pageManager.awaitPublicationEnd(PUBLICATION_WAIT_NANOS);
@@ -138,7 +168,9 @@ public final class ConsistentKeyLookup {
         // an entry without a record, in a REPEATABLE_READ transaction, may be a page this transaction pinned before the
         // record was created: that page is released and the lookup read once more on the committed state
         final boolean stalePins = !overlapped && read.dangling != null && !unpinnedForDangling && isRepeatableRead(tx);
-        if (!overlapped && !stalePins)
+        // an entry whose record holds another key names a slot that was reused since this transaction pinned the page of the index
+        final boolean staleIndex = !overlapped && read.replaced && !unpinnedForReplaced;
+        if (!overlapped && !stalePins && !staleIndex)
           return read.entries;
         // the attempt is discarded either way: the pages it pinned are not the state the next one reads against, or a record read
         // before the stale page was refreshed would be served with one that was read after it
@@ -148,6 +180,10 @@ public final class ConsistentKeyLookup {
           unpinnedForDangling = true;
           unpinStale(tx, index, read.dangling);
         }
+        if (staleIndex) {
+          unpinnedForReplaced = true;
+          unpinIndex(tx, index);
+        }
       } finally {
         endPinRecording(tx, mark);
       }
@@ -156,7 +192,7 @@ public final class ConsistentKeyLookup {
     LogManager.instance().log(ConsistentKeyLookup.class, Level.FINE,
         "Lookup on index '%s' overlapped a commit %d times, reading it with the publications held off", null, index.getName(),
         MAX_ATTEMPTS);
-    final boolean[] unpinned = { unpinnedForDangling };
+    final boolean[] unpinned = { unpinnedForDangling, unpinnedForReplaced };
     final int mark = beginPinRecording(tx);
     try {
       final Read read = readAgainstOneCommit(database, () -> {
@@ -164,11 +200,20 @@ public final class ConsistentKeyLookup {
         if (tx != null)
           tx.releasePinsSince(mark);
         Read held = readAndLoad(database, index, keys, forQuery, prefix);
-        if (held != null && held.dangling != null && !unpinned[0] && isRepeatableRead(tx)) {
-          unpinned[0] = true;
-          if (tx != null)
-            tx.releasePinsSince(mark);
-          unpinStale(tx, index, held.dangling);
+        while (held != null && isRepeatableRead(tx)) {
+          final boolean stalePins = held.dangling != null && !unpinned[0];
+          final boolean staleIndex = held.replaced && !unpinned[1];
+          if (!stalePins && !staleIndex)
+            break;
+          tx.releasePinsSince(mark);
+          if (stalePins) {
+            unpinned[0] = true;
+            unpinStale(tx, index, held.dangling);
+          }
+          if (staleIndex) {
+            unpinned[1] = true;
+            unpinIndex(tx, index);
+          }
           held = readAndLoad(database, index, keys, forQuery, prefix);
         }
         return held;
@@ -258,6 +303,17 @@ public final class ConsistentKeyLookup {
    * @param indexName names the index in the message of the conflict
    */
   public static <T> T readConsistently(final DatabaseInternal database, final String indexName, final Supplier<T> read) {
+    // What the read loads is for the index alone: no event fires for it, neither now nor later
+    final DeferredReadEvents events = new DeferredReadEvents(database);
+    events.begin();
+    try {
+      return readUntilConsistent(database, indexName, read);
+    } finally {
+      events.end();
+    }
+  }
+
+  private static <T> T readUntilConsistent(final DatabaseInternal database, final String indexName, final Supplier<T> read) {
     final PageManager pageManager = database.getPageManager();
     for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       final long before = pageManager.awaitPublicationEnd(PUBLICATION_WAIT_NANOS);
@@ -335,12 +391,18 @@ public final class ConsistentKeyLookup {
     return pageManager.getPublicationSequence() == sequence;
   }
 
-  /** @param dangling the RIDs of the entries whose record could not be loaded, or null when every record was */
-  private record Read(List<IndexCursorEntry> entries, List<RID> dangling) {
+  /**
+   * @param dangling the RIDs of the entries whose record could not be loaded, or null when every record was
+   * @param replaced whether an entry was left out because its record holds another key. Only in a REPEATABLE_READ transaction
+   */
+  private record Read(List<IndexCursorEntry> entries, List<RID> dangling, boolean replaced) {
   }
 
   private static Read readAndLoad(final DatabaseInternal database, final Index index, final List<Object[]> keys,
       final boolean forQuery, final boolean prefix) {
+    // what this read finds pinned already may be older than what it reads now
+    final TransactionContext tx = database.getTransactionIfExists();
+    final boolean olderPins = isRepeatableRead(tx) && tx.holdsPages();
     final List<Object[]> entryKeys = new ArrayList<>(keys.size());
     final List<RID> rids = new ArrayList<>(keys.size());
     for (final Object[] key : keys) {
@@ -363,10 +425,16 @@ public final class ConsistentKeyLookup {
 
     final List<IndexCursorEntry> entries = new ArrayList<>(rids.size());
     List<RID> dangling = null;
+    boolean replaced = false;
     for (int i = 0; i < rids.size(); i++) {
       final RID rid = rids.get(i);
       try {
-        entries.add(new IndexCursorEntry(entryKeys.get(i), database.lookupByRID(rid, true), 1));
+        final Record record = database.lookupByRID(rid, true);
+        if (olderPins && record instanceof final Document document
+            && !IndexKeyCheck.mayBeIndexedUnder(database, index, document, entryKeys.get(i)))
+          replaced = true;
+        else
+          entries.add(new IndexCursorEntry(entryKeys.get(i), record, 1));
       } catch (final RecordNotFoundException e) {
         // in a state no commit overlapped, an entry without a record is dangling and dropped, as the scan of an index does
         if (dangling == null)
@@ -374,7 +442,7 @@ public final class ConsistentKeyLookup {
         dangling.add(rid);
       }
     }
-    return new Read(entries, dangling);
+    return new Read(entries, dangling, replaced);
   }
 
   /**
@@ -406,6 +474,14 @@ public final class ConsistentKeyLookup {
       return;
     for (final RID rid : dangling)
       tx.unpinPageOf(rid.getBucketId(), rid.getPosition());
+    unpinIndex(tx, index);
+  }
+
+  /**
+   * Releases the pages of the index alone, for an entry whose record holds another key (#15998): the entry is the stale side, and the
+   * page of the record may be the snapshot of an earlier statement (#14558).
+   */
+  private static void unpinIndex(final TransactionContext tx, final Index index) {
     if (index instanceof IndexInternal internal)
       tx.unpinIndexFiles(internal.getFileIds());
   }

@@ -58,17 +58,21 @@ import com.arcadedb.server.http.IdempotencyCache;
 import com.arcadedb.server.http.RequestRefusedBeforeExecutionException;
 import com.arcadedb.server.http.RequestStillInFlightException;
 import com.arcadedb.server.http.RequestBodyTooLargeException;
+import com.arcadedb.server.http.RequestOriginPolicy;
 import com.arcadedb.server.http.ResultSetTooLargeException;
 import com.arcadedb.server.http.RetryLaterException;
 import com.arcadedb.server.http.UnsupportedContentEncodingException;
+import com.arcadedb.server.monitor.DatabaseTagBudget;
 import com.arcadedb.server.monitor.DroppedDatabaseMetrics;
 import com.arcadedb.server.security.ApiTokenConfiguration;
 import com.arcadedb.server.ServerControlPlane;
+import com.arcadedb.server.ServerSettingRefusedException;
 import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
 import com.arcadedb.server.security.UserAlreadyExistsException;
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.Timer;
+import io.micrometer.core.instrument.config.MeterFilter;
 import io.micrometer.observation.Observation;
 import io.micrometer.observation.transport.RequestReplyReceiverContext;
 import io.undertow.io.IoCallback;
@@ -81,6 +85,7 @@ import io.undertow.util.AttachmentKey;
 import io.undertow.util.HeaderValues;
 import io.undertow.util.Headers;
 import io.undertow.util.HttpString;
+import io.undertow.util.Methods;
 import io.undertow.util.PathTemplateMatch;
 import io.undertow.util.Protocols;
 import io.undertow.util.StatusCodes;
@@ -169,6 +174,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * {@link LeaderForwardContext#FORWARDED_QUERY_HEADER} under a valid cluster token (issue #9689).
    */
   private static final AttachmentKey<String> FORWARDED_QUERY_ID = AttachmentKey.create(String.class);
+  /** Set for a peer's forward that carries {@link LeaderForwardContext#FORWARDED_NO_DEFAULT_LIMIT_HEADER}. */
+  static final AttachmentKey<Boolean>      FORWARDED_NO_DEFAULT_LIMIT = AttachmentKey.create(Boolean.class);
   /**
    * Set when the principal of this request was resolved from the forwarded-user header under a valid cluster token, rather than
    * from an {@code Authorization} header (issue #15642). Such a caller has no credential another node could check, so a node that
@@ -293,11 +300,6 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   // bound and the cache-side bound below are one number rather than two independently-chosen ones. Far above
   // any realistic per-server database count.
   public static final  int        MAX_DB_TAG_VALUES  = 1_000;
-  // The values above and beyond a database name that the "db" tag can carry: "none", UNKNOWN_DB_TAG and
-  // OVERFLOW_DB_TAG. MeterFilter.maximumAllowableTags counts EVERY distinct value of the tag, so the filter
-  // limit has to be the database-name budget plus these, or a server that has used the whole budget on real
-  // names would have its own collapse values denied - exactly the meters that exist to keep cardinality down.
-  public static final  int        RESERVED_DB_TAG_VALUES = 3;
   // Ceiling on the number of cached tuples: a MeterFilter can deny the meter but cannot stop computeIfAbsent
   // from retaining the key, so the cache needs a bound of its own. Sized as a multiple of MAX_DB_TAG_VALUES
   // so that a deployment with the maximum admissible number of databases still gets per-database RED
@@ -307,6 +309,14 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   // ceiling: the size test and the computeIfAbsent are not one atomic step, so concurrent misses right at the
   // boundary can overshoot it by a bounded handful of entries before the collapse engages.
   private static final int        MAX_HTTP_REQUEST_TIMERS = MAX_DB_TAG_VALUES * 10;
+  // The database names the "db" tag takes. The MeterFilter ArcadeDBServer.startMetrics() installs DENIES a meter whose db is a
+  // name past these, and a denied meter records nothing, so the collapse onto OVERFLOW_DB_TAG has to engage at this number of
+  // names and not only at MAX_HTTP_REQUEST_TIMERS cached tuples: between the two every request on a new database was left out of
+  // the series, the "other" one included (issue #15077). The filter asks this same budget (databaseTagFilter), and a dropped
+  // database gives its slot back (removeDatabaseTimers), so the names counted are the ones that have series now, not every name
+  // the JVM ever saw. The values that name no database ("none", UNKNOWN_DB_TAG, OVERFLOW_DB_TAG) cost no budget.
+  // Package-private for the test that fills it without registering a meter per name.
+  static final         DatabaseTagBudget DATABASE_BUDGET = new DatabaseTagBudget(MAX_DB_TAG_VALUES);
   // Cache of resolved arcadedb.http.requests timers keyed by the bounded tag tuple
   // (method|path|status|db). Avoids rebuilding the Timer.Builder/Tags/Meter.Id and doing a registry
   // hash lookup on every request. The key space is bounded because every tag is low-cardinality: the
@@ -818,6 +828,13 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
         correlationRequestId = generateCorrelationId();
       exchange.getResponseHeaders().put(REQUEST_ID_HEADER, correlationRequestId);
       exchange.getResponseHeaders().put(REPLAY_PROTECTION_HEADER, IdempotencyCache.PROCESS_ID);
+      // Ahead of the authentication: the answer does not depend on who the browser says the user is
+      if (!isOriginAccepted(exchange)) {
+        exchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/json");
+        new ExecutionResponse(403,
+            error2json(RequestOriginPolicy.REFUSAL, RequestOriginPolicy.REFUSAL_DETAIL, null, null, null)).send(exchange);
+        return;
+      }
       // A retry that was told about another server process: the entry of the write it repeats died with that process, and running it
       // again could apply it twice. Refused before anything runs (issue #8526).
       final String replayInstance = exchange.getRequestHeaders().getFirst(IdempotencyCache.HEADER_REPLAY_INSTANCE);
@@ -905,6 +922,9 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
             exchange.getRequestHeaders().getFirst(ForwardedRequestIdContext.FORWARD_ORDINAL_HEADER));
         trustedClientKey = ForwardedRequestIdContext.parseClientKey(
             exchange.getRequestHeaders().getFirst(ForwardedRequestIdContext.CLIENT_KEY_HEADER));
+        // The HTTP default limit is not for a peer's forward whose caller stated none (issue #15996)
+        if (exchange.getRequestHeaders().contains(LeaderForwardContext.FORWARDED_NO_DEFAULT_LIMIT_HEADER))
+          exchange.putAttachment(FORWARDED_NO_DEFAULT_LIMIT, Boolean.TRUE);
         // Which statement of the peer's this request is, so a terminate there reaches the work here (issue #9689). Under
         // the same gate: from a client it would let a request pass itself off as another node's statement
         final String forwardedQuery = exchange.getRequestHeaders().getFirst(LeaderForwardContext.FORWARDED_QUERY_HEADER);
@@ -1188,7 +1208,11 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
             clientKeyReservation = clientReservation;
           }
         }
-      }
+      } else if (commandForwardIsWholeRequest() && exchange.getRequestHeaders().getFirst(SESSION_ID_HEADER) == null
+          && !(supportsNdJsonEncoding() && isNdJsonRequested(exchange)))
+        // No id to relay, but a forward still posts the client's own body, so the leader applies its 'limit' and reports the cut
+        // (issue #16079). Not for a stream: the leader's answer is a buffered one, so this node renders the rows itself
+        ForwardedRequestIdContext.setWholeRequestWithoutId();
 
       final ExecutionResponse response;
       if (malformedPayload != null && refusesMalformedPayload())
@@ -1851,6 +1875,20 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
       return new ErrorClassification(400, "Cannot execute command", buildRefused, null, ErrorLogKind.USER);
     }
 
+    // The reason goes in the label: 'detail' is concealed in production mode, and the client has to be told what to do (issue #15819)
+    final LinkedRecordsNotSupportedException linkedRecords = firstOf(e, cause, LinkedRecordsNotSupportedException.class);
+    if (linkedRecords != null)
+      return new ErrorClassification(400, linkedRecords.getMessage(), linkedRecords, null, ErrorLogKind.USER);
+
+    // A change of a server setting the server or a plugin refused (issues #9749 and #15046). The refusal is worded for the
+    // operator who asked for the change, an administrator, and it goes in the label, not only in 'detail': detail is concealed in
+    // production mode, and the generic "Cannot execute command" told the operator neither which setting nor which value is
+    // accepted. Ahead of the IllegalArgumentException arm below, which it extends
+    final ServerSettingRefusedException settingRefused = firstOf(e, cause, ServerSettingRefusedException.class);
+    if (settingRefused != null && settingRefused.getMessage() != null) {
+      return new ErrorClassification(400, settingRefused.getMessage(), settingRefused, null, ErrorLogKind.USER);
+    }
+
     // Bad client input (malformed parameter, unparseable marker, ...).
     final IllegalArgumentException badArgument = firstOf(e, cause, IllegalArgumentException.class);
     if (badArgument != null) {
@@ -2205,12 +2243,16 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   public static void invalidateTimerCache() {
     HTTP_REQUEST_TIMERS.clear();
+    // No timer is left to carry a name: the next generation starts with the whole budget
+    DATABASE_BUDGET.reset();
   }
 
   /**
    * Removes the {@code arcadedb.http.requests} timers of a dropped database, from the cache and from the registries: nothing else
-   * removes them, so a server that creates and drops databases listed all of them in every scrape for the life of the JVM. A
-   * database created again under the name registers its timers again.
+   * removes them, so a server that creates and drops databases listed all of them in every scrape for the life of the JVM. The
+   * name gives its place in the {@code db} tag budget back, once its timers are gone, so the budget bounds the databases that
+   * have series and not the ones the server ever had (issue #15077). A database created again under the name registers its
+   * timers again.
    * <p>
    * Reached through {@link DroppedDatabaseMetrics#remove(String)}, which says when (a drop, never a deregistration) and holds the
    * one rule for the values of the tag that name no database. A request of the database that ends after this is tagged
@@ -2227,6 +2269,16 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
       Metrics.globalRegistry.remove(timer);
       return true;
     });
+    DATABASE_BUDGET.release(database);
+  }
+
+  /**
+   * The registry-side backstop of the {@code db} tag of {@code arcadedb.http.requests}: denies the meter of a database name the
+   * budget of this handler does not admit. It asks the budget {@link #httpRequestTimer} asks, so the two agree on which names fit
+   * and a dropped database frees its slot for both.
+   */
+  public static MeterFilter databaseTagFilter() {
+    return DATABASE_BUDGET.meterFilter("arcadedb.http.requests");
   }
 
   /**
@@ -2266,6 +2318,11 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     if (DroppedDatabaseMetrics.isDropped(db, null))
       return httpRequestTimer(method, path, status, UNKNOWN_DB_TAG);
 
+    // A name past the budget is collapsed before anything is cached or registered: the registry filter would deny its meter. The
+    // constants the tag carries for a route without a database, or one naming none that exists, are not names and cost no budget.
+    if (!DroppedDatabaseMetrics.isReservedDbTag(db) && !DATABASE_BUDGET.admit(db))
+      return httpRequestTimer(method, path, status, OVERFLOW_DB_TAG);
+
     // Recurses at most once: the overflow tuple space is finite, so the collapsed key is always cacheable.
     if (HTTP_REQUEST_TIMERS.size() >= MAX_HTTP_REQUEST_TIMERS && !OVERFLOW_DB_TAG.equals(db))
       return httpRequestTimer(method, path, status, OVERFLOW_DB_TAG);
@@ -2279,6 +2336,14 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
             .tag("db", db)
             .publishPercentileHistogram()
             .register(Metrics.globalRegistry));
+  }
+
+  /**
+   * Forgets the database names admitted to the "db" tag. For tests only: a running server releases the name of a dropped database,
+   * and all of them when it dismantles its metrics.
+   */
+  static void resetDatabaseBudget() {
+    DATABASE_BUDGET.reset();
   }
 
   /**
@@ -2705,6 +2770,19 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final byte[] aBytes = a.getBytes(DatabaseFactory.getDefaultCharset());
     final byte[] bBytes = b.getBytes(DatabaseFactory.getDefaultCharset());
     return MessageDigest.isEqual(aBytes, bBytes);
+  }
+
+  /**
+   * Whether this handler accepts the request from the web page that sent it: the server's {@link RequestOriginPolicy}. A handler
+   * whose GET only returns a page answers it from anywhere with {@link #isPageRequest}, so a link on another site opens it.
+   */
+  protected boolean isOriginAccepted(final HttpServerExchange exchange) {
+    return httpServer.getRequestOriginPolicy().isAccepted(exchange);
+  }
+
+  /** Whether the request only asks for a page or one of its assets, on a handler that serves nothing else. */
+  protected static boolean isPageRequest(final HttpServerExchange exchange) {
+    return Methods.GET.equals(exchange.getRequestMethod()) || Methods.HEAD.equals(exchange.getRequestMethod());
   }
 
   /**

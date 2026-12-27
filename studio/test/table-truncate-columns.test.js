@@ -95,7 +95,18 @@ function render(truncate, records) {
     studioAction: () => "",
     STUDIO_ARG_THIS: "this",
   };
-  vm.runInNewContext(extractFn(utilsSrc, "escapeHtml") + "\n" + extractFn(tableSrc, "renderTable") + "\nrenderTable();", sandbox);
+  // renderTable() with the functions it calls (issue #15936), and the column list they read, as the sources write them
+  const metadataColumns = /^var TABLE_METADATA_COLUMNS = .*;$/m.exec(tableSrc);
+  assert.ok(metadataColumns, "studio-table.js defines TABLE_METADATA_COLUMNS");
+  const code = [
+    extractFn(utilsSrc, "escapeHtml"),
+    metadataColumns[0],
+    extractFn(tableSrc, "tableColumnNames"),
+    extractFn(tableSrc, "tableCellValue"),
+    extractFn(tableSrc, "renderTable"),
+    "renderTable();",
+  ].join("\n");
+  vm.runInNewContext(code, sandbox);
   return calls;
 }
 

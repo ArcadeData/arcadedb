@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.parser;
 
+import com.arcadedb.query.opencypher.DeferredPatternChecks.InlinePropertyCheck;
 import com.arcadedb.query.opencypher.ast.AllReduceExpression;
 import com.arcadedb.query.opencypher.ast.ArithmeticExpression;
 import com.arcadedb.query.opencypher.ast.BooleanCoercionExpression;
@@ -594,6 +595,7 @@ public final class CypherExpressionWalker {
       walkAll(labelCheck.getDynamicLabels(), visitor);
     }
     case IsTypedExpression typed -> walk(typed.getValueExpression(), visitor);
+    case InlinePropertyCheck check -> walk(check.expected(), visitor);
     case IsNormalizedExpression normalized -> walk(normalized.getValueExpression(), visitor);
     case BooleanCoercionExpression coercion -> walk(coercion.getExpression(), visitor);
     case PatternPredicateExpression pattern -> walk(pattern.getPathPattern(), visitor);

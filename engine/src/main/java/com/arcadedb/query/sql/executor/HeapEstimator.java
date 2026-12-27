@@ -23,6 +23,7 @@ import com.arcadedb.database.Binary;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.google.gson.JsonArray;
@@ -403,6 +404,10 @@ public final class HeapEstimator {
       return countedOnce(collection, collection.size(), depth, shared);
     if (value instanceof Map<?, ?> map)
       return countedOnce(map, map.size(), depth, shared);
+    if (value instanceof TraversalPath path)
+      // Its two lists, with the content its nodes and relationships loaded. Not remembered by the registry, whatever their size: the
+      // path hands out a new view of them at each call
+      return OBJECT_BYTES + contents(path.getVertices(), depth, shared) + contents(path.getEdges(), depth, shared);
     if (value instanceof byte[] bytes)
       return primitiveArrayCountedOnce(bytes, ARRAY_BYTES + (long) bytes.length, depth, shared);
     if (value instanceof Object[] array)

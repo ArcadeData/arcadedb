@@ -136,6 +136,14 @@ class BootstrapElection {
   static final String PASS_DATABASES = "databases";
   static final String PASS_COMMITTED = "committed";
 
+  /**
+   * Member of one database of a {@code /bootstrap-state} answer, beside {@code fingerprint} and {@code lastTxId} (issue
+   * #15924): {@code false} when the fingerprint was computed over files that may miss a committed page. Sent only then.
+   * Absent from the answer of a node that predates it, and from every settled one, which both read as {@code true}; a
+   * reader that predates it ignores it. The two older members mean what they always meant.
+   */
+  static final String STATE_SETTLED = "settled";
+
   private final RaftHAServer            haServer;
   private final ArcadeDBServer          server;
   // Tracks per-database whether the bootstrap protocol has been attempted in this leader's
@@ -163,6 +171,11 @@ class BootstrapElection {
   // HA_BOOTSTRAP_TIMEOUT_MS (default 120s); capping each attempt lets an unreachable/slow peer be
   // retried rather than consuming the whole budget in one hung attempt.
   long                                  probeAttemptTimeoutMs         = 5_000L;
+  // What the elected source gives its own copies to settle before it commits their baselines, on top of the wait of
+  // the sample itself and shared by the databases of one pass (issue #15924). A failed page write is retried every
+  // second, so this covers a disk that refused a write once; one that keeps refusing costs the pass this much, once.
+  // Package-private and non-final so tests can shorten it.
+  long                                  resettleMaxWaitMs             = 2 * BootstrapFingerprint.SETTLE_MAX_WAIT_MILLIS;
 
   BootstrapElection(final RaftHAServer haServer, final ArcadeDBServer server) {
     this.haServer = haServer;
@@ -813,7 +826,7 @@ class BootstrapElection {
   /**
    * Parses a {@code /bootstrap-state} response body into the reported {@code (fingerprint, lastTxId)}
    * per database, restricted to {@code dbFilter}. Throws on a malformed body; callers decide whether
-   * that is retryable.
+   * that is retryable. A database without the {@link #STATE_SETTLED} member is a settled one (issue #15924).
    */
   static Map<String, ArcadeStateMachine.BootstrapBaseline> parseBootstrapState(final String body,
       final Set<String> dbFilter) {
@@ -830,7 +843,8 @@ class BootstrapElection {
       final String name = db.getString("name");
       if (dbFilter != null && !dbFilter.contains(name))
         continue;
-      result.put(name, new ArcadeStateMachine.BootstrapBaseline(db.getString("fingerprint"), db.getLong("lastTxId")));
+      result.put(name, new ArcadeStateMachine.BootstrapBaseline(db.getString("fingerprint"), db.getLong("lastTxId"),
+          db.getBoolean(STATE_SETTLED, true)));
     }
     return result;
   }
@@ -981,7 +995,8 @@ class BootstrapElection {
 
       final Map<String, PeerState> result = new HashMap<>();
       for (final Map.Entry<String, ArcadeStateMachine.BootstrapBaseline> e : parseBootstrapState(json, dbFilter).entrySet())
-        result.put(e.getKey(), new PeerState(peerId, e.getKey(), e.getValue().fingerprint(), e.getValue().lastTxId()));
+        result.put(e.getKey(), new PeerState(peerId, e.getKey(), e.getValue().fingerprint(), e.getValue().lastTxId(),
+            e.getValue().settled()));
       return ProbeOutcome.ok(result);
     } catch (final Exception e) {
       return ProbeOutcome.retryable(MALFORMED_ANSWER + e.getMessage());
@@ -1003,7 +1018,7 @@ class BootstrapElection {
             BootstrapDivergenceCheck.settleBudget(settleDeadline));
         if (local == null)
           continue;
-        result.put(dbName, new PeerState(localId, dbName, local.fingerprint(), local.lastTxId()));
+        result.put(dbName, new PeerState(localId, dbName, local.fingerprint(), local.lastTxId(), local.settled()));
       } catch (final Exception e) {
         LogManager.instance().log(this, Level.WARNING,
             "Bootstrap: cannot compute local state for '%s': %s", dbName, e.getMessage());
@@ -1076,8 +1091,17 @@ class BootstrapElection {
     boolean anyCommitted = false;
     final List<String> dbNames = new ArrayList<>(states.keySet());
     Collections.sort(dbNames);
+
+    // Every sample is settled BEFORE the first baseline is committed (issue #15924): the apply of that one closes first
+    // formation, so a database left out of this pass gets no baseline from a later one.
+    final Map<String, PeerState> toCommit = settledLocalStates(states, dbNames, localId);
+
     for (final String dbName : dbNames) {
-      final PeerState local = localStateFor(states.get(dbName), localId);
+      final PeerState sampled = localStateFor(states.get(dbName), localId);
+      final PeerState local = sampled == null ? null : toCommit.get(dbName);
+      if (sampled != null && local == null)
+        // Not settled, said by settledLocalStates
+        continue;
       if (local == null || local.lastTxId < 0) {
         // The elected source contributes no usable bootstrap state for this database, so there is
         // nothing to seed from it and its baseline is skipped. This is only reachable when an operator
@@ -1174,6 +1198,65 @@ class BootstrapElection {
     return best;
   }
 
+  /**
+   * The local sample of every database the elected source reported, the unsettled ones taken again (issue #15924). A
+   * database whose sample is still not settled is left out, and gets no baseline.
+   * <p>
+   * An unsettled sample pairs the fingerprint of files that miss a committed page with a {@code lastTxId} that counts
+   * it. Committed as the baseline, it would make every follower holding the same data read its own copy as a
+   * mismatched one and download this node's, and would be recorded on every node as the content the cluster started
+   * from. So the pair is taken again, with a wait of its own: {@link #resettleMaxWaitMs}, shared by the databases of the
+   * pass. Nothing writes to these copies meanwhile, the pass holds them (issue #8409).
+   * <p>
+   * A copy that does not settle within that is on a disk that keeps refusing a write, or behind a flush suspended for
+   * longer than the pass can wait. Its baseline is skipped rather than the whole pass failed: the other databases are
+   * not held back by it, and a failed pass is only run again at the next leader change, which may never come. The
+   * followers keep their copies of it, as they do for a database the source reported no state for.
+   */
+  // @VisibleForTesting
+  Map<String, PeerState> settledLocalStates(final Map<String, List<PeerState>> states, final List<String> dbNames,
+      final RaftPeerId localId) {
+    final Map<String, PeerState> result = new HashMap<>();
+    long deadline = -1L;
+    for (final String dbName : dbNames) {
+      PeerState local = localStateFor(states.get(dbName), localId);
+      if (local == null)
+        continue;
+      if (!local.settled && local.lastTxId >= 0) {
+        if (deadline < 0)
+          deadline = System.currentTimeMillis() + resettleMaxWaitMs;
+        local = sampleLocalStateAgain(local, BootstrapDivergenceCheck.settleBudget(deadline));
+        if (!local.settled) {
+          LogManager.instance().log(this, Level.SEVERE,
+              """
+              Bootstrap: the copy of '%s' on the elected source %s still misses at least one committed page on disk \
+              (a page write failed, or the page flush did not drain; see the warnings logged before), so its \
+              fingerprint describes older files than its lastTxId=%d. No baseline is committed for it: the peers keep \
+              their own copies of it, which are NOT verified against this one. To make a peer adopt this node's copy \
+              once its disk accepts writes again, run POST /api/v1/cluster/resync/%s on that peer.""",
+              dbName, localId, local.lastTxId, dbName);
+          continue;
+        }
+      }
+      result.put(dbName, local);
+    }
+    return result;
+  }
+
+  /** The local sample of one database taken again, waiting up to {@code maxWaitMillis} for it to settle; the first one when it cannot be read. */
+  private PeerState sampleLocalStateAgain(final PeerState first, final long maxWaitMillis) {
+    try {
+      final ArcadeStateMachine.BootstrapBaseline again = ArcadeStateMachine.localBootstrapState(
+          server.getDatabaseForOperator(first.dbName), maxWaitMillis, true);
+      if (again != null)
+        return new PeerState(first.peerId, first.dbName, again.fingerprint(), again.lastTxId(), again.settled());
+    } catch (final Exception e) {
+      LogManager.instance().log(this, Level.WARNING,
+          "Bootstrap: cannot compute local state for '%s' again: %s", first.dbName, e.getMessage());
+    }
+    return first;
+  }
+
   /** Returns the local peer's state for a database from its per-peer state list, or {@code null}. */
   private static PeerState localStateFor(final List<PeerState> peerStates, final RaftPeerId localId) {
     if (peerStates == null)
@@ -1195,8 +1278,17 @@ class BootstrapElection {
     return fingerprint.substring(0, 8) + "..." + fingerprint.substring(fingerprint.length() - 8);
   }
 
-  /** Per-peer per-database state collected during bootstrap. */
-  record PeerState(RaftPeerId peerId, String dbName, String fingerprint, long lastTxId) {
+  /**
+   * Per-peer per-database state collected during bootstrap.
+   *
+   * @param settled {@code false} when the fingerprint was computed over files that may miss a committed page (issue
+   *                #15924). The source is elected on {@code lastTxId} alone, so only the local sample's is read: the
+   *                pair the elected source commits
+   */
+  record PeerState(RaftPeerId peerId, String dbName, String fingerprint, long lastTxId, boolean settled) {
+    PeerState(final RaftPeerId peerId, final String dbName, final String fingerprint, final long lastTxId) {
+      this(peerId, dbName, fingerprint, lastTxId, true);
+    }
   }
 
   /** A single peer probe, injected so {@link #collectRemoteStatesWithRetry} is testable without HTTP. */

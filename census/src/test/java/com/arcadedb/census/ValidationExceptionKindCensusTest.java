@@ -68,6 +68,9 @@ class ValidationExceptionKindCensusTest {
           "an index key too big for one index page (issue #14927): a limit of the index page size, no constraint declared"),
       Map.entry("serializer/BinarySerializer#checkLinkTarget",
           "a record linking itself before it has a position (issue #11850): a limit of record creation, no constraint declared"),
+      Map.entry("mongo/MongoKeys$TypeKeys#apply",
+          "a record whose unique index on two fields would key two parallel arrays (issue #12592): it has no key to write, as mongod "
+              + "refuses to index it, and no constraint is declared on either property"),
       Map.entry("remote/RemoteExceptionRebuilder#<clinit>",
           "the table of names rebuilt from a message alone; both drivers rebuild a ValidationException with its kind ahead of it")));
 

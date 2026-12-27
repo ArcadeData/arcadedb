@@ -184,7 +184,9 @@ public class JoinOrderRule implements OptimizationRule {
 
     // One endpoint bound - use ExpandAll
     // Cost depends on average degree
-    final double avgDegree = estimateAverageDegree(rel, logicalPlan);
+    // and on the share of the relationships the filter of its pattern lets through (#15593)
+    final double avgDegree = estimateAverageDegree(rel, logicalPlan)
+        * (rel.isVariableLength() ? 1 : CostModel.relationshipFilterSelectivity(rel.getPattern()));
 
     if (rel.isVariableLength())
       return CostModel.saturatingMultiply(

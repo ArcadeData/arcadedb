@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.ExistingRecordsCheck;
+import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
@@ -186,6 +187,8 @@ public class LocalDocumentType implements DocumentType {
   protected final RecordEventsRegistry              triggerEvents;
   // The trigger registries a record of this type fires, stamped with the schema's types serial they were computed at
   private volatile TriggerLineage                   triggerLineage;
+  // What computes the derived properties of the records of this type, stamped with the schema's types serial it was answered at
+  private volatile DerivedPropertiesOfType          derivedProperties;
   // This type and every type above it, each once, stamped with the schema's types serial it was computed at: see getLineage()
   private volatile Lineage                          lineage;
   // The declarations the records of this type are validated against, stamped with the schema's types serial: see
@@ -591,6 +594,49 @@ public class LocalDocumentType implements DocumentType {
   }
 
   /**
+   * Sets the properties of a record of this type that a module computes from the others (issue #12592), see {@link DerivedProperties}.
+   * One volatile read when no module does. The provider is asked once per change of the types or of their indexes, not per record: its
+   * answer is served only under the schema's types serial it was given at, read before asking as in {@link #getTriggerLineage()}.
+   */
+  public void applyDerivedProperties(final MutableDocument record) {
+    final DerivedProperties derived = getDerivedProperties();
+    if (derived != null)
+      derived.apply(record);
+  }
+
+  /** Whether the records of this type hold derived properties, for a writer that does not go through a {@link MutableDocument}. */
+  public boolean hasDerivedProperties() {
+    return getDerivedProperties() != null;
+  }
+
+  /** Whether one of {@code properties} is derived in the records of this type, see {@link DerivedProperties#derives}. */
+  boolean derivesAnyOf(final List<String> properties) {
+    final DerivedProperties derived = getDerivedProperties();
+    if (derived != null)
+      for (int i = 0; i < properties.size(); i++)
+        if (derived.derives(properties.get(i)))
+          return true;
+    return false;
+  }
+
+  private DerivedProperties getDerivedProperties() {
+    final DerivedProperties.Provider provider = schema != null ? schema.getDerivedPropertiesProvider() : null;
+    if (provider == null)
+      return null;
+
+    final long serial = schema.getTypesChangeSerial();
+    DerivedPropertiesOfType cached = derivedProperties;
+    if (cached == null || cached.serial() != serial || cached.provider() != provider) {
+      cached = new DerivedPropertiesOfType(serial, provider, provider.of(this));
+      derivedProperties = cached;
+    }
+    return cached.value();
+  }
+
+  private record DerivedPropertiesOfType(long serial, DerivedProperties.Provider provider, DerivedProperties value) {
+  }
+
+  /**
    * This type followed by every type above it, each once, in the order a depth-first walk of the super type lists meets them first
    * (the order a recursion over those lists lists a type for the first time), so a lookup that takes the first match answers what
    * the recursion answered. What every polymorphic walk up the hierarchy iterates: a type is visited once, where a recursion over
@@ -725,6 +771,16 @@ public class LocalDocumentType implements DocumentType {
    */
   @Override
   public DocumentType removeSuperType(final DocumentType superType) {
+    removeSuperType(superType, null);
+    return this;
+  }
+
+  /**
+   * @param undo receives what takes the removal back, for a change made of several steps, or {@code null}. Nothing when the link was
+   *             already gone, which only the lock this runs under can tell: it is then the change of another caller. Pushed before the
+   *             link is severed, because a step after that can fail (an index file that cannot be dropped)
+   */
+  private void removeSuperType(final DocumentType superType, final Deque<Runnable> undo) {
     checkForSchemaMutation();
     recordFileChanges(() -> {
       if (!superTypes.contains(superType))
@@ -747,6 +803,8 @@ public class LocalDocumentType implements DocumentType {
 
       final int position = superTypes.indexOf(former);
       final int subPosition = former.subTypes.indexOf(this);
+      if (undo != null)
+        undo.push(() -> restoreSuperType(former, position, subPosition));
       unlinkSuperType(former);
       // issue #10421: a refusal before the first sub-index is dropped puts the link back, so the statement either completes or
       // leaves the type as it found it. Nothing irreversible has happened until then: the link is the in-memory part
@@ -762,7 +820,6 @@ public class LocalDocumentType implements DocumentType {
       MaterializedViewRefresher.refreshViewsOverHierarchyChange(schema, this, former);
       return null;
     });
-    return this;
   }
 
   /** Puts back the link {@link #unlinkSuperType} severed, where it was (issue #10421). */
@@ -950,6 +1007,8 @@ public class LocalDocumentType implements DocumentType {
    */
   public void rename(final String newName) {
     checkForSchemaMutation();
+    LinkedCommit.checkNotPendingType(schema.getDatabase(), name);
+    LinkedCommit.checkNotPendingType(schema.getDatabase(), newName);
 
     // BEFORE A FILE MOVES: THE FILES ARE RENAMED FIRST AND THE FRAME THAT REFUSES A READ-ONLY DATABASE IS OPENED AFTER THEM, WHICH WOULD
     // HAVE MOVED THEM UNDER THE NEW NAME AND BACK IN A DIRECTORY THE HANDLE DOES NOT OWN (issue #14360)
@@ -1541,13 +1600,50 @@ public class LocalDocumentType implements DocumentType {
 
     final List<DocumentType> toRemove = new ArrayList<>(superTypes);
     toRemove.removeAll(commonSuperTypes);
-    toRemove.forEach(this::removeSuperType);
 
     final List<DocumentType> toAdd = new ArrayList<>(newSuperTypes);
     toAdd.removeAll(commonSuperTypes);
-    toAdd.forEach(this::addSuperType);
+
+    // All or nothing (issue #15980): the removals run before the additions, so a refused addition - a property declared with another
+    // kind, stored records that do not meet what the new super type declares - used to leave the type without the super types it had.
+    // What this call changed is taken back before the refusal reaches the caller, the last change first, as ALTER TYPE does (#15441)
+    final Deque<Runnable> undo = new ArrayDeque<>();
+    try {
+      for (final DocumentType superType : toRemove)
+        removeSuperType(superType, undo);
+      for (final DocumentType superType : toAdd)
+        addSuperType(superType, true, false, undo);
+      // Last, when every link is accepted: a strategy a refused call had to take back would have placed the records other threads
+      // created meanwhile in buckets the strategy of the type does not look for them in
+      inheritBucketSelectionStrategyFrom(toAdd);
+    } catch (final RuntimeException refusal) {
+      while (!undo.isEmpty())
+        try {
+          undo.pop().run();
+        } catch (final RuntimeException e) {
+          LogManager.instance().log(this, Level.SEVERE,
+              "The new super types of type '%s' were refused (%s) and one of the changes already applied could not be taken back: check "
+                  + "the super types of the type", e, name, refusal.getMessage());
+          refusal.addSuppressed(e);
+        }
+      throw refusal;
+    }
 
     return this;
+  }
+
+  /**
+   * Gives this type the bucket selection strategy that linking {@code added} one by one would have left it with, assigned once: the
+   * last super type with a strategy of another name wins. A strategy in front of it, which the type would not keep, is not judged.
+   */
+  private void inheritBucketSelectionStrategyFrom(final List<DocumentType> added) {
+    final BucketSelectionStrategy current = bucketSelectionStrategy;
+    BucketSelectionStrategy inherited = current;
+    for (final DocumentType superType : added)
+      if (superTypes.contains(superType) && !superType.getBucketSelectionStrategy().getName().equalsIgnoreCase(inherited.getName()))
+        inherited = superType.getBucketSelectionStrategy();
+    if (inherited != current)
+      setBucketSelectionStrategy(inherited.copy());
   }
 
   /**
@@ -1600,6 +1696,9 @@ public class LocalDocumentType implements DocumentType {
    */
   public LocalDocumentType setAliases(final Set<String> aliases) {
     checkForSchemaMutation();
+    LinkedCommit.checkNotPendingType(schema.getDatabase(), name);
+    for (final String alias : aliases)
+      LinkedCommit.checkNotPendingType(schema.getDatabase(), alias);
 
     return recordFileChanges(() -> {
       final Set<String> previousAliases = this.aliases;
@@ -2715,6 +2814,7 @@ public class LocalDocumentType implements DocumentType {
   @Override
   public DocumentType addBucket(final Bucket bucket) {
     checkForSchemaMutation();
+    LinkedCommit.checkNotPendingType(schema.getDatabase(), name);
     recordFileChanges(() -> {
       addBucketInternal(bucket);
       return null;
@@ -2725,6 +2825,7 @@ public class LocalDocumentType implements DocumentType {
   @Override
   public DocumentType removeBucket(final Bucket bucket) {
     checkForSchemaMutation();
+    LinkedCommit.checkNotPendingType(schema.getDatabase(), name);
     // A BUCKET OF NO TYPE IS GOVERNED BY NO TYPE'S PERMISSIONS: DETACHING ONE THAT HOLDS RECORDS MUST NOT OPEN THEM. A DROP OF
     // THE TYPE DETACHES ITS BUCKETS TO DROP THEM, RECORDS AND ALL, SO IT OPENS NOTHING
     recordFileChanges(() -> {
@@ -3192,6 +3293,7 @@ public class LocalDocumentType implements DocumentType {
   private synchronized void refreshOwnIndexes() {
     ownIndexesWithColumnar =
         columnarIndexesByProperties.isEmpty() && fullTextIndexesByProperties.isEmpty() ? null : combinedOwnIndexes();
+    schema.typesChanged();
   }
 
   @Override
@@ -3630,6 +3732,9 @@ public class LocalDocumentType implements DocumentType {
     // ADD AS SUB-INDEX
     propIndex.addIndexOnBucket(index);
     this.bucketSelectionStrategy.setType(this);
+    // AFTER THE INDEX IS VISIBLE, WITH THE SUB-INDEX THAT TELLS WHETHER IT IS UNIQUE: AN ANSWER DERIVED FROM THE INDEXES BEFORE IT IS
+    // NEVER SERVED AGAIN (#12592)
+    schema.typesChanged();
   }
 
   /**
@@ -4554,26 +4659,39 @@ public class LocalDocumentType implements DocumentType {
   }
 
   /**
-   * Moves a super type this type is linked to back to the place it had among the super types, and this type back to the place it had
-   * among the sub types of that super type, for a statement that takes back the removal of the link (issue #15441): linked again, it
-   * is the last of both lists, and the order of the super types is the order their declarations are looked up in. Internal, as
-   * {@link #checkSuperTypeFitsTheSchema(DocumentType)}.
+   * Takes back the removal of a super type, for a change made of several steps that is refused after it (issues #15441, #15980): links
+   * the super type again, with its indexes, and moves it back to the place it had among the super types, and this type back to the
+   * place it had among the sub types of that super type. The order of the super types is the order their declarations are looked up in.
+   * <p>
+   * The link held until the caller removed it, so it is not validated as a new one: a link older than one of the checks
+   * {@link #addSuperType(DocumentType)} makes would be refused and lost. For the same reason the bucket selection strategy of the
+   * super type is not inherited again, over the one this type may have been given since.
+   * <p>
+   * Nothing for a link that stands where it was. Internal, as {@link #checkSuperTypeFitsTheSchema(DocumentType)}.
    */
-  public void restoreSuperTypePosition(final DocumentType superType, final int position, final int subPosition) {
+  public void restoreSuperType(final DocumentType superType, final int position, final int subPosition) {
     checkForSchemaMutation();
-    recordFileChanges(() -> {
-      if (!(superType instanceof LocalDocumentType linked) || !superTypes.contains(linked))
+    final LocalDocumentType former = (LocalDocumentType) superType;
+    if (position == superTypes.indexOf(former) && subPosition == former.subTypes.indexOf(this))
+      return;
+
+    // Outside recordFileChanges, as addSuperType(DocumentType, boolean) explains
+    try (final AsyncQuiesce asyncPaused = ((DatabaseInternal) schema.getDatabase()).quiesceAsync()) {
+      recordFileChanges(() -> {
+        if (!superTypes.contains(former))
+          addSuperTypeInternal(former, true, true, false, null);
+
+        final boolean moved = moveTo(superTypes, former, position);
+        if (moveTo(former.subTypes, this, subPosition))
+          // the polymorphic buckets of the super type follow the order of its sub types
+          former.rebuildPolymorphicBucketsCache();
+        else if (!moved)
+          return null;
+        // THE ORDER THE INHERITED PROPERTIES ARE FOUND IN CHANGED BACK
+        schema.typesChanged();
         return null;
-      final boolean moved = moveTo(superTypes, linked, position);
-      if (moveTo(linked.subTypes, this, subPosition))
-        // the polymorphic buckets of the super type follow the order of its sub types
-        linked.rebuildPolymorphicBucketsCache();
-      else if (!moved)
-        return null;
-      // THE ORDER THE INHERITED PROPERTIES ARE FOUND IN CHANGED BACK
-      schema.typesChanged();
-      return null;
-    });
+      });
+    }
   }
 
   /** Whether {@code element} was not at {@code position} of {@code list} already. */
@@ -4894,6 +5012,12 @@ public class LocalDocumentType implements DocumentType {
    *                      existed must still open
    */
   DocumentType addSuperType(final DocumentType superType, final boolean createIndexes) {
+    return addSuperType(superType, createIndexes, true, null);
+  }
+
+  /** {@code inheritStrategy} and {@code undo} as in {@link #addSuperTypeInternal}. */
+  private DocumentType addSuperType(final DocumentType superType, final boolean createIndexes, final boolean inheritStrategy,
+      final Deque<Runnable> undo) {
     checkForSchemaMutation();
     if (this.equals(superType))
       return this;
@@ -4914,7 +5038,7 @@ public class LocalDocumentType implements DocumentType {
     try (final AsyncQuiesce asyncPaused = createIndexes ?
         ((DatabaseInternal) schema.getDatabase()).quiesceAsync() : () -> {
     }) {
-      addSuperTypeInternal(superType, createIndexes);
+      addSuperTypeInternal(superType, createIndexes, false, inheritStrategy, undo);
     }
 
     return this;
@@ -4934,17 +5058,28 @@ public class LocalDocumentType implements DocumentType {
    *       are committed still has to take them away;</li>
    *   <li>both lists are emptied on entry to the component transaction's lambda, which retries internally.</li>
    * </ul>
+   *
+   * @param restoring       {@code true} for {@link #restoreSuperType}, which puts back a link that held: only a cycle is refused
+   * @param inheritStrategy {@code false} to leave the bucket selection strategy of this type alone
+   * @param undo            receives what takes the link back, for a change made of several steps, or {@code null}
    */
-  private void addSuperTypeInternal(final DocumentType superType, final boolean createIndexes) {
+  private void addSuperTypeInternal(final DocumentType superType, final boolean createIndexes, final boolean restoring,
+      final boolean inheritStrategy, final Deque<Runnable> undo) {
     recordFileChanges(() -> {
       final LocalDocumentType embeddedSuperType = (LocalDocumentType) superType;
+      if (superTypes.contains(embeddedSuperType))
+        // LINKED BY ANOTHER THREAD WHILE THIS ONE WAITED FOR THE LOCK: not to be linked twice, nor a change of this call to take back
+        return null;
 
       // Inside the callback, immediately before the mutation it guards: the checks walk the (mutable) subTypes list of this
       // type and every one below it, and linkSuperType is what mutates those same lists. Checked here, both are serialised by
       // the database write lock recordFileChanges takes; read any earlier and a concurrent addSuperType/removeSuperType
       // elsewhere in the hierarchy could structurally modify a list this walk is iterating, straight into a
       // ConcurrentModificationException.
-      checkCanAddSuperType(embeddedSuperType, createIndexes);
+      if (restoring)
+        checkNoCycle(embeddedSuperType);
+      else
+        checkCanAddSuperType(embeddedSuperType, createIndexes);
 
       // CHECK FOR CONFLICT WITH PROPERTIES NAMES. Here for the same reason checkTimeSeriesHierarchy is, and the
       // reason it used to be outside the callback is that it only logs: getPolymorphicPropertyNames() recurses over
@@ -4959,6 +5094,11 @@ public class LocalDocumentType implements DocumentType {
           LogManager.instance()
               .log(this, Level.WARNING, "Property '" + p + "' is already defined in type '" + name + "' or one of the super types");
 
+      if (undo != null)
+        undo.push(() -> {
+          if (superTypes.contains(embeddedSuperType))
+            removeSuperType(embeddedSuperType);
+        });
       linkSuperType(embeddedSuperType);
 
       // EVERYTHING THAT FOLLOWS THE LINKAGE IS GUARDED BY IT. Every step below can still refuse - a paired external
@@ -4972,7 +5112,7 @@ public class LocalDocumentType implements DocumentType {
       // would unlink the type and leave the super type's index pointing at buckets that are no longer its subtype's.
       final List<Index> created = new ArrayList<>();
       try {
-        applyPostLinkageSteps(embeddedSuperType, createIndexes, created);
+        applyPostLinkageSteps(embeddedSuperType, createIndexes, inheritStrategy, created);
       } catch (final RuntimeException e) {
         // EVERY sub-index the propagation made goes, not only the ones that still had a build outstanding, and not
         // only when the propagation is what refused. It cannot hang off a transaction's error callback: inside a
@@ -5065,10 +5205,11 @@ public class LocalDocumentType implements DocumentType {
    * The three steps that follow the linkage, in the order they have to run. Each of them can refuse, and the caller's
    * guard is what turns a refusal into "as unlinked as it found it".
    *
+   * @param inheritStrategy {@code false} to keep the bucket selection strategy of this type (step 3)
    * @param created accumulates every sub-index the propagation commits, so the caller can take them away whichever
    *                step refuses - including a step that comes after the propagation succeeded
    */
-  private void applyPostLinkageSteps(final LocalDocumentType superType, final boolean createIndexes,
+  private void applyPostLinkageSteps(final LocalDocumentType superType, final boolean createIndexes, final boolean inheritStrategy,
       final List<Index> created) {
     // 1. IF THE NEWLY-LINKED SUPERTYPE HAS ANY EXTERNAL PROPERTY (OWN OR INHERITED), THIS SUBTYPE MUST OWN PAIRED
     // EXTERNAL BUCKETS FOR ITS OWN PRIMARY BUCKETS, BECAUSE RECORDS OF THIS SUBTYPE LIVE IN THIS SUBTYPE'S BUCKETS.
@@ -5093,7 +5234,8 @@ public class LocalDocumentType implements DocumentType {
     // LocalSchema's dropType re-attach - and none of them catches either type, so nothing distinguishes the two.
     // Neither is a CommandParsingException, so the HTTP status is unchanged too. (AlterTypeStatement's one catch
     // names both, but it guards the BucketSelectionStrategy branch, not this.)
-    if (!superType.getBucketSelectionStrategy().getName().equalsIgnoreCase(getBucketSelectionStrategy().getName()))
+    if (inheritStrategy
+        && !superType.getBucketSelectionStrategy().getName().equalsIgnoreCase(getBucketSelectionStrategy().getName()))
       applyBucketSelectionStrategy(superType.getBucketSelectionStrategy().copy());
   }
 

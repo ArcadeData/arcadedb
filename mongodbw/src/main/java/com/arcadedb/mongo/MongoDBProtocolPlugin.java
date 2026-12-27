@@ -20,6 +20,7 @@ package com.arcadedb.mongo;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ServerPlugin;
 import com.arcadedb.server.network.MultiAddressServerSocket;
@@ -92,6 +93,15 @@ public class MongoDBProtocolPlugin implements ServerPlugin, DatabaseResolver {
     additionalServers.clear();
     if (mongoDBServer != null)
       mongoDBServer.shutdown();
+  }
+
+  /**
+   * Every write of the database keeps the keys of the collections' unique indexes, whatever protocol it comes from (issue #12592):
+   * asked before anybody can reach the instance, not at the first MongoDB command, because a SQL write can come before it.
+   */
+  @Override
+  public void onDatabaseOpening(final DatabaseInternal database) {
+    MongoKeys.keepOnEveryWrite(database);
   }
 
   /**

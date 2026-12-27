@@ -189,9 +189,9 @@ final class CommittedEntryDecoding {
       if (deltaSize <= 0 || page.changesFrom < 0 || deltaSize > buf.remaining())
         throw new ReplicationException("Corrupted WAL transaction entry: invalid delta range [" + page.changesFrom + ","
             + page.changesTo + "] for page " + page.fileId + ":" + page.pageNumber);
-      final byte[] content = new byte[deltaSize];
-      buf.get(content);
-      page.currentContent = new Binary(content);
+      // A view of the entry, not a copy: whoever applies the page copies the delta into it
+      page.currentContent = new Binary(buf.slice(buf.position(), deltaSize));
+      buf.position(buf.position() + deltaSize);
 
       tx.pages[i] = page;
     }

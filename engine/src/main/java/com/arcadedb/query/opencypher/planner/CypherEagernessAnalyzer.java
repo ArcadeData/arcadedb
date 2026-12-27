@@ -1899,8 +1899,8 @@ public final class CypherEagernessAnalyzer {
   };
 
   /**
-   * Whether a clause after the SET, REMOVE or MERGE at {@code writeIndex} reads per row a property or a label that write writes,
-   * or an entity whole ({@code RETURN n}, {@code properties(n)}, a node handed to a function), so that the write must run for
+   * Whether a clause after the SET, REMOVE, MERGE, FOREACH or CALL subquery at {@code writeIndex} reads per row a property or a
+   * label that write writes, or an entity whole ({@code RETURN n}, {@code properties(n)}, a node handed to a function), so that the write must run for
    * every row before the first row moves on (issue #12656). When nothing after it does, the write hands its rows out as it writes
    * them and the rows run clause after clause in their order, as in Neo4j, which plants its {@code Eager} only where a later
    * read conflicts with an earlier write: in {@code SET n.a = row.v FOREACH (_ IN CASE WHEN row.v IS NULL THEN [1] ELSE [] END |
@@ -1986,8 +1986,50 @@ public final class CypherEagernessAnalyzer {
           yield true;
         yield reads.needsBarrierForPropertyWrites(foreachClause) || reads.needsBarrier(foreachClause, EVERY_NAME_BOUND);
       }
+      case SUBQUERY -> {
+        // the variables of the body are its own scope: its writes are weighed by key alone (issue #16085)
+        final SubqueryClause subqueryClause = write.getTypedClause();
+        yield reads.needsBarrierForPropertyWrites(subqueryClause.getInnerStatement()) || reads.needsBarrier(subqueryClause);
+      }
       default -> true;
     };
+  }
+
+  /**
+   * Whether the body of a CALL subquery can write a property or a label of a record that exists already, which a row of an earlier
+   * run can hold: a SET, a REMOVE, a MERGE with actions or a write procedure, at any depth of a FOREACH, a nested CALL or a UNION.
+   * A body that only creates or deletes records does not, and one that kept no clause order can (issue #16085).
+   */
+  public static boolean writesExistingRecords(final CypherStatement body) {
+    if (body == null || body.isReadOnly())
+      return false;
+    if (body instanceof UnionStatement union) {
+      for (final CypherStatement branch : union.getQueries())
+        if (writesExistingRecords(branch))
+          return true;
+      return false;
+    }
+    final List<ClauseEntry> clauses = body.getClausesInOrder();
+    return clauses == null || clauses.isEmpty() || clausesWriteExistingRecords(clauses);
+  }
+
+  private static boolean clausesWriteExistingRecords(final List<ClauseEntry> clauses) {
+    for (final ClauseEntry entry : clauses) {
+      final boolean writes = switch (entry.getType()) {
+        case SET, REMOVE -> true;
+        case MERGE -> {
+          final MergeClause mergeClause = entry.getTypedClause();
+          yield mergeClause.getOnCreateSet() != null || mergeClause.getOnMatchSet() != null;
+        }
+        case FOREACH -> clausesWriteExistingRecords(((ForeachClause) entry.getClause()).getInnerClauses());
+        case SUBQUERY -> writesExistingRecords(((SubqueryClause) entry.getClause()).getInnerStatement());
+        case CALL -> SimpleCypherStatement.isWriteProcedureCall((CallClause) entry.getClause());
+        default -> false;
+      };
+      if (writes)
+        return true;
+    }
+    return false;
   }
 
   /** Whether the body of a FOREACH, at any nesting depth, holds nothing but SET and REMOVE clauses. */

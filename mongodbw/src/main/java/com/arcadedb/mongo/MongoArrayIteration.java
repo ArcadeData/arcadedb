@@ -22,6 +22,7 @@ import de.bwaldvogel.mongo.bson.Document;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 
@@ -57,6 +58,10 @@ import java.util.Map;
  * iteration the library answers it with the variables bound so far. An {@code input} that is an array literal holds expressions, not values: its elements are evaluated once, a missing one
  * as the null mongod makes of it, and the array they make is then iterated as any computed one.
  * <p>
+ * The other rewrites that keep the library from evaluating a value a second time are here as well (issue #15687): the expression of
+ * a stage evaluated once ({@link #once}), the variables of a {@code $lookup} read as the values they were bound to
+ * ({@link #readingThroughAPath}), and the {@code $expr} of a {@code $match} made into the boolean it is taken for.
+ * <p>
  * What is left as it is: the operand of {@code $literal}, the queries of a {@code $match} (only the operand of its {@code $expr} is an
  * expression), and an operator whose arguments the library refuses (a missing or unknown argument, a variable name that is no plain
  * name): it keeps refusing them with its own error. The pipeline of the request is not modified: a stage, list or document that does
@@ -91,6 +96,49 @@ final class MongoArrayIteration {
   /** An expression with every {@code $map}, {@code $filter} and {@code $reduce} it holds rewritten. */
   static Object safeExpression(final Object expression) {
     return new MongoArrayIteration().walk(expression);
+  }
+
+  /**
+   * {@code expression} as one the library's {@code Expression.evaluateDocument} evaluates once (issue #15687): that method evaluates
+   * the fields of a document it computed a second time, and leaves a list as it is, so the expression is the one of a {@code $map}
+   * over an array of one item, whose answer is a list that holds the value. A {@code $$ROOT} the expression reads is bound in that
+   * item: inside the iteration the library answers it with the variable of the iteration.
+   */
+  static Document once(final Object expression) {
+    final String variable = PREFIX + "o";
+    final Object in = substituted(expression, ROOT, new String[] { "$$" + variable + ".r" });
+    return iteration("$map", listOf(same(in, expression) ? (Object) 0 : new Document("r", "$$ROOT")), variable, "in", in);
+  }
+
+  /**
+   * The pipeline of a {@code $lookup} reading the variables of its {@code let} through a path (issue #15687): the library evaluates
+   * again a variable whose value is a string that starts with {@code $} when it is read, and reads the field of one that is a
+   * document as it is, so each variable is bound in a document ({@code {v: value}}), under {@link #lookupVariable a name of its own},
+   * and {@code $$name} is read as the field {@code v} of it. The name is not the one of the request because the library refuses an
+   * operator that binds a variable again ({@code {$map: {as: 'name', ...}}}), where mongod hides the outer one. The pipeline of a
+   * {@code $lookup} nested in this one is left as it is: the library hands it the variables of its own {@code let} only. The same list
+   * when the pipeline reads none of the variables.
+   *
+   * @param names the names of the variables
+   */
+  static List<Document> readingThroughAPath(final List<Document> pipeline, final Collection<String> names) {
+    if (names.isEmpty())
+      return pipeline;
+    final String[] read = new String[names.size()];
+    final String[] replacements = new String[read.length];
+    int i = 0;
+    for (final String name : names) {
+      read[i] = "$$" + name;
+      replacements[i++] = "$$" + lookupVariable(name) + ".v";
+    }
+    @SuppressWarnings("unchecked")
+    final List<Document> result = (List<Document>) substituted(pipeline, read, replacements);
+    return result;
+  }
+
+  /** The name a variable of the {@code let} of a {@code $lookup} is bound under: no name a request can bind or read. */
+  static String lookupVariable(final String name) {
+    return PREFIX + "l-" + name;
   }
 
   /**
@@ -164,7 +212,10 @@ final class MongoArrayIteration {
 
   /**
    * A {@code $match} query: only the operand of an {@code $expr} is an expression, at the top of the query or in a branch of its
-   * logical operators. Every other part is a query, whose documents are values to compare with.
+   * logical operators. Every other part is a query, whose documents are values to compare with. The expression is made into the
+   * boolean a matcher takes its answer for (issue #15687): the matchers evaluate it with the library's
+   * {@code Expression.evaluateDocument}, which evaluates the fields of a document a second time, so an expression that answers a
+   * document of the data holding a string like {@code '$$foo'} failed the command instead of being true.
    */
   private Object query(final Object value) {
     if (!(value instanceof Document query))
@@ -174,7 +225,7 @@ final class MongoArrayIteration {
       final String name = entry.getKey();
       final Object operand = entry.getValue();
       final Object converted = switch (name) {
-        case "$expr" -> walk(operand);
+        case "$expr" -> truthOf(walk(operand));
         case "$and", "$or", "$nor" -> operand instanceof List<?> branches ? queries(branches) : operand;
         default -> operand;
       };
@@ -184,6 +235,15 @@ final class MongoArrayIteration {
         result.put(name, converted);
     }
     return result != null ? result : query;
+  }
+
+  /**
+   * {@code {$eq: [{$toBool: [expression]}, true]}}: whether the answer of the expression is true, as the matchers take it (a null or
+   * a missing value, a false and a zero are not). The comparison is there for the library's matcher, which tests the {@code $match}
+   * of the pipeline of a {@code $lookup}: it refuses an {@code $expr} whose operator is not also the name of a query operator.
+   */
+  private static Document truthOf(final Object expression) {
+    return new Document("$eq", Arrays.asList(new Document("$toBool", listOf(expression)), true));
   }
 
   private List<?> queries(final List<?> branches) {
@@ -345,7 +405,8 @@ final class MongoArrayIteration {
   /**
    * An expression with its reads of some variables replaced: {@code $$name} and {@code $$name.path} become {@code replacement} and
    * {@code replacement.path}. The operand of a {@code $literal} is a value, and an operator that binds one of the names again hides
-   * it from its own expression. The same instance when nothing is read.
+   * it from its own expression. In the stages of a pipeline, only the {@code $expr} of a {@code $match} is an expression, and of a
+   * {@code $lookup} with a pipeline only the variables of its {@code let} are read here. The same instance when nothing is read.
    *
    * @param names        the variables as they are read, {@code $$name}
    * @param replacements what each one is read as instead
@@ -385,6 +446,20 @@ final class MongoArrayIteration {
       final Map.Entry<String, Object> entry = document.entrySet().iterator().next();
       if ("$literal".equals(entry.getKey()))
         return document;
+      if ("$match".equals(entry.getKey())) {
+        final Object converted = substitutedQuery(entry.getValue(), names, replacements);
+        return same(converted, entry.getValue()) ? document : new Document("$match", converted);
+      }
+      if ("$lookup".equals(entry.getKey()) && entry.getValue() instanceof Document arguments && arguments.containsKey("pipeline")) {
+        // the variables are evaluated where the stage is; its pipeline reads the ones the stage binds, which it replaces itself
+        final Object let = arguments.get("let");
+        final Object converted = substituted(let, names, replacements);
+        if (same(converted, let))
+          return document;
+        final Document options = new Document(arguments);
+        options.put("let", converted);
+        return new Document(entry.getKey(), options);
+      }
       if (entry.getValue() instanceof Document arguments) {
         // the expression of a nested operator that binds a name again reads its own variable
         switch (entry.getKey()) {
@@ -429,6 +504,38 @@ final class MongoArrayIteration {
         result.put(entry.getKey(), converted);
     }
     return result != null ? result : document;
+  }
+
+  /** A {@code $match} query with the reads of its {@code $expr} replaced, at the top or in a branch of its logical operators. */
+  private static Object substitutedQuery(final Object value, final String[] names, final String[] replacements) {
+    if (!(value instanceof Document query))
+      return value;
+    Document result = null;
+    for (final Map.Entry<String, Object> entry : query.entrySet()) {
+      final String name = entry.getKey();
+      final Object operand = entry.getValue();
+      Object converted = operand;
+      if ("$expr".equals(name))
+        converted = substituted(operand, names, replacements);
+      else if (("$and".equals(name) || "$or".equals(name) || "$nor".equals(name)) && operand instanceof List<?> branches) {
+        List<Object> queries = null;
+        for (int i = 0; i < branches.size(); i++) {
+          final Object branch = branches.get(i);
+          final Object convertedBranch = substitutedQuery(branch, names, replacements);
+          if (!same(convertedBranch, branch) && queries == null)
+            queries = new ArrayList<>(branches.subList(0, i));
+          if (queries != null)
+            queries.add(convertedBranch);
+        }
+        if (queries != null)
+          converted = queries;
+      }
+      if (!same(converted, operand) && result == null)
+        result = copyBefore(query, name);
+      if (result != null)
+        result.put(name, converted);
+    }
+    return result != null ? result : query;
   }
 
   /** The names without the ones bound again: the same array when none of them is. */

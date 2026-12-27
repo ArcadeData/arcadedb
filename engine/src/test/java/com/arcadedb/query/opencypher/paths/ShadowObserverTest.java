@@ -645,8 +645,28 @@ class ShadowObserverTest extends TestHelper {
   void shadowRunsDoNotRecurse() {
     query("MATCH (a:A) WHERE COUNT { MATCH (a)-->(b) WITH b WHERE b.id >= 0 RETURN b } > 0 RETURN a");
     assertThat(shadow.count("AGREE")).isEqualTo(1);
-    // The caller's own execution only: the two executions of the comparison are not counted again
-    assertThat(shadow.count("GATELESS:EXISTS_COUNT_COLLECT_BODY")).isEqualTo(1);
+    // The caller's own execution only, whose body is planned by its runs of MATCH clauses: the two executions of the comparison are not
+    // counted again
+    assertThat(shadow.count("SEGMENT:OPTIMIZER")).isEqualTo(1);
+    assertThat(shadow.count("GATELESS:EXISTS_COUNT_COLLECT_BODY")).isZero();
+  }
+
+  /** A statement whose own MATCH stays on the steps while its body is planned is compared for the body (#15593). */
+  @Test
+  void aStatementWithOnlyItsBodyPlannedIsCompared() {
+    query("OPTIONAL MATCH (a:A) RETURN a.id, COLLECT { MATCH (a)-[:R]->(b) RETURN b.id } AS l");
+    assertThat(shadow.count("ROUTE:OPTIONAL_MATCH")).isEqualTo(1);
+    assertThat(shadow.count("BODIES:AGREE")).isEqualTo(1);
+  }
+
+  /** So is one that writes, with the graph it leaves, and one with no body the optimizer plans is not counted as compared (#15593). */
+  @Test
+  void aStatementThatWritesWithOnlyItsBodyPlannedIsCompared() {
+    query("UNWIND [1, 2] AS k CALL (k) { MATCH (a:A {id: k}) SET a.x = k }");
+    assertThat(shadow.count("WRITE_BODIES:AGREE")).isEqualTo(1);
+    query("UNWIND [1, 2] AS k CALL (k) { OPTIONAL MATCH (a:A {id: k}) SET a.x = k }");
+    assertThat(shadow.count("WRITE_BODIES:AGREE")).isEqualTo(1);
+    assertThat(shadow.count("WRITE_BODIES:NOT_OPTIMIZED")).isZero();
   }
 
   @Test

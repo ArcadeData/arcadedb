@@ -24,7 +24,9 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinkTable;
 import com.arcadedb.database.DocumentValidator;
+import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.ExternalValueRecord;
@@ -529,7 +531,10 @@ public class LocalSchema implements Schema {
    * every record write: empty, the common case, it costs one volatile read.
    */
   private volatile    Map<String, BackingTypeOwner>         backingTypeOwners             = Map.of();
-  protected final     Map<String, JSONObject>               extensions                    = new LinkedHashMap<>();
+  /** Replaced by a copy on every change, never changed in place: a reader takes no lock, and always finds a whole generation. */
+  protected volatile  Map<String, JSONObject>               extensions                    = Map.of();
+  // THE EXTENSION OF THE DATABASE LINKS, READ (ISSUE #15819)
+  private volatile    ReadDatabaseLinks                     databaseLinks;
   /** The index names of the truncates running on this node, each with its thread (issue #14339), see {@link #truncateRunning}. */
   private final       Map<String, Thread>                   runningTruncates              = new ConcurrentHashMap<>();
   /**
@@ -544,6 +549,8 @@ public class LocalSchema implements Schema {
   private final       Set<String>                           reportedPendingIndexRebuildProblems = new HashSet<>();
   // Concurrent: its emptiness is read on every record write, to skip the trigger walk on a database without triggers
   private final       Map<String, TriggerListenerAdapter> triggerAdapters = new ConcurrentHashMap<>();
+  // The views, aggregates and SQL triggers with no creator the log has named already, so a schema reload does not repeat them
+  private final       Set<String>                         reportedWithoutCreator = ConcurrentHashMap.newKeySet();
   // INCREMENTAL MATERIALIZED VIEWS LISTENING ON THE POLYMORPHIC (TRIGGER) REGISTRIES OF THEIR SOURCE TYPES (issue #10205)
   private final       AtomicInteger                       polymorphicViewListeners = new AtomicInteger();
   /**
@@ -657,6 +664,8 @@ public class LocalSchema implements Schema {
   private final       AtomicLong                             saveRequests                  = new AtomicLong();
   private volatile    UnidirectionalFlag                     unidirectionalFlag;
   private final       AtomicLong                             typesChangeSerial             = new AtomicLong();
+  // Tells the types whose records hold properties a module computes (issue #12592), null while no module does
+  private volatile    DerivedProperties.Provider             derivedPropertiesProvider;
   private final       Map<String, FunctionLibraryDefinition> functionLibraries             = new ConcurrentHashMap<>();
   private final       Map<Integer, Integer>                  migratedFileIds               = new ConcurrentHashMap<>();
   /**
@@ -672,6 +681,8 @@ public class LocalSchema implements Schema {
    * without this the advice would be repeated N times per reload forever.
    */
   private final       Set<String>                            reportedUpgradeWarnings       = ConcurrentHashMap.newKeySet();
+  // Issue #13430: the work handed to runOwedInBackground() that has not run yet
+  private final       AtomicInteger                          owedWorkInBackground          = new AtomicInteger();
   private              MaterializedViewScheduler              materializedViewScheduler;
   /**
    * Warms, in the background, the indexes a reload re-created cold (issue #10021). Holds no thread until it is asked to.
@@ -1760,7 +1771,7 @@ public class LocalSchema implements Schema {
    * ({@code DatabaseFactory.setReplicatedNode}), and the settings are read too, on the rule the HA plugin starts on (the flag, or
    * a server list alone), for a node configured JVM-wide.
    */
-  boolean isReplicatedNode() {
+  public boolean isReplicatedNode() {
     if (database.getEmbedded() instanceof LocalDatabase local && local.isReplicatedNode())
       return true;
     final ContextConfiguration configuration = database.getConfiguration();
@@ -2330,6 +2341,37 @@ public class LocalSchema implements Schema {
     return ext != null ? ext.copy() : null;
   }
 
+  /** The links of this database to other ones (issue #15819), null when it never had any. */
+  public DatabaseLinkTable getDatabaseLinks() {
+    // A CHANGE REPLACES THE EXTENSION, SEE setExtension()
+    final JSONObject extension = extensions.get(DatabaseLinkTable.EXTENSION);
+    if (extension == null)
+      return null;
+    final ReadDatabaseLinks read = databaseLinks;
+    if (read != null && read.extension == extension)
+      return read.table;
+    final DatabaseLinkTable table = DatabaseLinkTable.of(extension);
+    databaseLinks = new ReadDatabaseLinks(extension, table);
+    return table;
+  }
+
+  private record ReadDatabaseLinks(JSONObject extension, DatabaseLinkTable table) {
+  }
+
+  /**
+   * Runs {@code change}, which reads the links and then writes them, in one schema frame: with locking off
+   * ({@code arcadedb.backup.enabled=false}) the write lock of the database lets another one in between, the frame does not.
+   */
+  public <T> T changeDatabaseLinks(final Callable<Object> change) {
+    database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    return recordFileChanges(change);
+  }
+
+  /** Whether the calling thread is inside a schema change of this database, whose write lock it holds then. */
+  public boolean isChangedByCurrentThread() {
+    return frameOwner == Thread.currentThread();
+  }
+
   @Override
   public void setExtension(final String name, final JSONObject value) {
     if (PENDING_INDEX_REBUILD.equals(name))
@@ -2338,12 +2380,17 @@ public class LocalSchema implements Schema {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     // Inside a schema recording session, not followed by a bare saveConfiguration(): under HA only the session ships the
     // schema, so the extension existed on the leader alone (issue #9747)
-    recordChange(() -> {
-      if (value == null)
-        extensions.remove(name);
-      else
-        extensions.put(name, value);
-    });
+    // THE CALLER GOES ON CHANGING ITS OWN OBJECT
+    recordChange(() -> replaceExtension(name, value != null ? value.copy() : null));
+  }
+
+  private synchronized void replaceExtension(final String name, final JSONObject value) {
+    final Map<String, JSONObject> changed = new LinkedHashMap<>(extensions);
+    if (value == null)
+      changed.remove(name);
+    else
+      changed.put(name, value);
+    extensions = changed;
   }
 
   /**
@@ -2916,11 +2963,7 @@ public class LocalSchema implements Schema {
 
   /** Replaces the extension by {@code pending}, or removes it when it is empty. A new object, so a copy read before stays as it was. */
   private synchronized void storePendingIndexRebuilds(final PendingIndexRebuilds pending) {
-    final JSONObject extension = pending.toExtension();
-    if (extension == null)
-      extensions.remove(PENDING_INDEX_REBUILD);
-    else
-      extensions.put(PENDING_INDEX_REBUILD, extension);
+    replaceExtension(PENDING_INDEX_REBUILD, pending.toExtension());
   }
 
   @Override
@@ -3682,17 +3725,17 @@ public class LocalSchema implements Schema {
    * an unrelated type takes it. A trigger that stored the alias was missed by the cleanup of the drop, which compares the type's
    * own name, and bound itself to that later type at the next open; it was also missing from the listing of its own type, and
    * orphaned by an {@code ALTER TYPE ... ALIASES} that removed the alias. Resolved once, where the trigger enters the schema, so
-   * no comparison downstream can be alias-blind. Answers the trigger unchanged when its type does not exist.
+   * no comparison downstream can be alias-blind. The name is left as it is when the type does not exist.
    */
-  private Trigger bindToTypeName(final Trigger trigger) {
+  private TriggerImpl bindToTypeName(final Trigger trigger) {
     final LocalDocumentType type = getTypeOrNull(trigger.getTypeName());
-    if (type == null || type.getName().equals(trigger.getTypeName()))
-      return trigger;
+    final String typeName = type != null ? type.getName() : trigger.getTypeName();
     if (trigger instanceof TriggerImpl impl) {
-      impl.retargetType(type.getName());
+      if (!typeName.equals(impl.getTypeName()))
+        impl.retargetType(typeName);
       return impl;
     }
-    return new TriggerImpl(trigger.getName(), trigger.getTiming(), trigger.getEvent(), type.getName(), trigger.getActionType(),
+    return new TriggerImpl(trigger.getName(), trigger.getTiming(), trigger.getEvent(), typeName, trigger.getActionType(),
         trigger.getActionCode());
   }
 
@@ -3704,10 +3747,11 @@ public class LocalSchema implements Schema {
     // loads and runs an arbitrary class. Creating one therefore requires security-admin (UPDATE_SECURITY), not
     // merely UPDATE_SCHEMA - mirroring the DEFINE FUNCTION ... LANGUAGE js gate (GHSA-vwjc-v7x7-cm6g) and closing
     // the UPDATE_SCHEMA -> server-admin escalation (GHSA-38pf-6hp2-pxww). A declarative SQL trigger is not host
-    // code and keeps the standard schema-level protection.
+    // code and keeps the standard schema-level protection: its body runs with the permissions of its creator (see CreatorScope).
     // The trigger is a schema object too, so the schema permission is asked of the one that creates host code as well: the security
     // permission is asked on top of it, never instead of it.
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    LinkedCommit.checkNotPendingType(database, definition.getTypeName());
     if (definition.getActionType() == Trigger.ActionType.JAVASCRIPT || definition.getActionType() == Trigger.ActionType.JAVA)
       database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY);
 
@@ -3730,7 +3774,9 @@ public class LocalSchema implements Schema {
         throw new SchemaException("Type '" + definition.getTypeName() + "' does not exist");
       }
 
-      final Trigger trigger = bindToTypeName(definition);
+      final TriggerImpl trigger = bindToTypeName(definition);
+      // Whatever the definition says: the body runs with the permissions of the user recorded here
+      trigger.setCreator(CreatorScope.current(database));
 
       // The listener is built BEFORE the trigger is stored (issue #14333): building it is what refuses a JAVA trigger whose class
       // cannot be loaded or initialized, which can be an Error (ExceptionInInitializerError, NoClassDefFoundError) as well as a
@@ -4025,6 +4071,14 @@ public class LocalSchema implements Schema {
     return ca;
   }
 
+  /**
+   * The continuous aggregate registered under {@code name} right now, or {@code null}: for work that was queued for an aggregate
+   * and runs later, when it may have been dropped, or dropped and created again (issue #13430).
+   */
+  synchronized ContinuousAggregateImpl getContinuousAggregateOrNull(final String name) {
+    return continuousAggregates.get(name);
+  }
+
   @Override
   public synchronized ContinuousAggregate[] getContinuousAggregates() {
     return continuousAggregates.values().toArray(new ContinuousAggregate[0]);
@@ -4314,9 +4368,14 @@ public class LocalSchema implements Schema {
       }
     }
 
-    if (materializedViewScheduler != null) {
-      final List<MaterializedViewImpl> droppedRefreshes = materializedViewScheduler.shutdown();
+    final List<MaterializedViewImpl> droppedRefreshes;
+    // Under the monitor runOwedInBackground() hands work over under (issue #13430): it finds the scheduler running, or the database
+    // closed, and never creates a scheduler behind this
+    synchronized (this) {
+      droppedRefreshes = materializedViewScheduler != null ? materializedViewScheduler.shutdown() : null;
       materializedViewScheduler = null;
+    }
+    if (droppedRefreshes != null) {
       // A refresh a committer handed to the scheduler and the shutdown dropped before it ran (issue #11464): that committer has
       // returned, so the view would reopen as VALID without the change. Say so, and persist it
       if (!droppedRefreshes.isEmpty()) {
@@ -4345,7 +4404,7 @@ public class LocalSchema implements Schema {
     syncPreviousSchemaCopy();
     materializedViews.clear();
     continuousAggregates.clear();
-    extensions.clear();
+    extensions = Map.of();
     files.clear();
     for (final DocumentType type : published.types().values()) {
       if (type instanceof LocalTimeSeriesType tsType)
@@ -4361,6 +4420,48 @@ public class LocalSchema implements Schema {
     if (materializedViewScheduler == null)
       materializedViewScheduler = new MaterializedViewScheduler(database.getName());
     return materializedViewScheduler;
+  }
+
+  /**
+   * Runs, on the background thread of this database (the one of {@link MaterializedViewScheduler}), the work a transaction owes
+   * whichever way it ends, for a transaction rolled back by a thread that must not run that work itself (issue #13430, see
+   * {@code TransactionContext.rollbackTakingOwedCallbacks()}). {@code done} runs after the work, whatever its outcome.
+   * <p>
+   * Under the monitor of this schema, which {@link #close()} shuts the scheduler down under and which is held briefly, and under no
+   * lock of the database: the callers include the thread applying a replicated change, which must not wait for one. A close reports the database closed before it closes the
+   * schema, so the work is either handed to a scheduler the close has not stopped yet, or refused. A scheduler created here
+   * after the close would be a thread nothing stops.
+   *
+   * <p>
+   * From here until the work has run, {@link #hasOwedWorkInBackground()} answers true: the work is queued on a thread that has
+   * not begun its transaction yet, so nothing else tells a server closing idle databases that this one is about to be written to.
+   *
+   * @return whether the work was accepted. When it was not (the database is closed or closing), neither it nor {@code done} runs
+   */
+  public synchronized boolean runOwedInBackground(final Runnable work, final Runnable done) {
+    if (!database.isOpen())
+      return false;
+    owedWorkInBackground.incrementAndGet();
+    boolean accepted = false;
+    try {
+      accepted = getMaterializedViewScheduler().handOff(database.getWrappedDatabaseInstance(), work, () -> {
+        owedWorkInBackground.decrementAndGet();
+        if (done != null)
+          done.run();
+      });
+    } finally {
+      if (!accepted)
+        owedWorkInBackground.decrementAndGet();
+    }
+    return accepted;
+  }
+
+  /**
+   * Whether work handed to {@link #runOwedInBackground} has not run yet (issue #13430): the database is in use, although no
+   * transaction, statement or session says so. Work a close dropped stays counted, on a schema that is closed with it.
+   */
+  public boolean hasOwedWorkInBackground() {
+    return owedWorkInBackground.get() > 0;
   }
 
   public synchronized TimeSeriesMaintenanceScheduler getTimeSeriesMaintenanceScheduler() {
@@ -4569,6 +4670,7 @@ public class LocalSchema implements Schema {
 
   public void dropType(final String typeName) {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    LinkedCommit.checkNotPendingType(database, typeName);
 
     // A RENAME OF THE TYPE MOVES ITS FILES OUTSIDE THE WRITE LOCK, SO THE ONLY LOCK THAT KEEPS A DROP FROM RUNNING IN THE MIDDLE OF THOSE
     // MOVES IS THE ONE OF THE TYPE: A DROP THAT DID TORE DOWN THE TYPE AND ITS BUCKETS, AND THE RENAME THEN PUBLISHED THE TYPE UNDER THE NEW
@@ -4946,7 +5048,10 @@ public class LocalSchema implements Schema {
       // already, and cannot tell them from the ones it owes: queueing the owed ones from the committed state would queue those
       // again. Idempotent for an index keyed by (key, record), not for one that counts what it is given (the corpus counters of a
       // full-text index): it is refused, retryably, and the retry finds the index there from its first write
-      if (tx.hasQueuedIndexEntriesIn(index.getFileIds()))
+      // An index on a property a module derives from the others is owed the property too: the records were saved without it, because no
+      // index asked for it, and the entries queued from them would hold no key (issue #12592). The retry saves them with it
+      if (tx.hasQueuedIndexEntriesIn(index.getFileIds())
+          || getTypeByBucketId(index.getAssociatedBucketId()) instanceof LocalDocumentType type && type.derivesAnyOf(index.getPropertyNames()))
         throw new ConcurrentModificationException(
             "The index '" + (index.getTypeIndex() != null ? index.getTypeIndex().getName() : indexName) + "' was created on type '"
                 + index.getTypeName() + "' while this transaction was writing to it. Please retry the transaction");
@@ -6908,6 +7013,15 @@ public class LocalSchema implements Schema {
     return failures;
   }
 
+  /** Said once for each of them, not at every reload of the schema. */
+  private void warnAboutMissingCreator(final String kind, final String name, final String creator, final String whatRuns) {
+    if (!CreatorScope.isRecorded(creator) && database.getSecurity() != null && reportedWithoutCreator.add(kind + " " + name))
+      LogManager.instance().log(this, Level.WARNING,
+          "%s '%s' of database '%s' has no creator recorded (created by an earlier version, or by the server itself), so %s as "
+              + "whoever causes it and not with the permissions of a user of its own. Drop it and create it again to record one", null, kind,
+          name, database.getName(), whatRuns);
+  }
+
   private synchronized int restoreSchemaMembersFromJSONLocked(final JSONObject root, final SchemaMemberSource source) {
     // The schema file IS the database's own state: what it names is already installed, so re-reading it replaces
     // rather than merges. An imported file is a second database's state arriving into a live one, which keeps
@@ -6926,7 +7040,7 @@ public class LocalSchema implements Schema {
         stage != null ? stage.continuousAggregates : continuousAggregates;
     final Map<String, FunctionLibraryDefinition> libraryTarget =
         stage != null ? stage.functionLibraries : functionLibraries;
-    final Map<String, JSONObject> extensionTarget = stage != null ? stage.extensions : extensions;
+    final Map<String, JSONObject> extensionTarget = stage != null ? stage.extensions : new LinkedHashMap<>(extensions);
 
     int failures = 0;
 
@@ -6948,7 +7062,10 @@ public class LocalSchema implements Schema {
       for (final String triggerName : triggersJSON.keySet()) {
         final JSONObject triggerJSON = triggersJSON.getJSONObject(triggerName);
         try {
-          Trigger trigger = TriggerImpl.fromJSON(triggerJSON);
+          TriggerImpl trigger = TriggerImpl.fromJSON(triggerJSON);
+          if (!replaceExisting)
+            // As for a view below: whoever imports a file creates what is in it
+            trigger.setCreator(CreatorScope.current(database));
 
           // ARBITRARY HOST CODE ARRIVING IN A FILE EARNS THE PERMISSION IT WOULD HAVE EARNED AT THE KEYBOARD.
           // createTrigger() gates a JAVASCRIPT or JAVA trigger on UPDATE_SECURITY and not UPDATE_SCHEMA for the
@@ -6993,6 +7110,8 @@ public class LocalSchema implements Schema {
           // A schema written before #10750 can name the type by an alias: the trigger registered and saved below is the one bound
           // to the type's own name, so the next save repairs the file
           trigger = bindToTypeName(trigger);
+          if (trigger.getActionType() == Trigger.ActionType.SQL)
+            warnAboutMissingCreator("SQL trigger", triggerName, trigger.getCreator(), "its body runs");
 
           // A trigger of this name already installed is being REPLACED by this one, not joined by it - the map
           // holds one entry per name either way. The sweep above covers that on the replace path; on the MERGE
@@ -7042,6 +7161,10 @@ public class LocalSchema implements Schema {
         try {
           final JSONObject viewDef = mvJSON.getJSONObject(viewName);
           final MaterializedViewImpl view = MaterializedViewImpl.fromJSON(database, viewDef);
+          if (!replaceExisting)
+            // Whoever imports a file creates what is in it: the name in the file is of a user of another server
+            view.setCreator(CreatorScope.current(database));
+          warnAboutMissingCreator("Materialized view", viewName, view.getCreator(), "its refreshes run");
           adoptEveryReadType(view);
 
           // Same replacement rule as the trigger above, and the same merge-path hole: a same-named view already
@@ -7120,6 +7243,9 @@ public class LocalSchema implements Schema {
         try {
           final JSONObject caDef = caJSON.getJSONObject(caName);
           final ContinuousAggregateImpl ca = ContinuousAggregateImpl.fromJSON(database, caDef);
+          if (!replaceExisting)
+            ca.setCreator(CreatorScope.current(database));
+          warnAboutMissingCreator("Continuous aggregate", caName, ca.getCreator(), "its refreshes run");
           aggregateTarget.put(caName, ca);
 
           // Crash recovery: if status is BUILDING, it was interrupted
@@ -7207,7 +7333,9 @@ public class LocalSchema implements Schema {
       final JSONObject extJSON = root.getJSONObject("extensions");
       for (final String extName : extJSON.keySet()) {
         // INTERNAL TO THE DATABASE THAT WROTE IT (issue #14339): THE INDEXES ONE OF ITS TRUNCATES OWES, WHICH AN IMPORT DOES NOT OWE
-        if (source == SchemaMemberSource.IMPORTED_FILE && PENDING_INDEX_REBUILD.equals(extName))
+        // SO ARE ITS LINKS (issue #15819): THE FILE HOLDS NO RID THAT GOES THROUGH THEM, AND THEY WOULD REPLACE THE ONES THIS DATABASE HAS,
+        // WHOSE RIDS WOULD THEN LEAD TO ANOTHER DATABASE
+        if (source == SchemaMemberSource.IMPORTED_FILE && (PENDING_INDEX_REBUILD.equals(extName) || DatabaseLinkTable.EXTENSION.equals(extName)))
           continue;
         try {
           extensionTarget.put(extName, extJSON.getJSONObject(extName));
@@ -7218,6 +7346,8 @@ public class LocalSchema implements Schema {
         }
       }
     }
+    if (stage == null)
+      extensions = extensionTarget;
 
     return failures;
   }
@@ -7274,8 +7404,7 @@ public class LocalSchema implements Schema {
     functionLibraries.values().removeIf(l -> l.getLanguage() != null);
     functionLibraries.putAll(stage.functionLibraries);
 
-    extensions.clear();
-    extensions.putAll(stage.extensions);
+    extensions = new LinkedHashMap<>(stage.extensions);
     reportedPendingIndexRebuildProblems.clear();
 
     migratedFileIds.clear();
@@ -7406,6 +7535,15 @@ public class LocalSchema implements Schema {
    * shipped to the followers like any other schema change instead of existing in the leader's file alone.
    */
   public void recordIndexStatisticsChange(final Runnable change) {
+    recordChange(change);
+  }
+
+  /**
+   * Runs {@code change}, the several steps of an {@code ALTER TYPE}, inside one schema recording session (issue #16013): the database
+   * write lock is held from the first step to the last, so no record is created while the type is between two of them. Unlike
+   * {@link #bulkChange}, an exception ends the session without publishing it: {@code change} throws only when it changed nothing.
+   */
+  public void recordTypeAlteration(final Runnable change) {
     recordChange(change);
   }
 
@@ -7705,7 +7843,7 @@ public class LocalSchema implements Schema {
     if (!extensionsToWrite.isEmpty()) {
       final JSONObject extJSON = new JSONObject();
       for (final Map.Entry<String, JSONObject> entry : extensionsToWrite.entrySet())
-        extJSON.put(entry.getKey(), entry.getValue());
+        extJSON.put(entry.getKey(), entry.getValue().copy());
       root.put("extensions", extJSON);
     }
 
@@ -9610,6 +9748,18 @@ public class LocalSchema implements Schema {
    */
   void typesChanged() {
     typesChangeSerial.incrementAndGet();
+  }
+
+  /**
+   * Has {@code provider} tell which types hold properties computed from the others, kept by every write of their records (issue
+   * #12592). It stays for the life of this schema, across its reloads. Setting the provider that is already set costs nothing.
+   */
+  public void setDerivedPropertiesProvider(final DerivedProperties.Provider provider) {
+    derivedPropertiesProvider = provider;
+  }
+
+  DerivedProperties.Provider getDerivedPropertiesProvider() {
+    return derivedPropertiesProvider;
   }
 
   /**

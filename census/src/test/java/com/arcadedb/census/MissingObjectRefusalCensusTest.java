@@ -107,6 +107,9 @@ class MissingObjectRefusalCensusTest {
       Map.entry("query/sql/parser/CreateTimeSeriesTypeStatement#columnType",
           "an unknown data type name in the statement, not a schema object: an InvalidArgumentException, the caller's mistake"),
       Map.entry("database/DatabaseContext#getContext", "no transaction context on the current thread: an engine invariant, a server fault"),
+      Map.entry("database/DatabaseLinks#databaseName",
+          "a stored RID names a database link that is gone: the data of this database is damaged or a link was removed under it, not a "
+              + "name a caller looked up (issue #15819)"),
       Map.entry("engine/LocalBucket#checkRestoreTargetIsFree",
           "the page a restore targets is past the end of its bucket: the precondition of the restore protocol, not a name looked up"),
       Map.entry("query/sql/parser/RebuildIndexStatement#buildIndex",
@@ -173,6 +176,8 @@ class MissingObjectRefusalCensusTest {
       Map.entry("server/http/ws/insert/WebSocketInsertSessionManager#resolveExternalTransaction", SESSION),
       Map.entry("postgres/PostgresNetworkExecutor#applySessionCommand", SESSION),
       Map.entry("postgres/PostgresNetworkExecutor#parseKeywordSetCommand", SESSION),
+      Map.entry("schema/CreatorScope#open", "the user who created a view or a trigger is gone: a permission refusal of its run, not an object "
+          + "of the database the caller looked up"),
       Map.entry("server/ServerControlPlane#dropUser", SERVER),
       Map.entry("server/security/ServerSecurity#addDatabaseToUser", SERVER),
       Map.entry("server/security/ServerSecurity#setUserPassword", SERVER),

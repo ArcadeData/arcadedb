@@ -34,8 +34,10 @@ import com.arcadedb.query.opencypher.ast.ReturnClause;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
 
 import java.util.LinkedHashMap;
@@ -70,6 +72,8 @@ public class LogicalPlan {
    */
   private final Map<String, LogicalNode> patternNodes;
   private final List<LogicalRelationship> relationships;
+  // By identity: see isAPathOfItsOwn()
+  private final Set<LogicalRelationship> pathsOfOneHop = Collections.newSetFromMap(new IdentityHashMap<>());
   private final List<WhereClause> whereFilters;
   /**
    * The inline property map of every node occurrence, paired with the plan variable it constrains,
@@ -189,11 +193,13 @@ public class LogicalPlan {
     // Named nodes are registered in the nodes map for AnchorSelector.
     // Anonymous nodes receive a synthetic name for relationship tracking only.
     final String[] nodeVars = new String[nodePatterns.size()];
+    boolean namesOnlyNewNodes = true;
     for (int i = 0; i < nodePatterns.size(); i++) {
       final NodePattern np = nodePatterns.get(i);
       final String variable = np.getVariable();
       nodeVars[i] = variable != null ? variable : "  __anon" + anonNodeCounter++;
 
+      namesOnlyNewNodes &= !patternNodes.containsKey(nodeVars[i]);
       final LogicalNode merged = mergeOccurrence(patternNodes.get(nodeVars[i]), nodeVars[i], np);
       patternNodes.put(nodeVars[i], merged);
       if (variable != null)
@@ -224,6 +230,8 @@ public class LogicalPlan {
           pathPattern.getPathVariable()
       );
       relationships.add(logicalRel);
+      if (relPatterns.size() == 1 && namesOnlyNewNodes)
+        pathsOfOneHop.add(logicalRel);
     }
   }
 
@@ -452,6 +460,11 @@ public class LogicalPlan {
    */
   public List<LogicalRelationship> getRelationships() {
     return relationships;
+  }
+
+  /** Whether the relationship is a path pattern by itself, and no path before it names one of its nodes. */
+  public boolean isAPathOfItsOwn(final LogicalRelationship relationship) {
+    return pathsOfOneHop.contains(relationship);
   }
 
   /**

@@ -40,6 +40,7 @@ import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
@@ -70,11 +71,14 @@ final class VectorGroupedSearch {
   private final LSMVectorIndex  index;
   private final VectorScorers   scorers;
   private final VectorExactScan exactScan;
+  private final VectorSearch    search;
 
-  VectorGroupedSearch(final LSMVectorIndex index, final VectorScorers scorers, final VectorExactScan exactScan) {
+  VectorGroupedSearch(final LSMVectorIndex index, final VectorScorers scorers, final VectorExactScan exactScan,
+      final VectorSearch search) {
     this.index = index;
     this.scorers = scorers;
     this.exactScan = exactScan;
+    this.search = search;
   }
 
   /**
@@ -113,8 +117,7 @@ final class VectorGroupedSearch {
    * and the walk does not stop on filled caps before it was offered that many ({@link GroupedCandidates#minRows}), which
    * a restricted search with its few groups would otherwise do: the candidates then hold the rows the ungrouped search
    * would rerank, plus the widened members of each group past them, so grouping costs no recall the plain search has on
-   * the rows the walk reaches (only the plain search falls back to a scan for a row the graph leaves unreachable, issue
-   * #3722).
+   * the rows the walk reaches. The rows it does not reach are scored when it runs dry before the caps are full (issue #15910).
    * <p>
    * A restricted search (issue #8002) is asked to fill a fixed set of groups, so there is no group count to widen: only
    * the members per group are.
@@ -263,7 +266,7 @@ final class VectorGroupedSearch {
       final int maxRows = (int) Math.min((long) limit * groupSize,
           Math.max(index.vectorIndex().size(), 0) + (long) index.deltaBuffer().deltaSize() + LSMVectorIndex.pendingCount(overlay));
       // The members of the allow-list in this bucket (issue #11765); see searchNeighbors
-      final Set<RID> allowedRIDs = index.allowListShare(allowList, maxRows, GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY,
+      final Set<RID> allowedRIDs = search.allowListShare(allowList, maxRows, GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY,
           guard);
       if (allowedRIDs != null && allowedRIDs.isEmpty() && !allowList.isEmpty())
         return Collections.emptyList();
@@ -352,7 +355,7 @@ final class VectorGroupedSearch {
         // (issue #5761). The group cap is applied to the score-ordered output below instead.
         // The first pass of a predicate an index can list is given up for the listing once it proves the predicate selective,
         // as on the ungrouped path (issue #10921)
-        LiveVectorBitsFilter bitsFilter = index.walkFilter(allowedRIDs, ordinalMap, overlay, guard, effectiveEfSearch,
+        LiveVectorBitsFilter bitsFilter = search.walkFilter(allowedRIDs, ordinalMap, overlay, guard, effectiveEfSearch,
             GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY);
 
         final ScoreFunction.ExactScoreFunction exactScoreFunction = scorer instanceof final BinaryQueryScorer binary ?
@@ -376,7 +379,8 @@ final class VectorGroupedSearch {
           // Only the first pass may be given up: it has admitted nothing yet, and the passes that resume it walk a predicate
           // the first pass found broad enough
           try {
-            firstPass = searcher.search(ssp, effectiveEfSearch, effectiveEfSearch, 0.0f, 0.0f, bitsFilter);
+            firstPass = searcher.search(ssp, effectiveEfSearch, effectiveEfSearch, LSMVectorIndex.NO_SCORE_FLOOR,
+                LSMVectorIndex.NO_SCORE_FLOOR, bitsFilter);
             bitsFilter.disarm();
           } catch (final LiveVectorBitsFilter.SelectiveWalkException e) {
             pool.discard(searcher);
@@ -396,13 +400,13 @@ final class VectorGroupedSearch {
         }
 
         final GroupedSearchState state;
-        int passes = 1;
+        // The output of every pass, for the completion of a walk that ran dry
+        final List<SearchResult> passes = new ArrayList<>();
         // Issue #6559 item 1: whether a short answer is actionable depends on whether the candidate budget cut the
         // walk short while the graph still had more to give - the case raising efSearch actually fixes - or the
-        // walk simply ran out of graph to visit, whether because the corpus genuinely holds fewer than `limit`
-        // distinct groupBy values (the common, expected case) or because the graph is degraded (issue #3722's case,
-        // for which the plain k-NN path self-heals via bruteForceScan but the grouped path deliberately does not -
-        // see this method's javadoc for why). Either way "raise efSearch" is the wrong advice there.
+        // walk simply ran out of graph to visit because the corpus holds fewer than `limit` distinct groupBy values,
+        // where "raise efSearch" is the wrong advice. (A walk that ran dry with rows of the graph left out is completed by
+        // completeDryWalk, issue #15910.)
         //
         // Two independent signals feed that, both needed:
         //  - a pass that came back short of the beam (returned < effectiveEfSearch) means the walk hit dead ends -
@@ -424,9 +428,11 @@ final class VectorGroupedSearch {
 
           SearchResult searchResult = firstPass != null ?
               firstPass :
-              searcher.search(ssp, effectiveEfSearch, effectiveEfSearch, 0.0f, 0.0f, bitsFilter);
+              searcher.search(ssp, effectiveEfSearch, effectiveEfSearch, LSMVectorIndex.NO_SCORE_FLOOR,
+                  LSMVectorIndex.NO_SCORE_FLOOR, bitsFilter);
           while (true) {
             final int returned = searchResult.getNodes().length;
+            passes.add(searchResult);
             examined += returned;
             // Summed over the passes, not read off the last one: resume() continues the same walk, and it is the
             // whole walk this query paid for that the delta budget is measured against (issue #6797).
@@ -435,20 +441,21 @@ final class VectorGroupedSearch {
 
             if (state.isFull())
               break;
-            // A restricted search (issue #8002) has nothing to gain past its distance bound. Tested on the NEAREST
-            // candidate of the pass, not its farthest: a resumed pass mostly moves outward, but it expands nodes the
-            // previous one left on the frontier and can surface a candidate nearer than that pass's tail (see
-            // finish()). Once even a pass's best is past the bound, the walk has moved beyond it.
-            if (returned > 0 && maxDistance != Float.POSITIVE_INFINITY
-                && LSMVectorIndex.scoreToDistance(index.getMetadata().similarityFunction, searchResult.getNodes()[0].score) >= maxDistance)
-              break;
             // A pass that could not fill its beam ran the candidate queue dry: the reachable graph is
             // exhausted and no further pass can add anything. This is also what makes the loop terminate -
-            // every pass that does not break here grew `examined` by a full beam.
+            // every pass that does not break here grew `examined` by a full beam. Tested before the distance bound: a row the
+            // walk could not reach may be within it.
             if (returned < effectiveEfSearch) {
               walkRanDry = true;
               break;
             }
+            // A restricted search (issue #8002) has nothing to gain past its distance bound. Tested on the NEAREST
+            // candidate of the pass, not its farthest: a resumed pass mostly moves outward, but it expands nodes the
+            // previous one left on the frontier and can surface a candidate nearer than that pass's tail (see
+            // finish()). Once even a pass's best is past the bound, the walk has moved beyond it.
+            if (maxDistance != Float.POSITIVE_INFINITY
+                && LSMVectorIndex.scoreToDistance(index.getMetadata().similarityFunction, searchResult.getNodes()[0].score) >= maxDistance)
+              break;
             if (examined >= candidateBudget)
               break;
 
@@ -458,7 +465,6 @@ final class VectorGroupedSearch {
             // resume() continues this same walk - the visited set and the candidate queue survive - so the
             // next pass returns strictly new nodes, further from the query than everything already seen.
             searchResult = searcher.resume(effectiveEfSearch, effectiveEfSearch);
-            passes++;
           }
           walked = true;
         } finally {
@@ -472,6 +478,20 @@ final class VectorGroupedSearch {
         // examined can never exceed graphSize - every pass contributes only nodes resume() had not already visited -
         // so reaching it here means every reachable node was walked, whichever break fired.
         final boolean graphExhausted = walkRanDry || examined >= graphSize;
+
+        // Caps left open by a walk that ran dry may be owed rows the graph could not lead it to (issue #15910)
+        if (walkRanDry && !state.isFull()) {
+          final List<Pair<RID, Float>> everyRow = completeDryWalk(passes, examined, scorer, allowedRIDs, ordinalMap, deltaSnapshot,
+              overlay, guard);
+          if (everyRow != null) {
+            index.metrics().incrementBruteForceScans();
+            if (candidates != null)
+              candidates.restart();
+            final GroupedSearchState completed = new GroupedSearchState(limit, groupSize, onlyGroups, maxDistance, maxRows,
+                allowedRIDs, groupKeyResolver, scorer, deltaSnapshot, candidates, guard);
+            return offerScored("completed walk", everyRow, completed, limit, groupSize, guard);
+          }
+        }
 
         // The walk is over - the groups filled, the reachable graph ran out, or the candidate budget did. Whatever
         // is left in the cursor is further from the query than every graph candidate examined, so it is exactly what
@@ -492,19 +512,18 @@ final class VectorGroupedSearch {
           if (graphExhausted) {
             // Issue #6559 item 1/4: the walk ran the reachable graph dry rather than hitting the candidate budget -
             // raising efSearch cannot add candidates that do not exist. Counted separately so it does not pin the
-            // actionable counter high on ordinary low-cardinality groupBy data, and so a degraded graph (issue
-            // #3722) that quietly starves a grouped query leaves a trace instead of none at all.
+            // actionable counter high on ordinary low-cardinality groupBy data.
             index.metrics().incrementGroupedSearchesGroupsUnavailable();
             LogManager.instance()
                 .log(index, Level.FINE,
-                    "Vector grouped search on index %s filled only %d of %d groups after %d pass(es) - the reachable graph ran out of candidates rather than the candidate budget, so raising efSearch will not help; either the corpus/allow-list has fewer than %d distinct groups, or REBUILD INDEX if that is unexpected",
-                    index.getName(), state.distinctGroups(), requestedGroups, passes, requestedGroups);
+                    "Vector grouped search on index %s filled only %d of %d groups after %d pass(es) - the graph ran out of candidates rather than the candidate budget, so raising efSearch will not help: the corpus/allow-list has fewer than %d distinct groups",
+                    index.getName(), state.distinctGroups(), requestedGroups, passes.size(), requestedGroups);
           } else {
             index.metrics().incrementGroupedSearchesShortOfLimit();
             LogManager.instance()
                 .log(index, Level.FINE,
                     "Vector grouped search on index %s filled only %d of %d groups after %d pass(es) - raise efSearch for wider group coverage",
-                    index.getName(), state.distinctGroups(), requestedGroups, passes);
+                    index.getName(), state.distinctGroups(), requestedGroups, passes.size());
           }
         }
 
@@ -514,7 +533,7 @@ final class VectorGroupedSearch {
                 Vector grouped search returned %d results in %d group(s) over %d pass(es) (graphSize=%d, limit=%d, \
                 groupSize=%d, %d row(s) merged from a %d-entry delta buffer, skipped: %d out of bounds, \
                 %d deleted/null, %d group full, %d unresolved group, %d duplicate)""",
-                results.size(), state.distinctGroups(), passes, graphSize, limit, groupSize, state.mergedFromDelta(),
+                results.size(), state.distinctGroups(), passes.size(), graphSize, limit, groupSize, state.mergedFromDelta(),
                 deltaSnapshot.size(), state.outOfBounds, state.deletedOrNull, state.groupFull, state.unresolvedGroup,
                 state.duplicates);
         return results;
@@ -570,6 +589,61 @@ final class VectorGroupedSearch {
   }
 
   /**
+   * Every row of the graph a walk that ran dry owes its caps, nearest first: the rows its passes returned, and the ones they left
+   * out, scored here (issue #15910). Null when the walk left none out, which is what a healthy graph answers.
+   * <p>
+   * A walk follows directed edges from the few nodes its descent ends on, so it cannot return a node of layer 0 those do not lead
+   * to, and JVector drops for good a candidate that ties with the worst one it keeps, in the layers above as well. Both are rare
+   * until many vectors score alike, as the one-bit codes of a BINARY index of few dimensions do. A node no layer leads to is
+   * served from the delta buffer, which the caller merges, and is not counted as left out.
+   * <p>
+   * The caps are first-come-first-served, so the caller has to offer these rows from the start: appended to what the walk already
+   * offered, a nearer row would find its slot taken. The rows the walk returned keep the score it gave them. The cost is one look
+   * at each ordinal the walk did not return, which a walk that ran dry has mostly paid already, and one vector for each row left out.
+   */
+  private List<Pair<RID, Float>> completeDryWalk(final List<SearchResult> passes, final int returned, final CandidateScorer scorer,
+      final Set<RID> allowedRIDs, final int[] ordinalMap, final List<DeltaVectorEntry> deltaSnapshot,
+      final TransactionVectorOverlay overlay, final WorkGuard guard) {
+    if (returned >= ordinalMap.length)
+      return null;
+
+    final BitSet offered = new BitSet(ordinalMap.length);
+    for (final SearchResult pass : passes)
+      for (final SearchResult.NodeScore node : pass.getNodes())
+        offered.set(node.node);
+
+    final RidHashSet buffered = new RidHashSet(deltaSnapshot.size());
+    for (final DeltaVectorEntry entry : deltaSnapshot)
+      buffered.add(entry.rid);
+
+    final List<Pair<RID, Float>> rows = new ArrayList<>();
+    int looked = 0;
+    for (int ordinal = offered.nextClearBit(0); ordinal < ordinalMap.length; ordinal = offered.nextClearBit(ordinal + 1)) {
+      guard.checkPeriodically(++looked);
+      exactScan.scoreOrdinal(ordinal, scorer, allowedRIDs, rows, ordinalMap, buffered, overlay);
+    }
+    if (rows.isEmpty())
+      return null;
+    LogManager.instance()
+        .log(index, Level.FINE, "Vector grouped search on index %s: the walk returned %d rows and left out %d, scored directly",
+            index.getName(), returned, rows.size());
+
+    final VectorLocationIndex locations = index.vectorIndex();
+    for (final SearchResult pass : passes)
+      for (final SearchResult.NodeScore node : pass.getNodes()) {
+        if (node.node >= ordinalMap.length)
+          continue;
+        final int vectorId = ordinalMap[node.node];
+        final RID rid = locations.getRid(vectorId);
+        if (rid != null && (overlay == null || !overlay.supersedes(rid)))
+          rows.add(index.scoredNeighbor(rid, vectorId, locations,
+              LSMVectorIndex.scoreToDistance(index.getMetadata().similarityFunction, node.score)));
+      }
+    rows.sort(Comparator.comparing(Pair::getSecond));
+    return rows;
+  }
+
+  /**
    * Answers a grouped search by its pre-filter plan (issue #6514).
    */
   private List<Pair<RID, Float>> answerGroupedByPreFilter(final PreFilterPlan preFilter, final CandidateScorer scorer,
@@ -597,11 +671,10 @@ final class VectorGroupedSearch {
    * {@link GroupedSearchState#admit} bookkeeping {@link #admitGroupedCandidates} applies to graph-walk output - the
    * two plans can therefore never disagree about which candidates the group cap keeps.
    * <p>
-   * Like the graph-walk path it merges the delta buffer into the same rank-ordered stream (issue #6501) and skips
-   * the issue #3722 brute-force fallback; see {@link LSMVectorIndex#findNeighborsFromVectorGrouped}'s javadoc for why the two are
-   * decided differently. Merging matters more here, not less: an allow-list is usually a set of records the caller
-   * just wrote, so "narrow enough to reach this plan" and "still in the delta buffer" are the same query, and this
-   * plan used to answer it empty.
+   * Like the graph-walk path it merges the delta buffer into the same rank-ordered stream (issue #6501).
+   * Merging matters more here, not less: an allow-list is usually a set of records the caller just wrote, so "narrow
+   * enough to reach this plan" and "still in the delta buffer" are the same query, and this plan used to answer it
+   * empty.
    * <p>
    * The candidates an index listed for a predicate it does not answer whole are scored without a test, and admitted as
    * members only: {@link GroupedSearchState#admit} tests each in rank order, so a record is loaded only for a candidate the
@@ -636,11 +709,22 @@ final class VectorGroupedSearch {
       exactScan.scoreOrdinal(candidates[i], scorer, scoredRIDs, scored, ordinalMap, seenRIDs, overlay);
     }
     scored.sort(Comparator.comparing(Pair::getSecond));
-
     final GroupedSearchState state = new GroupedSearchState(limit, groupSize, onlyGroups, maxDistance, maxRows, members,
         groupKeyResolver, scorer, deltaSnapshot, rerankCandidates, guard);
+    return offerScored(plan, scored, state, limit, groupSize, guard);
+  }
+
+  /**
+   * Offers {@code scored}, every row of the graph a plan can answer with sorted nearest first, to the group cap of
+   * {@code state}, which no row was offered to yet, with the delta buffer merged into the same stream.
+   */
+  private List<Pair<RID, Float>> offerScored(final String plan, final List<Pair<RID, Float>> scored, final GroupedSearchState state,
+      final int limit, final int groupSize, final WorkGuard guard) {
+    int offered = 0;
     for (final Pair<RID, Float> candidate : scored) {
-      if (state.isFull() || candidate.getSecond() >= maxDistance)
+      // The group key of each candidate costs a record read
+      guard.checkPeriodically(++offered);
+      if (state.isFull() || candidate.getSecond() >= state.maxDistance)
         break;
       state.drainDeltaUpTo(candidate.getSecond());
       if (state.isFull())
@@ -653,8 +737,8 @@ final class VectorGroupedSearch {
     if (state.mergedFromDelta() > 0)
       index.metrics().incrementGroupedSearchesMergingDelta();
 
-    final int requestedGroups = rerankCandidates == null ? limit : rerankCandidates.requestedGroups;
-    if (onlyGroups == null && state.distinctGroups() < requestedGroups) {
+    final int requestedGroups = state.rerankCandidates == null ? limit : state.rerankCandidates.requestedGroups;
+    if (state.onlyGroups == null && state.distinctGroups() < requestedGroups) {
       // Issue #6559 item 1: this plan has no efSearch/candidate-budget concept at all - every allow-listed candidate
       // is scored up front - so a shortfall here is never the "raise efSearch" case groupedSearchesShortOfLimit
       // means on the graph-walk plan. It counts under groupedSearchesGroupsUnavailable instead, alongside that
@@ -806,6 +890,13 @@ final class VectorGroupedSearch {
       this.requestedGroups = requestedGroups;
       this.minRows = minRows;
       this.spareRows = minRows;
+    }
+
+    /** Forgets what was offered, before the rows are offered again from the start (issue #15910). */
+    private void restart() {
+      groupKeys.clear();
+      truncated = false;
+      spareRows = minRows;
     }
   }
 

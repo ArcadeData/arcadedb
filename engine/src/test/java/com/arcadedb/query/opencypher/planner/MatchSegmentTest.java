@@ -126,7 +126,14 @@ class MatchSegmentTest extends TestHelper {
         Arguments.of("MATCH (a:A) WITH a MATCH p = (a)-[:R]->(b) RETURN p",
             List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.PATH_VARIABLE))),//
         Arguments.of("MATCH (a:A) WITH a MATCH (a)-[r:R {w: 1}]->(b) RETURN b",
-            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.FIXED_LENGTH_RELATIONSHIP_FILTER))),//
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
+        // the filter of a relationship reads the input row, or a name another hop binds
+        Arguments.of("MATCH (a:A) WITH a, a.x AS x MATCH (a)-[r:R {w: x}]->(b) RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
+        Arguments.of("MATCH (a:A) WITH a MATCH (b)-[r:R WHERE r.w = a.x]->(c)-[:R]->(a) RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
+        Arguments.of("MATCH (a:A) WITH a MATCH (a)-[r:R]->(b)-[s:R WHERE s.w = r.w]->(c) RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN))),//
         Arguments.of("MATCH (a:A) WITH a MATCH (a:A:B)-[:R]->(b) RETURN b",
             List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.LABEL_CONJUNCTION))),//
         Arguments.of("MATCH (a:A) WITH a OPTIONAL MATCH (a)-[:R]->(b) RETURN b",
@@ -155,6 +162,25 @@ class MatchSegmentTest extends TestHelper {
     }
   }
 
+  /** The body of a subquery starts from a row of the enclosing statement, whose names its first MATCH finds bound (#15593). */
+  @Test
+  void aBodyStartsFromTheNamesOfItsSeed() {
+    final CypherStatement body = parse("MATCH (a)-[:R]->(b) WITH b MATCH (b)-[:S]->(a) RETURN a");
+
+    final List<MatchSegment> global = MatchSegment.ofBody(body, Set.of("a", "x"), true);
+    assertThat(global).hasSize(2).allMatch(MatchSegment::readsInputRows);
+    assertThat(global.get(0).boundNodes()).containsExactly("a");
+    assertThat(global.get(0).boundNames()).containsExactlyInAnyOrder("a", "x");
+    // A WITH that does not list a global name leaves it readable, one after an importing WITH drops it
+    assertThat(global.get(1).boundNames()).containsExactlyInAnyOrder("a", "x", "b");
+    assertThat(global.get(1).boundNodes()).containsExactlyInAnyOrder("a", "b");
+    assertThat(MatchSegment.ofBody(body, Set.of("a", "x"), false).get(1).boundNodes()).containsExactly("b");
+
+    // With no name to read either, its rows still come from the seed row
+    assertThat(MatchSegment.ofBody(parse("MATCH (a:A) RETURN a"), Set.of(), false).getFirst().readsInputRows()).isTrue();
+    assertThat(MatchSegment.of(parse("MATCH (a:A) RETURN a")).getFirst().readsInputRows()).isFalse();
+  }
+
   /** The route of the first segment of a statement that writes (#15799). */
   static Stream<Arguments> routesOfAWrite() {
     return Stream.of(//
@@ -166,15 +192,15 @@ class MatchSegmentTest extends TestHelper {
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) FOREACH (x IN [n] | DELETE x)", LegacyRoute.WRITES_IN_A_BODY),//
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) CALL (n) { SET n.x = 1 } RETURN k", LegacyRoute.WRITES_IN_A_BODY),//
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) SET n.x = my.own(k)", LegacyRoute.WRITES_IN_A_BODY),//
-        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n DELETE n", LegacyRoute.DELETE_BEHIND_A_WITH),//
-        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n AS m, k DETACH DELETE m", LegacyRoute.DELETE_BEHIND_A_WITH),//
-        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n, k UNWIND [1] AS x DELETE n", LegacyRoute.DELETE_BEHIND_A_WITH),//
-        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n LOAD CSV FROM 'f' AS x DELETE n", LegacyRoute.DELETE_BEHIND_A_WITH),//
-        Arguments.of("UNWIND [1] AS k MATCH (a:A {id: k})-[r:R]->(b) WITH r DELETE r", LegacyRoute.DELETE_BEHIND_A_WITH),//
-        Arguments.of("UNWIND [1] AS k MATCH (a:A {id: k})-[r:R]->(b) WITH r, k MATCH (m:B {id: k}) DELETE r", LegacyRoute.DELETE_BEHIND_A_WITH),//
-        Arguments.of("MATCH (a:A) WITH a MATCH (b:B {id: a.id}) WITH a, b DELETE b", LegacyRoute.DELETE_BEHIND_A_WITH),//
-        Arguments.of("MATCH (a:A)-[r:R]->(b)-[:R]->(c) WITH r DELETE r", LegacyRoute.DELETE_BEHIND_A_WITH),//
-        // each node is read once, the DELETE waits for its input, or the WITH reads every row first
+        // a DELETE waits for the rows after it, behind a WITH or not (#15817)
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n DELETE n", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n AS m, k DETACH DELETE m", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n, k UNWIND [1] AS x DELETE n", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n LOAD CSV FROM 'f' AS x DELETE n", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (a:A {id: k})-[r:R]->(b) WITH r DELETE r", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (a:A {id: k})-[r:R]->(b) WITH r, k MATCH (m:B {id: k}) DELETE r", null),//
+        Arguments.of("MATCH (a:A) WITH a MATCH (b:B {id: a.id}) WITH a, b DELETE b", null),//
+        Arguments.of("MATCH (a:A)-[r:R]->(b)-[:R]->(c) WITH r DELETE r", null),//
         Arguments.of("MATCH (n:A) WITH n DELETE n", null),//
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) DELETE n", null),//
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n, k MATCH (m:B {id: k}) DELETE m", null),//
