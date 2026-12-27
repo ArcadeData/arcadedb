@@ -1111,7 +1111,7 @@ public enum GlobalConfiguration {
   OPENCYPHER_ID_BUCKET_BITS("arcadedb.opencypher.idBucketBits", SCOPE.JVM,
       """
       Number of bits reserved for the bucketId when packing a RID into the numeric value returned by the OpenCypher id() function (and SQL's .asCypherRID() method). \
-      Out of the 63 usable bits (the sign bit is always kept clear to preserve the Neo4j id(n) >= 0 semantics), this many go to the bucketId and the rest to the \
+      Out of the 63 usable bits (the sign bit is set only for a record of a linked database, to preserve the Neo4j id(n) >= 0 semantics), this many go to the bucketId and the rest to the \
       record position within the bucket. The default of 16 allows up to 65536 buckets and ~1.4e14 positions per bucket, covering the vast majority of use cases. \
       Increase it for databases with many buckets, decrease it for buckets holding a very high number of records. Must be between 1 and 31. \
       Changing this value alters the numeric id() output, so encode and decode must use the same setting.""",

@@ -210,6 +210,19 @@ public final class CreatorScope implements AutoCloseable {
       return user.getAccessState();
     }
 
+    /**
+     * What the body or the view reads through a database link is read with the grants the creator has there (issue #15819). A trigger of
+     * that database with no creator recorded runs as the caller there too, who can have no access to it.
+     */
+    @Override
+    public SecurityDatabaseUser onDatabase(final Database other) {
+      final SecurityDatabaseUser there = user.onDatabase(other);
+      if (there == null)
+        return null;
+      final SecurityDatabaseUser callerThere = caller != null ? caller.onDatabase(other) : null;
+      return new Creator(there, caller != null && callerThere == null ? new Stranger(caller.getName()) : callerThere, trigger, readTimeout);
+    }
+
     @Override
     public String getName() {
       return user.getName();
@@ -223,6 +236,39 @@ public final class CreatorScope implements AutoCloseable {
     @Override
     public long getReadTimeout() {
       return readTimeout;
+    }
+  }
+
+  /** A user in a database it has no access to. */
+  private record Stranger(String name) implements SecurityDatabaseUser {
+    @Override
+    public boolean requestAccessOnDatabase(final DATABASE_ACCESS access) {
+      return false;
+    }
+
+    @Override
+    public boolean requestAccessOnFile(final int fileId, final ACCESS access) {
+      return false;
+    }
+
+    @Override
+    public boolean requestAccessOnType(final String typeName, final ACCESS access) {
+      return false;
+    }
+
+    @Override
+    public String getName() {
+      return name;
+    }
+
+    @Override
+    public long getResultSetLimit() {
+      return -1L;
+    }
+
+    @Override
+    public long getReadTimeout() {
+      return -1L;
     }
   }
 }

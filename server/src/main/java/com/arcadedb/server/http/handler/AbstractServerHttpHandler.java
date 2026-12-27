@@ -1875,6 +1875,11 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
       return new ErrorClassification(400, "Cannot execute command", buildRefused, null, ErrorLogKind.USER);
     }
 
+    // The reason goes in the label: 'detail' is concealed in production mode, and the client has to be told what to do (issue #15819)
+    final LinkedRecordsNotSupportedException linkedRecords = firstOf(e, cause, LinkedRecordsNotSupportedException.class);
+    if (linkedRecords != null)
+      return new ErrorClassification(400, linkedRecords.getMessage(), linkedRecords, null, ErrorLogKind.USER);
+
     // A change of a server setting the server or a plugin refused (issues #9749 and #15046). The refusal is worded for the
     // operator who asked for the change, an administrator, and it goes in the label, not only in 'detail': detail is concealed in
     // production mode, and the generic "Cannot execute command" told the operator neither which setting nor which value is
