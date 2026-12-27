@@ -166,6 +166,15 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
    They all need one capability: the optimizer plans a `MATCH` whose variables can be bound by rows from outside, not only the first `MATCH` of a statement. This item is expected to split into several PRs, one per kind of input.
 3. Properties and `WHERE` on a fixed-length relationship (line 307). `VarLengthExpand` already handles them, so the fixed-length expand gets the same filter.
 
+   **Done in step 3f:** `ExpandAll` and `ExpandInto` test the property map and the `WHERE` of their relationship, before the far node is loaded unless the `WHERE` reads it. The route `FIXED_LENGTH_RELATIONSHIP_FILTER` is gone. What it needed:
+   - a filter reads the names of the input row, its own relationship and, in a `WHERE`, both ends of its hop. A filter that reads another name of the same pattern stays on the steps (`RELATIONSHIP_FILTER_READS_THE_PATTERN`), as the order of the hops is the optimizer's to choose. The gate judges each run of `MATCH` clauses by itself;
+   - `EdgeIndexSeek` and `EdgeTypeScan` start from a property map too, also for an anonymous relationship, which gets a name no query can write when a later hop of its clause must not use it again;
+   - a seek of an index prefix was left out in a statement that writes. It reads its entries first when the statement writes a column of the index (#15858), so it is allowed now, for a `WHERE` after the pattern too. An untyped hop next to the seek rules it out only when the schema has a unidirectional type;
+   - a hop with a filter is never served by a graph view, which holds no relationship properties;
+   - the estimates count a tenth of the relationships per entry of a map and half for a `WHERE`.
+
+   One answer changes: the steps read the far node as null in the `WHERE` of a relationship, so `MATCH (a)-[r:R WHERE r.w = b.id]->(b)` found nothing. It now finds the rows.
+
 **Tier 2: whole legacy steps.**
 
 4. `OPTIONAL MATCH` (line 265). Deletes `OptionalMatchStep`.
