@@ -25,7 +25,10 @@ import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.event.BeforeRecordReadListener;
+import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.RunningQueryRegistry;
 import com.arcadedb.query.sql.executor.ResultSet;
 
 import org.junit.jupiter.api.Test;
@@ -39,6 +42,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A READ trigger, or a read listener, runs once for each record a lookup by key returns, after the lookup has settled on its records:
@@ -108,6 +112,26 @@ class ReadTriggerOnKeyLookupTest extends TestHelper {
     }
     assertThat(calls.get()).isEqualTo(1);
     assertThat(database.countType("L", false)).isEqualTo(1);
+  }
+
+  @Test
+  void noListenerStartsOnceTheStatementIsCancelled() {
+    final AtomicInteger calls = new AtomicInteger();
+    final RunningQueryRegistry registry = new RunningQueryRegistry();
+    try (final RunningQuery statement = registry.register(database.getName(), "admin", "test", null, null, RunningQuery.Client.NONE)) {
+      final AfterRecordReadListener listener = record -> {
+        calls.incrementAndGet();
+        statement.terminate("root");
+        return record;
+      };
+      database.getSchema().getType("P").getEvents().registerListener(listener);
+      try {
+        assertThatThrownBy(() -> rows("sql", "SELECT FROM P WHERE name IN ['a', 'b']")).isInstanceOf(QueryTerminatedException.class);
+      } finally {
+        database.getSchema().getType("P").getEvents().unregisterListener(listener);
+      }
+    }
+    assertThat(calls.get()).isEqualTo(1);
   }
 
   @Test

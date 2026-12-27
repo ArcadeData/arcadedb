@@ -2721,10 +2721,7 @@ public class PageManager extends LockContext {
     synchronized (publicationGate) {
       // Joining a publication in flight never waits: no hold can be granted while one is, and a nested call (the reentrant lock of
       // publishPages) waiting for a hold that waits for its own outer publication would stall both
-      // Nor does a thread that holds the publications off itself: holds are reentrant. The readers holding them check the sequence this
-      // moves, and give their read up
-      if (publicationsInFlight == 0 && (publicationHolds > 0 || publicationHoldsWaiting > 0)
-          && !publicationHolders.contains(Thread.currentThread()))
+      if (publicationsInFlight == 0 && (publicationHolds > 0 || publicationHoldsWaiting > 0))
         awaitPublicationHoldsReleased();
       if (publicationsInFlight++ == 0)
         ++publicationSequence;
@@ -2763,6 +2760,17 @@ public class PageManager extends LockContext {
         --publicationsOverdue;
       if (interrupted)
         Thread.currentThread().interrupt();
+    }
+  }
+
+  /**
+   * Whether the calling thread is inside {@link #callWithPublicationsHeld}: a commit it makes there is refused before it takes any lock
+   * ({@code TransactionContext.commit1stPhase}).
+   */
+  public boolean isHoldingPublications() {
+    synchronized (publicationGate) {
+      // A handful at most: the reads in their last attempt at this moment
+      return publicationHolds > 0 && publicationHolders.contains(Thread.currentThread());
     }
   }
 

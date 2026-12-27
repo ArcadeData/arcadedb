@@ -37,6 +37,9 @@ import java.util.Set;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public final class DeferredReadEvents {
+  // For tests: called in the middle of a lookup, on its thread, each time it loads a record whose events are kept back
+  private static volatile Runnable                recordLoadedObserver;
+
   private final DatabaseInternal                  database;
   private final DatabaseContext.DatabaseContextTL context;
   // The very instances whose events were kept back: a record of the transaction's cache, for which no event fires, is not one
@@ -60,10 +63,18 @@ public final class DeferredReadEvents {
     outer = null;
   }
 
+  /** For tests only: null removes it. */
+  public static void setRecordLoadedObserver(final Runnable observer) {
+    recordLoadedObserver = observer;
+  }
+
   void add(final Record record) {
     if (records == null)
       records = Collections.newSetFromMap(new IdentityHashMap<>());
     records.add(record);
+    final Runnable observer = recordLoadedObserver;
+    if (observer != null)
+      observer.run();
   }
 
   /** Whether no event was kept back: there is nothing to fire. */

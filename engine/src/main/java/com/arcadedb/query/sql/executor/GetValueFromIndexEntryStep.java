@@ -459,7 +459,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
 
         if (!consistentTried && prevStep instanceof FetchFromIndexStep indexStep && indexStep.isPointLookup()) {
           consistentTried = true;
-          consistentRows = fireReadEvents(loadPointLookup(context, indexStep, nRecords, guard));
+          consistentRows = fireReadEvents(loadPointLookup(context, indexStep, nRecords, guard), guard);
         }
         if (consistentRows != null) {
           nextItem = consistentRows.pollFirst();
@@ -521,7 +521,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
                 if (nextItem == null) {
                   // A range scan reads its entries as it goes, so only an entry whose record is gone is reconciled (#9369). A row
                   // found again is held to the range too: its RID may now name a record a commit wrote outside it (issue #11790)
-                  for (final Result row : fireReadEvents(new ArrayDeque<>(reconcile(indexStep, key, rid, context, guard))))
+                  for (final Result row : fireReadEvents(new ArrayDeque<>(reconcile(indexStep, key, rid, context, guard)), guard))
                     if (rangeRowStillMatches(indexStep, row, key))
                       recovered.add(row);
                   nextItem = recovered.pollFirst();
@@ -1126,13 +1126,15 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
    * The rows to serve of what a read against one committed state loaded. The read events run code of the application, which may commit:
    * they fire here, once, and not while the read compares commits or holds them off.
    */
-  private ArrayDeque<Result> fireReadEvents(final ArrayDeque<Result> loaded) {
+  private ArrayDeque<Result> fireReadEvents(final ArrayDeque<Result> loaded, final WorkGuard guard) {
     final DeferredReadEvents events = deferredReadEvents;
     deferredReadEvents = null;
     if (loaded == null || events == null || events.isEmpty())
       return loaded;
     final ArrayDeque<Result> rows = new ArrayDeque<>(loaded.size());
     for (final Result row : loaded) {
+      // a statement cancelled or past its deadline starts no other listener (#9893)
+      guard.check();
       final Document read = row.getElement().orElse(null);
       final Document served = (Document) events.fire(read);
       if (served == read)
