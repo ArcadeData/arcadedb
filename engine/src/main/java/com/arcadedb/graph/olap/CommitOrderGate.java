@@ -161,8 +161,12 @@ final class CommitOrderGate {
             // thread's change. Keep draining up to this thread's own place, then throw the first Error
             if (error == null)
               error = e;
-            else if (e != error)
-              error.addSuppressed(e);
+            else
+              try {
+                error.addSuppressed(e);
+              } catch (final IllegalArgumentException selfSuppression) {
+                // The same Error instance again: it is already the one being thrown
+              }
           } finally {
             head.handled = true;
             any = true;
