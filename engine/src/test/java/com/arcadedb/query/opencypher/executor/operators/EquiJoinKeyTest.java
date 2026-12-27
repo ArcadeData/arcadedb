@@ -103,6 +103,20 @@ class EquiJoinKeyTest {
   }
 
   /**
+   * Regression: #16132. A long equals the double it rounds to, which narrows once more: next to the midpoint of two floats the two narrow
+   * to different ones, so the long, and its text, have no key by float. Everywhere else they share the key of the double.
+   */
+  @Test
+  void aLongThatNarrowsToAnotherFloatThanItsDoubleIsNotHashedByFloat() {
+    final EquiJoinKey.FloatReading declared = EquiJoinKey.FloatReading.DECLARED;
+    final long pastMidpoint = (1L << 60) + (1L << 36) + 1;
+    assertThat((float) pastMidpoint).isNotEqualTo((float) (double) pastMidpoint);
+    assertThat(EquiJoinKey.canonicalValue(pastMidpoint, declared)).isSameAs(EquiJoinKey.UNHASHABLE);
+    assertThat(EquiJoinKey.canonicalValue("" + pastMidpoint, declared)).isSameAs(EquiJoinKey.UNHASHABLE);
+    assertThat(EquiJoinKey.canonicalValue(1L << 60, declared)).isEqualTo(EquiJoinKey.canonicalValue((double) (1L << 60), declared));
+  }
+
+  /**
    * A key with a FLOAT-declared side keys a text and a double by the float they round to, the key of the FLOAT they equal; without
    * the declaration the text of an integer keeps its exact key (#15778).
    */

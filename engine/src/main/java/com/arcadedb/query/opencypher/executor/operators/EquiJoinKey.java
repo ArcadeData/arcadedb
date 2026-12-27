@@ -253,13 +253,17 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
     return integerKey(number.doubleValue(), number.floatValue(), reading == FloatReading.DECLARED);
   }
 
-  /** The key of an integer of value {@code d} that narrows to {@code f}: exact, or the decimal form of {@code f} under DECLARED. */
+  /**
+   * The key of an integer of value {@code d} that narrows to {@code f}: exact, or the decimal form of {@code f} under DECLARED, where
+   * an integer next to the midpoint of two floats, which its double falls on, is {@link #UNHASHABLE}.
+   */
   private static Object integerKey(final double d, final float f, final boolean declared) {
     if (d == 0.0)
       return 0.0;
     if (!declared || Math.abs(d) <= EXACT_FLOAT_INTEGER)
       return d;
-    return floatKey(f);
+    // Past 2^53 the integer can narrow to another float than the double it equals does, which rounds twice (#16132)
+    return f == (float) d ? floatKey(f) : UNHASHABLE;
   }
 
   /**

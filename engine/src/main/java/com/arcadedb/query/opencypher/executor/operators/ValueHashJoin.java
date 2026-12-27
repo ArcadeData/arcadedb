@@ -660,7 +660,7 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
   }
 
   /** Adds a row to the ones of a key, keeping them in the order the build input produced them. */
-  private static Object appendRow(final Object existing, final Object added) {
+  static Object appendRow(final Object existing, final Object added) {
     if (existing instanceof IntList list) {
       list.add((Integer) added);
       return list;
