@@ -19,7 +19,6 @@
 package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.query.opencypher.ast.CypherStatement;
-import com.arcadedb.query.opencypher.executor.steps.MatchNodeStep;
 import com.arcadedb.query.opencypher.planner.SubqueryBodyPlanner;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -28,14 +27,15 @@ import java.util.IdentityHashMap;
 import java.util.Locale;
 
 /**
- * The subquery bodies one execution of a read-only statement has planned, so that an {@code EXISTS { }},
+ * The subquery bodies one execution of a statement has planned, so that an {@code EXISTS { }},
  * {@code COUNT { }}, {@code COLLECT { }} or {@code CALL { }} body is planned once for the statement rather than once per
- * outer row (issue #12136). The plan keeps the step chain it built for the last outer row and, when every step of it can
- * be pulled again, runs it again for the next row with the new row as its seed.
+ * outer row (issue #12136). In a statement that cannot write ({@link #runsChainsAgain}) the plan also keeps the step chain
+ * it built for the last outer row and, when every step of it can be pulled again, runs it again for the next row with the new
+ * row as its seed.
  * <p>
- * Only a statement that cannot write gets one: a write made for one outer row has to be seen by the body run for the next
- * one, and a chain that is run again keeps what its steps remember of the rows they read (a scan snapshot, a memo). A
- * nested plan shares the object of the statement it is part of, and gets none when that statement can write.
+ * In a statement that writes a body builds its chain again for every outer row, on a context of its own (#15593): a write made for
+ * one outer row has to be seen by the body run for the next one, and a chain that is run again keeps what its steps remember of the
+ * rows they read (a scan snapshot, a memo). A nested plan shares the object of the statement it is part of.
  * <p>
  * Confined to the thread that runs the statement: a parallel worker evaluating a filter asks {@link #of} and gets null,
  * so it plans its own body exactly as before.
@@ -50,9 +50,21 @@ public final class SubqueryPlans {
   private       long                                          chainsReused;
 
   private final SubqueryBodyPlanner bodyPlanner;
+  private final boolean             statementWrites;
 
-  private SubqueryPlans(final SubqueryBodyPlanner bodyPlanner) {
+  private SubqueryPlans(final SubqueryBodyPlanner bodyPlanner, final boolean statementWrites) {
     this.bodyPlanner = bodyPlanner;
+    this.statementWrites = statementWrites;
+  }
+
+  /** Whether a body may keep what one outer row left for the next one: only in a statement that cannot write. */
+  public boolean runsChainsAgain() {
+    return !statementWrites;
+  }
+
+  /** Whether {@code context} is the one of a statement that writes, or of a body of it that may only read itself (#15593). */
+  public static boolean inAStatementThatWrites(final CommandContext context) {
+    return context != null && context.getVariable(CONTEXT_KEY) instanceof SubqueryPlans subqueryPlans && subqueryPlans.statementWrites;
   }
 
   /** Who plans the MATCH clauses of the bodies (#15593). */
@@ -61,8 +73,8 @@ public final class SubqueryPlans {
   }
 
   /**
-   * The plans of the statement {@code context} belongs to, or null when its subquery bodies are planned per row: the
-   * statement can write, or the caller is not the thread the statement runs on.
+   * The plans of the statement {@code context} belongs to, or null when its subquery bodies are planned per row: the caller is
+   * not the thread the statement runs on.
    */
   public static SubqueryPlans of(final CommandContext context) {
     if (context == null)
@@ -77,26 +89,12 @@ public final class SubqueryPlans {
 
   /**
    * Gives {@code context}, the context a plan for {@code statement} runs on, the plans its subquery bodies share: those of
-   * the enclosing statement when there is one, new ones for a top-level statement, none when either can write.
-   * <p>
-   * An enclosing context that carries the read-only flag of a Cypher plan but no plans belongs to a statement that can
-   * write, and passes that on to everything nested in it.
+   * the enclosing statement when there is one, new ones for a top-level statement.
    */
   static void install(final BasicCommandContext context, final CommandContext outerContext, final CypherStatement statement,
       final SubqueryBodyPlanner bodyPlanner) {
-    if (!statement.isReadOnly())
-      return;
-
-    if (outerContext == null) {
-      context.setVariable(CONTEXT_KEY, new SubqueryPlans(bodyPlanner));
-      return;
-    }
-
-    final Object outer = outerContext.getVariable(CONTEXT_KEY);
-    if (outer instanceof SubqueryPlans)
-      context.setVariable(CONTEXT_KEY, outer);
-    else if (outerContext.getVariable(MatchNodeStep.READ_ONLY_STATEMENT_KEY) == null)
-      context.setVariable(CONTEXT_KEY, new SubqueryPlans(bodyPlanner));
+    final Object outer = outerContext != null ? outerContext.getVariable(CONTEXT_KEY) : null;
+    context.setVariable(CONTEXT_KEY, outer instanceof SubqueryPlans ? outer : new SubqueryPlans(bodyPlanner, !statement.isReadOnly()));
   }
 
   /** The plan of {@code body} built earlier in this statement execution, or null. */

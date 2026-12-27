@@ -185,7 +185,15 @@ public final class BothPaths {
     if (!before.sameGraph())
       throw new IllegalArgumentException("the fixture does not build the same graph each time: " + before.difference());
 
-    if (!optimizer.run(optimizerPlanner, plan -> isOptimized(optimizer.database, statement, parameters, query, plan)))
+    // The body of a subquery is planned as it runs, so a statement that has one is run to know (#15593)
+    final Bodies bodies = new Bodies(false);
+    final boolean[] planned = new boolean[1];
+    final boolean ran = optimizer.run(optimizerPlanner, plan -> {
+      planned[0] = isOptimized(optimizer.database, statement, parameters, query, plan);
+      plan.withBodyPlanner(bodies);
+      return planned[0] || HAS_BODY.matcher(query).find();
+    });
+    if (!ran || !planned[0] && !bodies.planned() && optimizer.failure == null)
       return new Outcome(Verdict.NOT_OPTIMIZED, "");
     legacy.run(database -> new LegacyPlanner(database, new Cypher25AntlrParser().parse(query), parameters,
         OpenCypherQueryEngine.getExpressionEvaluator(), query), plan -> true);
@@ -200,17 +208,18 @@ public final class BothPaths {
       return failures;
     }
 
-    return compareWritten(statement, before, legacy.rows, legacyAfter, optimizer.rows, optimizerAfter,
+    return compareWritten(statement, bodies.ordersTheListOf(query), before, legacy.rows, legacyAfter, optimizer.rows, optimizerAfter,
         GraphSnapshot.Comparison.MAX_PAIRS);
   }
 
   /** The verdict on the rows of the two paths and the graphs they left, each row told by the graph its path found and left. */
-  private static Outcome compareWritten(final CypherStatement statement, final GraphSnapshot.Comparison before,
+  private static Outcome compareWritten(final CypherStatement statement, final boolean listsOfBodiesAreOrdered,
+      final GraphSnapshot.Comparison before,
       final List<Map<String, Object>> legacyRows, final GraphSnapshot legacyAfter, final List<Map<String, Object>> optimizedRows,
       final GraphSnapshot optimizerAfter, final int maxPairs) {
     final GraphSnapshot.Comparison after = new GraphSnapshot.Comparison(legacyAfter, optimizerAfter, maxPairs);
     final Outcome rows = RowComparison.compare(legacyRows, optimizedRows, statement.getOrderByClause() != null,
-        comparesCountsOnly(statement), listsAreOrdered(statement),
+        comparesCountsOnly(statement), listsOfBodiesAreOrdered || listsAreOrdered(statement),
         record -> identity(after.inLegacy(record), before.inLegacy(record)),
         record -> identity(after.inOptimized(record), before.inOptimized(record)));
     if (rows.verdict() != Verdict.MISMATCH && !after.sameGraph())
@@ -247,11 +256,12 @@ public final class BothPaths {
       // Both paths run on a database that refuses to create a type. The steps go first: a statement they need one for is skipped
       final DatabaseInternal fixedSchema = FixedSchema.of(database);
       final Written legacy = runRolledBack(database, new LegacyPlanner(fixedSchema, statement, parameters,
-          OpenCypherQueryEngine.getExpressionEvaluator(), query), statement, budgetMillis, maxRecords);
+          OpenCypherQueryEngine.getExpressionEvaluator(), query), new Bodies(true), statement, query, budgetMillis, maxRecords);
       final NotComparableException refused = CauseChain.find(legacy.failure, NotComparableException.class);
       if (refused != null)
         throw refused;
-      final Written optimized = runRolledBack(database, optimizerPlanner.apply(fixedSchema), statement, budgetMillis, maxRecords);
+      final Written optimized = runRolledBack(database, optimizerPlanner.apply(fixedSchema), new Bodies(false), statement, query,
+          budgetMillis, maxRecords);
       checkUnchanged(database, before, maxRecords, () -> compareRolledBack(statement, before, legacy, optimized));
       return compareRolledBack(statement, before, legacy, optimized);
     } finally {
@@ -282,7 +292,7 @@ public final class BothPaths {
       return new Outcome(Verdict.MISMATCH, "the graphs differ: only the optimizer left " + optimized.tooLarge.getMessage());
     if (legacy.tooLarge != null)
       return new Outcome(Verdict.MISMATCH, "the graphs differ: only the steps left " + legacy.tooLarge.getMessage());
-    return compareWritten(statement, new GraphSnapshot.Comparison(before.knowing(before), before.knowing(before)), legacy.rows,
+    return compareWritten(statement, optimized.listsOfBodiesAreOrdered, new GraphSnapshot.Comparison(before.knowing(before), before.knowing(before)), legacy.rows,
         legacy.graph.knowing(before), optimized.rows, optimized.graph.knowing(before), MAX_PAIRS_ROLLED_BACK);
   }
 
@@ -317,43 +327,44 @@ public final class BothPaths {
    * What a path answered and the graph its transaction held at the end, or what it threw. A graph over the cap is not kept:
    * {@code tooLarge} says so in its place.
    */
-  private record Written(boolean planned, List<Map<String, Object>> rows, GraphSnapshot graph, NotComparableException tooLarge,
-                         RuntimeException failure) {
+  private record Written(boolean planned, boolean listsOfBodiesAreOrdered, List<Map<String, Object>> rows, GraphSnapshot graph,
+                         NotComparableException tooLarge, RuntimeException failure) {
   }
 
-  private static Written runRolledBack(final DatabaseInternal database, final CypherExecutionPlanner planner,
-      final CypherStatement statement, final long budgetMillis, final int maxRecords) {
+  private static Written runRolledBack(final DatabaseInternal database, final CypherExecutionPlanner planner, final Bodies bodies,
+      final CypherStatement statement, final String query, final long budgetMillis, final int maxRecords) {
     // Both paths find the bucket at the same place, so that a message that names a created record is the same
     try (final Footprint footprint = new Footprint(database, true)) {
-      return rolledBack(database, () -> run(database, planner, statement, budgetMillis, maxRecords));
+      return rolledBack(database, () -> run(database, planner, bodies, statement, query, budgetMillis, maxRecords));
     }
   }
 
-  private static Written run(final DatabaseInternal database, final CypherExecutionPlanner planner, final CypherStatement statement,
-      final long budgetMillis, final int maxRecords) {
+  private static Written run(final DatabaseInternal database, final CypherExecutionPlanner planner, final Bodies bodies,
+      final CypherStatement statement, final String query, final long budgetMillis, final int maxRecords) {
     final List<Map<String, Object>> rows = new ArrayList<>();
     final boolean planned;
     // As the engine runs a statement that writes: a mandatory property may be set by a later clause
     final DeferredExistenceChecks existence = DeferredExistenceChecks.open(database);
     try {
-      final CypherExecutionPlan plan = planner.createExecutionPlan(database.getConfiguration());
-      planned = plan.getPhysicalPlan() != null;
+      final CypherExecutionPlan plan = planner.createExecutionPlan(database.getConfiguration()).withBodyPlanner(bodies);
       rows.addAll(rows(plan, budget(database, statement, budgetMillis)));
+      // The body of a subquery is planned as it runs (#15593)
+      planned = plan.getPhysicalPlan() != null || bodies.planned();
       if (existence != null)
         existence.check();
       rows.replaceAll(RowComparison::asRead);
     } catch (final RuntimeException e) {
-      return new Written(false, null, null, null, e);
+      return new Written(false, false, null, null, null, e);
     } finally {
       if (existence != null)
         existence.close();
     }
     try {
-      return new Written(planned, rows, snapshot(database, maxRecords), null, null);
+      return new Written(planned, bodies.ordersTheListOf(query), rows, snapshot(database, maxRecords), null, null);
     } catch (final NotComparableException e) {
       if (e.reason() != WriteSkip.GRAPH_TOO_LARGE)
         throw e;
-      return new Written(planned, rows, null, e, null);
+      return new Written(planned, bodies.ordersTheListOf(query), rows, null, e, null);
     }
   }
 
@@ -460,7 +471,7 @@ public final class BothPaths {
       return compareFailures(optimized, ofOptimizer, legacy, ofLegacy, () -> sameRefusal(ofOptimizer, ofLegacy));
     }
     return RowComparison.compare(legacy, optimized, statement.getOrderByClause() != null, comparesCountsOnly(statement),
-        listsAreOrdered(statement) || bodies.ordered() && HAS_COLLECT_BODY.matcher(query).find());
+        listsAreOrdered(statement) || bodies.ordersTheListOf(query));
   }
 
   /** The outcome of two runs of which one or both threw: a path that did has a failure and no rows. */
@@ -612,18 +623,18 @@ public final class BothPaths {
       return planned;
     }
 
-    /** Whether a body that ran has an ORDER BY, which gives the list a COLLECT { } makes of it a defined order. */
-    boolean ordered() {
-      return ordered;
+    /** Whether a body that ran has an ORDER BY, which gives the list a COLLECT { } of the query makes of it a defined order. */
+    boolean ordersTheListOf(final String query) {
+      return ordered && HAS_COLLECT_BODY.matcher(query).find();
     }
 
     @Override
     public PhysicalPlan plan(final DatabaseInternal database, final CypherStatement body, final Map<String, Object> parameters,
-        final Set<String> seedNames, final boolean seedsGlobal) {
+        final Set<String> seedNames, final boolean seedsGlobal, final boolean readsViews) {
       ordered |= listsAreOrdered(body);
       if (legacy)
         return PhysicalPlan.ofSegments(Map.of());
-      final PhysicalPlan plan = planNow(database, body, parameters, seedNames, seedsGlobal);
+      final PhysicalPlan plan = planNow(database, body, parameters, seedNames, seedsGlobal, readsViews);
       for (int i = 0; i < body.getClausesInOrder().size() && !planned; i++)
         planned = plan.getSegment(i) != null;
       return plan;

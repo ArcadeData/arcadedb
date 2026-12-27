@@ -659,6 +659,16 @@ class ShadowObserverTest extends TestHelper {
     assertThat(shadow.count("BODIES:AGREE")).isEqualTo(1);
   }
 
+  /** So is one that writes, with the graph it leaves, and one with no body the optimizer plans is not counted as compared (#15593). */
+  @Test
+  void aStatementThatWritesWithOnlyItsBodyPlannedIsCompared() {
+    query("UNWIND [1, 2] AS k CALL (k) { MATCH (a:A {id: k}) SET a.x = k }");
+    assertThat(shadow.count("WRITE_BODIES:AGREE")).isEqualTo(1);
+    query("UNWIND [1, 2] AS k CALL (k) { OPTIONAL MATCH (a:A {id: k}) SET a.x = k }");
+    assertThat(shadow.count("WRITE_BODIES:AGREE")).isEqualTo(1);
+    assertThat(shadow.count("WRITE_BODIES:NOT_OPTIMIZED")).isZero();
+  }
+
   @Test
   void harnessRunsAreNotCounted() {
     BothPaths.compare((DatabaseInternal) database, "MATCH (a:A)-[:R]->(b:B) RETURN a", Map.of());

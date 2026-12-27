@@ -32,6 +32,7 @@ import com.arcadedb.database.Record;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.log.LogManager;
@@ -258,10 +259,13 @@ public class CypherExecutionPlan {
 
   /**
    * The plans of the runs of MATCH clauses of this body, for a seed row of the names {@link #seededPlanNames} (#15593). Set only under
-   * {@link SubqueryPlans}, like {@link #seededChain}: a body of a statement that writes is planned per outer row, on the steps.
+   * {@link SubqueryPlans}, like {@link #seededChain}.
    */
   private PhysicalPlan seededPlan;
   private Set<String>  seededPlanNames;
+  /** Whether {@link #seededPlan} was made with no Graph Analytical View to read, and the epoch of the plan cache it was made in. */
+  private boolean      seededPlanWithoutViews;
+  private long         seededPlanEpoch;
 
   /** False when the steps of this plan, and of the plans nested in it, take no node from a Graph Analytical View (issue #15997). */
   private boolean viewNodes = true;
@@ -279,13 +283,13 @@ public class CypherExecutionPlan {
 
   /**
    * The step chain the last seeded run of this body built, kept to run the next outer row of the same statement execution on
-   * (issue #12136). Set only under {@link SubqueryPlans}, so only for a statement that cannot write, and only for a chain
+   * (issue #12136). Set only where {@link SubqueryPlans#runsChainsAgain}, so for a statement that cannot write, and only for a chain
    * {@link #canRunAgain} accepts. Read and written by the thread the statement runs on.
    */
   private SeededChain seededChain;
   /**
    * The seed names for which {@link #tryCountRowsPushDown} found no push-down, so the next outer row skips asking again
-   * (issue #12136). Under {@link SubqueryPlans} only, like {@link #seededChain}.
+   * (issue #12136). For a statement that cannot write only, like {@link #seededChain}.
    */
   private Set<String> countRowsPushDownDeclinedFor;
   /** The branch plans of a UNION body, built on its first seeded run and run again for every later one (issue #12136). */
@@ -822,12 +826,12 @@ public class CypherExecutionPlan {
   /**
    * Makes a nested plan read the graph views through the pins of the statement it is part of, and a top-level plan open that
    * statement's scope (issue #10415): every operator of the statement, the nested plans' included, then reads one snapshot of
-   * each view however many times it is rebuilt meanwhile. A plan that takes no node from a view narrows the scope for itself and
+   * each view however many times it is rebuilt meanwhile, until the statement itself commits (issue #15593). A plan that takes no node from a view narrows the scope for itself and
    * the plans nested in it (issue #15997).
    */
   private void inheritGraphViewPins(final BasicCommandContext context, final CommandContext outerContext) {
     final GraphViewPins outerPins = outerContext != null ? outerContext.getGraphViewPins() : null;
-    final GraphViewPins pins = outerPins != null ? outerPins : new GraphViewPins();
+    final GraphViewPins pins = outerPins != null ? outerPins.forBody() : new GraphViewPins();
     context.setGraphViewPins(viewNodes ? pins : pins.withholdingNodes());
   }
 
@@ -908,7 +912,7 @@ public class CypherExecutionPlan {
           final CypherExecutionPlan branchPlan = new CypherExecutionPlan(database, branches.get(i), parameters, configuration, null,
               expressionEvaluator).withSeedGlobalToBody(seedGlobalToBody)
               .withViewNodes(viewNodes && !unionStmt.anotherBranchWrites(branches.get(i)));
-          if (!statement.isReadOnly() || SubqueryPlans.of(outerContext) == null)
+          if (SubqueryPlans.of(outerContext) == null)
             CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.SEEDED_UNION_BRANCH, branches.get(i));
           branchPlan.setEnclosingSelection(branchEnclosingSelections != null ? branchEnclosingSelections[i] : enclosingSelection);
           plans.add(branchPlan);
@@ -947,7 +951,8 @@ public class CypherExecutionPlan {
 
     final Set<String> seedNames = seedRow.getPropertyNames();
     // The chain an earlier outer row of this statement built, run again for this one (issue #12136)
-    final SubqueryPlans subqueryPlans = statement.isReadOnly() ? SubqueryPlans.of(outerContext) : null;
+    final SubqueryPlans plans = SubqueryPlans.of(outerContext);
+    final SubqueryPlans subqueryPlans = plans != null && plans.runsChainsAgain() ? plans : null;
     final SeededChain reusable = seededChain;
     if (subqueryPlans != null && reusable != null && reusable.serves(seedNames, outerContext)) {
       subqueryPlans.chainReused();
@@ -996,7 +1001,7 @@ public class CypherExecutionPlan {
     if (clausesInOrder != null && !clausesInOrder.isEmpty())
       rootStep = stepBuilder.buildExecutionStepsWithOrder(context, clausesInOrder, seedStep, correlation, seedNames,
           seedGlobalToBody ? seedStep::currentSeed : null,
-          subqueryPlans != null && !countPart ? () -> seededPlan(subqueryPlans.getBodyPlanner(), seedNames) : null);
+          plans != null && !countPart ? () -> seededPlan(plans, seedNames, context) : null);
     else
       rootStep = seedStep; // Fallback: just return the seed
 
@@ -1012,11 +1017,26 @@ public class CypherExecutionPlan {
     return rootStep.syncPull(context, batchSize);
   }
 
-  private PhysicalPlan seededPlan(final SubqueryBodyPlanner planner, final Set<String> seedNames) {
-    if (seededPlan == null || !seedNames.equals(seededPlanNames)) {
-      seededPlan = planner.plan(database, statement, parameters, seedNames, seedGlobalToBody);
-      seededPlanNames = Set.copyOf(seedNames);
-    }
+  /**
+   * The plans of the runs of MATCH clauses of this body for the outer row at hand. What a statement writes for one outer row can end the
+   * plan of the row before (#15593): its transaction holds changes, which no view shows, or a CREATE made the type the body reads.
+   */
+  private PhysicalPlan seededPlan(final SubqueryPlans plans, final Set<String> seedNames, final CommandContext context) {
+    // Of a branch of a UNION next to one that writes, and of what is nested in it, no hop reads a view (#15961)
+    final boolean readsViews = !GraphViewPins.withholdsNodes(context);
+    if (seededPlan != null && seedNames.equals(seededPlanNames) && (plans.runsChainsAgain()
+        || seededPlanEpoch == database.getCypherPlanCache().getInvalidationEpoch()
+        && seededPlanWithoutViews == (!readsViews || GraphTraversalProviderRegistry.isAnyProviderWithheld(database))
+        && !seededPlan.readsAnUnavailableView()))
+      return seededPlan;
+
+    // Read before the body is planned: what changes meanwhile ends the plan
+    final long epoch = database.getCypherPlanCache().getInvalidationEpoch();
+    final boolean withoutViews = !readsViews || GraphTraversalProviderRegistry.isAnyProviderWithheld(database);
+    seededPlan = plans.getBodyPlanner().plan(database, statement, parameters, seedNames, seedGlobalToBody, readsViews);
+    seededPlanNames = Set.copyOf(seedNames);
+    seededPlanEpoch = epoch;
+    seededPlanWithoutViews = withoutViews;
     return seededPlan;
   }
 
@@ -1150,7 +1170,8 @@ public class CypherExecutionPlan {
       return null;
 
     // Declined for an earlier outer row with the same names, and the values cannot change that (issue #12136)
-    final SubqueryPlans subqueryPlans = SubqueryPlans.of(outerContext);
+    final SubqueryPlans plans = SubqueryPlans.of(outerContext);
+    final SubqueryPlans subqueryPlans = plans != null && plans.runsChainsAgain() ? plans : null;
     if (subqueryPlans != null && seedRow != null && seedRow.getPropertyNames().equals(countRowsPushDownDeclinedFor))
       return null;
 

@@ -25,11 +25,11 @@ package com.arcadedb.query.opencypher.planner;
  * worker plans for each row.
  */
 public enum GatelessPlan {
-  /** The body of a CALL { } subquery, in a statement that writes. */
+  /** The body of a CALL { } subquery a parallel worker runs. */
   CALL_SUBQUERY_BODY,
-  /** The body of an EXISTS { }, COUNT { } or COLLECT { } subquery, planned again for each outer row. */
+  /** The body of an EXISTS { }, COUNT { } or COLLECT { } subquery a parallel worker runs, planned again for each outer row. */
   EXISTS_COUNT_COLLECT_BODY,
-  /** A branch of a UNION run with a seed row, inside a subquery. */
+  /** A branch of a UNION run with a seed row, inside a subquery a parallel worker runs. */
   SEEDED_UNION_BRANCH,
   /** The count push-down form of a statement. */
   FOLDED_COUNT,
