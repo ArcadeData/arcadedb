@@ -23,14 +23,16 @@ import pytest
 from pytest_check import check
 from testcontainers.core.container import DockerContainer
 
+from beer_dataset import BEER_DATASET_URL, with_beer_dataset
 from container_startup import wait_until_ready
 
-arcadedb = (DockerContainer("arcadedata/arcadedb:latest")
-            .with_exposed_ports(2480, 2424, 5432)
-            .with_env("JAVA_OPTS",
-                      "-Darcadedb.server.rootPassword=playwithdata "
-                      "-Darcadedb.server.defaultDatabases=beer[root]{import:https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz} "
-                      "-Darcadedb.server.plugins=PostgresProtocolPlugin,GremlinServerPlugin,PrometheusMetricsPlugin"))
+arcadedb = with_beer_dataset(
+    DockerContainer("arcadedata/arcadedb:latest")
+        .with_exposed_ports(2480, 2424, 5432)
+        .with_env("JAVA_OPTS",
+                  "-Darcadedb.server.rootPassword=playwithdata "
+                  "-Darcadedb.server.defaultDatabases=beer[root]{import:" + BEER_DATASET_URL + "} "
+                  "-Darcadedb.server.plugins=PostgresProtocolPlugin,GremlinServerPlugin,PrometheusMetricsPlugin"))
 
 
 def get_connection_params(container):

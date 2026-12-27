@@ -39,6 +39,7 @@ import requests
 from neo4j import GraphDatabase, basic_auth
 from testcontainers.core.container import DockerContainer
 
+from beer_dataset import BEER_DATASET_URL, with_beer_dataset
 from container_startup import wait_until_ready
 
 ROOT_PASSWORD = "playwithdata"
@@ -49,7 +50,7 @@ TLS_STORE_PASSWORD = "changeit"
 # append their own arcadedb.bolt.ssl/arcadedb.ssl.* sysprops to this.
 BASE_JAVA_OPTS = (
     "-Darcadedb.server.rootPassword=" + ROOT_PASSWORD + " "
-    "-Darcadedb.server.defaultDatabases=beer[root]{import:https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz} "
+    "-Darcadedb.server.defaultDatabases=beer[root]{import:" + BEER_DATASET_URL + "} "
     "-Darcadedb.server.plugins=BoltProtocolPlugin"
 )
 
@@ -190,7 +191,7 @@ def bolt_container():
     # this suite after an explicit `docker pull arcadedata/arcadedb:latest`
     # (overwriting the local tag with the published Hub image) will behave
     # differently, since that image may lag behind this branch's fixes.
-    container = (
+    container = with_beer_dataset(
         DockerContainer("arcadedata/arcadedb:latest")
         .with_exposed_ports(2480, 7687)
         .with_env("JAVA_OPTS", BASE_JAVA_OPTS)
@@ -238,7 +239,7 @@ def tls_certs(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def bolt_container_tls_required(tls_certs):
-    container = (
+    container = with_beer_dataset(
         DockerContainer(tls_certs)
         .with_exposed_ports(2480, 7687)
         .with_env(
@@ -261,7 +262,7 @@ def bolt_container_tls_required(tls_certs):
 
 @pytest.fixture(scope="module")
 def bolt_container_tls_optional(tls_certs):
-    container = (
+    container = with_beer_dataset(
         DockerContainer(tls_certs)
         .with_exposed_ports(2480, 7687)
         .with_env(
