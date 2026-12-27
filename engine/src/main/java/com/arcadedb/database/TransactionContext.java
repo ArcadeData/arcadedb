@@ -7930,20 +7930,16 @@ public class TransactionContext implements Transaction {
           continue;
 
         final DocumentType owner = schema.getTypeByBucketId(rid.getBucketId());
-        Record record = newRecords.get(i);
         // A bucket detached from its type has no owner: the record knows the type it was created in
-        final DocumentType type = owner != null ? owner : record instanceof Document document ? document.getType() : null;
+        final DocumentType type = owner != null ? owner : newRecords.get(i) instanceof Document document ? document.getType() : null;
         if (!(type instanceof LocalDocumentType localType)
             || !wroteToBucketBefore(rid.getBucketId(), localType.getPartitioningChangeSequence())
             || misplacedIn != null && misplacedIn.contains(localType))
           continue;
 
-        // Held weakly and collected: read back from the pages of this transaction. From underneath another one they cannot be read,
-        // and the record is taken as misplaced
-        if (record == null && database.getTransactionIfExists() == this)
-          record = database.lookupByRID(rid, true);
-
-        if (record instanceof Document document && localType.isInItsBucket(document, rid.getBucketId()))
+        // From underneath another transaction the pages of this one cannot be read, and the record is taken as misplaced
+        final Document queued = updatedRecords != null && updatedRecords.get(rid) instanceof Document document ? document : null;
+        if ((queued != null || database.getTransactionIfExists() == this) && localType.isInItsBucket(rid, queued))
           continue;
 
         // A bucket that left the type takes its records with it: no rebuild of the type finds them

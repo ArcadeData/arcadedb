@@ -1027,13 +1027,16 @@ function runRepartition(typeName) {
         .done(function (data) {
           let moved = 0;
           let rebuilt = 0;
+          let warning = null;
           if (data && data.result && data.result.length > 0) {
             moved = data.result[0].recordsMoved || 0;
             rebuilt = data.result[0].recordsRebuilt || 0;
+            warning = data.result[0].warning;
           }
-          globalNotify("Repartition complete",
-            "Type " + typeName + ": " + rebuilt + " records walked, " + moved + " moved.",
-            "success");
+          // A warning says what is left to do, for example that the partitioning changed again while the rebuild ran
+          globalNotify(warning ? "Repartition not complete" : "Repartition complete",
+            "Type " + typeName + ": " + rebuilt + " records walked, " + moved + " moved." + (warning ? " " + warning : ""),
+            warning ? "warning" : "success");
           // Reload the schema and re-render the type detail so the warning banner clears.
           displaySchema(function () { showTypeDetail(typeName); });
         })

@@ -19,9 +19,12 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.MutableDocument;
 import com.arcadedb.event.BeforeRecordUpdateListener;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.security.SecurityDatabaseUser;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -94,14 +97,13 @@ class PartitionChangeUnderOpenTransactionTest extends TestHelper {
     checkCommitIsRefused();
   }
 
-  /** The records are held weakly by the transaction when it does not read its own writes. */
+  /** The transaction holds its records weakly when it does not read its own writes. */
   @Test
   void aTransactionThatDoesNotReadItsWritesIsCheckedToo() throws Exception {
     createType(false);
     database.setReadYourWrites(false);
     try {
       beginAndInsertOnTheOtherThread();
-      System.gc();
       partitionById();
       checkCommitIsRefused();
     } finally {
@@ -131,6 +133,85 @@ class PartitionChangeUnderOpenTransactionTest extends TestHelper {
     });
     assertThat(database.getSchema().getType("T").isNeedsRepartition()).isFalse();
     assertThat(database.countType("T", false)).isEqualTo(1);
+  }
+
+  /** Whoever creates a record may not read it: the check asks for no permission the create did not ask. */
+  @Test
+  void aUserThatCannotReadCommits() throws Exception {
+    createType(false);
+    onTheOtherThread(() -> {
+      database.begin();
+      final int first = bucketIndexOf(100);
+      database.rollback();
+      DatabaseContext.INSTANCE.getContext(database.getDatabasePath()).setCurrentUser(new CreateOnlyUser());
+      database.begin();
+      bucketIndexOf((first + 1) % 3);
+      return null;
+    });
+    partitionById();
+
+    commitOnTheOtherThread();
+    assertThat(database.countType("T", false)).isEqualTo(1);
+  }
+
+  /** A value assigned and never saved is not what the commit writes. */
+  @Test
+  void aValueThatWasNotSavedDoesNotCount() throws Exception {
+    createType(false);
+    onTheOtherThread(() -> {
+      database.begin();
+      final int first = bucketIndexOf(100);
+      database.rollback();
+      database.begin();
+      final int next = (first + 1) % 3;
+      final MutableDocument document = database.newDocument("T").set("id", next + 1);
+      document.save();
+      // Where the record is, but not where the key that was saved maps to
+      document.set("id", next);
+      return null;
+    });
+    partitionById();
+
+    checkCommitIsRefused();
+  }
+
+  /** The other way round: the key saved is in its bucket, the one assigned later is not. */
+  @Test
+  void aValueThatWasNotSavedDoesNotRefuseTheCommit() throws Exception {
+    createType(false);
+    final int[] saved = new int[1];
+    onTheOtherThread(() -> {
+      database.begin();
+      final int first = bucketIndexOf(100);
+      database.rollback();
+      database.begin();
+      saved[0] = (first + 1) % 3;
+      final MutableDocument document = database.newDocument("T").set("id", saved[0]);
+      document.save();
+      document.set("id", saved[0] + 1);
+      return null;
+    });
+    partitionById();
+
+    commitOnTheOtherThread();
+    checkKey(saved[0]);
+  }
+
+  /** A commit let through because the flag is raised, and refused later on, does not hold up the rebuild. */
+  @Test
+  void aCommitThatFailsAfterItWasLetThroughDoesNotBlockTheRebuild() throws Exception {
+    createType(false);
+    insert(RECORDS);
+    beginAndInsertOnTheOtherThread();
+    // The key 5 of the open transaction is taken, so its commit fails on the UNIQUE index
+    insert(5);
+    partitionById();
+    assertThatThrownBy(this::commitOnTheOtherThread).isInstanceOf(DuplicatedKeyException.class);
+
+    database.command("sql", "REBUILD TYPE T WITH repartition = true").close();
+    assertThat(database.getSchema().getType("T").isNeedsRepartition()).isFalse();
+    checkKey(5);
+    checkKey(RECORDS);
   }
 
   /** On a type with records the flag is raised, every lookup reads every bucket, and the transaction commits as it always did. */
@@ -315,6 +396,38 @@ class PartitionChangeUnderOpenTransactionTest extends TestHelper {
       if (e.getCause() instanceof RuntimeException cause)
         throw cause;
       throw e;
+    }
+  }
+
+  private static final class CreateOnlyUser implements SecurityDatabaseUser {
+    @Override
+    public String getName() {
+      return "writer";
+    }
+
+    @Override
+    public boolean requestAccessOnDatabase(final DATABASE_ACCESS access) {
+      return true;
+    }
+
+    @Override
+    public boolean requestAccessOnFile(final int fileId, final ACCESS access) {
+      return access != ACCESS.READ_RECORD;
+    }
+
+    @Override
+    public boolean requestAccessOnType(final String typeName, final ACCESS access) {
+      return access != ACCESS.READ_RECORD;
+    }
+
+    @Override
+    public long getResultSetLimit() {
+      return -1L;
+    }
+
+    @Override
+    public long getReadTimeout() {
+      return -1L;
     }
   }
 }

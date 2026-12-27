@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.ExistingRecordsCheck;
+import com.arcadedb.database.IndexMaintenanceReads;
 import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.MutableDocument;
@@ -2907,14 +2908,27 @@ public class LocalDocumentType implements DocumentType {
   }
 
   /**
-   * Whether {@code record}, created in the bucket {@code bucketId}, is where the partitioning of this type puts it now: always for a
-   * type that is not partitioned.
+   * Whether the record {@code rid}, created by the transaction of the calling thread, is where the partitioning of this type puts it
+   * now: always for a type that is not partitioned.
+   *
+   * @param queued the update of the record the commit is going to write, null when there is none: the record is then read from the pages
+   *               of the transaction, as the commit leaves it, and not from an object that can hold values never saved. No permission is
+   *               asked, because the record is given to nobody: who creates a record may not read it
    */
-  public boolean isInItsBucket(final Document record, final int bucketId) {
+  public boolean isInItsBucket(final RID rid, final Document queued) {
     if (!(bucketSelectionStrategy instanceof PartitionedBucketSelectionStrategy))
       return true;
-    // The bucket can have moved to another type, whose strategy knows nothing of the record
-    return equals(record.getType()) && !buckets.isEmpty() && getBucketIdByRecord(record, false).getFileId() == bucketId;
+    if (!bucketIds.contains(rid.getBucketId()))
+      return false;
+
+    final boolean[] inItsBucket = new boolean[1];
+    final DatabaseInternal database = (DatabaseInternal) schema.getDatabase();
+    IndexMaintenanceReads.runWithoutPermissions(database, () -> {
+      final Document record = queued != null ? queued : IndexBuildCallerChanges.readDocument(database, null, rid);
+      // The bucket can have moved here from another type, whose record this strategy knows nothing of
+      inItsBucket[0] = record == null || equals(record.getType()) && getBucketIdByRecord(record, false).getFileId() == rid.getBucketId();
+    });
+    return inItsBucket[0];
   }
 
   /**
