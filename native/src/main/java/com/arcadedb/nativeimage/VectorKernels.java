@@ -52,7 +52,13 @@ final class VectorKernels {
     return Float.isFinite(sum) ? sum : dotInDouble(a, aOffset, b, bOffset, length);
   }
 
-  /** For a sum so close to the largest float that the roundings of the C loop take it over: the index accepts such vectors. */
+  /**
+   * For a dot product that is a float although the sums of the C loop are not: its products have both signs, so a part of them can be larger
+   * than all of them together, and an index accepts vectors up to the largest float. The other two distances do not need this. A sum of
+   * squares is never smaller than a part of it, so it overflows only where the loop of JVector does too, and the callers handle that. The
+   * vectors of a cosine have a squared length of 2^63 at most ({@code VectorUtils.hasCosineScorableNorm}). A NaN or an Infinity in a vector
+   * gives the same here as in C.
+   */
   private static float dotInDouble(final float[] a, final int aOffset, final float[] b, final int bOffset, final int length) {
     double sum = 0;
     for (int i = 0; i < length; i++)
@@ -73,7 +79,9 @@ final class VectorKernels {
   static float cosine(final float[] a, final int aOffset, final float[] b, final int bOffset, final int length) {
     check(a, aOffset, b, bOffset, length);
     final CFloatPointer sums = StackValue.get(3, CFloatPointer.class);
-    float dot = 0, aSquares = 0, bSquares = 0;
+    float dot = 0;
+    float aSquares = 0;
+    float bSquares = 0;
     for (int i = 0, count; i < length; i += count) {
       count = Math.min(STEP, length - i);
       cosine(a, address(aOffset + i), b, address(bOffset + i), count, sums);

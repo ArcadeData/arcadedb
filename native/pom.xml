@@ -303,7 +303,9 @@
             <groupId>org.graalvm.sdk</groupId>
             <artifactId>nativeimage</artifactId>
         </dependency>
-        <!-- The image builder itself, for VectorKernels and VectorKernelsFeature. It runs the build, so nothing of it goes on the image class path. -->
+        <!-- The image builder itself, for VectorKernels and VectorKernelsFeature: the public API above can neither call a C compiler, nor add
+             an object file to the executable, nor keep the garbage collector away from an array. It runs the build, so nothing of it goes on
+             the image class path. These classes are not public API: a new GraalVM version needs a build and exercise.sh. -->
         <dependency>
             <groupId>org.graalvm.nativeimage</groupId>
             <artifactId>svm</artifactId>

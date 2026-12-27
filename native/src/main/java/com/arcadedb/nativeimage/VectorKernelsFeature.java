@@ -73,6 +73,8 @@ public final class VectorKernelsFeature implements Feature {
     final boolean windows = Platform.includedIn(Platform.WINDOWS.class);
     final Path source = invoker.tempDirectory.resolve(SOURCE);
     try (final InputStream in = VectorKernelsFeature.class.getResourceAsStream(SOURCE)) {
+      if (in == null)
+        throw new IOException("the file is not next to " + VectorKernelsFeature.class.getName() + " on the class path");
       Files.copy(in, source);
     }
     final Path object = invoker.tempDirectory.resolve(windows ? "vector-kernels.obj" : "vector-kernels.o");

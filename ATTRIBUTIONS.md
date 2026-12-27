@@ -146,6 +146,15 @@ The following table lists runtime dependencies bundled with ArcadeDB distributio
 
 **License Note:** UPL = Universal Permissive License 1.0
 
+### GraalVM Native Image (Build of the Native Executable Only)
+
+| Group ID | Artifact ID | Version | License | Homepage |
+|----------|-------------|---------|---------|----------|
+| org.graalvm.nativeimage | svm | 25.0.2 | GPL-2.0 WITH Classpath-exception-2.0 | https://www.graalvm.org/ |
+| org.graalvm.compiler | compiler | 25.0.2 | GPL-2.0 WITH Classpath-exception-2.0 | https://www.graalvm.org/ |
+
+The `native` module compiles against these two jars of the image builder (`provided` scope) and does not redistribute them.
+
 ### Compression
 
 | Group ID | Artifact ID | Version | License | Homepage |

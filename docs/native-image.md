@@ -571,8 +571,11 @@ image, and links it into the executable. There is no library to ship or to load,
 executable, which cannot load one. `VectorKernelsSubstitution` puts the C functions in the place of JVector's scalar ones. The other methods
 of JVector's scalar provider are unchanged, and so is the JVM distribution.
 
-The feature uses classes of the image builder that are not public API, so a new GraalVM version has to be checked against it: the
-build fails if one of them moved. When native-image compiles the Vector API to SIMD instructions, all of this can go.
+The distances were checked for `x86-64-v3`, `x86-64-v2`, and `compatibility` on x86-64 and for `armv8-a` on ARM64, with GCC, Apple's Clang,
+and Microsoft's compiler. The flags for `x86-64-v4` (AVX-512) are there, but nothing was run with them.
+
+The feature uses classes of the image builder that are not public API (checked with GraalVM 25.0.2), so a new GraalVM version has to be
+checked against it: the build fails if one of them moved. When native-image compiles the Vector API to SIMD instructions, all of this can go.
 
 ### CA trust nuance
 
