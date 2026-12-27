@@ -42,6 +42,7 @@ import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TransactionException;
+import com.arcadedb.exception.ValueOutOfRangeException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.EdgeEntryLocator;
 import com.arcadedb.graph.EdgeSegment;
@@ -7963,8 +7964,8 @@ public class TransactionContext implements Transaction {
           }
           indexer.updateDocumentAssignedAfterSave(this, document);
         }
-    } catch (final ArcadeDBException e) {
-      // a UNIQUE key another record holds (DuplicatedKeyException), a retryable conflict, a refusal of the index
+    } catch (final ArcadeDBException | ValueOutOfRangeException e) {
+      // Preserve the same validation errors as save(), including a numeric overflow assigned after the save.
       rollback();
       throw e;
     } catch (final Exception e) {

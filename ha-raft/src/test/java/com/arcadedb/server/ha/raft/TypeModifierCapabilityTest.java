@@ -22,6 +22,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.schema.LocalProperty;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.TypeModifier;
 import com.arcadedb.serializer.json.JSONObject;
@@ -37,6 +38,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -53,6 +55,7 @@ class TypeModifierCapabilityTest {
   Path tempDir;
 
   private LocalDatabase db;
+  private FakeRaftHAServer raft;
 
   @AfterEach
   void tearDown() {
@@ -84,6 +87,33 @@ class TypeModifierCapabilityTest {
     replicated.getSchema().getType("P").getProperty("name").setCustomValue(TypeModifier.CUSTOM_KEY, "5");
 
     assertThat(db.getSchema().getType("P").getProperty("name").getCustomValue(TypeModifier.CUSTOM_KEY)).isEqualTo("5");
+  }
+
+  @Test
+  void creatingAPropertyChecksAnUnavailablePeerBeforeTheSchemaWriteLock() {
+    replicated(List.of("peer-old"));
+    raft.on("peersMissingCapabilityNow", args -> {
+      assertThat(db.isWriteLockedByCurrentThread()).as("peer probe holds the database write lock").isFalse();
+      return List.of("peer-old");
+    });
+    assertThatThrownBy(() -> db.command("sql", "CREATE PROPERTY P.label STRING CUSTOM arcadedb_typeModifier = '5'"))
+        .hasStackTraceContaining("peer-old");
+    assertThat(db.getSchema().getType("P").existsProperty("label")).isFalse();
+  }
+
+  @Test
+  void settingAnUnchangedLimitDoesNotNeedThePeersAgain() {
+    replicated(List.of()).getSchema().getType("P").getProperty("name").setCustomValue(TypeModifier.CUSTOM_KEY, "5");
+    final var property = replicated(List.of("peer-old")).getSchema().getType("P").getProperty("name");
+    assertThat(property.setCustomValue(TypeModifier.CUSTOM_KEY, "5")).isEqualTo("5");
+    final LocalProperty local = (LocalProperty) db.getSchema().getType("P").getProperty("name");
+    local.setCustomValues(Map.of(TypeModifier.CUSTOM_KEY, "5", "other", "value"), null);
+    assertThat(local.getCustomValue("other")).isEqualTo("value");
+    assertThatThrownBy(() -> local.setCustomValues(Map.of(TypeModifier.CUSTOM_KEY, "6"), null))
+        .isInstanceOf(ClusterCapabilityNotReadyException.class);
+    assertThatThrownBy(() -> property.setCustomValue(TypeModifier.CUSTOM_KEY, "6"))
+        .isInstanceOf(ClusterCapabilityNotReadyException.class);
+    assertThat(property.getCustomValue(TypeModifier.CUSTOM_KEY)).isEqualTo("5");
   }
 
   @Test
@@ -143,7 +173,7 @@ class TypeModifierCapabilityTest {
         return 7L;
       }
     };
-    final FakeRaftHAServer raft = FakeRaftHAServer.detached().stateMachine(stateMachine).leader(true).currentTerm(7L)
+    raft = FakeRaftHAServer.detached().stateMachine(stateMachine).leader(true).currentTerm(7L)
         .transactionBroker(new FakeRaftTransactionBroker()).returns("peersMissingCapabilityNow", peersMissingTheCapability);
     stateMachine.setRaftHAServer(raft);
     final ArcadeDBServer server = TestServerHelper.unstartedServer();

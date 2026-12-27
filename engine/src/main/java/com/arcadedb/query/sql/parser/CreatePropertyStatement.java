@@ -34,6 +34,7 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalProperty;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
+import com.arcadedb.schema.TypeModifier;
 
 import java.util.*;
 import java.util.stream.Collectors;
@@ -60,7 +61,8 @@ public class CreatePropertyStatement extends DDLStatement {
    */
   @Override
   public boolean isBulkSchemaScopeSafe(final DatabaseInternal database) {
-    return true;
+    // A peer capability probe must run before the script takes the schema write lock.
+    return customProperties.keySet().stream().noneMatch(key -> TypeModifier.CUSTOM_KEY.equals(key.getStringValue()));
   }
 
   /**
@@ -125,6 +127,11 @@ public class CreatePropertyStatement extends DDLStatement {
     final List<Object> attributeValues = new ArrayList<>(attributes.size());
     for (final CreatePropertyAttributeStatement attr : attributes)
       attributeValues.add(attr.evaluate(context));
+
+    // A missing capability can require network calls. Refuse before opening a schema frame or creating the property.
+    // LocalProperty still checks at the point of declaration, normally a cache hit after this probe.
+    if (customValues.get(TypeModifier.CUSTOM_KEY) != null)
+      context.getDatabase().getWrappedDatabaseInstance().checkTypeModifierCanBeDeclared();
 
     // ONE SCHEMA PUBLICATION FOR THE WHOLE STATEMENT, as for CREATE TYPE (issue #10147): the property, each attribute, the check of the
     // stored records and the CUSTOM values used to be a publication of schema.json of their own, so a process that died between them left

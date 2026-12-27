@@ -48,6 +48,32 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * write, and kept after the database is opened again.
  */
 class TypeModifierTest extends TestHelper {
+  @Test
+  void aTypedConstraintThatCannotKeepTheModifierLeavesTheOriginalPropertyInPlace() {
+    final VertexType type = database.getSchema().createVertexType("Product");
+    final Property property = type.createProperty("code", Type.STRING);
+    property.setCustomValue(TypeModifier.CUSTOM_KEY, "3");
+
+    assertThatThrownBy(() -> database.command("opencypher", "CREATE CONSTRAINT FOR (n:Product) REQUIRE n.code IS :: INTEGER"))
+        .hasStackTraceContaining(TypeModifier.CUSTOM_KEY);
+    assertThat(type.getProperty("code")).isSameAs(property);
+    assertThat(property.getCustomValue(TypeModifier.CUSTOM_KEY)).isEqualTo("3");
+  }
+
+  @Test
+  void overflowAfterSaveRollsBackWithTheSameExceptionAsAtSave() {
+    database.getSchema().createVertexType("Product").createProperty("price", Type.DECIMAL)
+        .setCustomValue(TypeModifier.CUSTOM_KEY, "5,2");
+    database.begin();
+    final var rid = database.newVertex("Product").set("price", BigDecimal.ZERO).save().getIdentity();
+    database.commit();
+    database.begin();
+    final MutableVertex vertex = database.lookupByRID(rid, true).asVertex().modify();
+    vertex.set("price", BigDecimal.ONE).save();
+    vertex.set("price", new BigDecimal("1000"));
+    assertThatThrownBy(database::commit).isInstanceOf(ValueOutOfRangeException.class);
+    assertThat(database.lookupByRID(rid, true).asVertex().get("price")).isEqualTo(new BigDecimal("0.00"));
+  }
 
   @Test
   void everyLanguageRoundsAndRefuses() {
