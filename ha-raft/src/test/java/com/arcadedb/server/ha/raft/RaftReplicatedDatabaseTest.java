@@ -19,6 +19,7 @@
 package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
@@ -87,6 +88,38 @@ class RaftReplicatedDatabaseTest {
   void everyDatabaseThatSavesTheConfigurationDeclaresTheKeyedSave() throws NoSuchMethodException {
     for (final Class<?> database : List.of(LocalDatabase.class, ServerDatabase.class, RaftReplicatedDatabase.class))
       assertThat(database.getDeclaredMethod("saveConfiguration", String.class).getDeclaringClass()).isEqualTo(database);
+  }
+
+  /**
+   * Issue #16072: the record is replicated as the whole array, so an array longer than the record would ship the bytes past its
+   * end to every node. A record that fills its array is handed over without a copy.
+   */
+  @Test
+  void theWalRecordOfACommitIsReplicatedWithoutTheUnusedTailOfItsBuffer() {
+    final byte[] record = { 1, 2, 3, 4, 5 };
+
+    final byte[] longer = { 1, 2, 3, 4, 5, 99, 99, 99 };
+    assertThat(walBytes(new Binary(longer, record.length))).as("buffer longer than the record").isEqualTo(record);
+
+    final Binary grown = new Binary(2);
+    grown.putByteArray(record);
+    assertThat(grown.getContent().length).as("a buffer that grew keeps spare room").isGreaterThan(record.length);
+    assertThat(walBytes(grown)).as("buffer that grew").isEqualTo(record);
+
+    final Binary reusable = new Binary(record.length, true);
+    reusable.putByteArray(record);
+    final byte[] detached = walBytes(reusable);
+    reusable.getContent()[0] = 99;
+    assertThat(detached).as("buffer its owner writes again").isEqualTo(record);
+
+    final Binary view = new Binary(ByteBuffer.wrap(new byte[] { 99, 1, 2, 3, 4, 5 }, 1, record.length).slice());
+    assertThat(walBytes(view)).as("view that does not start at the beginning of its array").isEqualTo(record);
+
+    assertThat(walBytes(new Binary(record))).as("exact buffer").isSameAs(record);
+  }
+
+  private static byte[] walBytes(final Binary record) {
+    return RaftReplicatedDatabase.walBytes(new TransactionContext.TransactionPhase1(record, List.of()));
   }
 
   /** The leader could not tell that a function or a trigger sent the script, so a replica does not hand it over. */
