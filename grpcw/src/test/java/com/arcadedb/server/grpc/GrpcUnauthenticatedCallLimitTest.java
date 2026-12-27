@@ -154,6 +154,57 @@ class GrpcUnauthenticatedCallLimitTest {
   }
 
   @Test
+  void aHealthCallKeepsItsTurnForALargeRequestUntilItIsAnswered() {
+    try (final GrpcUnauthenticatedCallLimit oneLarge = new GrpcUnauthenticatedCallLimit(
+        new Limits(new Slots(4, 2, 1), new Slots(4, 2, 1), new Slots(4, 2, 0), new Slots(4, 2, 1), 600_000L))) {
+      for (final MethodDescriptor<?, ?> method : List.of(CHECK, WATCH)) {
+        // its message is held until the client says the request is complete
+        final TestCall<?, ?> first = new TestCall<>(method, "10.0.0.1");
+        first.start(oneLarge);
+        first.tracer.inboundWireSize(SMALL_REQUEST_BYTES);
+        first.tracer.inboundMessageRead(0, -1, -1);
+        first.listener.onMessage(null);
+
+        final TestCall<?, ?> refused = new TestCall<>(method, "10.0.0.2");
+        refused.start(oneLarge);
+        refused.tracer.inboundWireSize(SMALL_REQUEST_BYTES);
+        assertThat(refused.status.getCode()).as(method.getFullMethodName()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+
+        first.listener.onHalfClose();
+        first.handlerCall.close(Status.OK, new Metadata());
+        final TestCall<?, ?> next = new TestCall<>(method, "10.0.0.3");
+        next.start(oneLarge);
+        next.tracer.inboundWireSize(SMALL_REQUEST_BYTES);
+        assertThat(next.status).as(method.getFullMethodName()).isNull();
+      }
+    }
+  }
+
+  @Test
+  void theNextRequestOfAReflectionStreamKeepsItsOwnTurn() {
+    final TestCall<?, ?> stream = new TestCall<>(REFLECTION, "10.0.0.1");
+    stream.start(limit);
+    stream.tracer.inboundWireSize(SMALL_REQUEST_BYTES);
+    stream.tracer.inboundMessageRead(0, -1, -1);
+    // the handler asks for the next request, which starts to arrive before the handler returns
+    stream.onMessage = () -> stream.tracer.inboundWireSize(SMALL_REQUEST_BYTES);
+    stream.listener.onMessage(null);
+
+    final TestCall<?, ?> other = start(REFLECTION, "10.0.0.2");
+    other.tracer.inboundWireSize(SMALL_REQUEST_BYTES);
+    assertThat(other.status.getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+    stream.tracer.inboundWireSize(1);
+    assertThat(stream.status).isNull();
+  }
+
+  @Test
+  void aCallThatStartsWhileTheServerStopsKeepsNoSlot() {
+    limit.close();
+    assertThat(start(PING, "10.0.0.1").status.getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    assertThat(open(PING)).isZero();
+  }
+
+  @Test
   void aSlotGoesBackOnce() {
     final TestCall<?, ?> kept = start(PING, "10.0.0.1");
     final TestCall<?, ?> call = start(PING, "10.0.0.1");
@@ -291,6 +342,8 @@ class GrpcUnauthenticatedCallLimitTest {
     private       Listener<ReqT>                listener;
     private       ServerCall<ReqT, RespT>       handlerCall;
     private       RuntimeException              failure;
+    private       Runnable                      onMessage = () -> {
+    };
     private       Status                        status;
     private       int                           messages;
     private       int                           sent;
@@ -311,6 +364,7 @@ class GrpcUnauthenticatedCallLimitTest {
           @Override
           public void onMessage(final ReqT message) {
             messages++;
+            onMessage.run();
           }
 
           @Override

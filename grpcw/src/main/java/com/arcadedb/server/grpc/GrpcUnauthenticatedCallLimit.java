@@ -38,6 +38,7 @@ import java.net.SocketAddress;
 import java.nio.ByteBuffer;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -57,7 +58,7 @@ import java.util.logging.Level;
  * <li>a probe gives it back when it is answered;</li>
  * <li>a health watch takes a slot of the pending ones while its request arrives, then one of the open ones, which it holds as long as
  * it is open: it is meant to stay open;</li>
- * <li>a reflection stream holds it until it ends, and its turn for a large request only until that request is handled.</li>
+ * <li>a reflection stream holds it until it ends, and its turn for a large request only until that request is handed on.</li>
  * </ul>
  * A call that ends otherwise, cancelled or with its connection, gives its slot back then. The request must arrive within
  * {@link Limits#requestTimeoutMs()}.
@@ -222,8 +223,6 @@ final class GrpcUnauthenticatedCallLimit implements ServerInterceptor, AutoClose
           // The credentials were checked under the call above, and either the call was closed or it is the call of a known user
           if (limited.kind == Kind.ADMIN)
             limited.release();
-          else
-            limited.releaseLargeRequest();
         }
       }
 
@@ -393,7 +392,14 @@ final class GrpcUnauthenticatedCallLimit implements ServerInterceptor, AutoClose
         case REFLECTION -> reflection;
       }))
         return false;
-      timeout = timer.schedule(this::onTimeout, requestTimeoutMs, TimeUnit.MILLISECONDS);
+      try {
+        timeout = timer.schedule(this::onTimeout, requestTimeoutMs, TimeUnit.MILLISECONDS);
+      } catch (final RejectedExecutionException e) {
+        // This instance is closed: the call reached a server that is being stopped
+        end(Status.UNAVAILABLE, "The server is stopping");
+        release();
+        return false;
+      }
       return true;
     }
 
@@ -419,6 +425,10 @@ final class GrpcUnauthenticatedCallLimit implements ServerInterceptor, AutoClose
       // A health method runs once the client has said its request is complete, so that is what it is waited for
       if (kind == Kind.ADMIN || kind == Kind.REFLECTION)
         cancelTimeout();
+      // Before the handler asks for the next request, which takes a turn of its own. A health method keeps its request until the client
+      // has said it is complete, so it keeps its turn too
+      if (kind == Kind.REFLECTION)
+        releaseLargeRequest();
       return !ended;
     }
 
@@ -459,7 +469,7 @@ final class GrpcUnauthenticatedCallLimit implements ServerInterceptor, AutoClose
     }
 
     /** Gives back the turn for a large request: more of the next one takes another. */
-    private synchronized void releaseLargeRequest() {
+    private void releaseLargeRequest() {
       if (largeRequest) {
         largeRequest = false;
         slotOf.giveBackLargeRequest();
