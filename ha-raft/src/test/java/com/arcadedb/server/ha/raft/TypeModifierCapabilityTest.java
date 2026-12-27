@@ -22,6 +22,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.exception.ValueOutOfRangeException;
 import com.arcadedb.schema.LocalProperty;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.TypeModifier;
@@ -113,6 +114,23 @@ class TypeModifierCapabilityTest {
         ALTER PROPERTY P.label CUSTOM arcadedb_typeModifier = '5';
         """)).hasStackTraceContaining("peer-old");
     assertThat(db.getSchema().getType("P").getProperty("label").getCustomValue(TypeModifier.CUSTOM_KEY)).isNull();
+  }
+
+  @Test
+  void lateOverflowOnTheLeaderKeepsTheValidationException() {
+    db = (LocalDatabase) new DatabaseFactory(tempDir.resolve("tm").toString()).create();
+    db.command("sql", "CREATE DOCUMENT TYPE P");
+    db.command("sql", "CREATE PROPERTY P.price DECIMAL CUSTOM arcadedb_typeModifier = '5,2'");
+    db.begin();
+    final var rid = db.newDocument("P").set("price", 0).save().getIdentity();
+    db.commit();
+    final RaftReplicatedDatabase leader = replicated(List.of());
+    leader.begin();
+    final var record = leader.lookupByRID(rid, true).asDocument().modify();
+    record.set("price", 1).save();
+    record.set("price", 1000);
+    assertThatThrownBy(leader::commit).isInstanceOf(ValueOutOfRangeException.class);
+    assertThat(leader.isTransactionActive()).isFalse();
   }
 
   @Test

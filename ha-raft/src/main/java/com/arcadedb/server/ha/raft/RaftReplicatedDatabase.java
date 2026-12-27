@@ -83,6 +83,7 @@ import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.exception.ValueOutOfRangeException;
 import com.arcadedb.function.sql.misc.SQLFunctionEnsureLabelTypes;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphBatch;
@@ -1128,7 +1129,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
             tx.concludeCommitWithoutPublishing();
           // THIS ARM RUNS ONLY ON THE THREAD OF AN OPEN recordFileChanges FRAME, WHICH WRITES THE FILE ON ITS WAY OUT (#8635)
           saveSchemaAtTransactionEnd();
-        } catch (final ArcadeDBException e) {
+        } catch (final ArcadeDBException | ValueOutOfRangeException e) {
           // Issue #8149: the same answer as the ordinary arm below. Without it a refused DDL commit left its
           // transaction ACTIVE - the pop in the finally removes nothing from a single-level stack - with the read
           // lock released on the way out and nothing guaranteeing the caller rolls it back.
@@ -1245,7 +1246,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           saveSchemaAtTransactionEnd();
         popEndedTransaction(current, tx);
         return null;
-      } catch (final ArcadeDBException e) {
+      } catch (final ArcadeDBException | ValueOutOfRangeException e) {
         rollbackRefusedCommit(tx, e);
         popEndedTransaction(current, tx);
         throw e;

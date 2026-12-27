@@ -67,6 +67,29 @@ class Issue14642JsonlImportDefaultsTest {
   }
 
   @Test
+  void anInvalidModifierIsRefusedBeforeCreatingAnyType() throws Exception {
+    try (final Database source = new DatabaseFactory(SOURCE_PATH).create()) {
+      source.command("sql", "CREATE DOCUMENT TYPE Doc");
+      source.command("sql", "CREATE PROPERTY Doc.label STRING CUSTOM arcadedb_typeModifier = '12345'");
+    }
+    export();
+    try (final BufferedReader reader = new BufferedReader(
+        new InputStreamReader(new GZIPInputStream(new FileInputStream(EXPORT)), StandardCharsets.UTF_8));
+        final Writer writer = new OutputStreamWriter(new GZIPOutputStream(new FileOutputStream(EDITED)), StandardCharsets.UTF_8)) {
+      String line;
+      while ((line = reader.readLine()) != null)
+        writer.write(line.replace("\"12345\"", "\"invalid\"") + "\n");
+    }
+    try (final Database target = new DatabaseFactory(TARGET_PATH).create()) {
+      assertThatThrownBy(() -> target.command("sql", "IMPORT DATABASE file://" + new File(EDITED).getAbsolutePath()))
+          .hasStackTraceContaining("Invalid type modifier");
+      assertThat(target.getSchema().existsType("Doc")).isFalse();
+      target.command("sql", "IMPORT DATABASE file://" + new File(EXPORT).getAbsolutePath());
+      assertThat(target.getSchema().existsType("Doc")).isTrue();
+    }
+  }
+
+  @Test
   void existingRecordsKeepTheirValuesWhenTheLimitCameLater() {
     try (final Database source = new DatabaseFactory(SOURCE_PATH).create()) {
       source.command("sql", "CREATE DOCUMENT TYPE Doc");

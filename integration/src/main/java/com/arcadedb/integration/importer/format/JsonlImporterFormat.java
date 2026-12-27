@@ -774,6 +774,26 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       final String typeType = types.getJSONObject(typeName).getString("type");
       if (!isTypeKind(typeType))
         throw new IllegalStateException("Unexpected value: " + typeType);
+      // Check limits before creating even the first type. An invalid export must be retryable after correction.
+      final JSONObject properties = types.getJSONObject(typeName).getJSONObject("properties");
+      for (final String propertyName : properties.keySet()) {
+        final JSONObject property = properties.getJSONObject(propertyName);
+        final JSONObject custom = property.getJSONObject("custom", null);
+        final Object modifier = custom != null ? custom.get(TypeModifier.CUSTOM_KEY, null) : null;
+        if (modifier == null)
+          continue;
+        if ("t".equals(typeType)) {
+          // A legacy key had no effect on a time series sample. Like a custom role, it cannot be set on the new column.
+          custom.remove(TypeModifier.CUSTOM_KEY);
+          context.warnings.incrementAndGet();
+          LogManager.instance().log(this, Level.WARNING, "Ignored the inactive type modifier of TIMESERIES property '%s.%s'",
+              typeName, propertyName);
+          continue;
+        }
+        if (TypeModifier.parse(Type.getTypeByName(property.getString("type")), modifier) == null)
+          throw new SchemaException("Invalid type modifier on " + typeName + "." + propertyName);
+        database.getWrappedDatabaseInstance().checkTypeModifierCanBeDeclared();
+      }
       // The buckets of a TIMESERIES type are its engine's own, never the names of the export
       if (!"t".equals(typeType) && types.getJSONObject(typeName).has("buckets"))
         checkExportedBucketsAreFree(databaseSchema, typeName, types.getJSONObject(typeName).getJSONArray("buckets"));
@@ -880,15 +900,9 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
                 // record without the property is not valid, and the default lets the import take it as it did before
                 final boolean deferDefault = property.has("default") && !property.getBoolean("mandatory", false);
                 final Object deferredDefault = deferDefault ? property.remove("default") : null;
-                // Import records exactly as written. Validate declarations and cluster support before loading any rows.
+                // Import records exactly as written. Declarations and cluster support were checked before the first change.
                 final JSONObject custom = property.getJSONObject("custom", null);
-                final Object modifier = custom != null ? custom.get(TypeModifier.CUSTOM_KEY, null) : null;
-                if (modifier != null) {
-                  if (TypeModifier.parse(Type.getTypeByName(property.getString("type")), modifier) == null)
-                    throw new SchemaException("Invalid type modifier on " + typeName + "." + propertyName);
-                  database.getWrappedDatabaseInstance().checkTypeModifierCanBeDeclared();
-                  custom.remove(TypeModifier.CUSTOM_KEY);
-                }
+                final Object modifier = custom != null ? custom.remove(TypeModifier.CUSTOM_KEY) : null;
                 docType.createProperty(propertyName, property);
                 if (modifier != null)
                   deferredModifiers.add(new DeferredModifier(typeName, propertyName, modifier));
