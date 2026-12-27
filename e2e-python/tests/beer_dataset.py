@@ -23,6 +23,8 @@ _IN_CONTAINER = "/tmp/OpenBeer.gz"
 
 # The copy CI downloads once for all the e2e suites. Without it, the server downloads the file while it starts
 _LOCAL_COPY = os.environ.get("ARCADEDB_E2E_DATASET", "")
+if _LOCAL_COPY.isspace():
+    _LOCAL_COPY = ""
 
 BEER_DATASET_URL = (f"file://{_IN_CONTAINER}" if _LOCAL_COPY
                     else "https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz")

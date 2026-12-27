@@ -20,7 +20,7 @@
 const IN_CONTAINER = "/tmp/OpenBeer.gz";
 
 // The copy CI downloads once for all the e2e suites. Without it, the server downloads the file while it starts
-const localCopy = process.env.ARCADEDB_E2E_DATASET;
+const localCopy = process.env.ARCADEDB_E2E_DATASET?.trim() ? process.env.ARCADEDB_E2E_DATASET : null;
 
 const BEER_DATASET_URL = localCopy
   ? `file://${IN_CONTAINER}`

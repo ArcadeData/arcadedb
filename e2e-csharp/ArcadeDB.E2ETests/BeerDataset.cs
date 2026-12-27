@@ -29,11 +29,11 @@ public static class BeerDataset
     // The copy CI downloads once for all the e2e suites. Without it, the server downloads the file while it starts
     private static readonly string? LocalCopy = Environment.GetEnvironmentVariable("ARCADEDB_E2E_DATASET");
 
-    public static string Url => string.IsNullOrEmpty(LocalCopy)
+    public static string Url => string.IsNullOrWhiteSpace(LocalCopy)
         ? "https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz"
         : $"file://{InContainer}";
 
     /// <summary>Makes the file <see cref="Url"/> names available in the container.</summary>
     public static ContainerBuilder WithBeerDataset(this ContainerBuilder builder) =>
-        string.IsNullOrEmpty(LocalCopy) ? builder : builder.WithResourceMapping(new FileInfo(LocalCopy), new FileInfo(InContainer));
+        string.IsNullOrWhiteSpace(LocalCopy) ? builder : builder.WithResourceMapping(new FileInfo(LocalCopy), new FileInfo(InContainer));
 }

@@ -27,7 +27,7 @@ async function globalSetup(config: FullConfig) {
   console.log(`🚀 Starting ArcadeDB container for e2e tests using image: ${dockerImage}`);
 
   // The copy CI downloads once for all the e2e suites. Without it, the server downloads the file while it starts
-  const localDataset = process.env.ARCADEDB_E2E_DATASET;
+  const localDataset = process.env.ARCADEDB_E2E_DATASET?.trim() ? process.env.ARCADEDB_E2E_DATASET : null;
   const datasetInContainer = '/tmp/OpenBeer.gz';
   const datasetUrl = localDataset
     ? `file://${datasetInContainer}`

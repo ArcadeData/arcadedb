@@ -211,18 +211,21 @@ jobs:
 
       # Every e2e container imports this database when it starts, and the server exits when the download fails: one of the
       # many downloads of a run failing was enough to turn an e2e job red. Downloaded once, kept in the cache from then on,
-      # and handed to the e2e jobs with the image
+      # and handed to the e2e jobs with the image. A new version of the file needs a new checksum and a new cache key
       - name: Restore the e2e dataset
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/OpenBeer.gz
           key: e2e-dataset-openbeer-v1
 
+      # Never fails the build, which the jobs that do not need the file depend on too: without it, the e2e servers download
+      # it themselves
       - name: Download the e2e dataset
         run: |
-          gzip -t /tmp/OpenBeer.gz 2>/dev/null || curl -fsSL --retry 8 --retry-all-errors --connect-timeout 20 --max-time 120 \
-            -o /tmp/OpenBeer.gz https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz
-          gzip -t /tmp/OpenBeer.gz
+          verified() { echo "65dae3b7f1db115666e63b4855dd6224064c8be531ee034e301d201309cc8c53  /tmp/OpenBeer.gz" | sha256sum --check --status; }
+          verified || curl -fsSL --retry 8 --retry-all-errors --connect-timeout 20 --max-time 120 --retry-max-time 300 \
+            -o /tmp/OpenBeer.gz https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz || true
+          verified || { rm -f /tmp/OpenBeer.gz; echo "::warning::No verified copy of the e2e dataset: the e2e servers download it"; }
 
       - name: Save docker image
         run: docker save arcadedata/arcadedb:latest > /tmp/arcadedb-image.tar
@@ -1015,7 +1018,9 @@ jobs:
           path: /tmp
 
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
 
       # ReadOnlyVhdxIT attaches a VHDX image through the host's nbd driver from a privileged container, which has no
       # /lib/modules of its own. A runner without the module makes that test fail on CI, with its log.
@@ -1027,7 +1032,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARCADEDB_DOCKER_IMAGE: ${{ needs.build-and-package.outputs.image-tag }}
-          ARCADEDB_E2E_DATASET: /tmp/OpenBeer.gz
 
       # continue-on-error: same reasoning as the unit-tests job, with a different verdict step. The
       # e2e suites do not run with --fail-never, so the test step above already fails the job on a
@@ -1086,7 +1090,9 @@ jobs:
           path: /tmp
 
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
 
       - name: E2E Node.js Tests
         working-directory: e2e-js
@@ -1096,7 +1102,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARCADEDB_DOCKER_IMAGE: ${{ needs.build-and-package.outputs.image-tag }}
-          ARCADEDB_E2E_DATASET: /tmp/OpenBeer.gz
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: JS E2E Tests Reporter
@@ -1236,7 +1241,9 @@ jobs:
           path: /tmp
 
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
 
       - name: Install Playwright Browsers
         working-directory: e2e-studio
@@ -1251,7 +1258,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARCADEDB_DOCKER_IMAGE: ${{ needs.build-and-package.outputs.image-tag }}
-          ARCADEDB_E2E_DATASET: /tmp/OpenBeer.gz
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: Studio E2E Tests Reporter
@@ -1303,7 +1309,9 @@ jobs:
           path: /tmp
 
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
 
       - name: E2E Python Tests
         working-directory: e2e-python
@@ -1315,7 +1323,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARCADEDB_DOCKER_IMAGE: ${{ needs.build-and-package.outputs.image-tag }}
-          ARCADEDB_E2E_DATASET: /tmp/OpenBeer.gz
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: Python E2E Tests Reporter
@@ -1360,7 +1367,9 @@ jobs:
           path: /tmp
 
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
 
       - name: E2E C# Tests
         working-directory: e2e-csharp/ArcadeDB.E2ETests
@@ -1373,7 +1382,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARCADEDB_DOCKER_IMAGE: ${{ needs.build-and-package.outputs.image-tag }}
-          ARCADEDB_E2E_DATASET: /tmp/OpenBeer.gz
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: C# E2E Tests Reporter
@@ -1420,7 +1428,9 @@ jobs:
           path: /tmp
 
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
 
       # The TLS scenarios (CONN-002/005) generate a keystore with keytool. It
       # ships with the JDK preinstalled on ubuntu-latest; fail loudly here if it
@@ -1442,7 +1452,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARCADEDB_DOCKER_IMAGE: ${{ needs.build-and-package.outputs.image-tag }}
-          ARCADEDB_E2E_DATASET: /tmp/OpenBeer.gz
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: Go E2E Tests Reporter
