@@ -214,29 +214,49 @@ class CypherMatchRelationshipFilterTest extends TestHelper {
   }
 
   static Stream<String> pins() {
-    return Stream.of(ONE_HOP, SEVERAL_HOPS, BOTH_ENDS_BOUND, UNDIRECTED, TYPES, VALUES, FROM_THE_RELATIONSHIP, INPUT_ROWS, BODIES, DISTINCT_ENDS).flatMap(Arrays::stream);
+    return Stream.of(ONE_HOP, SEVERAL_HOPS, BOTH_ENDS_BOUND, UNDIRECTED, TYPES, VALUES, FROM_THE_RELATIONSHIP, INPUT_ROWS, DISTINCT_ENDS).flatMap(Arrays::stream);
   }
 
   @ParameterizedTest
   @MethodSource("pins")
   void theOptimizerAnswersTheRowsOfTheSteps(final String pin) {
-    assertPin(pin);
-    final String query = query(pin);
-    assertThat(explain(query)).as(query).doesNotContain("Using Traditional Execution");
-    BothPaths.assertBothPathsAgree(database, query, PARAMETERS);
+    assertAnsweredByTheOptimizer(pin);
+  }
+
+  /**
+   * The same with many more relationships of the types, between vertices no pin reaches: the plans then start from the nodes and walk,
+   * where a scan of the few relationships of the fixture was the cheaper start.
+   */
+  @Test
+  void amongManyRelationshipsTheRowsAreTheSame() {
+    ballast();
+    pins().forEach(this::assertAnsweredByTheOptimizer);
+    for (final String pin : BODIES)
+      assertPin(pin);
+  }
+
+  @Test
+  void theBodyOfASubqueryIsPlannedByTheOptimizer() {
+    for (final String pin : BODIES) {
+      assertThat(CypherMatchInSubqueryBodyTest.bodyRoutes(() -> assertPin(pin))).as(pin).isNotEmpty().containsOnly("OPTIMIZER");
+      BothPaths.assertBothPathsAgree(database, query(pin), PARAMETERS);
+    }
   }
 
   /** A graph view holds no property of a relationship, so a hop with a filter reads the edges and the others may read the view. */
   @Test
   void throughAViewTheRowsAreTheSame() {
-    database.command("sql", "CREATE GRAPH ANALYTICAL VIEW v VERTEX TYPES (A, B) EDGE TYPES (R, Sub, S, L, O) PROPERTIES (id) UPDATE MODE OFF");
+    ballast();
+    database.command("sql", "CREATE GRAPH ANALYTICAL VIEW v VERTEX TYPES (A, B, Z) EDGE TYPES (R, Sub, S, L, O) PROPERTIES (id) UPDATE MODE OFF");
     assertThat(GraphAnalyticalViewRegistry.get(database, "v").awaitReady(60, TimeUnit.SECONDS)).isTrue();
     assertThat(explain("MATCH (a:A)-[:R]->(b) RETURN a.id, b.id")).contains("GAV");
     pins().forEach(this::assertPin);
+    for (final String pin : BODIES)
+      assertPin(pin);
     for (final String pin : READS_THE_PATTERN)
       assertPin(pin);
     assertThat(explain("MATCH (a:A)-[:R {w: 1}]->(b) RETURN a.id, b.id")).doesNotContain("GAV");
-    assertThat(explain("MATCH (a:A)-[:S]->(b)-[:R {w: 1}]->(c) RETURN a.id, c.id")).contains("GAVExpandAll").contains("+ ExpandAll");
+    assertThat(explain("MATCH (a:A {id: 1})-[:S]->(b)-[:R {w: 1}]->(c) RETURN a.id, c.id")).contains("GAVExpandAll").contains("+ ExpandAll");
   }
 
   /**
@@ -276,7 +296,10 @@ class CypherMatchRelationshipFilterTest extends TestHelper {
       "MATCH (a)-[r:R {w: 1}]->(b) RETURN a, b, r | EdgeTypeScan",
       "MATCH ()-[:R {w: 1}]->() RETURN count(*) | EdgeTypeScan" })
   void eachHopOperatorTestsTheFilter(final String query, final String operator) {
-    assertThat(explain(query)).as(query).contains(operator);
+    if (operator.startsWith("Edge"))
+      assertThat(explain(query)).as(query).contains(operator);
+    ballast();
+    assertThat(explain(query)).as(query).contains(operator).contains(operator.equals("EdgeIndexSeek") ? "w" : "[filter: {w}]");
   }
 
   @ParameterizedTest
@@ -308,6 +331,25 @@ class CypherMatchRelationshipFilterTest extends TestHelper {
     final Outcome outcome = BothPaths.compare((DatabaseInternal) database, query, PARAMETERS);
     assertThat(outcome.verdict()).as("%s: %s", query, outcome.detail()).isEqualTo(Verdict.BOTH_FAILED);
     assertThatThrownBy(() -> rows(query)).as(query).hasStackTraceContaining("by zero");
+  }
+
+  private void ballast() {
+    database.command("sql", "CREATE VERTEX TYPE Z");
+    database.transaction(() -> {
+      final MutableVertex[] z = new MutableVertex[500];
+      for (int i = 0; i < z.length; i++)
+        z[i] = database.newVertex("Z").save();
+      for (int i = 0; i < z.length; i++)
+        for (final String type : new String[] { "R", "S", "O" })
+          z[i].newEdge(type, z[(i + 1) % z.length]).set("w", 1000 + i).save();
+    });
+  }
+
+  private void assertAnsweredByTheOptimizer(final String pin) {
+    assertPin(pin);
+    final String query = query(pin);
+    assertThat(explain(query)).as(query).doesNotContain("Using Traditional Execution");
+    BothPaths.assertBothPathsAgree(database, query, PARAMETERS);
   }
 
   private static String query(final String pin) {

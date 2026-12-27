@@ -89,7 +89,7 @@ class CypherIndexReadDuringIndexDdlTest {
     @Test
     void anEdgeIndexNoLongerOfferedIsRefusedAsStale() {
       final EdgeIndexSeek seek = new EdgeIndexSeek(
-          List.of(new EdgeIndexSeedPlanner.TypeSeek("REL", "no_such_index", new String[] { "k" }, new Object[] { 2 }, false)),
+          List.of(new EdgeIndexSeedPlanner.TypeSeek("REL", "no_such_index", new String[] { "k" }, new Object[] { 2 }, false)), null,
           Direction.OUT, "s", "r", "o", EdgeIndexSeedPlanner.EndpointFilter.NONE, EdgeIndexSeedPlanner.EndpointFilter.NONE,
           database.getSchema(), 1.0, 1L);
       final BasicCommandContext context = new BasicCommandContext();

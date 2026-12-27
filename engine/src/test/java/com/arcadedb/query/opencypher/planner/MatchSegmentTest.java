@@ -126,7 +126,14 @@ class MatchSegmentTest extends TestHelper {
         Arguments.of("MATCH (a:A) WITH a MATCH p = (a)-[:R]->(b) RETURN p",
             List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.PATH_VARIABLE))),//
         Arguments.of("MATCH (a:A) WITH a MATCH (a)-[r:R {w: 1}]->(b) RETURN b",
-            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.FIXED_LENGTH_RELATIONSHIP_FILTER))),//
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
+        // the filter of a relationship reads the input row, or a name another hop binds
+        Arguments.of("MATCH (a:A) WITH a, a.x AS x MATCH (a)-[r:R {w: x}]->(b) RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
+        Arguments.of("MATCH (a:A) WITH a MATCH (b)-[r:R WHERE r.w = a.x]->(c)-[:R]->(a) RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
+        Arguments.of("MATCH (a:A) WITH a MATCH (a)-[r:R]->(b)-[s:R WHERE s.w = r.w]->(c) RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN))),//
         Arguments.of("MATCH (a:A) WITH a MATCH (a:A:B)-[:R]->(b) RETURN b",
             List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.LABEL_CONJUNCTION))),//
         Arguments.of("MATCH (a:A) WITH a OPTIONAL MATCH (a)-[:R]->(b) RETURN b",
