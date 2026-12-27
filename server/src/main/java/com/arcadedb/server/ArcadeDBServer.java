@@ -204,6 +204,16 @@ public class ArcadeDBServer {
   public static final String                                CONCEALED_DUPLICATED_KEYS            = "[concealed]";
 
   /**
+   * The smallest positive value an operator may give {@code arcadedb.server.httpBodyContentMaxSize} while the server runs. The
+   * limit is re-read on every request and applies to the administrative commands too, so a value below the length of the
+   * command that would put it back ({@code set server setting arcadedb.server.httpBodyContentMaxSize 104857600} is 81 bytes in
+   * its JSON body) answers every later POST with 413, that one included: the HTTP API is locked until the server restarts. Zero
+   * and the negative values mean "unlimited" and stay valid. A value given at startup (the configuration file, a system
+   * property) is not held to it: the restart that reads it is also what corrects it.
+   */
+  public static final long                                  MIN_HTTP_BODY_CONTENT_MAX_SIZE       = 1024L;
+
+  /**
    * The two steps the startup {@code restore:} command publishes - {@link RestoreProgress#STEP_EXTRACT} then
    * {@link RestoreProgress#STEP_ACTIVATE}. One fewer than {@code ServerControlPlane.performRestore}'s three:
    * this command restores straight into the final directory, so there is no temporary directory to swap in, and
@@ -469,12 +479,19 @@ public class ArcadeDBServer {
   }
 
   /**
-   * Asks every plugin whether {@code setting} may take {@code value} while the server runs, before an operator's change
-   * is stored (see {@link ServerPlugin#checkServerSettingChange}). The first refusal propagates to the caller.
+   * Refuses a value of a setting that would leave the server unable to take the command that corrects it, then asks every
+   * plugin whether {@code setting} may take {@code value} while the server runs, before an operator's change is stored (see
+   * {@link ServerPlugin#checkServerSettingChange}). The first refusal propagates to the caller.
    *
-   * @throws ServerSettingRefusedException when a plugin refuses the change
+   * @throws ServerSettingRefusedException when the server or a plugin refuses the change
    */
   public void checkServerSettingChange(final GlobalConfiguration setting, final Object value) {
+    if (setting == GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE && value instanceof Number number
+        && number.longValue() > 0L && number.longValue() < MIN_HTTP_BODY_CONTENT_MAX_SIZE)
+      throw new ServerSettingRefusedException("'" + setting.getKey() + "' must be at least " + MIN_HTTP_BODY_CONTENT_MAX_SIZE
+          + " bytes (or 0 or a negative number for no limit): below that every request that carries a body is refused, the"
+          + " command that sets it back included, and only a restart of the server recovers", null);
+
     if (pluginManager == null)
       return;
     for (final ServerPlugin plugin : pluginManager.getPlugins()) {
@@ -491,9 +508,10 @@ public class ArcadeDBServer {
   /**
    * Stores a declared server setting an operator changes while the server runs, the one operation every surface that does
    * so goes through (HTTP and gRPC {@code SET SERVER SETTING} by way of the control plane, the MCP {@code set_server_setting}
-   * tool): the plugins are asked first (issue #9749), then the value is stored, then the key is recorded as one the operator
-   * supplied (issue #9836), because the support diagnostics tell a chosen value from a computed one by that record and by
-   * nothing else. A surface that stores a setting without it leaves a customised server looking vanilla.
+   * tool): the server's own check and the plugins come first (issues #15046 and #9749), then the value is stored, then the
+   * key is recorded as one the operator supplied (issue #9836), because the support diagnostics tell a chosen value from a
+   * computed one by that record and by nothing else. A surface that stores a setting without it leaves a customised server
+   * looking vanilla.
    * <p>
    * The check is not atomic with the store, and need not be: what a plugin refuses on is state fixed while it runs, and
    * plugins start before any admin surface listens.
@@ -501,7 +519,7 @@ public class ArcadeDBServer {
    * @param setting the declared setting to change
    * @param value   its new value, already coerced to the setting's type
    *
-   * @throws ServerSettingRefusedException when a plugin refuses the change; nothing is stored or recorded
+   * @throws ServerSettingRefusedException when the server or a plugin refuses the change; nothing is stored or recorded
    */
   public void storeOperatorSetting(final GlobalConfiguration setting, final Object value) {
     checkServerSettingChange(setting, value);
@@ -1241,10 +1259,10 @@ public class ArcadeDBServer {
         AbstractServerHttpHandler.MAX_METHOD_TAG_VALUES, MeterFilter.deny()));
     // arcadedb.http.requests / db: the handler already collapses a {database} path parameter naming no existing
     // database onto a constant, but database name churn - or a future route exposing another free segment as
-    // "db" - must not be able to grow the registry either (issue #6805).
-    config.meterFilter(MeterFilter.maximumAllowableTags("arcadedb.http.requests", "db",
-        AbstractServerHttpHandler.MAX_DB_TAG_VALUES + AbstractServerHttpHandler.RESERVED_DB_TAG_VALUES,
-        MeterFilter.deny()));
+    // "db" - must not be able to grow the registry either (issue #6805). Not maximumAllowableTags: it counts
+    // every name the JVM ever saw and never forgets one, so create/drop churn used the names up for good. This
+    // one asks the budget the handler collapses on, which a dropped database gives its name back to (#15077).
+    config.meterFilter(AbstractServerHttpHandler.databaseTagFilter());
     // arcadedb.query.duration / language: the recorder already collapses anything that does not name a
     // registered query engine onto a constant, but the language reaches it straight from the caller, so this
     // meter gets the same registry-side backstop its HTTP sibling has (issue #7122).
@@ -1253,11 +1271,9 @@ public class ArcadeDBServer {
             + MicrometerQueryMetricsRecorder.RESERVED_LANGUAGE_TAG_VALUES,
         MeterFilter.deny()));
     // arcadedb.query.duration / db: same reasoning as the HTTP timer's "db" tag - the value is a real database
-    // name, so only create/drop churn can grow it, and the recorder's own cache ceiling collapses it far later
-    // than this bound does (issue #7122).
-    config.meterFilter(MeterFilter.maximumAllowableTags("arcadedb.query.duration", "db",
-        MicrometerQueryMetricsRecorder.MAX_DB_TAG_VALUES + MicrometerQueryMetricsRecorder.RESERVED_DB_TAG_VALUES,
-        MeterFilter.deny()));
+    // name, so only create/drop churn can grow it. The recorder collapses the names past the budget onto "other" itself
+    // (DatabaseTagBudget), so what this denies is only what a path around it would register (issues #7122, #15077).
+    config.meterFilter(MicrometerQueryMetricsRecorder.databaseTagFilter());
   }
 
   private void startMetrics() {

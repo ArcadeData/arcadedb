@@ -69,6 +69,7 @@ public final class FullTextCorpusDeltas {
   private final List<Entry> entries = new ArrayList<>(2);
   // Every document of a bulk load lands on the same index: remember it, so the common case costs a reference comparison
   private       Entry       last;
+  private       long        recorded;
 
   private static final class Entry {
     private final FullTextIndexMetadata metadata;
@@ -102,8 +103,14 @@ public final class FullTextCorpusDeltas {
       tx.setAttachment(ATTACHMENT_KEY, deltas);
     }
     deltas.add(metadata, indexName, docs, length);
+    ++deltas.recorded;
     // A statement that fails moves them back (issue #10346)
     tx.noteCorpusDelta(deltas, metadata, indexName, docs, length);
+  }
+
+  /** How many documents were recorded as indexed or removed. It only grows, and tells that a call recorded one, whatever the net is. */
+  public long getRecorded() {
+    return recorded;
   }
 
   /**

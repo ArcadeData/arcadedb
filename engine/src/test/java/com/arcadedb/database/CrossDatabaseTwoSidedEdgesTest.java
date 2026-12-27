@@ -103,6 +103,26 @@ class CrossDatabaseTwoSidedEdgesTest {
   // ONE COMMIT, TWO DATABASES
   // ------------------------------------------------------------------------------------------------------------------------------
 
+  /** The edge of the other database is a part of the delete, so a caller that handles its failure cannot commit that part (#16051). */
+  @Test
+  void aDeleteOfTheVertexThatFailsHalfWayDoesNotDeleteTheEdgeOfTheOtherDatabase() {
+    products.transaction(() -> products.newVertex("Product").set("name", "other").save().newEdge("Has", bike));
+    final RID edge = connect("quantity", 3);
+    final BeforeRecordDeleteListener failing = record -> {
+      throw new IllegalStateException("not now");
+    };
+    products.getSchema().getType("Has").getEvents().registerListener(failing);
+    try {
+      products.begin();
+      assertThatThrownBy(() -> bike.asVertex().delete()).hasStackTraceContaining("not now");
+      assertThatThrownBy(products::commit).isInstanceOf(RuntimeException.class);
+    } finally {
+      products.getSchema().getType("Has").getEvents().unregisterListener(failing);
+    }
+    orders.transaction(() -> assertThat(edge.asEdge(true).getInVertex().getString("name")).isEqualTo("bike"));
+    products.transaction(() -> assertThat(bike.asVertex().countEdges(Vertex.DIRECTION.IN, "Contains")).isEqualTo(1));
+  }
+
   @Test
   void theEdgeIsReadFromBothDatabases() {
     final RID edge = connect("quantity", 3);
