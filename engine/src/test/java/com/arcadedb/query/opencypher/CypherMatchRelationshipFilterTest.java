@@ -257,6 +257,20 @@ class CypherMatchRelationshipFilterTest extends TestHelper {
       assertPin(pin);
     assertThat(explain("MATCH (a:A)-[:R {w: 1}]->(b) RETURN a.id, b.id")).doesNotContain("GAV");
     assertThat(explain("MATCH (a:A {id: 1})-[:S]->(b)-[:R {w: 1}]->(c) RETURN a.id, c.id")).contains("GAVExpandAll").contains("+ ExpandAll");
+    // Between two bound nodes too
+    final String bound = "MATCH (a:A {id: 1})-[:R$]->(b) MATCH (b)-[:R$]->(a) RETURN count(*) AS n";
+    assertThat(explain(bound.replace("$", ""))).contains("GAVExpandInto");
+    assertThat(explain(bound.replace("$", " {w: 1}"))).contains("ExpandInto").doesNotContain("GAVExpandInto");
+    assertPin(bound.replace("$", " {w: 12345}") + " => 0");
+  }
+
+  /** The operator that finds each far end once walks its hops without a look at the relationships: not for a hop with a filter. */
+  @Test
+  void aHopWithAFilterIsNotReplacedByTheWalkToTheDistinctEnds() {
+    final String chain = "MATCH (a:A {id: 1})-[:R$]-()-[:R]-(x) RETURN count(DISTINCT x) AS n";
+    assertThat(explain(chain.replace("$", ""))).contains("ExpandToDistinctEnds");
+    assertThat(explain(chain.replace("$", " {w: 1}"))).doesNotContain("ExpandToDistinctEnds");
+    assertPin(chain.replace("$", " {w: 12345}") + " => 0");
   }
 
   /**

@@ -1524,9 +1524,9 @@ public class CypherOptimizer {
   }
 
   /**
-   * The cheapest relationship of a component its type's index can answer, or null (issue #11481): a fixed-length relationship, named or
-   * with a property map (#15593), directed or not (an undirected one is bound in both orders of its endpoints, issue #13268), whose key, or a leading prefix of
-   * it, the property map or the {@code WHERE} clause pins with row-independent equalities or
+   * The cheapest relationship of a component its type's index can answer, or null (issue #11481): a fixed-length relationship, named
+   * or with a property map (#15593), directed or not (an undirected one is bound in both orders of its endpoints, issue #13268), whose
+   * key, or a leading prefix of it, the property map or the {@code WHERE} clause pins with row-independent equalities or
    * {@code IN}-lists, over every type it names (see {@link EdgeIndexSeedPlanner}). The seek binds both endpoints and checks their
    * labels; the whole {@code WHERE} clause still filters above it, inline node maps included, which the logical plan lowered into it.
    * A relationship no index answers can still start the plan from a scan of its types, see {@link #edgeTypeScanSeedFor} (issue
@@ -1644,8 +1644,8 @@ public class CypherOptimizer {
 
   /**
    * The scan of the types of a relationship as the start of its component (issue #11874), when no index answers its predicates but
-   * its property map or the {@code WHERE} clause requires a property of it, which no light edge has, or the statement only aggregates properties of it
-   * with aggregates that skip the null of a light edge (see {@link EdgeTypeScanPlanner}): the scan reads every edge of the types,
+   * its property map or the {@code WHERE} clause requires a property of it, which no light edge has, or the statement only aggregates
+   * properties of it with aggregates that skip the null of a light edge (see {@link EdgeTypeScanPlanner}): the scan reads every edge of the types,
    * where a node anchor reads its vertices and expands their edges. The conjuncts that read only the relationship are checked on
    * each edge before its endpoints are loaded, and the rest of the {@code WHERE} clause filters above. Left out in a statement that
    * writes, which could meet in the buckets the edges its own writes add behind the scan, and for a source with no label that the

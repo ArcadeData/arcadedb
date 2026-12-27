@@ -126,7 +126,8 @@ final class DistinctEndsRewrite {
 
   /** The hop of an expansion whose relationship nothing reads and no filter tests, or null. */
   private static List<Hop> hopOf(final ExpandAll expand, final List<BooleanExpression> predicates) {
-    if (expand.getEdgeVariable() != null || expand.getRelationshipFilter() != null || !isUnread(expand.getEdgeTrackingVar()) || expand.getSourceVariable() == null
+    if (expand.getEdgeVariable() != null || expand.getRelationshipFilter() != null || !isUnread(expand.getEdgeTrackingVar())
+        || expand.getSourceVariable() == null
         || expand.getTargetVariable() == null)
       return null;
     return List.of(hop(expand.getSourceVariable(), expand.getTargetVariable(), expand.getDirection(), expand.getEdgeTypes(),

@@ -74,7 +74,8 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator implements Relations
       final String relationshipVariable, final String targetVariable, final EdgeIndexSeedPlanner.EndpointFilter sourceFilter,
       final EdgeIndexSeedPlanner.EndpointFilter targetFilter, final Schema schema, final double estimatedCost,
       final long estimatedCardinality) {
-    this(seeks, null, relationshipProperties, List.of(), direction, sourceVariable, relationshipVariable, targetVariable, sourceFilter, targetFilter, schema,
+    this(seeks, null, relationshipProperties, List.of(), direction, sourceVariable, relationshipVariable, targetVariable, sourceFilter,
+        targetFilter, schema,
         estimatedCost, estimatedCardinality);
   }
 
