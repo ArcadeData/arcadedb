@@ -29,7 +29,7 @@ Rows were the same in every shape tried, also for `null`, a text key and a float
 ## Main risks
 - **A silently ignored filter:** an operator that takes the hop and does not test it returns too many rows. A test walks every operator that can carry a hop.
 - **A name not bound yet:** the optimizer may reorder hops. In `MATCH (a:A) MATCH (b)-[r:R {w: a.x}]->(c)` the filter reads `a`, which must be bound before that hop. The filter waits for the names it reads, or the shape keeps a named route.
-- **Errors:** a filter that fails to evaluate must fail the statement, also when no row reaches a later hop.
+- **Errors:** a filter that fails to evaluate must fail the statement, on every relationship the plan reads. Which it reads depends on where the plan starts, as for a condition in the clause `WHERE`.
 - **Rows without `ORDER BY`** may come in another order, as the design accepts.
 
 ## Commits, one PR
