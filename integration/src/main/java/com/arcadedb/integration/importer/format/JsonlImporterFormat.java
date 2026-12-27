@@ -342,8 +342,12 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
         // RECORD, SO STOPPING ONCE IT REACHES THE LIMIT IMPORTS EXACTLY -parsingLimitEntries RECORDS, NOT ONE MORE
         // (#7482). KEPT AS A POST-PROCESSING CHECK, UNLIKE parsingLimitBytes ABOVE: THE RECORD THAT TRIPS THIS CAP
         // IS MEANT TO STILL LAND, THE SAME WAY XML's DOES. A RECORD THAT WAITS HAS BEEN READ TOO, AND IS COUNTED AS PARSED ONCE IT LANDS.
-        if (settings.parsingLimitEntries > 0 && context.parsed.get() + waitingRecords.size() >= settings.parsingLimitEntries)
-          break;
+        if (settings.parsingLimitEntries > 0 && context.parsed.get() + waitingRecords.size() >= settings.parsingLimitEntries) {
+          // Skip mode can refuse some of the records that wait: the reading goes on for as many
+          importWaitingRecords(scope);
+          if (context.parsed.get() >= settings.parsingLimitEntries)
+            break;
+        }
       }
 
       // Before the links are resolved: a link to a record that still waits is a forward reference like any other
@@ -567,7 +571,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
   }
 
   /**
-   * Creates the records that still wait when the file has been read. The ones that wait for a record that is not in the file are
+   * Creates the records that still wait when the file has been read, or its limit reached. The ones that wait for a record that is not in the file are
    * created without that link (see {@link #clearMissingPartitionLinks}). What is left then waits, directly or not, for a record that
    * waits for itself: no bucket is right for that one, whose identity depends on its bucket and the other way round, so it is a row
    * error, and the records that wait for it are created as if it was not in the file.
@@ -578,8 +582,25 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
         stopWaitingFor(target);
     importReadyRecords(scope);
 
+    // Every record left waits for another one that waits, so following them from any record ends on one of the path already. The path
+    // is kept from one refusal to the next: a record of it that landed had the ones after it land before
+    final List<WaitingRecord> path = new ArrayList<>();
+    final Map<WaitingRecord, Integer> positions = new HashMap<>();
     while (!waitingRecords.isEmpty()) {
-      final WaitingRecord record = recordWaitingForItself();
+      while (!path.isEmpty() && !waitingRecords.contains(path.getLast()))
+        positions.remove(path.removeLast());
+
+      WaitingRecord record = path.isEmpty() ? waitingRecords.iterator().next() : firstAwaitedBy(path.getLast());
+      while (positions.putIfAbsent(record, path.size()) == null) {
+        path.add(record);
+        record = firstAwaitedBy(record);
+      }
+      // The error is about a partition key: an edge that waits for a vertex only is followed by that vertex, which has one
+      while (record.partitionKey == null)
+        record = firstAwaitedBy(record);
+      for (final int position = positions.get(record); path.size() > position; )
+        positions.remove(path.removeLast());
+
       removeWaitingRecord(record);
       reportRecordError(scope, record.recordType, record.line, new ImportException(
           "Cannot import the record " + record.sourceRid + " of type '" + record.typeName + "': its partition key " + record.partitionKey
@@ -590,19 +611,8 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     }
   }
 
-  /**
-   * A record that waits for itself, found by following what each record waits for: called when every record that waits does so for
-   * another one that waits, so the walk can only end where it has been already.
-   */
-  private WaitingRecord recordWaitingForItself() {
-    final Set<WaitingRecord> visited = new HashSet<>();
-    WaitingRecord record = waitingRecords.iterator().next();
-    while (visited.add(record))
-      record = waitingRecordsByRid.get(record.waitsFor.iterator().next());
-    // The error is about a partition key: an edge that waits for a vertex only is followed by that vertex, which has one
-    while (record.partitionKey == null)
-      record = waitingRecordsByRid.get(record.waitsFor.iterator().next());
-    return record;
+  private WaitingRecord firstAwaitedBy(final WaitingRecord record) {
+    return waitingRecordsByRid.get(record.waitsFor.iterator().next());
   }
 
   /**
@@ -1560,7 +1570,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     final boolean endpointWaitsForALink =
         !pendingLinkReconciliation.isEmpty() && (pendingLinkReconciliation.containsKey(newOut) || pendingLinkReconciliation.containsKey(newIn));
     final MutableEdge imported = createEdgeWithProperties(database, context, sourceVertex, edgeType, newIn, lightweight,
-        endpointWaitsForALink, properties, edge.getJSONObject(ValueTypeHints.KEY, null), unresolvedLinks);
+        endpointWaitsForALink, edge, unresolvedLinks);
     if (imported == null)
       throw RecordVetoedException.ofCreateEdge(edgeType, sourceVertex, newIn);
 
@@ -1586,19 +1596,21 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
    * vertex that still waits for the target of one of its links (see {@link #saveReadRecord}) would be refused for it
    * ({@code endpointWaitsForALink}); and the edge's own links, when one waits for its target.
    *
+   * @param edge            the edge as the file has it
    * @param unresolvedLinks receives the links of the edge that wait for their target
    *
    * @return the edge, or null when a before-create listener vetoed it
    */
   private MutableEdge createEdgeWithProperties(final DatabaseInternal database, final ImporterContext context,
       final Vertex sourceVertex, final String edgeType, final RID newIn, final boolean lightweight, final boolean endpointWaitsForALink,
-      final JSONObject properties, final JSONObject hints, final List<PendingLink> unresolvedLinks) {
+      final JSONObject edge, final List<PendingLink> unresolvedLinks) {
     final LinkTargetTypeDeferral[] ownLinksDeferral = new LinkTargetTypeDeferral[1];
     try (final LinkTargetTypeDeferral ignored = endpointWaitsForALink ? DocumentValidator.deferLinkTargetTypeChecks() : null) {
       return database.getGraphEngine().newEdgeInitializedReportingVeto(sourceVertex, edgeType, newIn, lightweight ?
           null :
           newEdge -> {
-            unresolvedLinks.addAll(loadProperties(database, context, newEdge, properties, hints));
+            unresolvedLinks.addAll(loadProperties(database, context, newEdge, edge.getJSONObject("p"),
+                edge.getJSONObject(ValueTypeHints.KEY, null)));
             // The creation saves the edge right after this, on this thread (the initializer runs inside the call, never later or
             // elsewhere), so the scope opened here is the one the save runs in and the finally below closes
             if (!unresolvedLinks.isEmpty())

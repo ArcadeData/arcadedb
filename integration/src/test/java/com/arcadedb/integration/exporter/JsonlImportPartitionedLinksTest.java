@@ -334,6 +334,33 @@ class JsonlImportPartitionedLinksTest {
     }
   }
 
+  /** The records that wait and are refused leave their place to the ones after them, as a record refused at once does. */
+  @Test
+  void aRefusedWaitingRecordDoesNotCountForTheLimit() throws IOException {
+    writeFile("", ref(0, "#2:0"), target(0), target(1), target(2));
+
+    try (final Database target = new DatabaseFactory(TARGET_PATH).create()) {
+      assertThat(imported(target, HANDWRITTEN.getPath(), SKIP + ", parsingLimitEntries = 4")).containsEntry("parsedRecords", 4L)
+          .containsEntry("errors", 1L);
+      assertThat(target.countType("Target", true)).isEqualTo(2);
+    }
+  }
+
+  /** Two records that wait for themselves, both at the end of the same chain of records. */
+  @Test
+  void aChainThatWaitsForTwoRecordsThatWaitForThemselves() throws IOException {
+    writeFile("", ref(2, "#4:0"), ref(0, "#2:0"), ref(1, "#2:1"), tied(0, "#4:1"), tied(1, "#4:2"), tied(2, "#1:0"), target(0));
+
+    try (final Database target = new DatabaseFactory(TARGET_PATH).create()) {
+      // The two vertices, and the three edges between them
+      assertThat(imported(target, HANDWRITTEN.getPath(), SKIP)).containsEntry("errors", 5L).containsEntry("createdVertices", 1L)
+          .containsEntry("danglingLinks", 1L);
+      assertEveryRecordIsInItsBucket(target, "Ref", 1);
+      assertThat(refWithId(target, 2).get("target")).isNull();
+      assertThat(target.countType("Tied", true)).isZero();
+    }
+  }
+
   private static String target(final int position) {
     return "{\"t\":\"d\",\"c\":{\"p\":{\"id\":" + (100 + position) + "},\"r\":\"#1:" + position + "\",\"t\":\"Target\"}}";
   }
