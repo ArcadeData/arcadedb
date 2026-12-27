@@ -1464,7 +1464,7 @@ public class CypherOptimizer {
    */
   private LogicalPlan buildLogicalPlan() {
     // Extract nodes, relationships, filters, and returns from AST
-    return segment == null ? LogicalPlan.fromAST(statement) : LogicalPlan.fromMatches(statement, segment.matches());
+    return segment == null ? LogicalPlan.fromAST(statement) : LogicalPlan.fromMatches(statement, segment.matches(), segment.firstClause());
   }
 
   /**
@@ -1541,14 +1541,19 @@ public class CypherOptimizer {
         && !returnClause.hasAggregations() && !returnClause.isDistinct();
   }
 
+  /** A name for an anonymous relationship that no query can write and no other segment of the statement makes up. */
+  private String anonymousEdge(final Object id) {
+    return segment == null ? "  anon_e_" + id : "  anon_e_" + segment.firstClause() + "_" + id;
+  }
+
   /**
    * The name a plan that starts from a relationship binds it to: its own, or for an anonymous one a name no query can write, when a
    * later hop of its clause must not use the relationship again, and null when none could (#15593).
    */
-  private static String seededVariable(final LogicalRelationship rel, final Set<LogicalRelationship> needsEdgeTracking) {
+  private String seededVariable(final LogicalRelationship rel, final Set<LogicalRelationship> needsEdgeTracking) {
     if (rel.getVariable() != null && !rel.getVariable().isEmpty())
       return rel.getVariable();
-    return needsEdgeTracking.contains(rel) ? "  anon_e_seed" : null;
+    return needsEdgeTracking.contains(rel) ? anonymousEdge("seed") : null;
   }
 
   /** The property map of a hop whose plan starts from the relationship, which that start tests itself; null for none (#15593). */
@@ -2097,7 +2102,7 @@ public class CypherOptimizer {
           if (segment == null && rowOrderIsInvisible(statement))
             seekOrWalk = createSeekOrWalkOperator(logicalPlan, rel, currentOp, farSeek, farKeys, boundVariables,
                 sameClausePreceding, needsEdgeTracking.contains(rel), edgeIsMaterialized, gavTracked.get(rel),
-                anonymousTracked ? "  anon_e_" + (syntheticEdgeCounter[0]++) : null);
+                anonymousTracked ? anonymousEdge(syntheticEdgeCounter[0]++) : null);
         } else if (farSeek != null) {
           final PhysicalOperator seek = createAnchorOperator(farSeek);
           currentOp = new CartesianProduct(currentOp, seek, currentOp.getEstimatedCost() + seek.getEstimatedCost(),
@@ -2116,7 +2121,7 @@ public class CypherOptimizer {
         if ((rel.getVariable() == null || rel.getVariable().isEmpty())
             && needsEdgeTracking.contains(rel)
             && currentOp instanceof VarLengthExpand expand) {
-          final String synVar = "  anon_e_" + (syntheticEdgeCounter[0]++);
+          final String synVar = anonymousEdge(syntheticEdgeCounter[0]++);
           expand.setEdgeTrackingVar(synVar);
           relVarsPerClause
               .computeIfAbsent(rel.getClauseIndex(), k -> new HashSet<>())
@@ -2133,7 +2138,7 @@ public class CypherOptimizer {
         // Must run before anything wraps currentOp.
         if ((rel.getVariable() == null || rel.getVariable().isEmpty())
             && needsEdgeTracking.contains(rel)) {
-          final String synVar = "  anon_e_" + (syntheticEdgeCounter[0]++);
+          final String synVar = anonymousEdge(syntheticEdgeCounter[0]++);
           if (currentOp instanceof ExpandInto expandInto)
             expandInto.setEdgeTrackingVar(synVar);
           else if (currentOp instanceof GAVExpandInto gavExpandInto)
@@ -2150,7 +2155,7 @@ public class CypherOptimizer {
         // Must run before addTargetLabelFilter wraps currentOp.
         if ((rel.getVariable() == null || rel.getVariable().isEmpty())
             && needsEdgeTracking.contains(rel)) {
-          final String synVar = "  anon_e_" + (syntheticEdgeCounter[0]++);
+          final String synVar = anonymousEdge(syntheticEdgeCounter[0]++);
           if (currentOp instanceof ExpandAll expand)
             expand.setEdgeTrackingVar(synVar);
           else if (currentOp instanceof GAVExpandAll gavExpand)

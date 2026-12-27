@@ -343,6 +343,74 @@ class CypherOptionalMatchPlanTest extends TestHelper {
         perRow[rs.next().<Number>getProperty("x").intValue()]++;
     }
     assertThat(perRow).containsExactly(0, 10_050, 10_050, 10_050);
+    assertThat(profile(query)).contains("reused: 0");
+  }
+
+  /** The rows read behind such a row, the one read ahead of the part included, are not lost when its matches turn out to be too many. */
+  @Test
+  void theRowsReadBehindARowWithTooManyMatchesAreAnswered() {
+    database.transaction(() -> {
+      for (int k = 1; k <= 40; k++) {
+        final MutableVertex hub = database.newVertex("N").set("k", k).save();
+        for (int i = 0; i < (k == 1 ? 10_050 : k % 3); i++)
+          hub.newEdge("R", database.newVertex("N").set("k", 0).save()).save();
+      }
+    });
+    final String query = "UNWIND [1] + range(1, 40) AS k MATCH (n:N {k: k}) WITH n, k ORDER BY k OPTIONAL MATCH (n)-[:R]->(o) "
+        + "RETURN k, count(o) AS matches, count(*) AS rows ORDER BY k";
+    try (final ResultSet rs = database.query("opencypher", query)) {
+      for (int k = 1; k <= 40; k++) {
+        final Result row = rs.next();
+        assertThat(row.<Number>getProperty("k").intValue()).isEqualTo(k);
+        final long matches = k == 1 ? 20_100 : k % 3;
+        assertThat(row.<Number>getProperty("matches").longValue()).as("k %d", k).isEqualTo(matches);
+        assertThat(row.<Number>getProperty("rows").longValue()).as("k %d", k).isEqualTo(Math.max(matches, 1));
+      }
+      assertThat(rs.hasNext()).isFalse();
+    }
+  }
+
+  /** The rows held for one run of the plan are bounded: 16, then four times as many up to 4,096. */
+  @Test
+  void theInputIsGivenToThePlanInParts() {
+    assertThat(profile("UNWIND range(0, 19999) AS k OPTIONAL MATCH (a:A {id: k}) RETURN count(a)")).contains("plan runs: 9)");
+  }
+
+  /** A clause with no index to use hashes its label once, not once per part of the input. */
+  @Test
+  void theLabelIsReadOnceForAllTheParts() {
+    final String query = "UNWIND range(0, 1999) AS k OPTIONAL MATCH (b:B {code: k}) RETURN count(b)";
+    assertThat(profile(query)).contains("ValueHashJoin").contains("plan runs: 5)");
+    final long labelled = database.countType("B", true);
+    final long before = ((Number) database.getStats().get("readRecord")).longValue();
+    try (final ResultSet rs = database.query("opencypher", query)) {
+      while (rs.hasNext())
+        rs.next();
+    }
+    assertThat(((Number) database.getStats().get("readRecord")).longValue() - before).isLessThan(3 * labelled);
+  }
+
+  /** The nodes and relationships without a name are others in each clause: a clause does not take the ones of a clause before for its own. */
+  @Test
+  void anAnonymousNodeOfAnEarlierClauseIsNotTheOneOfALaterClause() {
+    // the three relationships of A 11, each with each of the three of the later clause
+    for (final String query : List.of("MATCH (a:A {id: 11})-[:R]->() OPTIONAL MATCH (a)-[:R*1..1]->() RETURN a.id",
+        "MATCH (a:A {id: 11}) OPTIONAL MATCH (a)-[:R]->() OPTIONAL MATCH (a)-[:R*1..1]->() RETURN a.id",
+        "MATCH (a:A {id: 11}) OPTIONAL MATCH (a)-[:R]->() MATCH (a)-[:R*1..1]->() RETURN a.id",
+        "MATCH (a:A {id: 11})-[:R]->() WITH * MATCH (a)-[:R*1..1]->() RETURN a.id",
+        "MATCH (a:A {id: 11})-[:R]->() WITH * MATCH (a)-[:R]->() RETURN a.id"))
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        assertThat(rs.stream().count()).as(query).isEqualTo(9);
+      }
+  }
+
+  /** A row is handed out before the input row after it is read: a LIMIT does not meet the error of a row it never asks for. */
+  @Test
+  void aLimitDoesNotReadTheInputRowAfterIt() {
+    try (final ResultSet rs = database.query("opencypher",
+        "UNWIND [1, 2, 0] AS k WITH 10 / k AS x OPTIONAL MATCH (a:A {id: x}) RETURN a.id AS id LIMIT 2")) {
+      assertThat(rs.stream().map(row -> row.<Number>getProperty("id").intValue()).toList()).containsExactly(10, 5);
+    }
   }
 
   /** The name that numbers the input rows stays inside the step. */

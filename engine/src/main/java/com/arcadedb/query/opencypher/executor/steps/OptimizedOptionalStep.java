@@ -46,8 +46,8 @@ import java.util.NoSuchElementException;
  * known once it hands out a later row or ends, so without the parts a clause that never matches would hold its whole input.
  * <p>
  * In a statement that cannot write, the matches of a row are remembered for the rows that follow it with the same values for what the
- * clause reads, as {@link OptionalMatchStep} does (#11083): the rows an expansion made of one node come one after the other. One input
- * row is read ahead to know whether its matches are asked for again.
+ * clause reads, as {@link OptionalMatchStep} does (#11083): the rows an expansion made of one node come one after the other. Where no
+ * row repeats the one before it, remembering stops until one does.
  */
 public class OptimizedOptionalStep extends AbstractExecutionStep {
   private static final int FIRST_PART             = 16;
@@ -55,6 +55,8 @@ public class OptimizedOptionalStep extends AbstractExecutionStep {
   static final         int MAX_PART               = 4096;
   /** Past this many matches of one input row nothing is remembered: the memory of the memo stays bounded. */
   private static final int MAX_REMEMBERED_MATCHES = 10_000;
+  /** Rows matched since one repeated the row before it, past which nothing is remembered until the next that does. */
+  private static final int MEMO_PROBATION         = 64;
 
   private final PhysicalPlan plan;
   private final int          segment;
@@ -243,8 +245,8 @@ public class OptimizedOptionalStep extends AbstractExecutionStep {
     // The rows of the part, and whether each one is answered with the matches of the row before it
     private Result[]        held    = new Result[4];
     private boolean[]       repeats = new boolean[4];
-    // Whether the row after it asks for its matches again
-    private boolean[]       repeated = new boolean[4];
+    // Whether its matches are remembered for the rows after it
+    private boolean[]       recorded = new boolean[4];
     private int             count;
     private int             head;
     private int             limit;
@@ -253,15 +255,15 @@ public class OptimizedOptionalStep extends AbstractExecutionStep {
     private int             matchOf;
     private boolean         headMatched;
     private boolean         planEnded = true;
-    // The row read ahead of the part, with its key
-    private Result          ahead;
-    private Object[]        aheadKey;
     // Rows of a part given up, to be read again before the input
     private Result[]        again;
     private int             againIndex;
     // The key of the last row read that is no repeat
     private boolean         memo = memoKey != null;
     private Object[]        key;
+    // Whether its matches are remembered, and the rows matched since a row last repeated the one before it
+    private boolean         keyRecorded;
+    private int             withoutRepeat;
     // What each match of the row at the head, or of the last one before it that is no repeat, adds to it. Null when not remembered
     private List<ResultInternal> matches;
     // The next of them to hand out for the repeat at the head, -1 when none is being answered
@@ -291,7 +293,7 @@ public class OptimizedOptionalStep extends AbstractExecutionStep {
         if (match != null && matchOf == head) {
           final Result row = withoutNumber(match);
           match = null;
-          if (repeated[head])
+          if (recorded[head])
             remember(row);
           headMatched = true;
           return row;
@@ -301,7 +303,7 @@ public class OptimizedOptionalStep extends AbstractExecutionStep {
         if (head < count) {
           if (!repeats[head]) {
             final boolean matched = headMatched;
-            if (repeated[head] && !matched)
+            if (recorded[head] && !matched)
               matches = new ArrayList<>(0);
             final Result row = held[head];
             release();
@@ -325,7 +327,7 @@ public class OptimizedOptionalStep extends AbstractExecutionStep {
         // Every row held is answered, and the plan is done: what it left unread of the part has no match, and then comes the next part
         if (part.advance())
           continue;
-        if (inputEnded && ahead == null && again == null)
+        if (inputEnded && again == null)
           return null;
         startPart();
       }
@@ -383,17 +385,12 @@ public class OptimizedOptionalStep extends AbstractExecutionStep {
     private void giveUpThePart() {
       final int waiting = count - head;
       final int unread = again != null ? again.length - againIndex : 0;
-      final Result[] rowsAgain = new Result[waiting + (ahead != null ? 1 : 0) + unread];
+      final Result[] rowsAgain = new Result[waiting + unread];
       System.arraycopy(held, head, rowsAgain, 0, waiting);
-      int size = waiting;
-      if (ahead != null)
-        rowsAgain[size++] = ahead;
       if (unread > 0)
-        System.arraycopy(again, againIndex, rowsAgain, size, unread);
+        System.arraycopy(again, againIndex, rowsAgain, waiting, unread);
       again = rowsAgain;
       againIndex = 0;
-      ahead = null;
-      aheadKey = null;
       key = null;
       match = null;
       planEnded = true;
@@ -419,17 +416,17 @@ public class OptimizedOptionalStep extends AbstractExecutionStep {
       return null;
     }
 
-    private void hold(final Result row, final boolean repeat) {
+    private void hold(final Result row, final boolean repeat, final boolean record) {
       if (count == held.length) {
         held = Arrays.copyOf(held, count * 2);
         repeats = Arrays.copyOf(repeats, count * 2);
-        repeated = Arrays.copyOf(repeated, count * 2);
+        recorded = Arrays.copyOf(recorded, count * 2);
       }
       if (!repeat)
         matched++;
       held[count] = row;
       repeats[count] = repeat;
-      repeated[count++] = false;
+      recorded[count++] = record;
     }
 
     @Override
@@ -451,36 +448,27 @@ public class OptimizedOptionalStep extends AbstractExecutionStep {
        */
       private boolean advance() {
         while (count < limit) {
-          Object[] rowKey = aheadKey;
-          Result row = ahead;
-          if (row != null) {
-            ahead = null;
-            aheadKey = null;
-          } else {
-            row = read();
-            if (row == null)
-              return false;
-            if (memo)
-              rowKey = OptionalMatchStep.keyValues(row, memoKey);
-          }
-
+          final Result row = read();
+          if (row == null)
+            return false;
           if (!memo) {
-            hold(row, false);
+            hold(row, false, false);
             return true;
           }
-          if (key != null && OptionalMatchStep.sameKey(rowKey, key)) {
-            hold(row, true);
+
+          final Object[] rowKey = OptionalMatchStep.keyValues(row, memoKey);
+          final boolean repeats = key != null && OptionalMatchStep.sameKey(rowKey, key);
+          if (repeats)
+            withoutRepeat = 0;
+          if (repeats && keyRecorded) {
+            hold(row, true, false);
             if (planEnded)
               return true;
             continue;
           }
-          hold(row, false);
           key = rowKey;
-          ahead = read();
-          if (ahead != null) {
-            aheadKey = OptionalMatchStep.keyValues(ahead, memoKey);
-            repeated[count - 1] = OptionalMatchStep.sameKey(aheadKey, key);
-          }
+          keyRecorded = withoutRepeat++ < MEMO_PROBATION;
+          hold(row, false, keyRecorded);
           return true;
         }
         return false;

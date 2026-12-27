@@ -103,6 +103,8 @@ class CypherOptionalMatchBenchmark extends TestHelper {
     measure(prefix + "unindexed lookup", "UNWIND range(0, 9999) AS k OPTIONAL MATCH (b:B {code: k}) RETURN sum(b.v), count(*)", 1);
     measure(prefix + "both ends bound",
         "MATCH (a:A), (b:B) WHERE a.id < 100 AND b.id < 100 OPTIONAL MATCH (a)-[r:R]->(b) RETURN sum(r.w), count(*)", 1);
+    measure(prefix + "range over the row", "MATCH (a:A) WHERE a.id < 50 OPTIONAL MATCH (b:B) WHERE b.code > a.id + 4990 RETURN count(*)", 1);
+    measure(prefix + "OR over the row", "MATCH (a:A) WHERE a.id < 50 OPTIONAL MATCH (b:B) WHERE b.code = a.id OR b.code = -1 RETURN count(*)", 1);
     measure(prefix + "variable length", "MATCH (a:A) WHERE a.id < 400 OPTIONAL MATCH (a)-[:R|S*1..2]->(b) RETURN sum(b.v), count(*)", 1);
     measure(prefix + "one row, one hop", "MATCH (a:A {id: $id}) OPTIONAL MATCH (a)-[:R]->(b) RETURN sum(b.v)", ONE_ROW);
     measure(prefix + "one row, no match", "MATCH (a:A {id: $id}) OPTIONAL MATCH (a)-[:S]->(b) RETURN b.v", ONE_ROW);

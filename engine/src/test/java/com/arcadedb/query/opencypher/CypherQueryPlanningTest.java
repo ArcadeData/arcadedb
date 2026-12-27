@@ -1413,7 +1413,7 @@ class CypherQueryPlanningTest {
     }
 
     @Test
-    void onlyTheRowsThatRepeatTheOneBeforeAreReused() {
+    void recordingPausesWhileNoKeyRepeatsAndResumesWhenOneDoes() {
       // 100 keys that never repeat, then one repeated three times
       final String query = "MATCH (r:GspRoot) UNWIND range(1, 100) + [4, 4, 4] AS k "
           + "OPTIONAL MATCH (r)-[:GSP_WITNESS]->(w:GspWitness) WHERE w.uid = k RETURN k, w.uid AS w";
@@ -1422,10 +1422,10 @@ class CypherQueryPlanningTest {
       assertThat(rows.subList(100, 103)).containsExactly("4,4", "4,4", "4,4");
       assertThat(rows).isEqualTo(rows(notRemembered(query)));
 
-      // One row is read ahead, so the first of the three 4 is known to be asked for again: it is matched, the two after it are not
+      // Past the first 64 runs nothing is recorded; the first repeat turns recording back on, the second one is answered
       final String profile = profile(query);
-      assertThat(counter(profile, "reused per k, r, w]", "match runs")).isEqualTo(101);
-      assertThat(counter(profile, "reused per k, r, w]", "reused")).isEqualTo(2);
+      assertThat(counter(profile, "reused per k, r, w]", "match runs")).isEqualTo(102);
+      assertThat(counter(profile, "reused per k, r, w]", "reused")).isEqualTo(1);
     }
 
     @Test
