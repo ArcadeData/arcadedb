@@ -41,7 +41,7 @@
     "echarts": "^6.1.0",
     "jquery": "^4.1.0",
     "swagger-ui-dist": "^5.36.0",
-    "sweetalert2": "^11.26.28"
+    "sweetalert2": "^11.26.29"
   },
   "devDependencies": {
     "copy-webpack-plugin": "^14.0.0",
