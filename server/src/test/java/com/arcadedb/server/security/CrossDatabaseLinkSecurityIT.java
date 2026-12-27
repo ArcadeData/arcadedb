@@ -190,6 +190,57 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
     }
   }
 
+  /** The body of a SQL trigger and the refresh of a view follow a link with the grants their creator has in the target, whoever starts them. */
+  @Test
+  void whatRunsAsItsCreatorFollowsALink() throws Exception {
+    final Database source = getServerDatabase(0, getDatabaseName());
+    final Database target = getServer(0).createDatabase(TARGET, ComponentFile.MODE.READ_WRITE);
+    final ServerSecurity security = getServer(0).getSecurity();
+    try {
+      target.getSchema().createVertexType("Bike");
+      source.getSchema().createVertexType("LinkedOrder");
+      source.getSchema().createEdgeType("Holds");
+      source.getSchema().createDocumentType("Fires");
+      source.getSchema().createDocumentType("Seen");
+      DatabaseLinks.create(source, TARGET);
+      final RID[] bike = new RID[1];
+      target.transaction(() -> bike[0] = target.newVertex("Bike").set("name", "bike").save().getIdentity());
+      source.transaction(() -> source.newVertex("LinkedOrder").save().newEdge("Holds", DatabaseLinks.newRID(source, TARGET, bike[0])));
+      saveTargetGroup(security, "readRecord");
+      createUser("linkboth", new JSONObject().put(getDatabaseName(), new JSONArray().put("admin")).put(TARGET, new JSONArray().put(GROUP)));
+      createUser("linksource", new JSONObject().put(getDatabaseName(), new JSONArray().put("admin")));
+
+      final String names = "SELECT out('Holds').name AS names FROM LinkedOrder";
+      final String trigger = "CREATE TRIGGER follows AFTER CREATE ON TYPE Fires EXECUTE SQL 'INSERT INTO Seen FROM " + names.replace("'", "\"") + "'";
+      final String fire = "INSERT INTO Fires SET a = 1";
+      final String seen = "SELECT names FROM Seen";
+
+      assertThat(query("linkboth", PASSWORD, trigger)).startsWith("200");
+      assertThat(query("linksource", PASSWORD, fire)).as("the creator may read the target").startsWith("200");
+      assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, seen)).contains("bike");
+      saveTargetGroup(security);
+      assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, fire)).as("the creator may not any more").startsWith("403");
+      saveTargetGroup(security, "readRecord");
+      assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, "DROP TRIGGER follows")).startsWith("200");
+
+      assertThat(query("linksource", PASSWORD, trigger)).startsWith("200");
+      assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, fire)).as("a creator with no access to the target").startsWith("403");
+      assertThat(source.countType("Fires", true)).isEqualTo(1);
+      assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, "DROP TRIGGER follows")).startsWith("200");
+
+      assertThat(query("linkboth", PASSWORD, "CREATE MATERIALIZED VIEW HeldBikes AS " + names)).startsWith("200");
+      assertThat(query("linksource", PASSWORD, "REFRESH MATERIALIZED VIEW HeldBikes")).startsWith("200");
+      assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, "SELECT names FROM HeldBikes")).contains("bike");
+    } finally {
+      for (final String user : new String[] { "linkboth", "linksource" })
+        if (security.existsUser(user))
+          security.dropUser(user);
+      if (target.isOpen())
+        ((ServerDatabase) target).getEmbedded().drop();
+      getServer(0).removeDatabase(TARGET);
+    }
+  }
+
   private static void saveTargetGroup(final ServerSecurity security, final String... access) {
     final JSONArray grants = new JSONArray();
     for (final String grant : access)

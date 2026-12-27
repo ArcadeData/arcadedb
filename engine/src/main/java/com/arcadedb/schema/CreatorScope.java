@@ -210,6 +210,12 @@ public final class CreatorScope implements AutoCloseable {
       return user.getAccessState();
     }
 
+    /** What the body or the view reads through a database link is read with the grants the creator has there (issue #15819). */
+    @Override
+    public SecurityDatabaseUser onDatabase(final Database other) {
+      return user.onDatabase(other);
+    }
+
     @Override
     public String getName() {
       return user.getName();
