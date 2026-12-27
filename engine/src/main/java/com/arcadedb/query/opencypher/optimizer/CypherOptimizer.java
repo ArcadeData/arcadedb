@@ -402,7 +402,7 @@ public class CypherOptimizer {
         // Issue #11481: a relationship whose type's index the WHERE clause pins can be a more selective start than any node. The
         // seek binds both endpoints and checks their labels, a disjunction included, so the plan is the cheaper of the two
         final EdgeSeedPlan edgeSeed = edgeIndexSeedFor(logicalPlan, component, needsEdgeTracking);
-        if (edgeSeed != null) {
+        if (edgeSeed != null && !keepsTheNodeStart(logicalPlan, edgeSeed, componentAnchor.getVariable())) {
           final List<LogicalRelationship> rest = new ArrayList<>(component.relationships());
           rest.remove(edgeSeed.relationship());
           final ExpansionPlan seeded = buildExpansionChain(logicalPlan, rest, edgeSeed.anchor(), edgeSeed.operator(),
@@ -1505,7 +1505,37 @@ public class CypherOptimizer {
    * doing it and the anchor it stands for.
    */
   private record EdgeSeedPlan(LogicalRelationship relationship, RelationshipAnchor operator, AnchorSelection anchor,
-      String relationshipVariable) {
+      String relationshipVariable, boolean uniqueKeys) {
+  }
+
+  /**
+   * Whether a component starts from a node, whatever the estimates say of a start from the relationship that only a property map
+   * offers (#15593). What a range or another condition keeps of a node is a guess, and a wrong one reads all the relationships
+   * of a key, or of a type, for the few that leave the nodes kept. So a map in a longer pattern starts it only when nothing narrows
+   * the node the plan would start from, and no {@code LIMIT} stops the walk early. A path of one hop starts from an index of its
+   * relationship either way. A seek of unique keys reads one relationship per key, and is left to the estimates.
+   */
+  private boolean keepsTheNodeStart(final LogicalPlan logicalPlan, final EdgeSeedPlan seed, final String nodeAnchor) {
+    if (seed.uniqueKeys() || seededProperties(seed.relationship()) == null)
+      return false;
+    if (logicalPlan.isAPathOfItsOwn(seed.relationship()))
+      return seed.operator() instanceof EdgeTypeScan && isNarrowed(logicalPlan, seed.relationship().getSourceVariable());
+    return isNarrowed(logicalPlan, nodeAnchor) || stopsAtALimit();
+  }
+
+  /** Whether a conjunct of the {@code WHERE} clauses, which hold the property maps of the nodes too, reads only this node. */
+  private static boolean isNarrowed(final LogicalPlan logicalPlan, final String variable) {
+    for (final BooleanExpression condition : whereConditions(logicalPlan))
+      if (WhereClause.extractForVariables(condition, Set.of(variable)) != null)
+        return true;
+    return false;
+  }
+
+  /** Whether the statement returns the first rows the pattern gives, up to a LIMIT. */
+  private boolean stopsAtALimit() {
+    final ReturnClause returnClause = statement.getReturnClause();
+    return segment == null && returnClause != null && statement.getLimit() != null && statement.getOrderByClause() == null
+        && !returnClause.hasAggregations() && !returnClause.isDistinct();
   }
 
   /**
@@ -1586,8 +1616,11 @@ public class CypherOptimizer {
       }
 
       long keys = 0;
-      for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks)
+      boolean uniqueKeys = true;
+      for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks) {
         keys += seek.keyCount();
+        uniqueKeys &= seek.exact();
+      }
 
       // An undirected hop answers each edge in both orders of its endpoints
       final long rows = EdgeIndexSeedPlanner.estimateRows(seeks, statisticsProvider) * (undirected ? 2 : 1);
@@ -1606,7 +1639,8 @@ public class CypherOptimizer {
               EdgeIndexSeedPlanner.EndpointFilter.NONE,
           database.getSchema(), cost, rows);
       if (best == null || cost < best.operator().getEstimatedCost())
-        best = new EdgeSeedPlan(rel, operator, new AnchorSelection(rel.getSourceVariable(), source, cost, rows), seededVariable);
+        best = new EdgeSeedPlan(rel, operator, new AnchorSelection(rel.getSourceVariable(), source, cost, rows), seededVariable,
+            uniqueKeys);
     }
     return best;
   }
@@ -1639,7 +1673,7 @@ public class CypherOptimizer {
         target != null ? EdgeIndexSeedPlanner.EndpointFilter.ofLabels(target.getLabels(), target.isLabelDisjunction()) :
             EdgeIndexSeedPlanner.EndpointFilter.NONE,
         database.getSchema(), cost, rows);
-    return new EdgeSeedPlan(rel, operator, new AnchorSelection(rel.getSourceVariable(), source, cost, rows), rel.getVariable());
+    return new EdgeSeedPlan(rel, operator, new AnchorSelection(rel.getSourceVariable(), source, cost, rows), rel.getVariable(), true);
   }
 
   /**
@@ -1657,10 +1691,8 @@ public class CypherOptimizer {
     if (!statement.isReadOnly())
       return null;
     final LogicalNode source = logicalPlan.getPatternNode(rel.getSourceVariable());
-    if (source != null && source.getLabels().isEmpty())
-      for (final BooleanExpression condition : whereConditions(logicalPlan))
-        if (WhereClause.extractForVariables(condition, Set.of(rel.getSourceVariable())) != null)
-          return null;
+    if (source != null && source.getLabels().isEmpty() && isNarrowed(logicalPlan, rel.getSourceVariable()))
+      return null;
 
     final String relVar = rel.getVariable();
     final Map<String, Object> relProperties = seededProperties(rel);
@@ -1698,7 +1730,7 @@ public class CypherOptimizer {
         target != null ? EdgeIndexSeedPlanner.EndpointFilter.ofLabels(target.getLabels(), target.isLabelDisjunction()) :
             EdgeIndexSeedPlanner.EndpointFilter.NONE);
     final EdgeTypeScan operator = new EdgeTypeScan(pattern, relProperties, relationshipConjuncts, cost, rows);
-    return new EdgeSeedPlan(rel, operator, new AnchorSelection(rel.getSourceVariable(), source, cost, rows), seededVariable);
+    return new EdgeSeedPlan(rel, operator, new AnchorSelection(rel.getSourceVariable(), source, cost, rows), seededVariable, false);
   }
 
   private static boolean hasUnlabelledEndpoint(final LogicalPlan logicalPlan, final LogicalRelationship rel) {

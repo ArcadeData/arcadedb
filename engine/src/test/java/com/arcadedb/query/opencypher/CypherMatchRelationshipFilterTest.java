@@ -286,8 +286,54 @@ class CypherMatchRelationshipFilterTest extends TestHelper {
       "MATCH (a:A {id: 1})-[r:R WHERE r.w = b.id]->(b:A {id: 2}) RETURN a.id, r.w, b.id => 1-2-2",
       "MATCH (a:A)-[r:R WHERE r.w = b.id]-(b) RETURN a.id, r.w, b.id => 1-2-2|1-3-3|2-1-1|3-1-1|3-2-2|4-4-4" })
   void theWhereReadsBothEndsOfItsHop(final String pin) {
+    assertAnsweredByTheOptimizer(pin);
+  }
+
+  /** What else the statement holds does not change that, nor does counting the rows instead of returning them. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "MATCH (a:A)-[r:R WHERE r.w = b.id]->(b) RETURN count(*) AS n => 2",
+      "MATCH (a:A)-[r:R WHERE r.w = b.id]->(b) MATCH (z:A) RETURN count(*) AS n => 8",
+      "MATCH (a:A)-[r:R WHERE r.w = b.id]->(b) MATCH (z:A) RETURN a.id, count(*) AS n => 1-4|4-4",
+      "MATCH (z:A) WITH z MATCH (a:A)-[r:R WHERE r.w = b.id]->(b) RETURN count(*) AS n => 8",
+      "MATCH (a:A)-[r:R WHERE r.w = b.id]->(b), (z:A) RETURN count(*) AS n => 8",
+      "MATCH p = (a:A)-[r:R WHERE r.w = b.id]->(b) RETURN length(p), b.id => 1-2|1-4",
+      "MATCH (a:A)-[r:R WHERE r.w = b.id]->(b) OPTIONAL MATCH (b)-[:Missing]->(x) RETURN a.id, x => 1-null|4-null",
+      "MATCH (a:A) OPTIONAL MATCH (a)-[r:R WHERE r.w = b.id]->(b) RETURN a.id, b.id => 1-2|2-null|3-null|4-4",
+      "MATCH (b:A {id: 2}) OPTIONAL MATCH (a:A)-[r:R WHERE r.w = b.id]->(b) RETURN a.id, b.id => 1-2" })
+  void theWhereReadsBothEndsOfItsHopInEveryStatement(final String pin) {
     assertPin(pin);
-    assertThat(explain(query(pin))).as(pin).doesNotContain("Using Traditional Execution");
+    ballast();
+    assertPin(pin);
+  }
+
+  /**
+   * What a condition keeps of a node is a guess, and reading a relationship type, or every relationship of a key, for a few nodes is
+   * slow: a property map does not start the plan from its relationship then, nor where a LIMIT stops the walk.
+   */
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+      "MATCH (a:A)-[:R]->(b)-[:S {w: 1}]->(c) WHERE a.id < 2 RETURN count(c)                 | false",
+      "MATCH (a:A)-[:R]->(b)-[:R {w: 1}]->(c) WHERE a.id < 2 RETURN count(c)                 | false",
+      "MATCH (a:A)-[:R {w: 1}]->(c) WHERE a.id < 2 RETURN count(c)                           | false",
+      "MATCH (a:A) WHERE a.id < 2 MATCH (a)-[:S {w: 1}]-(b) RETURN count(b)                  | false",
+      "MATCH (a)-[:R]->(b)-[:S {w: 1}]->(c) RETURN a.id LIMIT 1                              | false",
+      "MATCH (a)-[:R]->(b)-[:S {w: 1}]->(c) RETURN a.id ORDER BY a.id LIMIT 1                | true",
+      "MATCH (a)-[:R]->(b)-[:S {w: 1}]->(c) RETURN count(a) LIMIT 1                          | true",
+      "MATCH (a)-[:R]->(b)-[:S {w: 1}]->(c) RETURN count(c)                                  | true",
+      "MATCH (a:A)-[:S {w: 1}]->(c) WHERE a.id < 2 RETURN count(c)                           | true",
+      "MATCH (a:A)-[:R]->(b)-[:U {k: 1}]->(c) WHERE a.id < 100 RETURN count(c)               | true" })
+  void aPropertyMapStartsThePlanOnlyWhereNothingNarrowsTheNodes(final String query, final boolean fromTheRelationship) {
+    for (final String statement : new String[] { "EDGE TYPE U", "PROPERTY U.k INTEGER", "INDEX ON U (k) UNIQUE" })
+      database.command("sql", "CREATE " + statement);
+    ballast();
+    database.transaction(() -> {
+      for (int i = 100; i < 600; i++)
+        database.newVertex("A").set("id", i).save();
+    });
+    final String plan = explain(query);
+    assertThat(plan.contains("EdgeIndexSeek") || plan.contains("EdgeTypeScan")).as("%s: %s", query, plan).isEqualTo(fromTheRelationship);
+    BothPaths.assertBothPathsAgree(database, query, PARAMETERS);
   }
 
   /** A name another hop binds may not be bound yet where the plan tests the filter: the steps keep the shape. */
@@ -334,7 +380,10 @@ class CypherMatchRelationshipFilterTest extends TestHelper {
     BothPaths.assertBothPathsWriteAlike(CypherMatchRelationshipFilterTest::fixture, query, PARAMETERS);
   }
 
-  /** A filter that cannot be evaluated fails the statement, also when no later hop would have a row. */
+  /**
+   * A filter that cannot be evaluated on a relationship the plan reads fails the statement, as in the WHERE clause. Which
+   * relationships it reads depends on where it starts.
+   */
   @ParameterizedTest
   @ValueSource(strings = {
       "MATCH (a:A)-[r:R WHERE r.w / 0 = 1]->(b) RETURN a.id",

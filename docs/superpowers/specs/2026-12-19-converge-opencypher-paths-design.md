@@ -171,9 +171,12 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
    - `EdgeIndexSeek` and `EdgeTypeScan` start from a property map too, also for an anonymous relationship, which gets a name no query can write when a later hop of its clause must not use it again;
    - a seek of an index prefix was left out in a statement that writes. It reads its entries first when the statement writes a column of the index (#15858), so it is allowed now, for a `WHERE` after the pattern too. An untyped hop next to the seek rules it out only when the schema has a unidirectional type;
    - a hop with a filter is never served by a graph view, which holds no relationship properties;
-   - the estimates count a tenth of the relationships per entry of a map and half for a `WHERE`.
+   - the estimates count a tenth of the relationships per entry of a map and half for a `WHERE`;
+   - what a range keeps of a node is a guess, so a map in a longer pattern does not start the plan from its relationship when a condition narrows the node the plan would start from, or a `LIMIT` stops the walk early. The steps did not either. A seek of a unique key may always start it.
 
-   One answer changes: the steps read the far node as null in the `WHERE` of a relationship, so `MATCH (a)-[r:R WHERE r.w = b.id]->(b)` found nothing. It now finds the rows.
+   One answer changes: the steps read the far node as null in the `WHERE` of a relationship, so `MATCH (a)-[r:R WHERE r.w = b.id]->(b)` found nothing. It now finds the rows, on the steps as well, so that an unrelated clause of the statement does not change the answer.
+
+   A filter that fails (`6 / r.w` on a 0) fails the statement when the plan reads that relationship, and which relationships it reads depends on where it starts. That was already so for the same condition in the `WHERE` clause.
 
 **Tier 2: whole legacy steps.**
 
