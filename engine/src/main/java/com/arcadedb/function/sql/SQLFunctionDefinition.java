@@ -148,6 +148,7 @@ public class SQLFunctionDefinition extends FunctionMemberWithCreator implements 
     // The rows of the body are held in a list, so they are under the element cap like any other sub-plan materialised (issue #10080)
     final List<Result> rows;
     final int outerNesting = UserCodeNesting.enter(database, "SQL function", functionName);
+    // for the whole execution: the statements of the body are parsed on the way, see StatementLengthLimit.allow
     final long outerLength = StatementLengthLimit.allow(implementation.length());
     try {
       rows = OperationHeapLimit.of(database, "SQL function '" + functionName + "'")

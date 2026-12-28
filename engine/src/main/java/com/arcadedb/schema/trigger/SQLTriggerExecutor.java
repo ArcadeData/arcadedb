@@ -144,6 +144,7 @@ public class SQLTriggerExecutor implements TriggerExecutor {
       scope.checkMayReceive(record);
       scope.checkMayReceive(oldRecord);
       final String sql = trigger.getActionCode();
+      // for the whole execution: the statements of the body are parsed on the way, see StatementLengthLimit.allow
       final long outerLength = StatementLengthLimit.allow(sql.length());
       try {
         return consume(database, sql, sqlEngine(database).command(sql, new ContextConfiguration(), bindings, bindings));

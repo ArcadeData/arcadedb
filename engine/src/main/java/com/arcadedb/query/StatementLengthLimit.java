@@ -70,6 +70,9 @@ public final class StatementLengthLimit {
 
   /**
    * Accepts texts up to {@code length} characters on the calling thread, until {@link #restore}.
+   * <p>
+   * Where the scope covers the execution of a body and not its parsing only (a function, a trigger), a statement the body runs from
+   * a text of its own is held to the longer of the two: the limit and the length of the body.
    *
    * @return what to give back to {@link #restore}, in a {@code finally}
    */
