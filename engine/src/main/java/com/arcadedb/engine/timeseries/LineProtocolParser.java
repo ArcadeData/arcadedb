@@ -350,13 +350,15 @@ public class LineProtocolParser {
 
   /**
    * Whether a backslash before {@code c} escapes it in a measurement, a key or a tag value. Before any other character it is an
-   * ordinary one, as in InfluxDB.
+   * ordinary one, as in InfluxDB. A backslash that escapes a backslash is ArcadeDB's own: InfluxDB 1.x keeps both, and so cannot
+   * carry a tag value that ends in one. {@link LineProtocolWriter} doubles every backslash, so its clients rely on the pair
+   * being read as one.
    */
   private static boolean isEscapable(final char c) {
     return c == ',' || c == '=' || c == ' ' || c == '\\';
   }
 
-  /** The part {@code [from, to)} of {@code text} with each backslash that escapes a character removed. */
+  /** The part {@code [from, to)} of {@code text} without the backslashes that stand before an {@link #isEscapable escapable} character. */
   private static String unescape(final String text, final int from, final int to) {
     int pos = from;
     while (pos < to && text.charAt(pos) != '\\')
