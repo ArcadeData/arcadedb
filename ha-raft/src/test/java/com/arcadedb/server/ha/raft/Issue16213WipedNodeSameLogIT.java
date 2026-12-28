@@ -60,6 +60,7 @@ class Issue16213WipedNodeSameLogIT extends BaseRaftHATest {
     getServer(follower).stop();
     assertThat(storage).isDirectory();
     FileUtils.deleteRecursively(storage);
+    assertThat(storage).as("a storage left behind would make this an ordinary restart").doesNotExist();
     startServer(follower);
 
     getServerDatabase(requireLeaderIndex(), getDatabaseName()).command("sql", "CREATE VERTEX TYPE T_2");

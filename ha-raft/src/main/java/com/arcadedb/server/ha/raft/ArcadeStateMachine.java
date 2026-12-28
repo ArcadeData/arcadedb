@@ -3621,13 +3621,20 @@ public class ArcadeStateMachine extends BaseStateMachine {
    */
   private void refusePagesOfAFileNeverSeen(final DatabaseInternal db, final String databaseName,
       final WALFile.WALTransaction walTx, final long entryIndex) {
-    for (final WALFile.WALPage page : walTx.pages)
-      if (!db.getFileManager().existsFile(page.fileId) && page.fileId >= db.getFileManager().getFiles().size()
-          && db.getSchema().getEmbedded().getMigratedFileId(page.fileId) == null
-          && !appliedIndexes.appliedByPreviousSession(databaseName, entryIndex))
+    int nextFileId = -1; // the bound costs a copy of the file table: read once, and only for a page of a missing file
+    for (final WALFile.WALPage page : walTx.pages) {
+      if (db.getFileManager().existsFile(page.fileId) || db.getSchema().getEmbedded().getMigratedFileId(page.fileId) != null)
+        continue;
+      if (nextFileId < 0) {
+        if (appliedIndexes.appliedByPreviousSession(databaseName, entryIndex))
+          return;
+        nextFileId = db.getFileManager().getFiles().size();
+      }
+      if (page.fileId >= nextFileId)
         throw new IllegalStateException("Transaction " + walTx.txId + " at log index " + entryIndex + " writes to file " + page.fileId
             + " of database '" + databaseName + "', which this node never received: the schema change that created it was not applied "
             + "here, so the local copy has diverged");
+    }
   }
 
   /**

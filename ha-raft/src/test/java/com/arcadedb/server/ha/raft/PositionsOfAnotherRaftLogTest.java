@@ -24,6 +24,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.BasePage;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.utility.FileUtils;
 import org.apache.ratis.proto.RaftProtos.LogEntryProto;
 import org.apache.ratis.proto.RaftProtos.StateMachineLogEntryProto;
 import org.apache.ratis.protocol.ClientId;
@@ -34,13 +35,17 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #16213: the applied positions under {@code .raft} outlive the Raft storage they were counted in. After a format, the
@@ -62,6 +67,8 @@ class PositionsOfAnotherRaftLogTest {
   private Path           serverDir;
   private ArcadeDBServer server;
 
+  private final List<ArcadeStateMachine> stateMachines = new ArrayList<>();
+
   @BeforeEach
   void setUp() {
     final ContextConfiguration config = new ContextConfiguration();
@@ -70,13 +77,15 @@ class PositionsOfAnotherRaftLogTest {
   }
 
   @AfterEach
-  void tearDown() {
+  void tearDown() throws Exception {
+    for (final ArcadeStateMachine sm : stateMachines)
+      sm.close();
     if (server.existsDatabase(DB))
       ((DatabaseInternal) server.getDatabaseForOperator(DB)).getEmbedded().drop();
   }
 
   @Test
-  void positionsOfAnotherLogAreForgotten() {
+  void positionsOfAnotherLogAreForgotten() throws Exception {
     applyHistory();
 
     final ArcadeStateMachine restarted = newStateMachine();
@@ -101,7 +110,7 @@ class PositionsOfAnotherRaftLogTest {
   }
 
   @Test
-  void positionsHoldWhenTheLeaderSendsTheSameLogAgain() {
+  void positionsHoldWhenTheLeaderSendsTheSameLogAgain() throws Exception {
     applyHistory();
 
     final ArcadeStateMachine restarted = newStateMachine();
@@ -116,7 +125,7 @@ class PositionsOfAnotherRaftLogTest {
   }
 
   @Test
-  void aRestartBeforeTheFirstEntryStillDoesNotTrustThePositions() {
+  void aRestartBeforeTheFirstEntryStillDoesNotTrustThePositions() throws Exception {
     applyHistory();
     newStateMachine().appliedIndexes.raftStorageFormatted();
 
@@ -142,7 +151,7 @@ class PositionsOfAnotherRaftLogTest {
   }
 
   @Test
-  void anInstallSettlesThePositionsToo() {
+  void anInstallSettlesThePositionsToo() throws Exception {
     applyHistory();
     final ArcadeStateMachine restarted = newStateMachine();
     restarted.appliedIndexes.raftStorageFormatted();
@@ -155,7 +164,7 @@ class PositionsOfAnotherRaftLogTest {
   }
 
   @Test
-  void aQuarantineOutlivesTheLogItWasTakenIn() {
+  void aQuarantineOutlivesTheLogItWasTakenIn() throws Exception {
     final ArcadeStateMachine sm = applyHistory();
     sm.quarantine.quarantineDatabase(DB, DivergenceCause.APPLY_ERROR);
 
@@ -170,7 +179,7 @@ class PositionsOfAnotherRaftLogTest {
   }
 
   @Test
-  void aNodeWithNothingOnRecordHasNothingToVerify() {
+  void aNodeWithNothingOnRecordHasNothingToVerify() throws Exception {
     final ArcadeStateMachine sm = newStateMachine();
     sm.appliedIndexes.raftStorageFormatted();
     assertThat(sm.appliedIndexes.arePositionsOfUnverifiedLog()).isFalse();
@@ -178,7 +187,7 @@ class PositionsOfAnotherRaftLogTest {
   }
 
   @Test
-  void aTransactionOnAFileThisCopyNeverHadIsADivergence() {
+  void aTransactionOnAFileThisCopyNeverHadIsADivergence() throws Exception {
     final ArcadeStateMachine sm = applyHistory();
     final DatabaseInternal db = (DatabaseInternal) server.getDatabaseForOperator(DB);
     final int neverSeen = db.getFileManager().getFiles().size();
@@ -191,7 +200,7 @@ class PositionsOfAnotherRaftLogTest {
   }
 
   @Test
-  void aTransactionOnADroppedFileIsStillSkipped() {
+  void aTransactionOnADroppedFileIsStillSkipped() throws Exception {
     final ArcadeStateMachine sm = applyHistory();
     final Database db = server.getDatabaseForOperator(DB);
     db.getSchema().createDocumentType("Dropped", 1);
@@ -201,6 +210,107 @@ class PositionsOfAnotherRaftLogTest {
     apply(sm, RaftLogEntryCodec.encodeTxEntry(DB, walPage(dropped), Collections.emptyMap()), SECOND + 1, LOG_A);
 
     assertThat(sm.isDatabaseDiverged(DB)).isFalse();
+  }
+
+  @Test
+  void aStorageIsNotFormattedWhenThePositionsCannotBeMarked() throws Exception {
+    applyHistory();
+    final ArcadeStateMachine restarted = newStateMachine();
+    restarted.appliedIndexes.ensureAppliedIndexLoaded();
+    makeUnwritable("applied-index");
+
+    assertThatThrownBy(() -> restarted.appliedIndexes.raftStorageFormatted()).isInstanceOf(IOException.class)
+        .hasMessageContaining("applied-index");
+  }
+
+  @Test
+  void boundariesOfAnotherLogStayForgottenWhenTheirFileCannotBeWritten() throws Exception {
+    applyHistory();
+    final Path createdIndex = serverDir.resolve(".raft").resolve("created-index");
+    final String ofTheOldLog = Files.readString(createdIndex);
+
+    final ArcadeStateMachine restarted = newStateMachine();
+    restarted.appliedIndexes.raftStorageFormatted();
+    makeUnwritable("created-index");
+    apply(restarted, RaftLogEntryCodec.encodeDropDatabaseEntry("unrelated"), 1L, LOG_B);
+    assertThat(restarted.appliedIndexes.isCreatedIndexFilePending()).isTrue();
+
+    // The process stops before a retry succeeds: the file is still the one of the old log
+    FileUtils.deleteRecursively(createdIndex.toFile());
+    Files.writeString(createdIndex, ofTheOldLog);
+    final ArcadeStateMachine again = newStateMachine();
+    assertThat(again.appliedIndexes.arePositionsOfUnverifiedLog()).isFalse();
+    assertThat(again.appliedIndexes.isOfEarlierIncarnation(DB, 2L)).as("an entry of the new log").isFalse();
+
+    // The next applied entry overwrites it, and what it holds from then on is trusted again
+    again.appliedIndexes.recordDatabaseCreated(5L, "acquired");
+    final ArcadeStateMachine last = newStateMachine();
+    assertThat(last.appliedIndexes.isOfEarlierIncarnation(DB, 2L)).isFalse();
+    assertThat(last.appliedIndexes.createdIndex("acquired")).isEqualTo(5L);
+  }
+
+  @Test
+  void aDatabaseAcquiredBeforeTheFirstEntryLeavesTheOthersAlone() throws Exception {
+    applyHistory();
+    final ArcadeStateMachine acquiring = newStateMachine();
+    acquiring.appliedIndexes.raftStorageFormatted();
+    acquiring.appliedIndexes.recordDatabaseCreated(20L, "acquired");
+    assertThat(acquiring.appliedIndexes.isOfEarlierIncarnation("acquired", 19L)).as("protected at once").isTrue();
+    assertNothingIsKnown(acquiring);
+
+    // Across a restart too, and the same log then gives the other database its positions back
+    final ArcadeStateMachine restarted = newStateMachine();
+    assertThat(restarted.appliedIndexes.isOfEarlierIncarnation("acquired", 19L)).isTrue();
+    apply(restarted, RaftLogEntryCodec.encodeInstallDatabaseEntry(DB), FIRST, LOG_A);
+    apply(restarted, RaftLogEntryCodec.encodeDropDatabaseEntry(DB), DROP, LOG_A);
+    assertThat(server.existsDatabase(DB)).as("the drop of the earlier incarnation is still skipped").isTrue();
+
+    final ArcadeStateMachine again = newStateMachine();
+    assertThat(again.appliedIndexes.createdIndex(DB)).isEqualTo(SECOND);
+    assertThat(again.appliedIndexes.createdIndex("acquired")).isEqualTo(20L);
+  }
+
+  @Test
+  void theBoundaryOfAnAcquiredDatabaseHoldsOnAnotherLog() throws Exception {
+    applyHistory();
+    final ArcadeStateMachine restarted = newStateMachine();
+    restarted.appliedIndexes.raftStorageFormatted();
+    restarted.appliedIndexes.recordDatabaseCreated(20L, "acquired");
+    apply(restarted, RaftLogEntryCodec.encodeDropDatabaseEntry("unrelated"), 1L, LOG_B);
+
+    final ArcadeStateMachine again = newStateMachine();
+    assertThat(again.appliedIndexes.createdIndex("acquired")).isEqualTo(20L);
+    assertThat(again.appliedIndexes.createdIndex(DB)).isNull();
+  }
+
+  @Test
+  void aBaselineOfAnotherLogReleasesNoHoldOfABootstrapPass() throws Exception {
+    final ArcadeStateMachine sm = applyHistory();
+    sm.baselines.recordBootstrapBaseline(DB, new ArcadeStateMachine.BootstrapBaseline("old", 1L));
+
+    final ArcadeStateMachine restarted = newStateMachine();
+    restarted.appliedIndexes.raftStorageFormatted();
+    restarted.bootstrapPasses.announceBootstrapPass("pass", List.of(DB), 60_000L);
+    assertThat(restarted.bootstrapPasses.isBootstrapPassPending(DB)).isTrue();
+    restarted.bootstrapPasses.concludeBootstrapPass("pass", List.of(DB));
+    assertThat(restarted.bootstrapPasses.isBootstrapPassPending(DB)).as("its baseline is still on its way").isTrue();
+
+    // The log is told apart by an entry of another database: the old baseline does not become a current one
+    apply(restarted, RaftLogEntryCodec.encodeDropDatabaseEntry("unrelated"), 1L, LOG_B);
+    restarted.bootstrapPasses.concludeBootstrapPass("pass", List.of(DB));
+    assertThat(restarted.bootstrapPasses.isBootstrapPassPending(DB)).isTrue();
+
+    restarted.baselines.recordBootstrapBaseline(DB, new ArcadeStateMachine.BootstrapBaseline("new", 2L));
+    restarted.bootstrapPasses.concludeBootstrapPass("pass", List.of(DB));
+    assertThat(restarted.bootstrapPasses.isBootstrapPassPending(DB)).isFalse();
+  }
+
+  /** A directory with a file in it stands where the state file goes: the atomic rename over it fails, whoever runs the test. */
+  private void makeUnwritable(final String fileName) throws IOException {
+    final Path file = serverDir.resolve(".raft").resolve(fileName);
+    Files.deleteIfExists(file);
+    Files.createDirectories(file);
+    Files.writeString(file.resolve("in-the-way"), "x");
   }
 
   /** Create, drop, create again: the copy has a creation boundary at {@link #SECOND}. */
@@ -224,6 +334,7 @@ class PositionsOfAnotherRaftLogTest {
   private ArcadeStateMachine newStateMachine() {
     final ArcadeStateMachine sm = new ArcadeStateMachine();
     sm.setServer(server);
+    stateMachines.add(sm);
     return sm;
   }
 
