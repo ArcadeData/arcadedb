@@ -52,8 +52,8 @@ class LegacyRouteTest extends TestHelper {
     return Stream.of(//
         Arguments.of("CREATE (:A)", LegacyRoute.NO_MATCH),//
         Arguments.of("MATCH (a:A)-[:R]->(b:B) MATCH (c:A)-[:R]->(d:B) RETURN a, d", LegacyRoute.DISCONNECTED_MULTI_HOP),//
-        Arguments.of("MATCH (a:A)-[r:R]->(b:B), (c:A)-[r:R]->(d:B) RETURN a", LegacyRoute.UNSATISFIABLE_REPEATED_RELATIONSHIP),//
-        Arguments.of("MATCH (a:A)-[r:R]->(b:B) MATCH (b)<-[r:R]-(a) RETURN a", LegacyRoute.REPEATED_RELATIONSHIP_VARIABLE),//
+        Arguments.of("MATCH (a:A)-[r:R]->(b:B), (c:A)-[r:R]->(d:B) RETURN a", null),//
+        Arguments.of("MATCH (a:A)-[r:R]->(b:B) MATCH (b)<-[r:R]-(a) RETURN a", null),//
         Arguments.of("MATCH (a:A) OPTIONAL MATCH (a)-->(b) RETURN b", LegacyRoute.MATCH_AFTER_NON_MATCH),//
         Arguments.of("MATCH p = shortestPath((a:A)-[:R*]->(b:B)) RETURN p", LegacyRoute.SHORTEST_PATH),//
         Arguments.of("MATCH p = (a:A)-[:R]->(b) RETURN p", null),//
@@ -76,7 +76,7 @@ class LegacyRouteTest extends TestHelper {
         Arguments.of("MATCH (a:A)-[:R]->(c) MATCH (b:B)-[r:KNOWS {since: a.x}]->(c) RETURN b",
             LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN),//
         Arguments.of("MATCH (a:A)-[:R]->(b:$('B')) RETURN b", LegacyRoute.NODE_WHERE_OR_DYNAMIC_LABELS),//
-        Arguments.of("MATCH (a:A:B) RETURN a", LegacyRoute.LABEL_CONJUNCTION),//
+        Arguments.of("MATCH (a:A:B) RETURN a", null),//
         Arguments.of("MATCH (:A {x: 1}) RETURN 1", LegacyRoute.ANONYMOUS_NODE_PROPERTIES),//
         Arguments.of("MATCH (a:A) WITH a SET a.x = 1", LegacyRoute.WRITE_AFTER_ROW_SOURCE),//
         Arguments.of("MATCH (a:A) WITH a MATCH (a)-->(b) RETURN b", LegacyRoute.MATCH_AFTER_NON_MATCH),//

@@ -46,7 +46,7 @@ public class CreateEdgeAsyncTask extends DatabaseAsyncAbstractTask {
 
   /**
    * @param outgoingOnly {@code true} wires only the OUT side of the edge, because the caller has the IN side connected afterwards by
-   *                     a {@link CreateIncomingEdgeAsyncTask} in the slot of the vertex the edge ends at: wiring it here too appended
+   *                     a {@link CreateIncomingEdgesAsyncTask} in the slot of the vertex the edge ends at: wiring it here too appended
    *                     the edge twice to the IN list of the destination (issue #12602). Meaningless for a unidirectional type,
    *                     which has no IN side.
    */

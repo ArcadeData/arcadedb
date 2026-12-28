@@ -153,14 +153,17 @@ public class PostSecuritySeedHandler extends AbstractServerHttpHandler {
       return new ExecutionResponse(400, new JSONObject().put("error", e.getMessage()).toString());
     }
 
-    // A seed publishes THIS node's documents to every node. While they are not confirmed since a snapshot install they
-    // can be older than the caller's, so nothing is submitted and the caller is told to retry: a catch-up retries with
-    // its own backoff, an admission reports the documents as not seeded. The same check holds back every other seed
-    // this node would run (MembershipSecuritySeeder), and the state hands leadership to a peer that is not in it.
+    // A seed publishes THIS node's documents to every node. While they are not confirmed since a snapshot install, or
+    // this leader has committed entries still to apply, they can be older than the caller's, so nothing is submitted and
+    // the caller is told to retry: a catch-up retries with its own backoff, an admission reports the documents as not
+    // seeded. The same checks hold back every other seed this node would run (MembershipSecuritySeeder,
+    // ServerSecurity), and the unconfirmed state hands leadership to a peer that is not in it.
     //
     // Before the comparison, not after it: an up-to-date answer is what the caller takes as confirmation of its own
     // documents, and a match against copies that are not confirmed themselves confirms nothing.
-    final String refusal = raftHAServer.getStateMachine().securitySeedRefusal();
+    //
+    // Waits, for the quorum timeout at most, because a leader that has just been elected is usually ready moments later.
+    final String refusal = raftHAServer.getStateMachine().awaitSecuritySeedAllowed();
     if (refusal != null) {
       LogManager.instance().log(this, Level.WARNING, "Security seed requested for %s and not run: %s", reason, refusal);
       return new ExecutionResponse(503, new JSONObject()

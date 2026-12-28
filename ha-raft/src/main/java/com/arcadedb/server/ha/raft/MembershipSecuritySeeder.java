@@ -131,6 +131,11 @@ public class MembershipSecuritySeeder implements AutoCloseable {
    * {@code ArcadeStateMachine.securitySeedRefusal}. Must be cheap and must not throw.
    */
   private final Supplier<String> seedRefusal;
+  /**
+   * {@link #seedRefusal} as a seed asks it on its own worker, where it may wait a bounded time for a leader that has just
+   * been elected to be ready.
+   */
+  private final Supplier<String> seedRefusalOnWorker;
   private final Executor         executor;
   /** Non-null only when this instance built its own executor, and is then the same object as {@link #executor}. */
   private final ExecutorService  ownedExecutor;
@@ -259,22 +264,23 @@ public class MembershipSecuritySeeder implements AutoCloseable {
    */
   public MembershipSecuritySeeder(final BooleanSupplier isLeader, final LongSupplier retryBudgetMs,
       final SecuritySeed seed, final Supplier<List<String>> peersWithholdingSecurityEntries) {
-    this(isLeader, retryBudgetMs, seed, peersWithholdingSecurityEntries, NO_SEED_REFUSAL);
+    this(isLeader, retryBudgetMs, seed, peersWithholdingSecurityEntries, NO_SEED_REFUSAL, NO_SEED_REFUSAL);
   }
 
   /**
    * The production form, also told when this node must not publish its own security documents: see
-   * {@link #seedRefusal}.
+   * {@link #seedRefusal} and {@link #seedRefusalOnWorker}.
    */
   public MembershipSecuritySeeder(final BooleanSupplier isLeader, final LongSupplier retryBudgetMs,
       final SecuritySeed seed, final Supplier<List<String>> peersWithholdingSecurityEntries,
-      final Supplier<String> seedRefusal) {
+      final Supplier<String> seedRefusal, final Supplier<String> seedRefusalOnWorker) {
     final ThreadPoolExecutor owned = createSeedExecutor(this);
     this.isLeader = isLeader;
     this.retryBudgetMs = retryBudgetMs;
     this.seed = seed;
     this.peersWithholdingSecurityEntries = peersWithholdingSecurityEntries;
     this.seedRefusal = seedRefusal;
+    this.seedRefusalOnWorker = seedRefusalOnWorker;
     this.executor = owned;
     this.ownedExecutor = owned;
   }
@@ -303,6 +309,7 @@ public class MembershipSecuritySeeder implements AutoCloseable {
     this.seed = seed;
     this.peersWithholdingSecurityEntries = peersWithholdingSecurityEntries;
     this.seedRefusal = seedRefusal;
+    this.seedRefusalOnWorker = seedRefusal;
     this.executor = executor;
     this.ownedExecutor = null;
   }
@@ -559,10 +566,10 @@ public class MembershipSecuritySeeder implements AutoCloseable {
   /**
    * The seed itself, off the Ratis thread.
    * <p>
-   * Leadership is deliberately <b>not</b> re-checked here. The submit routes to whoever is leader at the time,
-   * so a leadership change between the configuration entry and this call still delivers the documents, whereas
-   * a re-check would silently drop the seed - the new leader's own startup configuration entry adds no peer and
-   * so would not issue one of its own.
+   * Whether this node may still publish its documents is asked again here, through {@link #seedRefusalOnWorker}, which
+   * also refuses a node that is no longer a leader ready to serve. The new leader's own startup configuration entry adds no
+   * peer and so issues no seed of its own; the node that joined asks the new leader itself, with its once-per-start
+   * catch-up (issue #7833).
    *
    * @param result completed with the outcome, for {@link #seedNowAndReport}'s caller
    */
@@ -573,7 +580,7 @@ public class MembershipSecuritySeeder implements AutoCloseable {
     // Asked when the seed RUNS rather than when it is scheduled: the documents are read now, and the state can change
     // between the two. A refused seed is neither recorded for reuse nor owed: the caller that asked for it is told to
     // ask again, and the node it was for asks a leader whose documents are confirmed (issue #7833's catch-up).
-    final String refusal = seedRefusal();
+    final String refusal = refusalOf(seedRefusalOnWorker);
     if (refusal != null) {
       result.completeExceptionally(new IllegalStateException(refusal));
       LogManager.instance().log(this, Level.WARNING, "The security seed for %s was not run: %s", reason, refusal);
@@ -658,7 +665,7 @@ public class MembershipSecuritySeeder implements AutoCloseable {
    * held back is retried by whoever asked for it, while one run from documents that should not be published is not
    * taken back.
    */
-  private String seedRefusal() {
+  private static String refusalOf(final Supplier<String> seedRefusal) {
     try {
       return seedRefusal.get();
     } catch (final RuntimeException e) {
@@ -764,7 +771,7 @@ public class MembershipSecuritySeeder implements AutoCloseable {
       return false;
     }
     // Before the re-run is counted: a seed this node may not run now is not a failed attempt
-    final String refusal = seedRefusal();
+    final String refusal = refusalOf(seedRefusal);
     if (refusal != null) {
       LogManager.instance().log(this, Level.FINE, "The security seed for %s is still owed and not run: %s", reason,
           refusal);

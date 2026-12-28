@@ -308,6 +308,9 @@ public class AlterTypeStatement extends DDLStatement {
       throw new CommandExecutionException(
           "Settings 'lightweight' and 'unique' apply to edge types only, and '" + type.getName() + "' is not one");
 
+    // Asked for every BUCKET item before the first change, so a refused statement leaves the schema as it was
+    checkBucketItemsGrants(context.getDatabase(), type);
+
     // The names the items refer to are looked up BEFORE the first one is applied: an item that names a super type or a bucket that does
     // not exist used to be refused after the items in front of it had changed the type (a rename, a custom value, a link to a super
     // type), and the statement was refused and half done (issue #14335). So are the refusals read off the rest of the schema that the
@@ -841,6 +844,22 @@ public class AlterTypeStatement extends DDLStatement {
     default:
       throw new CommandExecutionException("Error on alter type: property '" + item.property + "' not valid");
     }
+  }
+
+  /**
+   * A BUCKET item changes which records the type holds, so besides UPDATE_SCHEMA it asks for the caller's record grants on the
+   * type: the create grant to attach a bucket, every record grant to detach one, whether the bucket holds records or not. No-op
+   * with no bound user.
+   */
+  private void checkBucketItemsGrants(final DatabaseInternal database, final DocumentType type) {
+    for (final Item item : items)
+      if ("bucket".equalsIgnoreCase(item.property))
+        for (final Boolean add : item.identifierListAddRemove)
+          if (Boolean.TRUE.equals(add))
+            database.checkPermissionsOnType(type.getName(), SecurityDatabaseUser.ACCESS.CREATE_RECORD);
+          else
+            for (final SecurityDatabaseUser.ACCESS access : SecurityDatabaseUser.ACCESS.values())
+              database.checkPermissionsOnType(type.getName(), access);
   }
 
   private static void attachBucket(final DocumentType type, final Bucket bucket, final Deque<Runnable> undo) {

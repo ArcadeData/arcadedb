@@ -228,11 +228,12 @@ final class GremlinStatementAnalyzer {
     boolean writing = false;
     for (final Step<?, ?> step : TraversalHelper.getStepsOfAssignableClassRecursively(traversal, Mutating.class, IoStep.class)) {
       if (step instanceof IoStep<?> ioStep) {
-        // io().read() LOADS A FILE INTO THE GRAPH WITHOUT BEING A Mutating STEP; io().write() ONLY READS THE GRAPH
-        if (ioStep.getMode() != ReadWriting.Mode.WRITING) {
-          writing = true;
+        // io() IS NOT A Mutating STEP. IN BOTH MODES IT WORKS ON A FILE OF THE HOST, WHICH IS RESERVED TO THE SERVER ADMINISTRATOR (SEE
+        // GremlinHostAccessGuard): io().write() LEAVES THE GRAPH AS IT IS BUT WRITES THE FILE, io().read() LOADS THE FILE INTO THE GRAPH
+        writing = true;
+        writes.add(OperationType.ADMIN);
+        if (ioStep.getMode() != ReadWriting.Mode.WRITING)
           writes.add(OperationType.CREATE);
-        }
         continue;
       }
 

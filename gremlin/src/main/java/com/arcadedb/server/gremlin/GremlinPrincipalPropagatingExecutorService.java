@@ -21,8 +21,10 @@ package com.arcadedb.server.gremlin;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.ProtocolContext;
+import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.security.ServerSecurityDatabaseUser;
 import com.arcadedb.server.security.ServerSecurityUser;
 
 import java.util.ArrayList;
@@ -32,6 +34,7 @@ import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.logging.Level;
 
 /**
  * The Gremlin server executes traversals on a shared thread pool, decoupled from the Netty thread that
@@ -125,8 +128,24 @@ public class GremlinPrincipalPropagatingExecutorService extends AbstractExecutor
     for (final DatabaseInternal bound : request.bound)
       if (bound == database)
         return;
-    DatabaseContext.INSTANCE.init(database).setCurrentUser(request.user.getDatabaseUser(database));
+    DatabaseContext.INSTANCE.init(database).setCurrentUser(databaseUser(request.user, database));
     request.bound.add(database);
+  }
+
+  /**
+   * The principal to bind for {@code user} on {@code database}, never {@code null}: a pool thread must not run a request with no
+   * user bound. When the permissions cannot be computed (a group definition the evaluator cannot read), the user is bound with no
+   * access at all. That answer is not cached, so a corrected definition applies from the next request.
+   */
+  private static ServerSecurityDatabaseUser databaseUser(final ServerSecurityUser user, final DatabaseInternal database) {
+    try {
+      return user.getDatabaseUser(database);
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(GremlinPrincipalPropagatingExecutorService.class, Level.WARNING,
+          "Cannot compute the permissions of user '%s' on database '%s', no access is granted. Check the group definitions (error: %s)",
+          user.getName(), database.getName(), e.toString());
+      return new ServerSecurityDatabaseUser(database.getName(), user.getName(), new String[0], true);
+    }
   }
 
   private List<DatabaseInternal> bindPrincipal(final ServerSecurityUser user) {
@@ -138,11 +157,11 @@ public class GremlinPrincipalPropagatingExecutorService extends AbstractExecutor
         final DatabaseInternal database = (DatabaseInternal) server.getDatabaseForClient(databaseName);
         // LOAD-BEARING: the engine's permission gates (GremlinHostAccessGuard, checkPermissionsOnDatabase) allow a thread
         // with no bound user, so any other pool that runs Gremlin must bind the principal exactly like this.
-        DatabaseContext.INSTANCE.init(database).setCurrentUser(user.getDatabaseUser(database));
+        DatabaseContext.INSTANCE.init(database).setCurrentUser(databaseUser(user, database));
         bound.add(database);
       } catch (final Exception e) {
-        // A database may have been dropped/closed concurrently; skip it - a missing binding cannot widen
-        // access: a traversal that opens a database binds the principal on it (bindRequestPrincipal)
+        // A database may have been dropped/closed concurrently; skip it - there is no open instance to bind on, and a
+        // traversal that opens it again binds the principal on it (bindRequestPrincipal)
       }
     }
     return bound;
