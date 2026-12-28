@@ -89,7 +89,7 @@ class BindPathTest extends TestHelper {
 
   private static Result bind(final ListRows rows, final String path) {
     final LogicalRelationship hop = new LogicalRelationship(HOP, "a", "b", List.of("R"), Direction.OUT, Map.of(), null, null);
-    final BindPath bindPath = new BindPath(rows, List.of(new NamedPath(path, List.of("a", "b"), List.of(hop), false)), 1, 1);
+    final BindPath bindPath = new BindPath(rows, List.of(new NamedPath(path, List.of("a", "b"), List.of(hop), false, List.of(HOP))), 1, 1);
     try (final ResultSet result = bindPath.execute(new BasicCommandContext(), 10)) {
       final Result row = result.next();
       assertThat(result.hasNext()).isFalse();

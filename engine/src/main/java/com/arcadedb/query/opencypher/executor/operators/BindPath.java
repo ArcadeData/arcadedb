@@ -22,7 +22,6 @@ import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.InternalVariables;
 import com.arcadedb.query.opencypher.executor.steps.AcyclicPathCheckStep;
-import com.arcadedb.query.opencypher.optimizer.plan.LogicalPlan;
 import com.arcadedb.query.opencypher.optimizer.plan.LogicalPlan.NamedPath;
 import com.arcadedb.query.opencypher.optimizer.plan.LogicalRelationship;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
@@ -96,9 +95,7 @@ public class BindPath extends AbstractPhysicalOperator {
     final List<String> names = new ArrayList<>();
     for (int i = 0; i < paths.length; i++) {
       paths[i] = Assembly.of(namedPaths.get(i));
-      for (final String hop : paths[i].hops)
-        if (LogicalPlan.isNameOfAHop(hop))
-          names.add(hop);
+      names.addAll(namedPaths.get(i).ownNames());
     }
     this.madeUpNames = names.toArray(new String[0]);
   }

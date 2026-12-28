@@ -20,11 +20,14 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
 import com.arcadedb.query.opencypher.paths.BothPaths;
+import com.arcadedb.query.opencypher.paths.Outcome;
+import com.arcadedb.query.opencypher.paths.Verdict;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -263,7 +266,7 @@ class CypherPathVariablePlanTest extends TestHelper {
       "MATCH (a:A) RETURN a.id, COUNT { MATCH p = (a)-[:T]->(b)-[:T]->(c) RETURN p } AS n"
   })
   void theTwoPathsReturnTheSameRows(final String query) {
-    BothPaths.assertBothPathsAgree(database, query, Map.of());
+    assertAgree(query, BothPaths.compare((DatabaseInternal) database, query, Map.of()));
   }
 
   /** A view holds no relationship records: a path that is read is not walked through one, one that is not read may be. */
@@ -287,7 +290,7 @@ class CypherPathVariablePlanTest extends TestHelper {
         "CREATE GRAPH ANALYTICAL VIEW v VERTEX TYPES (A, B, C) EDGE TYPES (R, S, T) PROPERTIES (id, v) UPDATE MODE OFF");
     assertThat(GraphAnalyticalViewRegistry.get(database, "v").awaitReady(60, TimeUnit.SECONDS)).isTrue();
 
-    BothPaths.assertBothPathsAgree(database, query, Map.of());
+    assertAgree(query, BothPaths.compare((DatabaseInternal) database, query, Map.of()));
   }
 
   @ParameterizedTest
@@ -310,7 +313,7 @@ class CypherPathVariablePlanTest extends TestHelper {
       "MATCH p = (a:A) SET a.x = length(p) RETURN p"
   })
   void theTwoPathsLeaveTheSameGraph(final String query) {
-    BothPaths.assertBothPathsWriteAlike(CypherPathVariablePlanTest::createGraph, query, Map.of());
+    assertAgree(query, BothPaths.compareWrites(CypherPathVariablePlanTest::createGraph, query, Map.of()));
   }
 
   /** A path is assembled where something reads it, or may; an ACYCLIC one is needed for its check. */
@@ -381,6 +384,14 @@ class CypherPathVariablePlanTest extends TestHelper {
     }
   }
 
+  /** A name in backticks may look like one the plan makes up for a hop: it is the query's, and stays on the row. */
+  @Test
+  void aNameOfTheQueryIsNotTakenForOneOfThePlan() {
+    try (final ResultSet rs = database.query("opencypher", "MATCH p = (a:A {id: 0})-[`  __hop_user`:T]->(b) RETURN p, `  __hop_user` AS r")) {
+      assertThat(rs.next().<Edge>getProperty("r").getInteger("w")).isEqualTo(70);
+    }
+  }
+
   /** A path one clause reads is not carried unread through the clauses after it: they start from the rows its reader let through. */
   @Test
   void aPathIsReadBeforeTheNextClauseRuns() {
@@ -420,6 +431,11 @@ class CypherPathVariablePlanTest extends TestHelper {
       assertThat(plan(query)).as(query).contains("BindPath", "OPTIMIZED MATCH (physical operators, clause 1)");
     assertThat(plan("MATCH p = (a:A)-[:T]->(b) MATCH (b)-[:R]->(d) WHERE d.id = length(p) RETURN d.id")).contains("BindPath")
         .doesNotContain("clause 1");
+  }
+
+  /** The statements are valid: one both paths refuse is no agreement. */
+  private static void assertAgree(final String query, final Outcome outcome) {
+    assertThat(outcome.verdict()).as("%s: %s", query, outcome.detail()).isIn(Verdict.AGREE, Verdict.COUNT_ONLY);
   }
 
   private String plan(final String query) {

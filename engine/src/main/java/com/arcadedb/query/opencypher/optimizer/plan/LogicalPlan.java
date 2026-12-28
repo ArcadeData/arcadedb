@@ -109,8 +109,9 @@ public class LogicalPlan {
    * @param hops     its relationships, in the same order: a fixed one binds its relationship to {@link LogicalRelationship#getVariable()},
    *                 a variable-length one the path it walked to {@link LogicalRelationship#getPathVariable()}
    * @param acyclic  whether a path that visits a node twice is no match
+   * @param ownNames the names among those its hops bind that the plan made up: they are for the path alone, not for the row
    */
-  public record NamedPath(String variable, List<String> nodes, List<LogicalRelationship> hops, boolean acyclic) {
+  public record NamedPath(String variable, List<String> nodes, List<LogicalRelationship> hops, boolean acyclic, List<String> ownNames) {
   }
 
   private LogicalPlan(final CypherStatement statement, final List<MatchClause> matchClauses, final boolean wholeStatement,
@@ -257,11 +258,12 @@ public class LogicalPlan {
         inlinePropertyOccurrences.add(Map.entry(nodeVars[i], np.getProperties()));
     }
 
-    // Each hop of a path the plan assembles binds what the path is made of, under a name no query can write when it has none
+    // Each hop of a path the plan assembles binds what the path is made of, under a name the plan makes up when it has none
     final String path = pathPattern.hasPathVariable() && !unreadPaths.contains(pathPattern.getPathVariable()) ?
         pathPattern.getPathVariable() : null;
     final boolean assembled = path != null && isAssembled(pathPattern);
     final List<LogicalRelationship> hops = assembled ? new ArrayList<>(relPatterns.size()) : null;
+    final List<String> ownNames = assembled ? new ArrayList<>(relPatterns.size()) : null;
 
     // Extract relationships using the resolved (never-null) variable names.
     for (int i = 0; i < relPatterns.size(); i++) {
@@ -269,9 +271,15 @@ public class LogicalPlan {
       String variable = relPattern.getVariable();
       String pathVariable = path;
       if (assembled) {
-        pathVariable = relPattern.isVariableLength() ? pathHopPrefix + pathHopCounter++ : null;
-        if (!relPattern.isVariableLength() && (variable == null || variable.isEmpty()))
-          variable = pathHopPrefix + pathHopCounter++;
+        pathVariable = null;
+        if (relPattern.isVariableLength() || variable == null || variable.isEmpty()) {
+          final String ownName = pathHopPrefix + pathHopCounter++;
+          ownNames.add(ownName);
+          if (relPattern.isVariableLength())
+            pathVariable = ownName;
+          else
+            variable = ownName;
+        }
       }
       final LogicalRelationship logicalRel = new LogicalRelationship(
           variable,
@@ -295,7 +303,7 @@ public class LogicalPlan {
     }
     if (assembled)
       namedPaths.add(new NamedPath(path, List.of(nodeVars), List.copyOf(hops),
-          pathPattern.needsAcyclicPathCheck()));
+          pathPattern.needsAcyclicPathCheck(), List.copyOf(ownNames)));
   }
 
   /**
@@ -556,11 +564,6 @@ public class LogicalPlan {
   /** Whether the relationship is a path pattern by itself, and no path before it names one of its nodes. */
   public boolean isAPathOfItsOwn(final LogicalRelationship relationship) {
     return pathsOfOneHop.contains(relationship);
-  }
-
-  /** Whether the plan made the name up for a hop of a named path. The parser makes names up too, for a predicate that reads them. */
-  public static boolean isNameOfAHop(final String name) {
-    return name.startsWith(HOP_NAME);
   }
 
   /** Whether the path of a named pattern is assembled when its hops are done: a single hop of variable length binds it itself. */
