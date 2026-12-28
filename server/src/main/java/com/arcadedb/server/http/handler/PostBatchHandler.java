@@ -18,7 +18,6 @@
  */
 package com.arcadedb.server.http.handler;
 
-import java.io.UncheckedIOException;
 import com.arcadedb.server.http.RequestBodyTooSlowException;
 import com.arcadedb.server.http.RequestBodyTooLargeException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
@@ -729,8 +728,10 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
               + ". All vertices must appear before edges");
         processEdge(batch, rec, vertexRefs, stream.getLineNumber());
         edgesCreated++;
-        if (++edgesSinceProgress >= progressEveryEdges) {
+        // The batch keeps the properties of an edge until it writes its edge buffer
+        if (batch.getBufferedEdgeCount() == 0)
           stream.releaseEarlierRecords();
+        if (++edgesSinceProgress >= progressEveryEdges) {
           progress.chunk(EDGE_PHASE, verticesCreated, edgesCreated, stream, vertexRefs, inputStream);
           edgesSinceProgress = 0;
         }
@@ -2258,7 +2259,9 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
       // The leader accepted the connection but did not answer within deadlineMs - the failure #7526/#7542 were
       // filed about: previously nothing bounded this wait at all. The body may have been cut by our own cap first.
       // Not unit-tested: a cap trip aborts the send with an IOException at once, so reaching this arm needs a race.
-      rethrowIfRefusedOverCap(body, databaseName);
+      final ExecutionResponse refused = answerIfRefused(body, databaseName);
+      if (refused != null)
+        return refused;
       LogManager.instance().log(this, Level.WARNING, "Leader at %s did not answer /batch forward within %,dms", url, deadlineMs);
       // On the streaming encoding the window restarts with every byte of the upload relayed (issue #8719), so the
       // message says so. Which side stopped cannot be told from here - the leader no longer taking the upload, or the
@@ -2276,7 +2279,9 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
           .toString());
     } catch (final IOException e) {
       // This node's own body cap tripped mid-relay (issue #8161): the JDK wraps the refusal in a plain IOException.
-      rethrowIfRefusedOverCap(body, databaseName);
+      final ExecutionResponse refused = answerIfRefused(body, databaseName);
+      if (refused != null)
+        return refused;
       // The connection to the leader was lost after it was established - the leader died, or reset it, while the load
       // was in flight. The leader may have committed all of the load, or the chunks it reached, before it went away. It
       // was an untyped 503, which tells a client the load was refused before running (RemoteHttpComponent rebuilds an
@@ -2286,7 +2291,9 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
           e.toString());
       return outcomeUnknown("The connection to the leader at " + url + " was lost before it answered (" + e + ")");
     } catch (final Exception e) {
-      rethrowIfRefusedOverCap(body, databaseName);
+      final ExecutionResponse refused = answerIfRefused(body, databaseName);
+      if (refused != null)
+        return refused;
       LogManager.instance().log(this, Level.WARNING, "Error forwarding /batch to leader at %s: %s", url, e.getMessage());
       return new ExecutionResponse(503, new JSONObject()
           .put("error", "Error forwarding batch to leader: " + e.getMessage())
@@ -2309,18 +2316,23 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
   }
 
   /**
-   * Rethrows the refusal of a forwarded body that this node's own cap cut off mid-relay (issue #8161), so
+   * Answers a forwarded body that this node cut off mid-relay for its rate, and rethrows the refusal of one that this node's own
+   * cap cut off (issue #8161), so
    * sendMappedErrorResponse answers the same 413 the leader would rather than a leader-blaming 503/504. The stream
    * is asked, not the exception, because the JDK client reports the refusal only as the cause of a plain
    * IOException. Connect failures need no check: the body is not read before the connection is up.
    */
-  private void rethrowIfRefusedOverCap(final CountingInputStream body, final String databaseName)
+  private ExecutionResponse answerIfRefused(final CountingInputStream body, final String databaseName)
       throws RequestTooBigException {
+    // Cut for its rate: the leader may have written what it received, which the answer has to say
     if (body.refusedByThisNode() instanceof RequestBodyTooSlowException tooSlow)
-      throw new UncheckedIOException(tooSlow);
+      return new ExecutionResponse(408, new JSONObject()
+          .put("error", tooSlow.getMessage() + ". The batch may have been applied in part, check before sending it again")
+          .put("exception", tooSlow.getClass().getName())
+          .toString());
     final RequestTooBigException tooBig = body.refusedOverCap();
     if (tooBig == null)
-      return;
+      return null;
     // GraphBatch commits incrementally: what the leader loaded before the cut stays loaded, and its log has the counts.
     // A client-caused refusal: logged at the level the leader's own 413 uses, not as a warning per request.
     LogManager.instance().log(this, getUserSevereErrorLogLevel(),

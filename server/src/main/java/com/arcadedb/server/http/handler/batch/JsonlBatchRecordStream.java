@@ -159,6 +159,9 @@ public class JsonlBatchRecordStream implements BatchRecordStream {
 
   private void parseLine(final String line) {
     record.reset();
+    // The record of the previous line is no longer the current one
+    earlierCharge += currentCharge;
+    currentCharge = 0;
 
     // A JSON array is a common mistake (the format used by INSERT INTO ... CONTENT [...]).
     // Detect it early and surface the JSONL requirement instead of a confusing parse error.
@@ -230,7 +233,6 @@ public class JsonlBatchRecordStream implements BatchRecordStream {
     if (heap == null)
       heap = new QueryHeapTracker();
     JsonHeapReservation.charge(heap, bytes);
-    earlierCharge += currentCharge;
     currentCharge = bytes;
   }
 

@@ -21,11 +21,13 @@ package com.arcadedb.server.http;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.server.BaseGraphServerTest;
+import com.arcadedb.server.http.handler.batch.JsonlBatchRecordStream;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayInputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
@@ -95,6 +97,22 @@ class JsonBodyHeapBudgetTest extends BaseGraphServerTest {
     assertThat(errorOf(connection)).contains("\"partialCommit\":true").contains("\"verticesCreated\":1")
         .contains(GlobalConfiguration.QUERY_MAX_HEAP_RAM.getKey());
     assertNothingIsHeld();
+  }
+
+  /** The reservation of a large line is given back once its record is written, whatever the size of the lines after it. */
+  @Test
+  void theReservationOfAWrittenBatchLineIsGivenBack() throws Exception {
+    final String lines = "{\"@type\":\"vertex\",\"@class\":\"V1\",\"a\":\"" + "x".repeat(2_000_000) + "\"}\n"
+        + "{\"@type\":\"vertex\",\"@class\":\"V1\"}\n";
+
+    try (final var stream = new JsonlBatchRecordStream(new ByteArrayInputStream(lines.getBytes(StandardCharsets.UTF_8)))) {
+      assertThat(stream.hasNext()).isTrue();
+      stream.next();
+      assertThat(QueryHeapBudget.getReservedBytes()).isPositive();
+      assertThat(stream.hasNext()).isTrue();
+      stream.releaseEarlierRecords();
+      assertThat(QueryHeapBudget.getReservedBytes()).isZero();
+    }
   }
 
   @Test
