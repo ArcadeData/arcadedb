@@ -85,6 +85,11 @@ import java.util.function.LongConsumer;
 import java.util.logging.Level;
 
 public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
+  /** The most worker threads an executor runs, and so the ceiling of {@link GlobalConfiguration#ASYNC_WORKER_THREADS}. */
+  public static final int MAX_WORKER_THREADS        = 1_024;
+  /** The largest total size of the operation queues, the ceiling of {@link GlobalConfiguration#ASYNC_OPERATIONS_QUEUE_SIZE}. */
+  public static final int MAX_OPERATIONS_QUEUE_SIZE = 1_048_576;
+
   /**
    * Test-only fault-injection hook. Invoked with a call number - 1 on this worker's first-ever call,
    * counting up from there across every {@code commitBatch()} call the worker makes for the rest of its
@@ -477,8 +482,9 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
       // DatabaseFactory reaches before daemon threads are stopped.
       setDaemon(true);
 
-      int queueSize =
-          database.getConfiguration().getValueAsInteger(GlobalConfiguration.ASYNC_OPERATIONS_QUEUE_SIZE) / parallelLevel;
+      // capped here too: a programmatic ContextConfiguration.setValue() does not check the setting's maximum
+      int queueSize = Math.min(database.getConfiguration().getValueAsInteger(GlobalConfiguration.ASYNC_OPERATIONS_QUEUE_SIZE),
+          MAX_OPERATIONS_QUEUE_SIZE) / parallelLevel;
       if (queueSize < 1)
         queueSize = 1;
       this.queueCapacity = queueSize;
@@ -2800,7 +2806,7 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
    *     executor that is already shut down).
    */
   private AsyncThread[] resizeThreads(final int requestedLevel) {
-    final int newLevel = Math.max(1, requestedLevel);
+    final int newLevel = boundedParallelLevel(requestedLevel);
 
     synchronized (lifecycleLock) {
       final AsyncThread[] current = executorThreads;
@@ -2915,8 +2921,9 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
   }
 
   private void createThreads(int parallelLevel) {
-    if (parallelLevel < 1)
-      parallelLevel = 1;
+    parallelLevel = boundedParallelLevel(parallelLevel);
+    warnIfAboveMaximum(GlobalConfiguration.ASYNC_OPERATIONS_QUEUE_SIZE,
+        database.getConfiguration().getValueAsInteger(GlobalConfiguration.ASYNC_OPERATIONS_QUEUE_SIZE), MAX_OPERATIONS_QUEUE_SIZE);
 
     // Build the new pool fully before publishing, so readers never observe a half-initialized
     // array. Synchronization on lifecycleLock serializes concurrent createThreads/shutdownThreads
@@ -2934,6 +2941,17 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
 
       this.executorThreads = newThreads;
     }
+  }
+
+  private int boundedParallelLevel(final int requested) {
+    warnIfAboveMaximum(GlobalConfiguration.ASYNC_WORKER_THREADS, requested, MAX_WORKER_THREADS);
+    return Math.max(1, Math.min(requested, MAX_WORKER_THREADS));
+  }
+
+  private void warnIfAboveMaximum(final GlobalConfiguration setting, final int requested, final int maximum) {
+    if (requested > maximum)
+      LogManager.instance().log(this, Level.WARNING, "Value %d of '%s' is above its maximum: using %d (database '%s')", null,
+          requested, setting.getKey(), maximum, database.getName());
   }
 
   private void shutdownThreads() {

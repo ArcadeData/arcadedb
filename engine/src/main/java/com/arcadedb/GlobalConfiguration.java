@@ -19,6 +19,7 @@
 package com.arcadedb;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.PageManager;
 import com.arcadedb.engine.TransactionManager;
@@ -370,8 +371,9 @@ public enum GlobalConfiguration {
       Boolean.class, false),
 
   ASYNC_WORKER_THREADS("arcadedb.asyncWorkerThreads", SCOPE.DATABASE,
-      "Number of asynchronous worker threads. 0 (default) = available cores minus 1", Integer.class,
-      Runtime.getRuntime().availableProcessors() > 1 ? Runtime.getRuntime().availableProcessors() - 1 : 1),
+      "Number of asynchronous worker threads, at most 1024. 0 (default) = available cores minus 1", Integer.class,
+      Runtime.getRuntime().availableProcessors() > 1 ? Runtime.getRuntime().availableProcessors() - 1 : 1, null,
+      () -> DatabaseAsyncExecutorImpl.MAX_WORKER_THREADS),
 
   QUERY_PARALLELISM_POOL_THREADS("arcadedb.queryParallelismPoolThreads", SCOPE.JVM,
       """
@@ -651,8 +653,8 @@ public enum GlobalConfiguration {
       String.class, "standard", Set.of("standard", "fast")),
 
   ASYNC_OPERATIONS_QUEUE_SIZE("arcadedb.asyncOperationsQueueSize", SCOPE.DATABASE,
-      "Size of the total asynchronous operation queues (it is divided by the number of parallel threads in the pool)",
-      Integer.class, 1024),
+      "Size of the total asynchronous operation queues, at most 1048576 (it is divided by the number of parallel threads in the pool)",
+      Integer.class, 1024, null, () -> DatabaseAsyncExecutorImpl.MAX_OPERATIONS_QUEUE_SIZE),
 
   ASYNC_TX_BATCH_SIZE("arcadedb.asyncTxBatchSize", SCOPE.DATABASE,
       "Maximum number of operations to commit in batch by async thread", Integer.class, 1024 * 10),
@@ -4855,6 +4857,22 @@ public enum GlobalConfiguration {
   }
 
   /**
+   * The value to parse for one that arrived from a configuration source: the ceiling, with a warning, for a setting that caps
+   * such a value instead of ignoring it and keeping the default, otherwise {@code iValue} as it is.
+   */
+  private Object capToMaximumOnLoad(final Object iValue, final String source) {
+    if (iValue == null || (this != ASYNC_WORKER_THREADS && this != ASYNC_OPERATIONS_QUEUE_SIZE))
+      return iValue;
+
+    if (coerce(iValue) instanceof Number number && number.longValue() > maximum.getAsInt()) {
+      LogManager.instance().log(this, Level.WARNING, "Setting '%s=%s' from %s is above its maximum: using %s", null, key, iValue,
+          source, maximum.getAsInt());
+      return maximum.getAsInt();
+    }
+    return iValue;
+  }
+
+  /**
    * Applies the strict parse of {@link #coerceFromAdminCommand(Object)} to a value that arrived from a
    * CONFIGURATION SOURCE - a system property, an environment variable, or the server configuration file - but
    * REPORTS what it cannot read instead of throwing, returning {@code null} to say the value was refused.
@@ -4888,7 +4906,7 @@ public enum GlobalConfiguration {
       // The allow-list check that used to be made here moved INTO coerceFromAdminCommand for issue #7296, so
       // every writer through that entry point gets it rather than this one alone. Nothing is lost here: this
       // path still refuses exactly what it refused before, it just no longer owns the rule.
-      return coerceFromAdminCommand(iValue);
+      return coerceFromAdminCommand(capToMaximumOnLoad(iValue, source));
     } catch (final Exception e) {
       report(iValue, source, e);
       return null;
