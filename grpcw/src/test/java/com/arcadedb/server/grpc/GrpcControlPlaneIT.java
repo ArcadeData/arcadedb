@@ -259,16 +259,17 @@ public class GrpcControlPlaneIT extends BaseGrpcServerTest {
     /**
      * The RPC used to answer {@code UNIMPLEMENTED} and told callers to use the HTTP API. It now runs
      * the same credentials policy the REST create-user path runs, so a short password is refused here
-     * exactly as it is there - and with the same meaning: HTTP answers that refusal 403
+     * exactly as it is there - and with the same meaning: HTTP answers that refusal 400
      * ({@code PostServerCommandHandlerIT.createUserRejectsShortPassword}), whose gRPC equivalent is
-     * PERMISSION_DENIED.
+     * INVALID_ARGUMENT. It is a malformed request the caller can fix, not a permission the caller lacks
+     * (issue #14075).
      */
     @Test
     void createUserAppliesTheSharedCredentialsPolicy() {
       assertThatThrownBy(() -> adminStub.createUser(CreateUserRequest.newBuilder().setCredentials(root())
           .setUser("grpc7304short").setPassword("short").build()))
           .isInstanceOf(StatusRuntimeException.class)
-          .hasMessageContaining("PERMISSION_DENIED")
+          .hasMessageContaining("INVALID_ARGUMENT")
           .hasMessageContaining("User password too short");
 
       assertThat(getServer(0).getSecurity().existsUser("grpc7304short")).isFalse();

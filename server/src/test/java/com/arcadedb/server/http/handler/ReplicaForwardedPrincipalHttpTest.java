@@ -45,8 +45,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * A request that reaches a replica over HTTP and has to run on the leader is relayed under the name of the user who sent it. The
- * user name is checked where the relayed request is built, so a user whose name a header cannot carry as written gets a client
- * error that says so, and nothing is sent to the leader. A user whose name is fine is relayed under that name, as before.
+ * user name is checked where the relayed request is built, so a user whose name no user can be created under gets a client
+ * error that says so, and nothing is sent to the leader. A user whose name is fine is relayed under that name: as it is written
+ * when it is printable ASCII, encoded otherwise (issue #13941), so a user named Zoë writes through a replica like any other.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -56,6 +57,7 @@ class ReplicaForwardedPrincipalHttpTest extends BaseGraphServerTest {
 
   private final AtomicInteger         leaderRequests  = new AtomicInteger();
   private final AtomicReference<String> leaderPrincipal = new AtomicReference<>();
+  private final AtomicReference<String> leaderPlainHeader = new AtomicReference<>();
   private       HttpServer            leader;
   private       JSONArray             originalUsers;
 
@@ -64,7 +66,10 @@ class ReplicaForwardedPrincipalHttpTest extends BaseGraphServerTest {
     leader = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 4);
     leader.createContext("/", exchange -> {
       leaderRequests.incrementAndGet();
-      leaderPrincipal.set(exchange.getRequestHeaders().getFirst(PeerRequest.FORWARDED_USER_HEADER));
+      leaderPlainHeader.set(exchange.getRequestHeaders().getFirst(PeerRequest.FORWARDED_USER_HEADER));
+      // What the leader reads, the way AbstractServerHttpHandler reads it
+      leaderPrincipal.set(PeerRequest.forwardedUserOf(exchange.getRequestHeaders().getFirst(PeerRequest.FORWARDED_USER_HEADER),
+          exchange.getRequestHeaders().getFirst(PeerRequest.FORWARDED_USER_ENCODED_HEADER)));
       exchange.getRequestBody().readAllBytes();
       final byte[] answer = "{\"result\":\"relayed\"}".getBytes(StandardCharsets.UTF_8);
       exchange.getResponseHeaders().add("Content-Type", "application/json");
@@ -84,7 +89,7 @@ class ReplicaForwardedPrincipalHttpTest extends BaseGraphServerTest {
     final JSONArray users = new JSONArray();
     for (final JSONObject user : security.usersToJSON())
       users.put(user);
-    for (final String name : new String[] { "reader ", "jane.doe" })
+    for (final String name : new String[] { "reader ", "jane.doe", "Zo\u00eb", "\u0418\u0432\u0430\u043d" })
       users.put(new JSONObject().put("name", name).put("password", security.encodePassword(PASSWORD))
           .put("databases", new JSONObject().put("*", new JSONArray().put("admin"))));
     security.applyReplicatedUsers(users.toString());
@@ -122,6 +127,26 @@ class ReplicaForwardedPrincipalHttpTest extends BaseGraphServerTest {
     }
     assertThat(leaderRequests.get()).isEqualTo(1);
     assertThat(leaderPrincipal.get()).isEqualTo("jane.doe");
+    assertThat(leaderPlainHeader.get()).as("the form every release reads").isEqualTo("jane.doe");
+  }
+
+  /** Issue #13941: the follower answered 400 and sent nothing, for a user every creation route accepts. */
+  @Test
+  void aUserWhoseNameIsNotAsciiIsRelayedUnderThatName() throws Exception {
+    for (final String name : new String[] { "Zo\u00eb", "\u0418\u0432\u0430\u043d" }) {
+      leaderRequests.set(0);
+      leaderPrincipal.set(null);
+      final HttpURLConnection connection = post(name);
+      try {
+        assertThat(connection.getResponseCode()).as(name).isEqualTo(200);
+        assertThat(readResponse(connection)).as(name).contains("relayed");
+      } finally {
+        connection.disconnect();
+      }
+      assertThat(leaderRequests.get()).as(name).isEqualTo(1);
+      assertThat(leaderPrincipal.get()).as(name).isEqualTo(name);
+      assertThat(leaderPlainHeader.get()).as("no plain header a node that predates the encoded form could misread").isNull();
+    }
   }
 
   private HttpURLConnection post(final String user) throws Exception {

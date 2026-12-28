@@ -26,6 +26,7 @@ import com.arcadedb.query.opencypher.optimizer.statistics.IndexStatistics;
 
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * Result of anchor selection algorithm.
@@ -49,6 +50,8 @@ public class AnchorSelection {
   private final List<DisjunctionIndexSeek> disjunctionIndexSeeks;  // For a label-disjunction equality index seek
   private final List<UnionIndexSeek> unionIndexSeeks;  // For an OR of index-served predicates (issue #8723)
   private final TextSearch textSearch;  // For a search of a Cypher TEXT index (issue #13472)
+  private final InListValues ids;  // For a lookup by id, elementId(n) = $id or IN $ids (issue #12134)
+  private final MultiTypeSeek multiTypeSeek;  // For a node with no label sought in the indexes of every type (issue #15730)
   private final double estimatedCost;
   private final long estimatedCardinality;
 
@@ -80,6 +83,17 @@ public class AnchorSelection {
    * @param pattern the right side, a string literal or a parameter, resolved when the query runs
    */
   public record TextSearch(StringMatchExpression.MatchType matchType, Expression pattern) {
+  }
+
+  /**
+   * A node with no label, pinned to values the indexes of the vertex types can answer (issue #15730). Which index answers which type
+   * is decided when the query runs, see {@link com.arcadedb.query.opencypher.executor.operators.MultiTypeNodeSeek}.
+   *
+   * @param pinned         the properties held equal to a value, by property; empty when only a list pins the node
+   * @param inListProperty the property held to a list of values, null when there is none
+   * @param inList         the values of the list, null when there is none
+   */
+  public record MultiTypeSeek(Map<String, Object> pinned, String inListProperty, InListValues inList, long walked) {
   }
 
   // Constructor for full scan (no index)
@@ -135,7 +149,21 @@ public class AnchorSelection {
   // Constructor for a search of a TEXT index (issue #13472)
   public AnchorSelection(final String variable, final LogicalNode node, final IndexStatistics index, final String propertyName,
                         final TextSearch textSearch, final double estimatedCost, final long estimatedCardinality) {
-    this(variable, node, true, index, propertyName, null, null, null, null, null, textSearch, estimatedCost, estimatedCardinality);
+    this(variable, node, true, index, propertyName, null, null, null, null, null, textSearch, null, null, estimatedCost,
+        estimatedCardinality);
+  }
+
+  // Constructor for a lookup by id: the records are fetched by RID (issue #12134)
+  public AnchorSelection(final String variable, final LogicalNode node, final InListValues ids,
+                        final double estimatedCost, final long estimatedCardinality) {
+    this(variable, node, true, null, null, null, null, null, null, null, null, ids, null, estimatedCost, estimatedCardinality);
+  }
+
+  // Constructor for a node with no label sought in the indexes of every type (issue #15730)
+  public AnchorSelection(final String variable, final LogicalNode node, final MultiTypeSeek multiTypeSeek,
+                        final double estimatedCost, final long estimatedCardinality) {
+    this(variable, node, true, null, null, null, null, null, null, null, null, null, multiTypeSeek, estimatedCost,
+        estimatedCardinality);
   }
 
   private AnchorSelection(final String variable, final LogicalNode node, final boolean useIndex,
@@ -144,7 +172,7 @@ public class AnchorSelection {
                          final List<DisjunctionIndexSeek> disjunctionIndexSeeks, final List<UnionIndexSeek> unionIndexSeeks,
                          final double estimatedCost, final long estimatedCardinality) {
     this(variable, node, useIndex, index, propertyName, propertyValue, keyValues, rangePredicates, disjunctionIndexSeeks,
-        unionIndexSeeks, null, estimatedCost, estimatedCardinality);
+        unionIndexSeeks, null, null, null, estimatedCost, estimatedCardinality);
   }
 
   // Main constructor
@@ -152,12 +180,15 @@ public class AnchorSelection {
                          final IndexStatistics index, final String propertyName, final Object propertyValue,
                          final List<Object> keyValues, final List<RangePredicate> rangePredicates,
                          final List<DisjunctionIndexSeek> disjunctionIndexSeeks, final List<UnionIndexSeek> unionIndexSeeks,
-                         final TextSearch textSearch, final double estimatedCost, final long estimatedCardinality) {
+                         final TextSearch textSearch, final InListValues ids, final MultiTypeSeek multiTypeSeek,
+                         final double estimatedCost, final long estimatedCardinality) {
+    this.multiTypeSeek = multiTypeSeek;
     this.textSearch = textSearch;
     this.variable = variable;
     this.node = node;
     this.useIndex = useIndex;
-    this.isRangeScan = rangePredicates != null && !rangePredicates.isEmpty();
+    // An empty list is the whole index, the walk that answers n.p IS NOT NULL (issue #12285)
+    this.isRangeScan = rangePredicates != null;
     this.index = index;
     this.propertyName = propertyName;
     this.propertyValue = propertyValue;
@@ -165,6 +196,7 @@ public class AnchorSelection {
     this.rangePredicates = rangePredicates;
     this.disjunctionIndexSeeks = disjunctionIndexSeeks == null ? List.of() : List.copyOf(disjunctionIndexSeeks);
     this.unionIndexSeeks = unionIndexSeeks == null ? List.of() : List.copyOf(unionIndexSeeks);
+    this.ids = ids;
     this.estimatedCost = estimatedCost;
     this.estimatedCardinality = estimatedCardinality;
   }
@@ -279,6 +311,30 @@ public class AnchorSelection {
   }
 
   /**
+   * Returns true when this anchor is a lookup by id (issue #12134): the {@code WHERE} clause pins the node to the records
+   * {@link #getIds()} names, which are fetched by RID. It has no index.
+   */
+  public boolean isIdSeek() {
+    return ids != null;
+  }
+
+  public InListValues getIds() {
+    return ids;
+  }
+
+  /**
+   * Returns true when this anchor is a node with no label sought in the indexes of every vertex type (issue #15730). It has no single
+   * index, {@link #getMultiTypeSeek()} says what the node is pinned to.
+   */
+  public boolean isMultiTypeSeek() {
+    return multiTypeSeek != null;
+  }
+
+  public MultiTypeSeek getMultiTypeSeek() {
+    return multiTypeSeek;
+  }
+
+  /**
    * Returns the estimated cost of accessing this anchor.
    */
   public double getEstimatedCost() {
@@ -303,7 +359,13 @@ public class AnchorSelection {
       // (via appendStepChain -> AbstractExecutionStep.prettyPrint on the physical-operator wrapper step, reached
       // through EXPLAIN's per-branch UNION description), so index.getIndexName() below would NPE for this shape
       // if it were not branched around.
-      if (isUnionIndexSeek()) {
+      if (isIdSeek()) {
+        sb.append(", ids=").append(ids);
+      } else if (isMultiTypeSeek()) {
+        sb.append(", multiTypeSeek=").append(multiTypeSeek.pinned().keySet());
+        if (multiTypeSeek.inList() != null)
+          sb.append(", ").append(multiTypeSeek.inListProperty()).append(' ').append(multiTypeSeek.inList());
+      } else if (isUnionIndexSeek()) {
         sb.append(", unionSeeks=").append(unionIndexSeeks);
       } else if (isDisjunctionIndexSeek()) {
         sb.append(", disjunctionSeeks=").append(disjunctionIndexSeeks);

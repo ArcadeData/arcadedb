@@ -557,17 +557,17 @@ class PageManagerFlushSuspendTest {
   /**
    * Regression test for issue #9832.
    * <p>
-   * Phase 3b of {@code PageManagerFlushThread.resumeFlushing} puts back into the main queue the batches deferred while
-   * Phase 1 was draining the backlog. It re-enters admission control one batch at a time, and with a backlog larger than
-   * the database's own budget the loop fills that budget with its own batches and then WAITS for a slot. An interrupt of
-   * the resuming thread at that point used to {@code break} out of the loop and drop every batch it had not reached:
-   * no longer in the deferred map, never in the queue, still in {@code pageIndex} and still holding their WAL ack. The
-   * database's pending count then stayed above zero for good, so every later backup, verify, HA snapshot and file freeze
-   * timed out on its first drain.
+   * The batches deferred while Phase 1 of {@code PageManagerFlushThread.resumeFlushing} drains the backlog used to be put
+   * back into the main queue, waiting for a slot each. An interrupt of the resuming thread at that point dropped every batch
+   * not reached yet: no longer in the deferred map, never in the queue, still in {@code pageIndex} and still holding their WAL
+   * ack. The database's pending count then stayed above zero for good, so every later backup, verify, HA snapshot and file
+   * freeze timed out on its first drain.
+   * <p>
+   * Since issue #15886 the resume writes those batches itself, before the flushing restarts. The guarantee is the same: an
+   * interrupt, a shutdown or a close landing in the middle of them leaves no page behind.
    * <p>
    * The flush thread here is constructed and never started, so the pipeline only moves when the test moves it. The budget
-   * is 2 and the resume carries 3 batches: the loop admits two and waits for the third, which is the production shape
-   * the issue singles out (no pre-filled budget needed, no competing writer).
+   * is 2 and the resume carries 3 batches, more than the queue could take back.
    */
   @Nested
   class ResumeReEnqueueInterrupt9832 extends TestHelper {
@@ -576,6 +576,7 @@ class PageManagerFlushSuspendTest {
     private static final int  PAGE_SIZE             = 64;
     private static final int  BUDGET                = 2;
     private static final int  DEFERRED_BATCHES      = 3;
+    private static final int  PAGE_VERSION          = 7;
     /** Bounds only waits expected to SUCCEED, so a generous value cannot turn a passing run red (#6260). */
     private static final long ASSERTION_TIMEOUT_SEC = 60;
 
@@ -619,82 +620,67 @@ class PageManagerFlushSuspendTest {
       assertThat(flush.isSuspended(db)).isFalse();
     }
 
-    /**
-     * The interrupt arrives while the re-enqueue is parked in {@code reserveQueueSlot}, waiting for the database's
-     * budget, which the loop's own first batches filled.
-     */
+    /** The interrupt arrives while the resume writes the first of the deferred batches: that page and the next ones are written. */
     @Test
-    void anInterruptWhileTheReEnqueueWaitsForASlotAbandonsNothing() throws Exception {
-      final DatabaseInternal db = (DatabaseInternal) database;
-      final PageManagerFlushThread flush = smallBudgetFlushThread();
+    void anInterruptWhileTheResumeWritesTheDeferredBatchesAbandonsNothing() throws Exception {
+      withDatabaseUnderTest((db, walFile) -> {
+        final PageManagerFlushThread flush = smallBudgetFlushThread();
+        final boolean interruptRestored = resumeAndActAtTheFirstDeferredWrite(flush, db, walFile,
+            () -> Thread.currentThread().interrupt());
 
-      flush.setSuspended(db, true);
-      flush.testHookAfterDeferredBacklogSnapshot = () -> deferBatchesDuringPhase1(flush, db);
+        assertThat(resumeFailure.get()).isNull();
+        assertEveryDeferredPageIsOnDisk(flush, db, walFile);
+        assertThat(interruptRestored).as("the caller must still observe its own cancellation").isTrue();
+      });
+    }
 
-      final AtomicBoolean interruptRestored = new AtomicBoolean();
-      final Thread resumer = resume(flush, db, interruptRestored);
-      awaitParkedOrDone(resumer);
-      assertThat(resumer.isAlive()).as("with no drainer the third reservation must wait for a slot").isTrue();
-      assertThat(flush.slotsUsedBy(db)).as("the loop filled the budget with its own batches").isEqualTo(BUDGET);
+    /** The flush thread shuts down while the resume writes the deferred batches: the resume needs no queue and writes them all. */
+    @Test
+    void aShutdownWhileTheResumeWritesTheDeferredBatchesAbandonsNothing() throws Exception {
+      withDatabaseUnderTest((db, walFile) -> {
+        final PageManagerFlushThread flush = smallBudgetFlushThread();
+        // Never started, so the join inside returns at once; what matters is `running` going false.
+        resumeAndActAtTheFirstDeferredWrite(flush, db, walFile, flush::closeAndJoin);
 
-      resumer.interrupt();
-      // Give an interrupt that WOULD abandon the remaining batch the time to do so before anything frees a slot.
-      resumer.join(200);
-
-      startDrainer(flush);
-      resumer.join(TimeUnit.SECONDS.toMillis(ASSERTION_TIMEOUT_SEC));
-      assertThat(resumer.isAlive()).as("the resume must complete once the pipeline drains").isFalse();
-
-      assertDrained(flush, db);
-      assertThat(interruptRestored.get()).as("the caller must still observe its own cancellation").isTrue();
+        assertThat(resumeFailure.get()).isNull();
+        assertEveryDeferredPageIsOnDisk(flush, db, walFile);
+      });
     }
 
     /**
-     * The one case where giving up on a batch is right: the flush thread shuts down while the re-enqueue waits. What the
-     * loop never enqueues must leave {@code pageIndex} - not be left pinning the database's pending count - while the
-     * database is still open, so its WAL entry stays un-acked and is replayed on the next open.
+     * The database closes while the resume writes the deferred batches, and the write under way fails: nothing will write
+     * those pages any more, so - like every other site that drops a batch of a closed database (issue #6440) - they leave
+     * the index and their WAL acks are released.
      */
     @Test
-    void aShutdownDuringTheReEnqueueReleasesTheBatchesItGivesUp() throws Exception {
-      final DatabaseInternal db = (DatabaseInternal) database;
-      final WALFile walFile = new WALFile(new File(db.getDatabasePath(), "issue9832-open.wal").getAbsolutePath());
-      try {
-        final PageManagerFlushThread flush = shutDownWhileReEnqueueWaits(db, walFile, false);
+    void aCloseWhileTheResumeWritesTheDeferredBatchesReleasesTheirWalAcks() throws Exception {
+      withDatabaseUnderTest((db, walFile) -> {
+        final PageManagerFlushThread flush = smallBudgetFlushThread();
+        resumeAndActAtTheFirstDeferredWrite(flush, db, walFile, () -> {
+          db.close();
+          throw new IOException("simulated write on the file of a closed database");
+        });
 
-        // The run loop drains what was queued before it exits; do the same here. The queued pages' file does not
-        // exist, so the drain acks them as abandoned.
-        while (!flush.queue.isEmpty())
-          flush.flushPagesFromQueueToDisk(null, 20L);
-        assertThat(flush.pageIndex.pendingOf(db)).isZero();
-        assertThat(walFile.getPendingPagesToFlush()).as(
-                "the page given up on while its database is open was never written: its WAL entry must stay un-acked so the next open replays it")
-            .isEqualTo(DEFERRED_BATCHES - BUDGET);
-      } finally {
-        walFile.close();
-      }
+        assertThat(resumeFailure.get()).isNull();
+        assertReleased(flush, db, walFile);
+      });
     }
 
-    /**
-     * Same shutdown, but the database closed while the re-enqueue was waiting: nothing will ever replay the page given
-     * up on, so - like every other site that drops a batch of a closed database (issue #6440) - its WAL ack is released.
-     */
-    @Test
-    void aShutdownDuringTheReEnqueueOfAClosedDatabaseAlsoReleasesTheWalAcks() throws Exception {
-      final String path = "target/databases/" + getClass().getSimpleName() + "-closed";
+    private void withDatabaseUnderTest(final DatabaseTest body) throws Exception {
+      // Its own database: fabricated pages are written in its bucket, and one test closes it
+      final String path = "target/databases/" + getClass().getSimpleName() + "-resume";
+      TestHelper.dropDatabase(path);
       final DatabaseInternal db = (DatabaseInternal) TestHelper.createDatabase(path);
-      final WALFile walFile = new WALFile(new File(path, "issue9832-closed.wal").getAbsolutePath());
       try {
-        final PageManagerFlushThread flush = shutDownWhileReEnqueueWaits(db, walFile, true);
-
-        assertThat(walFile.getPendingPagesToFlush()).as(
-            "the page given up on belongs to a closed database: its WAL ack must be released").isEqualTo(BUDGET);
-
-        while (!flush.queue.isEmpty())
-          flush.flushPagesFromQueueToDisk(null, 20L);
-        assertThat(flush.pageIndex.pendingOf(db)).isZero();
-        assertThat(walFile.getPendingPagesToFlush()).isZero();
+        db.getSchema().createDocumentType("Deferred", 1);
+        final WALFile walFile = new WALFile(new File(path, "issue9832.wal").getAbsolutePath());
+        try {
+          body.run(db, walFile);
+        } finally {
+          walFile.close();
+        }
       } finally {
-        walFile.close();
+        PageManager.setPageWriteFaultInjector(null);
         if (db.isOpen())
           db.close();
         TestHelper.dropDatabase(path);
@@ -702,49 +688,81 @@ class PageManagerFlushSuspendTest {
     }
 
     /**
-     * Parks a resume in Phase 3b's slot wait with {@value #BUDGET} of its {@value #DEFERRED_BATCHES} batches queued, then
-     * shuts the flush thread down - after closing the database first when asked.
+     * Resumes with {@value #DEFERRED_BATCHES} batches deferred during Phase 1 and runs {@code action} on the resuming thread
+     * at the first write of one of them.
+     *
+     * @return whether the resuming thread was interrupted when the resume returned
      */
-    private PageManagerFlushThread shutDownWhileReEnqueueWaits(final DatabaseInternal db, final WALFile walFile,
-        final boolean closeDatabaseFirst) throws Exception {
-      final PageManagerFlushThread flush = smallBudgetFlushThread();
+    private boolean resumeAndActAtTheFirstDeferredWrite(final PageManagerFlushThread flush, final DatabaseInternal db,
+        final WALFile walFile, final CallableNoReturn action) throws Exception {
+      final LocalBucket bucket = bucketOf(db);
+      final int fileId = bucket.getFileId();
+      final AtomicBoolean acted = new AtomicBoolean();
 
       flush.setSuspended(db, true);
-      flush.testHookAfterDeferredBacklogSnapshot = () -> deferBatchesDuringPhase1(flush, db, walFile);
+      flush.testHookAfterDeferredBacklogSnapshot = () -> {
+        deferBatchesDuringPhase1(flush, db, walFile, fileId, bucket.getPageSize());
+        assertThat(walFile.getPendingPagesToFlush()).isEqualTo(DEFERRED_BATCHES);
+        PageManager.setPageWriteFaultInjector(pageId -> {
+          if (db == pageId.getDatabase() && pageId.getFileId() == fileId && acted.compareAndSet(false, true))
+            try {
+              action.call();
+            } catch (final IOException | RuntimeException e) {
+              throw e;
+            } catch (final Throwable e) {
+              throw new IllegalStateException(e);
+            }
+        });
+      };
 
-      final Thread resumer = resume(flush, db, new AtomicBoolean());
-      awaitParkedOrDone(resumer);
-      assertThat(resumer.isAlive()).isTrue();
-      assertThat(walFile.getPendingPagesToFlush()).isEqualTo(DEFERRED_BATCHES);
-
-      if (closeDatabaseFirst)
-        db.close();
-
-      // Never started, so the join inside returns at once; what matters is `running` going false and the waiters waking.
-      flush.closeAndJoin();
+      final AtomicBoolean interruptRestored = new AtomicBoolean();
+      final Thread resumer = resume(flush, db, interruptRestored);
       resumer.join(TimeUnit.SECONDS.toMillis(ASSERTION_TIMEOUT_SEC));
-      assertThat(resumer.isAlive()).as("a shutdown must release the resume").isFalse();
-      assertThat(resumeFailure.get()).isNull();
+      assertThat(resumer.isAlive()).as("the resume must complete with nothing draining the queue").isFalse();
+      assertThat(acted.get()).as("the resume must have reached the write of a deferred page").isTrue();
+      return interruptRestored.get();
+    }
 
-      assertThat(flush.pageIndex.pendingOf(db)).as(
-          "only the pages that made it into the queue may still be pending: the batch the loop gave up on must leave the index")
-          .isEqualTo(BUDGET);
-      return flush;
+    private static void assertReleased(final PageManagerFlushThread flush, final DatabaseInternal db, final WALFile walFile) {
+      assertThat(flush.pageIndex.pendingOf(db)).as("no deferred page may stay pending").isZero();
+      assertThat(walFile.getPendingPagesToFlush()).as("every WAL ack must have been released").isZero();
+      assertThat(flush.hasDeferredBatches(db)).isFalse();
+      assertThat(flush.getDeferredRAMBytesOf(db)).isZero();
+      assertThat(flush.slotsUsedBy(db)).isZero();
+      assertThat(flush.isSuspended(db)).isFalse();
+    }
+
+    private static void assertEveryDeferredPageIsOnDisk(final PageManagerFlushThread flush, final DatabaseInternal db,
+        final WALFile walFile) throws IOException {
+      assertReleased(flush, db, walFile);
+      final LocalBucket bucket = bucketOf(db);
+      for (int i = 0; i < DEFERRED_BATCHES; i++) {
+        // Read from the file itself, not through the read cache
+        final CachedPage page = new CachedPage(PageManager.INSTANCE, new PageId(db, bucket.getFileId(), i), bucket.getPageSize());
+        ((PaginatedComponentFile) db.getFileManager().getFile(bucket.getFileId())).read(page);
+        page.loadMetadata();
+        assertThat(page.getVersion()).as("page %d must have been written", i).isEqualTo(PAGE_VERSION);
+      }
+    }
+
+    private static LocalBucket bucketOf(final DatabaseInternal db) {
+      return (LocalBucket) db.getSchema().getType("Deferred").getBuckets(false).getFirst();
     }
 
     /**
      * Runs inside Phase 1, after it has taken its snapshot of the backlog: every batch published and polled here is
-     * deferred, so it is exactly what Phase 3a detaches and Phase 3b must re-enqueue.
+     * deferred, so it is exactly what Phase 2 detaches and must write.
      */
     private static void deferBatchesDuringPhase1(final PageManagerFlushThread flush, final DatabaseInternal db) {
-      deferBatchesDuringPhase1(flush, db, null);
+      deferBatchesDuringPhase1(flush, db, null, FILE_ID, PAGE_SIZE);
     }
 
     /** @param walFile when not null, every page is charged to it, as {@code WALFile.writeTransactionToFile} does. */
-    private static void deferBatchesDuringPhase1(final PageManagerFlushThread flush, final DatabaseInternal db, final WALFile walFile) {
+    private static void deferBatchesDuringPhase1(final PageManagerFlushThread flush, final DatabaseInternal db, final WALFile walFile,
+        final int fileId, final int pageSize) {
       try {
         for (int i = 0; i < DEFERRED_BATCHES; i++) {
-          final MutablePage page = page(db, i);
+          final MutablePage page = page(db, fileId, i, pageSize);
           if (walFile != null) {
             page.setWALFile(walFile);
             bumpPendingPagesToFlush(walFile);
@@ -821,8 +839,15 @@ class PageManagerFlushSuspendTest {
       ((AtomicInteger) f.get(walFile)).incrementAndGet();
     }
 
-    private static MutablePage page(final DatabaseInternal database, final int pageNumber) {
-      return new MutablePage(new PageId(database, FILE_ID, pageNumber), PAGE_SIZE, new byte[PAGE_SIZE], 0, 0);
+    private static MutablePage page(final DatabaseInternal database, final int fileId, final int pageNumber, final int pageSize) {
+      final MutablePage page = new MutablePage(new PageId(database, fileId, pageNumber), pageSize, new byte[pageSize], PAGE_VERSION, 0);
+      page.updateMetadata();
+      return page;
+    }
+
+    @FunctionalInterface
+    private interface DatabaseTest {
+      void run(DatabaseInternal db, WALFile walFile) throws Exception;
     }
   }
 

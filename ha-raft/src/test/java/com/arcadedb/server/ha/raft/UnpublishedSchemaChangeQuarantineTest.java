@@ -24,10 +24,14 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RefusedBeforePublishingException;
+import com.arcadedb.engine.timeseries.DownsamplingTier;
+import com.arcadedb.engine.timeseries.TimeSeriesEngine;
+import com.arcadedb.engine.timeseries.TimeSeriesShard;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.network.binary.QuorumNotReachedException;
 import com.arcadedb.network.binary.ReplicatedEntryTooLargeException;
+import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.FakeArcadeDBServer;
 import com.arcadedb.server.TestServerHelper;
@@ -38,6 +42,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -743,6 +748,67 @@ class UnpublishedSchemaChangeQuarantineTest {
     })).isInstanceOf(IllegalStateException.class);
 
     assertThat(stateMachine.quarantineCause(db.getName())).isEqualTo(DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE);
+  }
+
+  /**
+   * A TimeSeries compaction whose file a peer no longer confirms it can read is dropped after it committed the crash-recovery flag
+   * into the session. It is not a failure: the session publishes the flag set and cleared, without the file, and the next compaction
+   * goes through.
+   */
+  // Regression for #12669: the compaction threw over that commit, which quarantined the database of the leader.
+  @Test
+  void aTimeSeriesCompactionThePeersRefuseIsPublishedWithoutItsFileAndNotQuarantined() throws Exception {
+    db.command("sql", "CREATE TIMESERIES TYPE Reading TIMESTAMP ts TAGS (id STRING) FIELDS (value DOUBLE) SHARDS 1").close();
+    final TimeSeriesEngine engine = ((LocalTimeSeriesType) db.getSchema().getType("Reading")).getEngine();
+    appendReadings(engine, 0L);
+    engine.compactAll();
+    engine.applyDownsampling(List.of(new DownsamplingTier(1L, 60_000L)), Long.MAX_VALUE / 2);
+    appendReadings(engine, 1_000_000L);
+    final TimeSeriesShard shard = engine.getShard(0);
+    final int sealedBlocks = shard.getSealedStore().getBlockCount();
+
+    // yes while the compaction copies the downsampled block, no when it asks again before the install
+    final AtomicInteger yes = new AtomicInteger(1);
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+    final RaftReplicatedDatabase replicated = new RaftReplicatedDatabase(TestServerHelper.unstartedServer(), db, leader(broker)) {
+      @Override
+      public boolean canWriteDownsampledGranularity() {
+        return yes.getAndDecrement() > 0;
+      }
+    };
+    db.setWrappedDatabaseInstance(replicated);
+
+    shard.compact();
+
+    assertThat(yes.get()).as("the peers were asked again and refused").isEqualTo(-1);
+    assertThat(stateMachine.isDatabaseDiverged(db.getName())).isFalse();
+    assertThat(shard.getSealedStore().getBlockCount()).isEqualTo(sealedBlocks);
+    assertThat(shard.getMutableBucket().isCompactionInProgress()).isFalse();
+    assertThat(broker.calls("replicateSchema")).hasSize(1);
+    assertThat((List<?>) broker.calls("replicateSchema").getFirst().get(4)).as("the flag set, then cleared").hasSize(2);
+    assertThat((List<?>) broker.calls("replicateSchema").getFirst().get(6)).as("no sealed file").isEmpty();
+
+    yes.set(Integer.MAX_VALUE);
+    shard.compact();
+
+    assertThat(shard.getSealedStore().getBlockCount()).isEqualTo(sealedBlocks + 1);
+    assertThat(broker.calls("replicateSchema")).hasSize(2);
+    assertThat((List<?>) broker.calls("replicateSchema").getLast().get(6)).as("the sealed file").hasSize(1);
+    assertThat(stateMachine.isDatabaseDiverged(db.getName())).isFalse();
+  }
+
+  private void appendReadings(final TimeSeriesEngine engine, final long from) throws Exception {
+    final long[] timestamps = new long[100];
+    final Object[] ids = new Object[timestamps.length];
+    final Object[] values = new Object[timestamps.length];
+    for (int i = 0; i < timestamps.length; i++) {
+      timestamps[i] = from + i * 1_000L;
+      ids[i] = "a";
+      values[i] = (double) i;
+    }
+    db.begin();
+    engine.appendSamples(timestamps, ids, values);
+    db.commit();
   }
 
   /**

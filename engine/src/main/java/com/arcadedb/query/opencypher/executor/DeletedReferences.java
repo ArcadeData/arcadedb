@@ -19,6 +19,8 @@
 package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.database.Document;
+import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.graph.GAVVertex;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -74,7 +76,8 @@ public final class DeletedReferences {
 
   /**
    * Replaces, in {@code row}, every node and relationship the statement deleted by the marker, and wraps every list, map and
-   * path in a view that does the same for what it holds. The row keeps the value itself when it is none of them.
+   * path in a view that does the same for what it holds. The row keeps the value itself when it is none of them, and a node bound
+   * through a Graph Analytical View has its record loaded.
    */
   public void mark(final Result row) {
     if (!(row instanceof ResultInternal internal))
@@ -85,6 +88,21 @@ public final class DeletedReferences {
           value instanceof List || value instanceof Map || value instanceof TraversalPath ? viewOf(value) : resolve(value, deletions);
       if (marked != value) // NOPMD: by identity, as resolve answers an unchanged value
         internal.setProperty(name, marked);
+      else if (value instanceof GAVVertex node)
+        load(node);
+    }
+  }
+
+  /**
+   * Loads the record of a node bound through a Graph Analytical View while it is still there (#15961). Such a node looks its record up
+   * when it is first asked for more than the view holds, which can be after a later row deleted it: the row would then fail where one
+   * that holds the record it read answers.
+   */
+  private static void load(final GAVVertex node) {
+    try {
+      node.getRecord();
+    } catch (final RecordNotFoundException ignored) {
+      // Gone already, deleted by something else than this statement's DELETE: left to whoever reads it
     }
   }
 

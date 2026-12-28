@@ -88,6 +88,14 @@ public interface Trigger {
   String getActionCode();
 
   /**
+   * The user who created the trigger, null when none is recorded. The body of a SQL trigger runs with the permissions of this user, or
+   * as whoever fires the trigger when it is null. Recorded for the other kinds too, which do not use it.
+   */
+  default String getCreator() {
+    return null;
+  }
+
+  /**
    * Serialize this trigger to JSON for schema persistence.
    */
   JSONObject toJSON();

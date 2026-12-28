@@ -18,21 +18,28 @@
  */
 package com.arcadedb.query.opencypher.executor;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.QueryHeapBudgetTestSupport;
 import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.utility.LongRangeList;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -198,6 +205,149 @@ class LabelReplacementsTest {
       assertThat(row.<Vertex>getProperty("n")).isSameAs(vertex);
       // Nothing inside moved, so the list is the same instance rather than a rebuilt copy.
       assertThat(row.<List<Vertex>>getProperty("collected")).isSameAs(collected);
+    });
+  }
+
+  @Test
+  void distinctKeyAnswersTheValueItselfWhileNothingWasReplaced() {
+    database.transaction(() -> {
+      final LabelReplacements replacements = new LabelReplacements();
+      final MutableVertex vertex = database.newVertex("A").save();
+      final List<Object> value = new ArrayList<>(List.of(vertex, new LinkedHashMap<>(Map.of("k", vertex))));
+
+      assertThat(replacements.distinctKey(value)).isSameAs(value);
+      assertThat(replacements.distinctKey(vertex)).isSameAs(vertex);
+      assertThat(replacements.distinctKey(42)).isEqualTo(42);
+    });
+  }
+
+  @Test
+  void distinctKeyKeysAReplacedVertexByTheRidItStartedFromInsideListsAndMaps() {
+    database.transaction(() -> {
+      final LabelReplacements replacements = new LabelReplacements();
+      final MutableVertex start = database.newVertex("A").set("name", "start").save();
+      final MutableVertex end = database.newVertex("A").set("name", "end").save();
+      final Vertex replacement = replacements.replace(start, "B");
+
+      assertThat(replacements.distinctKey(replacement)).isEqualTo(start.getIdentity());
+      assertThat(replacements.distinctKey(end)).isSameAs(end);
+      assertThat(replacements.distinctKey(42)).isEqualTo(42);
+
+      final Object list = replacements.distinctKey(new ArrayList<>(List.of(replacement, end)));
+      assertThat(list).isInstanceOf(List.class);
+      assertThat(list).isEqualTo(List.of(start.getIdentity(), end));
+
+      final Object map = replacements.distinctKey(new LinkedHashMap<>(Map.of("k", replacement)));
+      assertThat(map).isInstanceOf(Map.class);
+      assertThat(map).isEqualTo(Map.of("k", start.getIdentity()));
+
+      final Object nested = replacements.distinctKey(
+          new ArrayList<>(List.of(new LinkedHashMap<>(Map.of("k", new ArrayList<>(List.of(replacement)))), new ArrayList<>(List.of(end)))));
+      assertThat(nested).isInstanceOf(List.class);
+      final List<?> nestedList = (List<?>) nested;
+      assertThat(nestedList.get(0)).isEqualTo(Map.of("k", List.of(start.getIdentity())));
+      assertThat(nestedList.get(1)).isEqualTo(List.of(end));
+    });
+  }
+
+  @Test
+  void distinctKeyKeysAReattachedEdgeByTheRidItStartedFrom() {
+    database.transaction(() -> {
+      final LabelReplacements replacements = new LabelReplacements();
+      final MutableVertex start = database.newVertex("A").save();
+      final MutableVertex end = database.newVertex("A").save();
+      final Edge edge = start.newEdge("E", end, "w", 1);
+
+      replacements.replace(start, "B");
+      final ResultInternal row = new ResultInternal();
+      row.setProperty("r", edge);
+      replacements.redirect(row);
+      final Edge reattached = row.getProperty("r");
+
+      assertThat(reattached.getIdentity()).isNotEqualTo(edge.getIdentity());
+      assertThat(replacements.distinctKey(reattached)).isEqualTo(edge.getIdentity());
+      assertThat(replacements.distinctKey(edge)).isSameAs(edge);
+      assertThat(replacements.distinctKey(new ArrayList<>(List.of(reattached)))).isEqualTo(List.of(edge.getIdentity()));
+    });
+  }
+
+  @Test
+  void distinctKeyLeavesAListOrMapHoldingNoReplacementAsItIs() {
+    database.transaction(() -> {
+      final LabelReplacements replacements = new LabelReplacements();
+      final MutableVertex start = database.newVertex("A").save();
+      final MutableVertex end = database.newVertex("A").save();
+      replacements.replace(start, "B");
+
+      final List<Object> list = new ArrayList<>(List.of(end, new ArrayList<>(List.of(end))));
+      final Map<String, Object> map = new LinkedHashMap<>(Map.of("k", new LinkedHashMap<>(Map.of("e", end))));
+      final LongRangeList range = new LongRangeList(0L, 1L, 10);
+
+      assertThat(replacements.distinctKey(list)).isSameAs(list);
+      assertThat(replacements.distinctKey(map)).isSameAs(map);
+      assertThat(replacements.distinctKey(range)).isSameAs(range);
+      assertThat(replacements.distinctKey(new ArrayList<>(List.of(range)))).isEqualTo(List.of(range));
+    });
+  }
+
+  @Test
+  void distinctKeyReadsAContainerHeldAtSeveralPositionsOnce() {
+    database.transaction(() -> {
+      final LabelReplacements replacements = new LabelReplacements();
+      final MutableVertex start = database.newVertex("A").save();
+      final Vertex replacement = replacements.replace(start, "B");
+
+      // The list and the map each appear twice: the key of one is the one object, held at both positions
+      final List<Object> sharedList = new ArrayList<>(List.of(replacement));
+      final Map<String, Object> sharedMap = new LinkedHashMap<>(Map.of("k", replacement));
+      final List<?> key = (List<?>) replacements.distinctKey(new ArrayList<>(Arrays.asList(sharedList, sharedList, sharedMap, sharedMap)));
+      assertThat(key.get(0)).isSameAs(key.get(1));
+      assertThat(key.get(2)).isSameAs(key.get(3));
+      assertThat(key.get(0)).isEqualTo(List.of(start.getIdentity()));
+      assertThat(key.get(2)).isEqualTo(Map.of("k", start.getIdentity()));
+
+      // A map holding one map under two names, next to an entry that holds no replacement
+      final Map<String, Object> outer = new LinkedHashMap<>();
+      outer.put("left", sharedMap);
+      outer.put("right", sharedMap);
+      outer.put("scalar", 1);
+      final Map<?, ?> outerKey = (Map<?, ?>) replacements.distinctKey(outer);
+      assertThat(outerKey.get("left")).isSameAs(outerKey.get("right"));
+      assertThat(outerKey.get("left")).isEqualTo(Map.of("k", start.getIdentity()));
+      assertThat(outerKey.get("scalar")).isEqualTo(1);
+
+      // The same, for containers that hold no replacement: both positions answer the container itself
+      final List<Object> plainList = new ArrayList<>(List.of(1));
+      final Map<String, Object> plainMap = new LinkedHashMap<>(Map.of("k", 1));
+      final List<?> plainKey = (List<?>) replacements.distinctKey(new ArrayList<>(Arrays.asList(plainList, plainList, plainMap, plainMap)));
+      assertThat(plainKey.get(0)).isSameAs(plainList);
+      assertThat(plainKey.get(1)).isSameAs(plainList);
+      assertThat(plainKey.get(2)).isSameAs(plainMap);
+      assertThat(plainKey.get(3)).isSameAs(plainMap);
+    });
+  }
+
+  @Test
+  // A hang detector: a key read once per position of the value would never end
+  @Timeout(60)
+  void distinctKeyOfAValueHeldAtEveryPositionOfADeepValueEnds() {
+    database.transaction(() -> {
+      final LabelReplacements replacements = new LabelReplacements();
+      final MutableVertex start = database.newVertex("A").save();
+      final Vertex replacement = replacements.replace(start, "B");
+
+      // 2^80 positions held by 80 containers: read once per container, the key is built at once
+      Object value = new ArrayList<>(List.of(replacement));
+      for (int i = 0; i < 80; i++)
+        value = new ArrayList<>(Arrays.asList(value, value));
+
+      Object key = replacements.distinctKey(value);
+      for (int i = 0; i < 80; i++) {
+        final List<?> level = (List<?>) key;
+        assertThat(level.get(0)).isSameAs(level.get(1));
+        key = level.get(0);
+      }
+      assertThat(key).isEqualTo(List.of(start.getIdentity()));
     });
   }
 
@@ -546,5 +696,160 @@ class LabelReplacementsTest {
     replacements.restore(before);
     assertThat(isHeld(rid)).isFalse();
     assertThat(replacements.isEmpty()).isTrue();
+  }
+
+  /**
+   * Every replacement is charged to the heap budget of the queries, by what it leaves in heap until the statement ends, and the
+   * end of the statement gives the charge back (issue #15421).
+   */
+  @Test
+  void aReplacementIsChargedToTheHeapBudgetUntilTheStatementEnds() {
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    final LabelReplacements replacements = LabelReplacements.of(context);
+    try {
+      database.transaction(() -> {
+        final MutableVertex bare = database.newVertex("A").save();
+        replacements.replace(bare, "B");
+        final long forABareVertex = replacements.chargedHeapBytes();
+        assertThat(forABareVertex).isEqualTo(LabelReplacements.REPLACED_VERTEX_BYTES);
+
+        // The properties of the vertex, its edges and their properties are held too
+        final MutableVertex rich = database.newVertex("A").set("name", "n".repeat(1_000)).save();
+        final MutableVertex other = database.newVertex("A").save();
+        other.newEdge("E", rich, "w", "w".repeat(2_000));
+        rich.newEdge("Light", other);
+        Vertex current = replacements.replace(rich, "B");
+        final long forARichVertex = replacements.chargedHeapBytes() - forABareVertex;
+        assertThat(forARichVertex).isGreaterThan(
+            LabelReplacements.REPLACED_VERTEX_BYTES + 2L * LabelReplacements.REPLACED_EDGE_BYTES + 3_000);
+
+        // The same node again: one more replacement held, charged the same
+        current = replacements.replace(current, "C");
+        assertThat(replacements.chargedHeapBytes()).isEqualTo(forABareVertex + 2 * forARichVertex);
+        assertThat(context.getQueryHeapTracker().getUsedBytes()).isLessThanOrEqualTo(replacements.chargedHeapBytes());
+
+        // A nested plan borrows the map: only the statement's own context ends it
+        final BasicCommandContext nested = new BasicCommandContext();
+        nested.setDatabase(database);
+        LabelReplacements.inherit(nested, context);
+        LabelReplacements.endOfStatement(nested);
+        assertThat(replacements.chargedHeapBytes()).isGreaterThan(0L);
+
+        LabelReplacements.endOfStatement(context);
+        assertThat(replacements.chargedHeapBytes()).isZero();
+        assertThat(context.getQueryHeapTracker().getUsedBytes()).isZero();
+
+        // Nothing would give back a charge made after the end of the statement: none is made
+        replacements.replace(current, "A");
+        assertThat(replacements.chargedHeapBytes()).isZero();
+      });
+    } finally {
+      replacements.releaseHeldPositions();
+    }
+  }
+
+  /** A statement that is refused heap by the budget is refused before the replacement writes anything (issue #15421). */
+  @Test
+  void aReplacementRefusedByTheHeapBudgetWritesNothing() {
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    final LabelReplacements replacements = LabelReplacements.of(context);
+    QueryHeapBudgetTestSupport.awaitNoReservationLeft();
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1L);
+    try {
+      database.transaction(() -> {
+        final MutableVertex vertex = database.newVertex("A").set("name", "n".repeat(2 * 1024 * 1024)).save();
+        final RID rid = vertex.getIdentity();
+
+        assertThatThrownBy(() -> replacements.replace(vertex, "B")).isInstanceOf(HeapLimitExceededException.class)
+            .hasMessageContaining(LabelReplacements.HEAP_OPERATION)
+            .hasMessageContaining(GlobalConfiguration.QUERY_MAX_HEAP_RAM.getKey());
+
+        assertThat(replacements.isEmpty()).isTrue();
+        assertThat(replacements.chargedHeapBytes()).isZero();
+        assertThat(isHeld(rid)).isFalse();
+        assertThat(rid.asVertex(true).getTypeName()).isEqualTo("A");
+        assertThat(database.countType("B", false)).isZero();
+      });
+    } finally {
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.reset();
+      replacements.releaseHeldPositions();
+    }
+  }
+
+  /** The replacements of a rolled-back attempt hold no heap: restoring the snapshot gives back what they were charged (issue #15421). */
+  @Test
+  void restoringASnapshotGivesBackTheHeapTheDiscardedEntriesWereCharged() {
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    final LabelReplacements replacements = LabelReplacements.of(context);
+    final Vertex[] vertices = new Vertex[2];
+    database.transaction(() -> {
+      vertices[0] = database.newVertex("A").save();
+      vertices[1] = database.newVertex("A").set("name", "second").save();
+    });
+    try {
+      database.begin();
+      replacements.replace(vertices[0], "B");
+      final long kept = replacements.chargedHeapBytes();
+      final LabelReplacements.Snapshot before = replacements.copy();
+      replacements.replace(vertices[1], "B");
+      assertThat(replacements.chargedHeapBytes()).isGreaterThan(kept);
+
+      replacements.restore(before);
+      assertThat(replacements.chargedHeapBytes()).isEqualTo(kept);
+      replacements.release(before);
+      database.rollback();
+    } finally {
+      replacements.releaseHeldPositions();
+    }
+    assertThat(replacements.chargedHeapBytes()).isZero();
+  }
+
+  /**
+   * Reading a binding points its entry straight at the live record, so the rows that all name a node as it was matched do not
+   * walk a chain one replacement longer each (issue #15421). The shortcut is undone with the replacement it leads to.
+   */
+  @Test
+  void aChainShortenedByAReadIsUndoneWithItsSnapshot() {
+    database.transaction(() -> {
+      final LabelReplacements replacements = new LabelReplacements();
+      final MutableVertex original = database.newVertex("A").set("name", "n").save();
+      final MutableVertex other = database.newVertex("A").save();
+      final Edge edge = other.newEdge("E", original, "w", 1);
+      final Vertex once = replacements.replace(original, "B");
+      final Edge edgeOnce = replacements.resolveEdge(edge);
+
+      final LabelReplacements.Snapshot snapshot = replacements.copy();
+      final Vertex twice = replacements.replace(once, "C");
+      final Vertex thrice = replacements.replace(twice, "A");
+      // Read twice: through the chain, then through the shortened entry
+      assertThat(replacements.resolve(original)).isSameAs(thrice);
+      assertThat(replacements.resolve(original)).isSameAs(thrice);
+      assertThat(replacements.resolve(once)).isSameAs(thrice);
+      final Edge edgeThrice = replacements.resolveEdge(edge);
+      assertThat(edgeThrice.getIn()).isEqualTo(thrice.getIdentity());
+      assertThat(replacements.resolveEdge(edge)).isSameAs(edgeThrice);
+      assertThat(replacements.resolveEdge(edgeOnce)).isSameAs(edgeThrice);
+
+      replacements.restore(snapshot);
+      replacements.release(snapshot);
+      assertThat(replacements.resolve(original)).isSameAs(once);
+      assertThat(replacements.resolve(once)).isSameAs(once);
+      assertThat(replacements.resolveEdge(edge)).isSameAs(edgeOnce);
+      replacements.releaseHeldPositions();
+    });
+  }
+
+  /** A private map belongs to no statement, so it has no query to charge. */
+  @Test
+  void aPrivateMapChargesNothing() {
+    final LabelReplacements replacements = new LabelReplacements();
+    database.transaction(() -> {
+      replacements.replace(database.newVertex("A").save(), "B");
+      assertThat(replacements.chargedHeapBytes()).isZero();
+    });
+    replacements.releaseHeldPositions();
   }
 }

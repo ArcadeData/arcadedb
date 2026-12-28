@@ -111,6 +111,11 @@ public class GetApiDocsHandler extends AbstractServerHttpHandler {
   }
 
   @Override
+  protected boolean isOriginAccepted(final HttpServerExchange exchange) {
+    return isPageRequest(exchange) || super.isOriginAccepted(exchange);
+  }
+
+  @Override
   protected ExecutionResponse execute(final HttpServerExchange exchange, final ServerSecurityUser user, final JSONObject payload)
       throws Exception {
 

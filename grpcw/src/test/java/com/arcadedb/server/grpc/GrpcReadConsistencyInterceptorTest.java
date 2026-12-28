@@ -18,7 +18,12 @@
  */
 package com.arcadedb.server.grpc;
 
+import com.arcadedb.ContextConfiguration;
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.server.HAReadConsistency;
 import com.arcadedb.server.HAReplicatedDatabase;
 import com.arcadedb.server.HAServerPlugin;
 import io.grpc.Attributes;
@@ -28,14 +33,20 @@ import io.grpc.MethodDescriptor;
 import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -205,6 +216,154 @@ class GrpcReadConsistencyInterceptorTest {
     listener.onHalfClose();
 
     assertThat(db.set).isEmpty();
+  }
+
+  /**
+   * Issue #14725: the level of a call that names none is {@code arcadedb.ha.readConsistency} of the SERVER, a SCOPE.SERVER
+   * setting the configuration of a database never holds. Read from the database, an operator's value never reached a gRPC read.
+   */
+  @Test
+  void theConfiguredConsistencyIsTheOneOfTheServerNotOfTheDatabase() {
+    final FakeReplicatedDatabase ha = new FakeReplicatedDatabase(1);
+    final ContextConfiguration ofTheDatabase = configured("eventual");
+    final Database database = (Database) Proxy.newProxyInstance(getClass().getClassLoader(),
+        new Class<?>[] { Database.class, HAReplicatedDatabase.class }, (proxy, method, args) -> {
+          if (method.getDeclaringClass() == HAReplicatedDatabase.class)
+            return method.invoke(ha, args);
+          if (method.getName().equals("getConfiguration"))
+            return ofTheDatabase;
+          throw new UnsupportedOperationException(method.getName());
+        });
+
+    final ServerCall.Listener<String> listener = start(new RecordingCall(), new Metadata(),
+        c -> GrpcReadConsistencyInterceptor.current().applyTo(database, configured("linearizable")));
+    listener.onHalfClose();
+
+    assertThat(ha.set).containsExactly(Database.READ_CONSISTENCY.LINEARIZABLE + "@-1");
+  }
+
+  /**
+   * Issue #14725: a handle resolved before the HA plugin wrapped the database (a transaction begun while the node was starting
+   * holds one to its end) was built around the plain instance, and runs its statements through the replicated one the embedded
+   * database is served through now. The consistency of a call is applied there, and the gate no longer refuses it.
+   */
+  @Test
+  void aHandleBuiltAroundThePlainInstanceReachesTheWrapperTheDatabaseIsServedThroughNow() {
+    final FakeReplicatedDatabase ha = new FakeReplicatedDatabase(1);
+    final AtomicReference<DatabaseInternal> servedThrough = new AtomicReference<>();
+    final DatabaseInternal embedded = internal((self, method) -> switch (method) {
+      case "getWrappedDatabaseInstance" -> servedThrough.get() != null ? servedThrough.get() : self;
+      case "getEmbedded" -> self;
+      default -> throw new UnsupportedOperationException(method);
+    });
+    final DatabaseInternal handle = internal((self, method) -> switch (method) {
+      case "getWrappedDatabaseInstance", "getEmbedded" -> embedded;
+      default -> throw new UnsupportedOperationException(method);
+    });
+    final GrpcReadConsistencyInterceptor.ReadConsistency linearizable = state("linearizable", null);
+
+    // The HA plugin has not wrapped the database yet: plain, and refused
+    assertThatThrownBy(
+        () -> GrpcReadConsistencyInterceptor.refuseWhatNeedsTheRaftLog(linearizable, handle, true, configured("eventual")))
+        .isInstanceOf(StatusRuntimeException.class);
+
+    servedThrough.set((DatabaseInternal) Proxy.newProxyInstance(getClass().getClassLoader(),
+        new Class<?>[] { DatabaseInternal.class, HAReplicatedDatabase.class }, (proxy, method, args) -> {
+          if (method.getDeclaringClass() == HAReplicatedDatabase.class)
+            return method.invoke(ha, args);
+          throw new UnsupportedOperationException(method.getName());
+        }));
+
+    assertThatCode(
+        () -> GrpcReadConsistencyInterceptor.refuseWhatNeedsTheRaftLog(linearizable, handle, true, configured("eventual")))
+        .doesNotThrowAnyException();
+    linearizable.applyTo(handle, configured("eventual"));
+    assertThat(ha.set).containsExactly(Database.READ_CONSISTENCY.LINEARIZABLE + "@-1");
+  }
+
+  /** A database that answers only the methods {@code answers} knows, given itself and the name of the method. */
+  private DatabaseInternal internal(final BiFunction<DatabaseInternal, String, Object> answers) {
+    return (DatabaseInternal) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] { DatabaseInternal.class },
+        (proxy, method, args) -> answers.apply((DatabaseInternal) proxy, method.getName()));
+  }
+
+  /** The rule is HTTP's, applied to what the call sent: its level or else the default of the server, and its bookmark. */
+  @Test
+  void aCallNeedsTheRaftLogByItsLevelOrTheDefaultOfTheServerAndItsBookmark() {
+    assertThat(state("linearizable", null).needsTheRaftLog(configured("eventual"))).isTrue();
+    assertThat(state(null, null).needsTheRaftLog(configured("linearizable"))).isTrue();
+    assertThat(state("read_your_writes", "5").needsTheRaftLog(configured("eventual"))).isTrue();
+    assertThat(state(null, "0").needsTheRaftLog(configured("read_your_writes"))).isTrue();
+
+    assertThat(state("read_your_writes", null).needsTheRaftLog(configured("linearizable"))).isFalse();
+    assertThat(state(null, null).needsTheRaftLog(configured("read_your_writes"))).isFalse();
+    assertThat(state("eventual", "5").needsTheRaftLog(configured("linearizable"))).isFalse();
+    assertThat(state(null, "5").needsTheRaftLog(configured("eventual"))).isFalse();
+  }
+
+  /**
+   * Issue #14725: the gate refuses only inside the window and only on a database that is not replicated. A call that runs
+   * outside the interceptor has no state: it named no level and no bookmark, so the default of the server decides.
+   */
+  @Test
+  void theGateRefusesOnlyAPlainDatabaseWhileTheWrapperIsPending() {
+    final Database plain = (Database) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] { Database.class },
+        (proxy, method, args) -> {
+          throw new UnsupportedOperationException(method.getName());
+        });
+    final Database replicated = (Database) Proxy.newProxyInstance(getClass().getClassLoader(),
+        new Class<?>[] { Database.class, HAReplicatedDatabase.class }, (proxy, method, args) -> {
+          throw new UnsupportedOperationException(method.getName());
+        });
+    final GrpcReadConsistencyInterceptor.ReadConsistency linearizable = state("linearizable", null);
+
+    assertThatThrownBy(
+        () -> GrpcReadConsistencyInterceptor.refuseWhatNeedsTheRaftLog(linearizable, plain, true, configured("eventual")))
+        .isInstanceOfSatisfying(StatusRuntimeException.class, e -> {
+          assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+          assertThat(e.getTrailers().get(GrpcErrorMapper.EXCEPTION_CLASS_KEY)).isEqualTo(NeedRetryException.class.getName());
+        });
+    assertThatThrownBy(() -> GrpcReadConsistencyInterceptor.refuseWhatNeedsTheRaftLog(null, plain, true, configured("linearizable")))
+        .isInstanceOf(StatusRuntimeException.class);
+
+    assertThatCode(() -> {
+      GrpcReadConsistencyInterceptor.refuseWhatNeedsTheRaftLog(linearizable, plain, false, configured("linearizable"));
+      GrpcReadConsistencyInterceptor.refuseWhatNeedsTheRaftLog(linearizable, replicated, true, configured("linearizable"));
+      GrpcReadConsistencyInterceptor.refuseWhatNeedsTheRaftLog(state("eventual", "5"), plain, true, configured("linearizable"));
+      GrpcReadConsistencyInterceptor.refuseWhatNeedsTheRaftLog(null, plain, true, configured("read_your_writes"));
+    }).doesNotThrowAnyException();
+  }
+
+  /**
+   * The refusal travels as the status it was raised with: the mapper every handler answers through passes it on with its
+   * trailer, and the client rebuilds the retryable type from that trailer.
+   */
+  @Test
+  void theRefusalKeepsItsStatusAndItsTrailerThroughTheErrorMapper() {
+    final StatusRuntimeException mapped = GrpcErrorMapper.toStatusRuntimeException(
+        new ExecutionException(GrpcReadConsistencyInterceptor.startingRefusal()), "executeQuery", null, true);
+
+    assertThat(mapped.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    assertThat(mapped.getStatus().getDescription()).isEqualTo(HAReadConsistency.STARTING_REFUSAL);
+    assertThat(mapped.getTrailers().get(GrpcErrorMapper.EXCEPTION_CLASS_KEY)).isEqualTo(NeedRetryException.class.getName());
+  }
+
+  /** A node that is starting turns such calls away by the hundred: none of them is a server fault worth a stack trace. */
+  @Test
+  void theRefusalIsNotLoggedAsAServerFault() {
+    assertThat(GrpcErrorMapper.failureLevel(GrpcReadConsistencyInterceptor.startingRefusal())).isEqualTo(Level.FINE);
+  }
+
+  private static GrpcReadConsistencyInterceptor.ReadConsistency state(final String consistency, final String readAfter) {
+    return new GrpcReadConsistencyInterceptor.ReadConsistency(GrpcReadConsistencyInterceptor.parseConsistency(consistency),
+        GrpcReadConsistencyInterceptor.parseReadAfter(readAfter));
+  }
+
+  /** The configuration of a server whose default read consistency is {@code level}. */
+  private static ContextConfiguration configured(final String level) {
+    final ContextConfiguration configuration = new ContextConfiguration();
+    configuration.setValue(GlobalConfiguration.HA_READ_CONSISTENCY, level);
+    return configuration;
   }
 
   @Test

@@ -106,10 +106,11 @@ public class ArcadeDbGrpcAdminService extends ArcadeDbAdminServiceGrpc.ArcadeDbA
       RefusalArm.generic(SecurityException.class, Status.Code.UNAUTHENTICATED, ErrorCategory.SECURITY),
       // ServerSecurityException does NOT extend java.lang.SecurityException, so it reaches here rather than the arm
       // above. Authentication failures never do - authenticate() converts those to a plain SecurityException - so what
-      // is left is a security policy refusing the operation's arguments, such as the shared credentials validator
-      // rejecting a short password on createUser. The HTTP control plane answers that 403
+      // is left is a security policy refusing the operation. The HTTP control plane answers that 403
       // (AbstractServerHttpHandler.isSecurityFailure treats the two exception types alike), and PERMISSION_DENIED is the
-      // status that says the same thing
+      // status that says the same thing. The shared credentials validator rejecting a short name or password on
+      // createUser is NOT answered here: ServerControlPlane.validateNewUser raises it as an IllegalArgumentException,
+      // which is found first on the chain and answered INVALID_ARGUMENT, HTTP's 400 (issue #14075)
       RefusalArm.own(ServerSecurityException.class, Status.Code.PERMISSION_DENIED),
       // The operation named a user, group or token that does not exist. HTTP answers these 404, and NOT_FOUND is the
       // status that says the same thing (issue #7309)

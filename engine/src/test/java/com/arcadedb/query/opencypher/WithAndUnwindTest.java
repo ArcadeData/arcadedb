@@ -36,6 +36,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Tests for WITH and UNWIND clauses in native OpenCypher implementation.
@@ -477,6 +478,27 @@ class WithAndUnwindTest {
     assertThat(countResult2.next().<Long>getProperty("cnt")).isEqualTo(10L);
     countResult2.close();
 
+    // The optimizer plans both forms above: a CALL in front keeps the WHERE form on the steps, whose MatchNodeStep takes the predicates
+    final List<Map<String, Object>> batch3 = List.of(
+        Map.of("src", "20", "dst", "21"),
+        Map.of("src", "22", "dst", "23"),
+        Map.of("src", "24", "dst", "25"),
+        Map.of("src", "26", "dst", "27"),
+        Map.of("src", "28", "dst", "29")
+    );
+
+    database.transaction(() ->
+      database.command("opencypher",
+          "CALL { RETURN 1 AS one } UNWIND $batch AS e MATCH (a:BenchNode), (b:BenchNode) WHERE a.uid = e.src AND b.uid = e.dst "
+              + "CREATE (a)-[:BENCH_EDGE]->(b)",
+          Map.of("batch", batch3)));
+
+    final ResultSet countResult3 = database.query("opencypher",
+        "MATCH (:BenchNode)-[r:BENCH_EDGE]->(:BenchNode) RETURN count(r) AS cnt");
+    assertThat(countResult3.hasNext()).isTrue();
+    assertThat(countResult3.next().<Long>getProperty("cnt")).isEqualTo(15L);
+    countResult3.close();
+
     // WHERE clause version should complete in reasonable time (not timeout)
     // With 200 nodes, without pushdown it would do 200*200 = 40000 comparisons per UNWIND row
     // With pushdown it does ~200 comparisons per UNWIND row
@@ -754,6 +776,46 @@ class WithAndUnwindTest {
     } finally {
       db.drop();
       FileUtils.deleteRecursively(new File(isolatedDbPath));
+    }
+  }
+
+  /**
+   * Regression test for https://github.com/ArcadeData/arcadedb/issues/14026
+   * A WITH item that is not *, a variable or a map projection of one must be aliased, as in Neo4j: it used to be accepted and its column
+   * silently dropped.
+   */
+  @Test
+  @Order(64)
+  void unaliasedWithExpressionIsRefused_Issue14026() {
+    for (final String tail : new String[] { "WITH n.age RETURN 1 AS x", "WITH n.age + 1 RETURN 1 AS x", "WITH 's1' RETURN 1 AS x",
+        "WITH 1 RETURN 1 AS x", "WITH $p RETURN 1 AS x", "WITH count(n) RETURN 1 AS x", "WITH n, n.age RETURN 1 AS x",
+        "WITH DISTINCT n.age RETURN 1 AS x", "WITH [n.age] RETURN 1 AS x", "WITH n:Person RETURN 1 AS x",
+        "WITH n.age ORDER BY n.age RETURN 1 AS x", "WITH [x IN [1] | x] RETURN 1 AS x" })
+      assertThatThrownBy(() -> firstX("MATCH (n:Person {name: 'Alice'}) " + tail)).as(tail).hasMessageContaining("must be aliased");
+  }
+
+  @Test
+  @Order(65)
+  void variableMapProjectionStarAndAliasedWithItemsAreAccepted_Issue14026() {
+    for (final String tail : new String[] { "WITH n RETURN 1 AS x", "WITH (n) RETURN 1 AS x", "WITH `n` RETURN 1 AS x",
+        "WITH n {.age} RETURN 1 AS x", "WITH * RETURN 1 AS x", "WITH n, n.age AS a RETURN 1 AS x", "WITH n AS m RETURN 1 AS x",
+        "WITH n.age AS a, count(*) AS c WITH a, c RETURN 1 AS x", "WITH n LIMIT 1 WITH n RETURN 1 AS x" })
+      assertThat(firstX("MATCH (n:Person {name: 'Alice'}) " + tail)).as(tail).isEqualTo(1L);
+  }
+
+  @Test
+  @Order(66)
+  void unaliasedWithExpressionIsRefusedInsideUnionBranchesAndSubqueries_Issue14026() {
+    for (final String query : new String[] {
+        "MATCH (n:Person) WITH n.age RETURN 1 AS x UNION MATCH (n:Person) WITH n RETURN 1 AS x",
+        "MATCH (n:Person) WITH n RETURN 1 AS x UNION ALL MATCH (n:Person) WITH n.age RETURN 1 AS x",
+        "CALL { MATCH (n:Person) WITH n.age RETURN 1 AS y } RETURN y AS x" })
+      assertThatThrownBy(() -> firstX(query)).as(query).hasMessageContaining("must be aliased");
+  }
+
+  private static Object firstX(final String query) {
+    try (final ResultSet rs = database.query("opencypher", query, Map.of("p", 1))) {
+      return rs.hasNext() ? ((Number) rs.next().getProperty("x")).longValue() : null;
     }
   }
 }

@@ -24,6 +24,8 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -139,6 +141,116 @@ class FlushPageIndexTest extends TestHelper {
     });
   }
 
+  // Regression tests for issue #16001: a page neither written nor registered for a retry must not mark a page of another
+  // instance of its path, and put back after a failed replay it must not replace a newer copy.
+
+  @Test
+  void aLateFailureDoesNotMarkThePageOfAReopenedDatabase() {
+    withSamePathInstances((stale, live) -> {
+      final FlushPageIndex index = new FlushPageIndex();
+      index.put(page(live));
+
+      index.markMissingFromFile(new PageId(stale, FILE_ID, PAGE_NUMBER));
+      assertThat(index.hasMissingFromFileOf(live)).as("the live instance never failed to write its page").isFalse();
+
+      index.markMissingFromFile(new PageId(live, FILE_ID, PAGE_NUMBER));
+      assertThat(index.hasMissingFromFileOf(live)).isTrue();
+    });
+  }
+
+  /** The map keeps the key of the first instance: the instance of a page is the one its value names. */
+  @Test
+  void aFailureMarksThePageWhateverInstanceTheRetainedKeyNames() {
+    withSamePathInstances((stale, live) -> {
+      final FlushPageIndex index = new FlushPageIndex();
+      index.put(page(stale));
+      index.put(page(live));
+
+      index.markMissingFromFile(new PageId(live, FILE_ID, PAGE_NUMBER));
+      assertThat(index.hasMissingFromFileOf(live)).isTrue();
+    });
+  }
+
+  @Test
+  void aPageDoesNotInheritTheFailureOfAnotherInstance() {
+    withSamePathInstances((stale, live) -> {
+      for (final boolean batch : new boolean[] { false, true }) {
+        final FlushPageIndex index = new FlushPageIndex();
+        final MutablePage failed = page(stale);
+        failed.markMissingFromFile();
+        index.put(failed);
+
+        if (batch)
+          index.putAll(List.of(page(live)));
+        else
+          index.put(page(live));
+
+        assertThat(index.hasMissingFromFileOf(live)).as("batch=%s", batch).isFalse();
+        assertCountsAgree(index, stale, 0);
+        assertCountsAgree(index, live, 1);
+      }
+    });
+  }
+
+  @Test
+  void aFailedCopyPutBackDoesNotReplaceANewerOne() {
+    final DatabaseInternal db = (DatabaseInternal) database;
+    final FlushPageIndex index = new FlushPageIndex();
+    final MutablePage newer = page(db, 6);
+    index.put(newer);
+
+    index.putBackFailed(failedPage(db, 5));
+
+    assertThat(index.get(newer.getPageId())).isSameAs(newer);
+    assertThat(index.hasMissingFromFileOf(db)).as("the file misses the older image until the newer one is written").isTrue();
+    assertCountsAgree(index, db, 1);
+
+    assertThat(index.removeIfSame(newer)).isTrue();
+    assertThat(index.isEmpty()).isTrue();
+    assertCountsAgree(index, db, 0);
+  }
+
+  @Test
+  void aFailedCopyPutBackReplacesAnOlderOneOrNone() {
+    final DatabaseInternal db = (DatabaseInternal) database;
+    final FlushPageIndex index = new FlushPageIndex();
+    final MutablePage failed = failedPage(db, 5);
+
+    index.putBackFailed(failed);
+    assertThat(index.get(failed.getPageId())).isSameAs(failed);
+    assertCountsAgree(index, db, 1);
+
+    final MutablePage failedAgain = failedPage(db, 6);
+    index.putBackFailed(failedAgain);
+    assertThat(index.get(failed.getPageId())).isSameAs(failedAgain);
+    assertThat(index.hasMissingFromFileOf(db)).isTrue();
+    assertCountsAgree(index, db, 1);
+  }
+
+  /** The versions of two instances of a path are not comparable: the copy of the open one is kept. */
+  @Test
+  void aFailedCopyPutBackComparesNoVersionWithAnotherInstance() {
+    withSamePathInstances((stale, live) -> {
+      final FlushPageIndex index = new FlushPageIndex();
+      final MutablePage livePage = page(live, 1);
+      index.put(livePage);
+
+      index.putBackFailed(failedPage(stale, 9));
+      assertThat(index.get(livePage.getPageId())).isSameAs(livePage);
+      assertThat(index.hasMissingFromFileOf(live)).isFalse();
+      assertCountsAgree(index, stale, 0);
+      assertCountsAgree(index, live, 1);
+
+      final FlushPageIndex other = new FlushPageIndex();
+      other.put(page(stale, 9));
+      final MutablePage liveFailed = failedPage(live, 1);
+      other.putBackFailed(liveFailed);
+      assertThat(other.get(liveFailed.getPageId())).isSameAs(liveFailed);
+      assertCountsAgree(other, stale, 0);
+      assertCountsAgree(other, live, 1);
+    });
+  }
+
   private interface SamePathBody {
     void run(DatabaseInternal stale, DatabaseInternal live);
   }
@@ -160,7 +272,18 @@ class FlushPageIndexTest extends TestHelper {
   }
 
   private static MutablePage page(final DatabaseInternal database) {
-    return new MutablePage(new PageId(database, FILE_ID, PAGE_NUMBER), PAGE_SIZE, new byte[PAGE_SIZE], 0, 0);
+    return page(database, 0);
+  }
+
+  private static MutablePage page(final DatabaseInternal database, final int version) {
+    return new MutablePage(new PageId(database, FILE_ID, PAGE_NUMBER), PAGE_SIZE, new byte[PAGE_SIZE], version, 0);
+  }
+
+  /** Marked as the flush thread marks a page it could neither write nor register. */
+  private static MutablePage failedPage(final DatabaseInternal database, final int version) {
+    final MutablePage page = page(database, version);
+    page.markMissingFromFile();
+    return page;
   }
 
   private static void assertCountsAgree(final FlushPageIndex index, final DatabaseInternal database, final int expected) {

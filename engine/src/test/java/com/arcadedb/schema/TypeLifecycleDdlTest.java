@@ -611,8 +611,8 @@ class TypeLifecycleDdlTest {
   /**
    * Regression for #9762: type rename records file renames.
    *
-   * Issue #9762: a type rename moves its files before it opens the schema recording session that publishes it, so it hands
-   * that session the renames itself. Under HA the session ships them to the followers, which move the same files; a file
+   * Issue #9762: a type rename moves its files inside the schema recording session that publishes it (issue #15037), and
+   * hands that session the renames itself. Under HA the session ships them to the followers, which move the same files; a file
    * left out is a file a follower keeps under the old name while its schema names the new one.
    * <p>
    * The session is opened here by hand, the way the HA layer opens it around the publishing frame, and what the rename

@@ -32,6 +32,7 @@ import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 import com.arcadedb.network.SilenceBoundedInputStream;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.HAReplicatedDatabase;
 import com.arcadedb.server.HAServerPlugin;
@@ -554,6 +555,14 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
       // The principal bound on the database this load runs against: checkAuthorizationOnDatabase could not bind one when
       // the database was on disk but not open yet, which is what getDatabaseForRequest has just changed
       bindPrincipal(user, database);
+      try {
+        // Before the body is read and the batch is opened: the database runs one batch at a time
+        SecurityHelper.checkCreateOnAnyGraphType(database);
+      } catch (final SecurityException e) {
+        // The upload is declined, not drained first, as the other refusals do
+        inputStream.close();
+        throw e;
+      }
       final boolean isCsv = contentType.contains("text/csv");
 
       // Configure GraphBatch from query parameters
@@ -1902,10 +1911,16 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
       if (colonIdx < 0)
         throw new IllegalArgumentException("Malformed RID '" + ref + "' at line " + lineNumber);
       try {
+        if (ref.indexOf(':', colonIdx + 1) > 0) {
+          // A VERTEX OF A LINKED DATABASE: #link:bucket:position (#15819). THE RID ITSELF IGNORES WHAT FOLLOWS A THIRD NUMBER, AND A LAST SEPARATOR
+          if (ref.endsWith(":") || !RID.is(ref))
+            throw new IllegalArgumentException("Malformed RID '" + ref + "'");
+          return new RID(ref);
+        }
         final int bucketId = Integer.parseInt(ref.substring(1, colonIdx));
         final long position = Long.parseLong(ref.substring(colonIdx + 1));
         return new RID(bucketId, position);
-      } catch (final NumberFormatException e) {
+      } catch (final IllegalArgumentException e) {
         // Surface the handler's clear "Malformed RID" message instead of the raw JDK
         // "For input string: ..." NumberFormatException text (issue #5036 review).
         throw new IllegalArgumentException("Malformed RID '" + ref + "' at line " + lineNumber, e);
@@ -2085,7 +2100,9 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
       return new ExecutionResponse(401,
           "{ \"error\" : \"Cannot forward batch to leader: no authenticated user in the current security context\"}");
 
-    String path = "/api/v1/batch/" + databaseName;
+    // The name as one segment of the path (issue #15630): as it is, a name with a space made a URL no request can be built
+    // from, and one with a '#', a ';' or a '%' had the leader load the batch into another database.
+    String path = "/api/v1/batch/" + PeerRequest.pathSegment(databaseName);
     final String queryString = exchange.getQueryString();
     if (queryString != null && !queryString.isEmpty())
       path += "?" + queryString;

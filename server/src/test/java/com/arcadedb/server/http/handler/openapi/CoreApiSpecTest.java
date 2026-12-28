@@ -24,6 +24,7 @@ import com.arcadedb.server.http.handler.DatabaseAbstractHandler;
 import io.swagger.v3.oas.models.Components;
 import io.swagger.v3.oas.models.OpenAPI;
 import io.swagger.v3.oas.models.Operation;
+import io.swagger.v3.oas.models.PathItem;
 import io.swagger.v3.oas.models.Paths;
 import io.swagger.v3.oas.models.headers.Header;
 import io.swagger.v3.oas.models.media.MediaType;
@@ -157,6 +158,41 @@ class CoreApiSpecTest {
 
     final Schema<?> databaseExists = openAPI.getComponents().getSchemas().get("DatabaseExists");
     assertThat(databaseExists.getProperties().keySet()).containsExactly("result");
+  }
+
+  @Test
+  void backupArchivePathIsDeclared() {
+    final PathItem item = openAPI.getPaths().get("/api/v1/server/backups/{database}/{archive}");
+    assertThat(item).isNotNull();
+    assertThat(item.getGet().getOperationId()).isEqualTo("downloadBackupArchive");
+    assertThat(item.getDelete().getOperationId()).isEqualTo("deleteBackupArchive");
+
+    for (final Operation operation : List.of(item.getGet(), item.getDelete()))
+      assertThat(operation.getParameters().stream().filter(p -> "path".equals(p.getIn())).map(Parameter::getName))
+          .containsExactly("database", "archive");
+
+    final Operation get = item.getGet();
+    assertThat(get.getParameters().stream().filter(p -> "header".equals(p.getIn())).map(Parameter::getName))
+        .containsExactlyInAnyOrder("Range", "If-Range");
+    assertThat(get.getResponses().keySet()).containsExactlyInAnyOrder("200", "206", "401", "403", "404", "416", "500");
+
+    for (final String code : List.of("200", "206")) {
+      final Schema<?> body = get.getResponses().get(code).getContent().get("application/zip").getSchema();
+      assertThat(body.getType()).isEqualTo("string");
+      assertThat(body.getFormat()).isEqualTo("binary");
+    }
+    assertThat(get.getResponses().get("200").getHeaders().keySet())
+        .containsExactlyInAnyOrder("ETag", "Accept-Ranges", "Content-Disposition");
+    assertThat(get.getResponses().get("206").getHeaders().keySet())
+        .containsExactlyInAnyOrder("ETag", "Accept-Ranges", "Content-Disposition", "Content-Range");
+    assertThat(get.getResponses().get("416").getHeaders().keySet()).containsExactly("Content-Range");
+    assertThat(get.getResponses().get("200").getHeaders().get("ETag").getDescription()).contains("only when");
+    assertThat(get.getResponses().get("416").getContent().keySet()).containsExactly("application/json");
+
+    final Operation delete = item.getDelete();
+    assertThat(delete.getResponses().keySet()).containsExactlyInAnyOrder("200", "401", "403", "404", "500");
+    assertThat(delete.getResponses().get("200").getContent().get("application/json").getSchema().get$ref())
+        .isEqualTo("#/components/schemas/ServerCommandResponse");
   }
 
   @Test
@@ -393,8 +429,24 @@ class CoreApiSpecTest {
         .contains("Remote transaction session not found or expired")
         .contains("nothing was committed");
     assertThat(openAPI.getPaths().get("/api/v1/rollback/{database}").getPost().getResponses().get("404").getDescription())
-        .as("rollback still answers 204 for a stale id: its 404 is a missing database only")
-        .isEqualTo("Database not found");
+        .as("rollback still answers 204 for a stale id: its 404 is a missing database, or a session of another one (#12810)")
+        .isEqualTo("Database not found." + SpecBuilders.SESSION_OF_ANOTHER_DATABASE_DESCRIPTION);
+  }
+
+  /**
+   * Issue #12810: a session id that resolves to a transaction of another database is refused with 404 by every operation, the
+   * ones that degrade an unresolvable id included, so their 404 must not read as "a missing database only".
+   */
+  @Test
+  void theDegradingOperationsDeclareThatASessionOfAnotherDatabaseAnswers404() {
+    final List<Operation> degrading = List.of(
+        openAPI.getPaths().get("/api/v1/query/{database}/{language}/{command}").getGet(),
+        openAPI.getPaths().get("/api/v1/begin/{database}").getPost(),
+        openAPI.getPaths().get("/api/v1/commit/{database}").getPost(),
+        openAPI.getPaths().get("/api/v1/rollback/{database}").getPost());
+    for (final Operation operation : degrading)
+      assertThat(operation.getResponses().get("404").getDescription()).as(operation.getOperationId())
+          .contains("begun on another database").contains("left as it was");
   }
 
   /** Issue #10164: 'terminate query', 'terminate queries tag' and 'terminate transaction' read 'wait' from the payload. */
@@ -425,6 +477,20 @@ class CoreApiSpecTest {
     assertThat(schemas.get("TransactionSession").getProperties()).containsKeys("id", "user", "idleMs", "busy", "runningQueries");
     final Schema<?> status = (Schema<?>) schemas.get("TerminationStatus").getProperties().get("status");
     assertThat(status.getEnum().stream().map(String::valueOf)).containsExactlyInAnyOrder("terminated", "completed", "terminating", "not found");
+  }
+
+  /** Issue #15629: 'trigger backup' answers its fields beside 'result', not in it, and an older leader answers only the first two. */
+  @Test
+  void serverCommandDeclaresTheFieldsOfATriggeredBackupBesideTheResult() {
+    final Schema<?> response = openAPI.getComponents().getSchemas().get("ServerCommandResponse");
+    final Map<String, Schema> properties = response.getProperties();
+
+    for (final String name : List.of("backupFile", "server", "fileName", "sha256"))
+      assertThat(properties.get(name)).as(name).isNotNull().satisfies(property -> assertThat(property.getType()).isEqualTo("string"));
+    assertThat(properties.get("size")).isNotNull().satisfies(property -> assertThat(property.getType()).isEqualTo("integer"));
+    assertThat(response.getRequired()).containsExactly("result");
+    assertThat(properties.get("result").getDescription()).doesNotContain("trigger backup");
+    assertThat(properties.get("server").getDescription()).contains("must not guess the node");
   }
 
   @Test

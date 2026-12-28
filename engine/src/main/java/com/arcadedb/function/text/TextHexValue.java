@@ -72,8 +72,12 @@ public class TextHexValue extends AbstractTextFunction {
     if (args[0] instanceof byte[] bytes)
       return HEX.formatHex(bytes);
 
+    // Any other type is no value this function writes: APOC declares an INTEGER, and the string form of a boolean or of a list is no
+    // number to give the hexadecimal value of (issue #13812)
+    if (!(args[0] instanceof String str))
+      throw CypherFunctionHelper.typeMismatch(getName(), "an INTEGER", args[0]);
+
     // For strings, convert each character to hex
-    final String str = asString(args[0]);
     final StringBuilder hex = new StringBuilder(str.length() * 4);
     for (int i = 0; i < str.length(); i++)
       hex.append(HEX.toHexDigits(str.charAt(i)));

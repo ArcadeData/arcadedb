@@ -42,10 +42,15 @@ import java.util.logging.Level;
 /**
  * Maps names to small integer ids, which is what records carry instead of the name itself.
  * <br>
- * Only identifiers are ever ADDED here: type names and property names, the callers that pass {@code create=true} to
- * {@link #getIdByName}. A string VALUE is only ever looked up with {@code create=false}, and is stored as a reference when it
- * happens to match an entry already present (see {@code BinarySerializer.serializeProperties}). User data therefore never
- * enters the dictionary, and the per-name size limit below only ever applies to identifiers.
+ * The names ADDED here are type names and property names: the declared ones, through {@link #getIdByName} with
+ * {@code create=true}, and those a record is the first to use, declared or not, through {@link #getIdByNameForRecord}. A string
+ * VALUE of a record is only ever looked up with {@code create=false}, and is stored as a reference when it happens to match an
+ * entry already present (see {@code BinarySerializer.serializeProperties}). The importer also adds the short values it sampled.
+ * <br>
+ * <b>What records add is limited</b> by {@link GlobalConfiguration#DICTIONARY_MAX_RAM}: every name stays in the heap while the
+ * database is open and none is ever removed, so a new name that comes from a record is refused once the dictionary holds that
+ * much. Declaring a type or a property is not limited, and neither is {@link #reload()}, so a dictionary already past the limit
+ * (written under a larger one, or by a node with a larger heap) still opens and still applies what another node wrote.
  * <br>
  * PAGE = [itemCount(int:4)][name(string)]* , where a name is a 1-3 byte varint length followed by its UTF-8 bytes. Every page
  * has the same shape, page 0 included, so a dictionary written before multi-page support (which is exactly one such page) loads
@@ -89,6 +94,11 @@ public class Dictionary extends PaginatedComponent {
   // THIS IS LEGACY BECAUSE THE NUMBER OF ITEMS WAS STORED IN THE HEADER. NOW THE DICTIONARY IS POPULATED FROM THE ACTUAL CONTENT IN THE PAGES
   private static final int    DICTIONARY_HEADER_SIZE = Binary.INT_SERIALIZED_SIZE;
   /**
+   * What holding one name in RAM costs besides its characters, rounded up: the {@code String} and its array headers, the map
+   * node, the boxed id and the two table slots. See {@link #ramOf(String)}.
+   */
+  private static final int    NAME_RAM_OVERHEAD      = 128;
+  /**
    * Byte for byte the same file as version 1. The label marks a database that may hold float or double arrays in the fixed-width
    * form (binary types 36 and 37, issue #10856), which no build before 26.11.1 decodes: such a build read them as null and
    * dropped them on the record's next update (issue #12234). Every build from 26.8.1 on refuses, at open, a dictionary labelled
@@ -126,11 +136,14 @@ public class Dictionary extends PaginatedComponent {
    * array before the volatile write is safe both ways round: a reader holding the older snapshot has the smaller size and never
    * looks at that slot, and a reader that sees the new snapshot sees the slot through the volatile write's happens-before edge.
    * Growth doubles the array, so appends stay amortised O(1) while reads stay a volatile read plus an array index.
+   * <br>
+   * {@code ram} is the sum of {@link #ramOf(String)} over the live names. It travels with the snapshot so that it always
+   * describes the names next to it.
    */
-  private record Entries(String[] names, int size, ConcurrentMap<String, Integer> ids) {
+  private record Entries(String[] names, int size, ConcurrentMap<String, Integer> ids, long ram) {
   }
 
-  private volatile Entries entries = new Entries(new String[64], 0, new ConcurrentHashMap<>(1024));
+  private volatile Entries entries = new Entries(new String[64], 0, new ConcurrentHashMap<>(1024), 0L);
   /** Serializes {@link #fenceFixedWidthFloatArrays()}, so concurrent first writers rename the file once. */
   private final    Object  fenceLock = new Object();
 
@@ -271,7 +284,36 @@ public class Dictionary extends PaginatedComponent {
     return labelPos;
   }
 
+  /**
+   * The id of a type or property name. With {@code create} a name not registered yet is added, whatever the dictionary already
+   * holds: it is for the names a schema declares. A name that comes from the content of a record goes through
+   * {@link #getIdByNameForRecord(String)} instead.
+   *
+   * @return the id, or -1 when the name is not registered and {@code create} is false
+   */
   public int getIdByName(final String name, final boolean create) {
+    return getIdByName(name, create, false);
+  }
+
+  /**
+   * The id of a property name used by a record that is being written, registered when the dictionary does not have it yet.
+   *
+   * @throws SchemaException when the name is new and the dictionary already holds what
+   *                         {@link GlobalConfiguration#DICTIONARY_MAX_RAM} allows
+   */
+  public int getIdByNameForRecord(final String name) {
+    return getIdByName(name, true, true);
+  }
+
+  /**
+   * Whether {@link #getIdByNameForRecord(String)} would accept the name now: it is registered already, or there is room for it.
+   */
+  public boolean hasRoomForRecordName(final String name) {
+    final Entries current = entries;
+    return current.ids().containsKey(name) || fits(current, name, maxRamInMB());
+  }
+
+  private int getIdByName(final String name, final boolean create, final boolean limited) {
     if (name == null)
       throw new IllegalArgumentException("Dictionary item name was null");
 
@@ -283,7 +325,7 @@ public class Dictionary extends PaginatedComponent {
       // PROPERTY NAME AND A CREATE PROPERTY DEADLOCKED, AND NO TIMEOUT COULD END IT: A THREAD BLOCKED ON A MONITOR IGNORES THE
       // INTERRUPT. A WRITER TAKES THE READ LOCK AS A DOWNGRADE AND A READER RE-ENTERS ITS OWN, SO THE COMMIT INSIDE IS UNCHANGED.
       // ONLY A NAME NOT SEEN BEFORE PAYS IT: THE LOOKUP ABOVE TAKES NO LOCK
-      pos = database.executeInReadLock(() -> registerName(name));
+      pos = database.executeInReadLock(() -> registerName(name, limited));
 
     if (pos == null)
       return -1;
@@ -294,13 +336,17 @@ public class Dictionary extends PaginatedComponent {
   /**
    * Appends a name the lock-free lookup did not find, under this component's monitor. Callers hold the database read (or write)
    * lock, always taken before the monitor: see {@link #getIdByName(String, boolean)}.
+   *
+   * @param limited whether the name is refused when the dictionary has no room for it, see {@link #getIdByNameForRecord(String)}
    */
-  private Integer registerName(final String name) {
+  private Integer registerName(final String name, final boolean limited) {
     // SYNCHRONIZE THIS BLOCK TO AVOID RACE CONDITIONS WITH RETRIES
     synchronized (this) {
       Entries current = entries;
       Integer pos = current.ids().get(name);
       if (pos == null) {
+        if (limited)
+          checkRoomFor(current, name);
 
         final AtomicInteger newPos = new AtomicInteger();
 
@@ -338,6 +384,40 @@ public class Dictionary extends PaginatedComponent {
   }
 
   /**
+   * Refuses a new name that would take the dictionary past {@link GlobalConfiguration#DICTIONARY_MAX_RAM}. Callers hold this
+   * component's monitor, so the total cannot move between this check and the append.
+   */
+  private void checkRoomFor(final Entries current, final String name) {
+    final long maxMB = maxRamInMB();
+    if (!fits(current, name, maxMB))
+      throw new SchemaException(
+          "Cannot add the property name '" + abbreviate(name) + "' to the schema dictionary of database '" + database.getName()
+              + "': the " + current.size() + " names it holds leave no room for it in " + maxMB
+              + "MB. Use fewer distinct property names, or raise the setting " + GlobalConfiguration.DICTIONARY_MAX_RAM.getKey());
+  }
+
+  private long maxRamInMB() {
+    return database.getConfiguration().getValueAsLong(GlobalConfiguration.DICTIONARY_MAX_RAM);
+  }
+
+  private static boolean fits(final Entries current, final String name, final long maxMB) {
+    // COMPARED IN MB, ROUNDED UP, SO A HUGE SETTING CANNOT OVERFLOW
+    return maxMB <= 0 || (current.ram() + ramOf(name) + 1024 * 1024 - 1) / (1024 * 1024) <= maxMB;
+  }
+
+  /**
+   * What one name counts for against {@link GlobalConfiguration#DICTIONARY_MAX_RAM}. Two bytes per character is what a
+   * {@code String} takes as soon as one of its characters is outside Latin-1, so this is a ceiling and not a measurement.
+   */
+  private static long ramOf(final String name) {
+    return NAME_RAM_OVERHEAD + 2L * name.length();
+  }
+
+  private static String abbreviate(final String name) {
+    return name.length() > 64 ? name.substring(0, 64) + "..." : name;
+  }
+
+  /**
    * Appends one name to the in-RAM view and publishes it, returning the new total. Amortised O(1): see {@link Entries} for why
    * the slot is written before the volatile publish and why that is safe for readers holding either snapshot.
    * <p>
@@ -351,7 +431,7 @@ public class Dictionary extends PaginatedComponent {
       names = Arrays.copyOf(names, names.length * 2);
 
     names[size] = name;
-    entries = new Entries(names, size + 1, current.ids());
+    entries = new Entries(names, size + 1, current.ids(), current.ram() + ramOf(name));
     return size + 1;
   }
 
@@ -443,7 +523,8 @@ public class Dictionary extends PaginatedComponent {
         renamed[oldIndex] = newName;
 
       dictionaryMap.remove(oldName);
-      entries = new Entries(renamed, total, dictionaryMap);
+      entries = new Entries(renamed, total, dictionaryMap,
+          current.ram() + oldIndexes.size() * (ramOf(newName) - ramOf(oldName)));
 
       // REWRITE THE WHOLE DICTIONARY FROM PAGE 0 IN THE SAME ORDER, SO NO ID MOVES. THE TOTAL SIZE CAN SHRINK OR GROW, SO PAGES
       // ARE ADDED AS NEEDED AND THE ONES THE NEW CONTENT NO LONGER REACHES ARE EMPTIED: reload() WALKS EVERY COMMITTED PAGE, AND
@@ -582,7 +663,7 @@ public class Dictionary extends PaginatedComponent {
     final int usable = pageSize - BasePage.PAGE_HEADER_SIZE - DICTIONARY_HEADER_SIZE;
     if (required > usable)
       throw new DatabaseMetadataException(
-          "Dictionary item '" + (name.length() > 64 ? name.substring(0, 64) + "..." : name) + "' needs " + required
+          "Dictionary item '" + abbreviate(name) + "' needs " + required
               + " bytes and cannot fit in a dictionary page of " + pageSize + " bytes (usable " + usable
               + "): a name is never split across pages");
   }
@@ -682,10 +763,13 @@ public class Dictionary extends PaginatedComponent {
       // SPARE CAPACITY SO THE FIRST APPEND AFTER A RELOAD DOES NOT IMMEDIATELY HAVE TO GROW THE ARRAY. reload() RUNS ON THE
       // ROLLBACK AND REPLICATION PATHS, SO APPENDS RIGHT AFTER ONE ARE THE NORMAL CASE RATHER THAN THE EXCEPTION
       final String[] names = new String[Math.max(64, size + (size >> 2))];
-      for (int i = 0; i < size; ++i)
+      long ram = 0L;
+      for (int i = 0; i < size; ++i) {
         names[i] = loaded.get(i);
+        ram += ramOf(names[i]);
+      }
 
-      this.entries = new Entries(names, size, newDictionaryMap);
+      this.entries = new Entries(names, size, newDictionaryMap, ram);
     }
   }
 

@@ -259,7 +259,7 @@ public class FakeArcadeDBServer extends ArcadeDBServer {
 
   /** The deregistration of a database a {@code close database} command closed is recorded as the removal it is. */
   @Override
-  public void removeClosedDatabase(final String databaseName) {
+  public void removeClosedDatabase(final String databaseName, final ServerDatabase closed) {
     removeDatabase(databaseName);
   }
 

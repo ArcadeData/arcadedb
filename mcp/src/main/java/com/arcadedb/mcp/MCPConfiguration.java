@@ -23,6 +23,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.http.RequestOriginPolicy;
 import com.arcadedb.utility.FileUtils;
 
 import java.io.File;
@@ -319,14 +320,7 @@ public class MCPConfiguration implements MCPPermissions {
    * of an origin are.
    */
   public boolean isOriginAllowed(final String origin) {
-    if (origin == null)
-      return false;
-    if (allowedOrigins.contains("*"))
-      return true;
-    for (final String allowed : allowedOrigins)
-      if (allowed.equalsIgnoreCase(origin))
-        return true;
-    return false;
+    return origin != null && RequestOriginPolicy.isListed(allowedOrigins, origin);
   }
 
   /**

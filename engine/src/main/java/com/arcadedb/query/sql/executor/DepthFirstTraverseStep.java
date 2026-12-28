@@ -35,15 +35,19 @@ import static com.arcadedb.schema.Property.RID_PROPERTY;
  */
 public class DepthFirstTraverseStep extends AbstractTraverseStep {
 
-  // Relaxation state so TRAVERSE ... MAXDEPTH d returns the correct d-hop ball. A depth-first walk can reach a node through a long path before a short one; the
+  // Relaxation so TRAVERSE ... MAXDEPTH d returns the correct d-hop ball. A depth-first walk can reach a node through a long path before a short one; the
   // legacy code recorded only that first-arrival depth and gated subtree expansion on it, so when MAXDEPTH fell between the two path lengths a whole subtree was
-  // wrongly pruned and the result became non-monotonic in d (issue #5159). We instead keep the smallest depth seen per node and re-expand it whenever a strictly
-  // shorter path arrives, so every node reachable within d hops is expanded. Nodes are still emitted once. On single-path graphs no relaxation fires, so the walk
-  // is byte-for-byte identical to before.
-  private final Map<RID, Integer> bestDepthByRid = new HashMap<>();
+  // wrongly pruned and the result became non-monotonic in d (issue #5159). We instead keep the smallest depth seen per node (AbstractTraverseStep.improvesDepth)
+  // and re-expand it whenever a strictly shorter path arrives, so every node reachable within d hops is expanded. Nodes are still emitted once. On single-path
+  // graphs no relaxation fires, so the walk is byte-for-byte identical to before.
+  // Only a depth-sensitive walk (AbstractTraverseStep.depthSensitive) relaxes. In any other one the first visit of a node expands everything it reaches, so a
+  // shorter path would re-walk a subtree emitted already, quadratic on a chain with shortcuts (issue #14763): such a walk expands a node once and keeps no depth.
+  // Its rows, their order, $depth and $path are the same, because the depths in the stack never decrease towards the top: a shorter path can only reach a node
+  // that was emitted already, never one still queued.
+  // The emitted set is kept in both: an entry point that is a projection row with a @rid column is queued even when its record was visited.
   // Same rationale as AbstractTraverseStep.traversed (issue #7480): a plain RidHashSet keys every lightweight edge
   // of a type to the same (bucket, placeholder position) pair, so this second dedup point needs the same fallback.
-  private final EdgeIdentitySet   emitted        = new EdgeIdentitySet();
+  private final EdgeIdentitySet emitted = new EdgeIdentitySet();
 
   public DepthFirstTraverseStep(final List<TraverseProjectionItem> projections, final WhereClause whileClause, final PInteger maxDepth,
       final CommandContext context) {
@@ -65,28 +69,31 @@ public class DepthFirstTraverseStep extends AbstractTraverseStep {
 
       ((ResultInternal) item).setMetadata("$depth", 0);
 
-      final List stack = new ArrayList();
-      item.getIdentity().ifPresent(x -> stack.add(x));
+      TraverseHops stack = TraverseHops.emptyStack();
+      if (item.getIdentity().isPresent())
+        stack = stack.with(item.getIdentity().get());
       ((ResultInternal) item).setMetadata("$stack", stack);
 
-      final List<Identifiable> path = new ArrayList<>();
+      TraverseHops path = TraverseHops.emptyPath();
       if (item.getIdentity().isPresent()) {
-        path.add(item.getIdentity().get());
+        path = path.with(item.getIdentity().get());
       } else if (item.getProperty(RID_PROPERTY) != null) {
-        path.add(item.getProperty(RID_PROPERTY));
+        path = path.with(item.getProperty(RID_PROPERTY));
       }
       ((ResultInternal) item).setMetadata("$path", path);
 
-      if (item.isElement() && !traversed.contains(item.getElement().get().getIdentity())) {
+      // A record an earlier block reached through a path of d hops is still an entry point of the block it belongs to, where a depth-sensitive walk starts it at
+      // depth 0 (issue #15109, see startsAWalk); emitted keeps its first emission only
+      if (item.isElement() && startsAWalk(item.getElement().get().getIdentity())) {
         final RID rid = item.getElement().get().getIdentity();
         tryAddEntryPointAtTheEnd(item, context);
         markTraversed(rid);
-        bestDepthByRid.put(rid, 0);
       } else if (item.getProperty(RID_PROPERTY) instanceof Identifiable) {
         final RID rid = ((Identifiable) item.getProperty(RID_PROPERTY)).getIdentity();
         tryAddEntryPointAtTheEnd(item, context);
         markTraversed(rid);
-        bestDepthByRid.put(rid, 0);
+        if (depthSensitive)
+          setBestDepth(rid, 0);
       }
     }
   }
@@ -100,8 +107,8 @@ public class DepthFirstTraverseStep extends AbstractTraverseStep {
 
       // A strictly shorter path to this node was found after this copy was queued: a better-depth copy is (or was) in the queue, so this one is stale. Skipping it
       // avoids both a duplicate emission and a redundant (deeper) expansion; the better copy carries the correct depth and re-expands the subtree.
-      if (rid != null) {
-        final Integer best = bestDepthByRid.get(rid);
+      if (depthSensitive && rid != null) {
+        final Integer best = bestDepth(rid);
         if (best != null && depth > best) {
           releaseFrontier(item);
           return;
@@ -119,12 +126,12 @@ public class DepthFirstTraverseStep extends AbstractTraverseStep {
       if (this.maxDepth == null || this.maxDepth.getValue().intValue() > depth)
         for (final TraverseProjectionItem proj : projections) {
           final Object nextStep = proj.execute(item, context);
-          addNextEntryPoints(nextStep, depth + 1, (List) item.getMetadata("$path"), (List) item.getMetadata("$stack"), context);
+          addNextEntryPoints(nextStep, depth + 1, (TraverseHops) item.getMetadata("$path"), (TraverseHops) item.getMetadata("$stack"), context);
         }
     }
   }
 
-  private void addNextEntryPoints(final Object nextStep, final int depth, final List<Identifiable> path, final List<Identifiable> stack,
+  private void addNextEntryPoints(final Object nextStep, final int depth, final TraverseHops path, final TraverseHops stack,
       final CommandContext context) {
     if (nextStep instanceof Identifiable identifiable)
       addNextEntryPoint(identifiable, depth, path, stack, context);
@@ -133,87 +140,55 @@ public class DepthFirstTraverseStep extends AbstractTraverseStep {
     else if (nextStep instanceof Map map)
       addNextEntryPoints(map.values().iterator(), depth, path, stack, context);
     else if (nextStep instanceof Result result)
-      addNextEntryPoint(result, depth, path, stack, context);
+      addNextEntryPoint(result, depth, path, context);
   }
 
-  private void addNextEntryPoints(final Iterator nextStep, final int depth, final List<Identifiable> path, final List<Identifiable> stack,
+  private void addNextEntryPoints(final Iterator nextStep, final int depth, final TraverseHops path, final TraverseHops stack,
       final CommandContext context) {
     while (nextStep.hasNext())
       addNextEntryPoints(nextStep.next(), depth, path, stack, context);
   }
 
-  private void addNextEntryPoint(final Identifiable nextStep, final int depth, final List<Identifiable> path, final List<Identifiable> stack,
+  private void addNextEntryPoint(final Identifiable nextStep, final int depth, final TraverseHops path, final TraverseHops stack,
       final CommandContext context) {
-    if (!improvesDepth(nextStep.getIdentity(), depth))
+    if (!startsAHop(nextStep.getIdentity(), depth))
       return;
 
     final TraverseResult res = new TraverseResult((Document) nextStep.getRecord());
     res.depth = depth;
     res.setMetadata("$depth", depth);
 
-    final List<Identifiable> newPath = new ArrayList<>(path);
-    newPath.add(res.getIdentity().get());
-    res.setMetadata("$path", newPath);
-
-    final List newStack = new ArrayList();
-    newStack.add(res.getIdentity().get());
-    newStack.addAll(stack);
-    //    for (int i = 0; i < newPath.size(); i++) {
-    //      newStack.offerLast(newPath.get(i));
-    //    }
-    res.setMetadata("$stack", newStack);
+    res.setMetadata("$path", path.with(res.getIdentity().get()));
+    res.setMetadata("$stack", stack.with(res.getIdentity().get()));
 
     tryAddEntryPoint(res, context);
   }
 
-  private void addNextEntryPoint(final Result nextStep, final int depth, final List<Identifiable> path, final List<Identifiable> stack,
+  private void addNextEntryPoint(final Result nextStep, final int depth, final TraverseHops path,
       final CommandContext context) {
     if (!nextStep.isElement())
       return;
 
-    if (!improvesDepth(nextStep.getElement().get().getIdentity(), depth))
+    if (!startsAHop(nextStep.getElement().get().getIdentity(), depth))
       return;
 
     if (nextStep instanceof TraverseResult result) {
       result.depth = depth;
       result.setMetadata("$depth", depth);
-      final List<Identifiable> newPath = new ArrayList<>(path);
-      nextStep.getIdentity().ifPresent(x -> newPath.add(x.getIdentity()));
+      final TraverseHops newPath = nextStep.getIdentity().isPresent() ? path.with(nextStep.getIdentity().get().getIdentity()) : path;
       result.setMetadata("$path", newPath);
-
-      final List reverseStack = new ArrayList(newPath);
-      Collections.reverse(reverseStack);
-      final List newStack = new ArrayList(reverseStack);
-      result.setMetadata("$stack", newStack);
+      result.setMetadata("$stack", newPath.reversed());
 
       tryAddEntryPoint(nextStep, context);
     } else {
       final TraverseResult res = new TraverseResult(nextStep.getElement().get());
       res.depth = depth;
       res.setMetadata("$depth", depth);
-      final List<Identifiable> newPath = new ArrayList<>(path);
-      nextStep.getIdentity().ifPresent(x -> newPath.add(x.getIdentity()));
+      final TraverseHops newPath = nextStep.getIdentity().isPresent() ? path.with(nextStep.getIdentity().get().getIdentity()) : path;
       res.setMetadata("$path", newPath);
-
-      final List reverseStack = new ArrayList(newPath);
-      Collections.reverse(reverseStack);
-      final List newStack = new ArrayList(reverseStack);
-      res.setMetadata("$stack", newStack);
+      res.setMetadata("$stack", newPath.reversed());
       tryAddEntryPoint(res, context);
     }
-  }
-
-  /**
-   * Records {@code depth} as the new best (smallest) depth for {@code rid} when it strictly improves on any previously seen depth, returning true so the caller
-   * queues the node for (re-)expansion. Returns false when a path of equal or smaller depth was already recorded, leaving the queue untouched. This relaxation is
-   * what keeps MAXDEPTH monotonic: a node first reached through a long path is re-queued (and its subtree re-expanded) once a shorter path arrives.
-   */
-  private boolean improvesDepth(final RID rid, final int depth) {
-    final Integer prev = bestDepthByRid.get(rid);
-    if (prev != null && prev <= depth)
-      return false;
-    bestDepthByRid.put(rid, depth);
-    return true;
   }
 
   private void tryAddEntryPoint(final Result res, final CommandContext context) {
@@ -240,10 +215,10 @@ public class DepthFirstTraverseStep extends AbstractTraverseStep {
       markTraversed(((Identifiable) res.getProperty(RID_PROPERTY)).getIdentity());
   }
 
-  /** A record visited also takes an entry of {@link #bestDepthByRid} (a hash entry, its RID, its depth) and one of {@link #emitted}. */
+  /** A record visited also takes one entry of {@link #emitted} and, in a depth-sensitive walk, one of the best-depth map. */
   @Override
   protected int visitedEntryBytes() {
-    return 2 * VISITED_ENTRY_BYTES + HeapEstimator.HASH_ENTRY_BYTES + 3 * HeapEstimator.OBJECT_BYTES;
+    return depthSensitive ? DEPTH_TRACKED_ENTRY_BYTES : 2 * VISITED_ENTRY_BYTES;
   }
 
   @Override

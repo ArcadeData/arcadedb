@@ -24,6 +24,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexCursorEntry;
@@ -53,10 +54,10 @@ import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.logging.Level;
 import java.util.regex.Pattern;
-import java.util.regex.PatternSyntaxException;
 
 /**
  * Executes Lucene queries against an LSMTreeFullTextIndex.
@@ -104,6 +105,13 @@ public class FullTextQueryExecutor {
    */
   static final int PURE_NEGATIVE_WARN_THRESHOLD = 100_000;
 
+  /** {@link RecordCheck#decide}: the record does not match the query. */
+  static final byte NO        = 0;
+  /** {@link RecordCheck#decide}: the record matches the query. */
+  static final byte YES       = 1;
+  /** {@link RecordCheck#decide}: the postings of the record do not tell. */
+  static final byte UNDECIDED = 2;
+
   /** Characters of keys measured against a fuzzy term between two checks of the work guard (see {@link #chargeCharacters}). */
   private static final int GUARD_CHARACTERS_PER_CHECK = 65_536;
 
@@ -124,10 +132,11 @@ public class FullTextQueryExecutor {
   /** Decides the matches on their RIDs before they are scored, or null to keep every match (issue #9909). */
   private final RIDFilter              ridFilter;
   /**
-   * Per fuzzy clause, the stored keys it expands to, chosen across every bucket of the type by {@link #selectFuzzyExpansions}; or
-   * null, and for a clause the map does not hold, the clause chooses them in this bucket alone (issue #12462).
+   * Per fuzzy clause, the terms of this bucket it expands to, with their postings, chosen across every bucket searched by
+   * {@link #selectFuzzyExpansions}; or null, and for a clause the map does not hold, the clause chooses them in this bucket alone
+   * (issues #12462 and #12523).
    */
-  private       Map<FuzzyQuery, Set<String>> chosenFuzzyExpansions;
+  private       Map<FuzzyQuery, List<FuzzyExpansion>> chosenFuzzyExpansions;
 
   // BM25 scoring (issue #4687): the positive scoring tokens collected during matching, mapped to their field boost. Populated
   // only when the index uses BM25 similarity and only for positive clauses (never for MUST_NOT exclusion). A new executor is
@@ -152,6 +161,28 @@ public class FullTextQueryExecutor {
   private static final AtomicLong lastExpansionWarnMs        = new AtomicLong(0L);
   // Same 60s throttle for the pure-negative full-index-scan WARNING (also JVM-wide / shared across indexes).
   private static final AtomicLong lastPureNegativeWarnMs     = new AtomicLong(0L);
+
+  // Test-only: the postings the walks of the index read, added once per walk. Nothing in production reads it; it exists so a
+  // regression test can assert a fuzzy clause reads its postings once (issue #12523). Safe to assert on only because this module's
+  // tests run sequentially in one fork, as FullTextSearch's own test counter.
+  private static final AtomicLong postingsRead = new AtomicLong();
+
+  /** The order {@link #collectFuzzyMatches} matches the expansions in: the escaped keys first, then the plain ones, in key order. */
+  private static final Comparator<FuzzyExpansion> INDEX_WALK_ORDER = (a, b) -> {
+    final boolean aEscaped = isEscapedKey(a.key());
+    final boolean bEscaped = isEscapedKey(b.key());
+    if (aEscaped != bEscaped)
+      return aEscaped ? -1 : 1;
+    return compareCodePoints(a.key(), b.key());
+  };
+
+  static long getPostingsReadForTesting() {
+    return postingsRead.get();
+  }
+
+  static void resetPostingsReadForTesting() {
+    postingsRead.set(0L);
+  }
 
   /**
    * Bucket-local documents that satisfy a parsed query, plus the positive terms that contribute to BM25 scoring. The match set
@@ -199,14 +230,14 @@ public class FullTextQueryExecutor {
   }
 
   /**
-   * Makes each fuzzy clause expand to the terms chosen for it across the buckets of the type (see {@link #selectFuzzyExpansions}),
-   * rather than to the best ones of this bucket alone: the cap on the expansions is the type's, as it is the whole index's in
-   * Lucene (issue #12462).
+   * Makes each fuzzy clause expand to the terms chosen for it across the buckets searched (see {@link #selectFuzzyExpansions}),
+   * rather than to the best ones of this bucket alone: the cap on the expansions is the one of the whole search, as it is the whole
+   * index's in Lucene (issues #12462 and #12478). The selection carries the postings of the chosen terms, so they are not read again.
    *
-   * @param expansions per fuzzy clause the stored keys it expands to, or null to choose them in this bucket
+   * @param selection the expansions chosen for the query, or null to choose them in this bucket
    */
-  FullTextQueryExecutor withFuzzyExpansions(final Map<FuzzyQuery, Set<String>> expansions) {
-    this.chosenFuzzyExpansions = expansions;
+  FullTextQueryExecutor withFuzzyExpansions(final FuzzySelection selection) {
+    this.chosenFuzzyExpansions = selection != null ? selection.of(index) : null;
     return this;
   }
 
@@ -387,6 +418,305 @@ public class FullTextQueryExecutor {
       };
     }
     return null;
+  }
+
+  /**
+   * What the index would write for one record: the stored keys of its postings, and the indexed values they come from, one array per
+   * key {@link com.arcadedb.database.DocumentIndexer#forEachIndexKey} hands out, which a phrase is looked for in.
+   */
+  static final class RecordImage {
+    final Set<String>    keys   = new HashSet<>();
+    final List<Object[]> values = new ArrayList<>(1);
+
+    void clear() {
+      keys.clear();
+      values.clear();
+    }
+  }
+
+  /**
+   * Decides whether one record matches a query, clause by clause as {@link #collectMatches} decides it on the index, from what the
+   * index would write for the record (issue #16074). Unlike {@link RecordMatcher}, which the scorer of a record needs exact and
+   * gives up on otherwise, it decides every clause: a prefix, a wildcard, a fuzzy term and a regexp on the keys of the record, a
+   * phrase on the positions of its tokens, and a group made only of MUST_NOT clauses by exclusion.
+   */
+  @FunctionalInterface
+  interface RecordCheck {
+    /** @return {@link #YES}, {@link #NO} or {@link #UNDECIDED} */
+    byte decide(RecordImage record);
+  }
+
+  /**
+   * The terms a fuzzy clause expands to across the buckets searched: their stored keys, the cap of the clause, and the worst of them
+   * once the cap is reached.
+   */
+  record FuzzyChoice(Set<String> keys, int max, FuzzyExpansion worst) {
+    /**
+     * Whether a term of a record is one the clause matches: one of the terms chosen, or one that would be chosen were the record in
+     * the index. A record read after the index was (a commit in between, or older pages of a REPEATABLE_READ transaction) can hold a
+     * term the index did not have then.
+     */
+    boolean holds(final String key, final String token, final float boost) {
+      return keys.contains(key) || keys.size() < max || BEST_EXPANSION_FIRST.compare(new FuzzyExpansion(key, token, boost, null),
+          worst) < 0;
+    }
+  }
+
+  /**
+   * For every fuzzy clause of a query, the terms it expands to across {@code bucketIndexes}, chosen as
+   * {@link #selectFuzzyExpansions} chooses them for a search over those buckets, and as a single bucket chooses its own.
+   */
+  static Map<FuzzyQuery, FuzzyChoice> chooseFuzzyTerms(final List<LSMTreeFullTextIndex> bucketIndexes, final String queryText,
+      final WorkGuard guard, final List<String> restrictedFields) {
+    final List<FullTextQueryExecutor> executors = new ArrayList<>(bucketIndexes.size());
+    final List<List<FuzzyQuery>> clausesByBucket = new ArrayList<>(bucketIndexes.size());
+    final Map<FuzzyQuery, Integer> caps = new LinkedHashMap<>();
+    for (final LSMTreeFullTextIndex ftIndex : bucketIndexes) {
+      final FullTextQueryExecutor executor = new FullTextQueryExecutor(ftIndex, guard, restrictedFields, null);
+      final List<FuzzyQuery> clauses = new ArrayList<>();
+      collectFuzzyQueries(executor.parseQuery(queryText), clauses);
+      executors.add(executor);
+      clausesByBucket.add(clauses);
+      for (final FuzzyQuery clause : clauses)
+        caps.merge(clause, executor.maxExpansions(), Math::max);
+    }
+
+    final Map<FuzzyQuery, FuzzyChoice> choices = new HashMap<>();
+    for (final Map.Entry<FuzzyQuery, Integer> clause : caps.entrySet()) {
+      final int max = clause.getValue();
+      final Map<String, FuzzyExpansion> union = new HashMap<>();
+      for (int i = 0; i < executors.size(); i++)
+        if (clausesByBucket.get(i).contains(clause.getKey()))
+          for (final FuzzyExpansion expansion : executors.get(i).fuzzyExpansions(clause.getKey(), max))
+            // the postings are not kept: only the terms are asked for
+            union.putIfAbsent(expansion.key(), new FuzzyExpansion(expansion.key(), expansion.token(), expansion.boost(), null));
+      final List<FuzzyExpansion> ranked = new ArrayList<>(union.values());
+      ranked.sort(BEST_EXPANSION_FIRST);
+      final int chosen = Math.min(ranked.size(), max);
+      final Set<String> keys = HashSet.newHashSet(chosen);
+      for (int i = 0; i < chosen; i++)
+        keys.add(ranked.get(i).key());
+      choices.put(clause.getKey(), new FuzzyChoice(keys, max, chosen == max && chosen > 0 ? ranked.get(chosen - 1) : null));
+    }
+    return choices;
+  }
+
+  /**
+   * The query as {@link #collectMatches} decides it, for one record at a time (issue #16074).
+   *
+   * @param fuzzyChoices answers the terms the fuzzy clauses of the query expand to (see {@link #chooseFuzzyTerms}), asked only once
+   *                     a record holds a term within the edits of one of them
+   */
+  RecordCheck recordCheck(final String queryString, final Supplier<Map<FuzzyQuery, FuzzyChoice>> fuzzyChoices) {
+    resetState();
+    return recordCheck(parseQuery(queryString), fuzzyChoices);
+  }
+
+  private RecordCheck recordCheck(final Query query, final Supplier<Map<FuzzyQuery, FuzzyChoice>> fuzzyChoices) {
+    if (query instanceof final BooleanQuery bq) {
+      final List<RecordCheck> exclusions = new ArrayList<>();
+      final List<RecordCheck> musts = new ArrayList<>();
+      final List<RecordCheck> shoulds = new ArrayList<>();
+      for (final BooleanClause clause : bq.clauses()) {
+        // collectMatches ignores a FILTER clause
+        if (clause.occur() == BooleanClause.Occur.FILTER)
+          continue;
+        final RecordCheck check = recordCheck(clause.query(), fuzzyChoices);
+        switch (clause.occur()) {
+          case MUST_NOT -> exclusions.add(check);
+          case MUST -> musts.add(check);
+          default -> shoulds.add(check);
+        }
+      }
+      if (musts.isEmpty() && shoulds.isEmpty() && exclusions.isEmpty())
+        return record -> NO;
+      // as collectMatches decides a group: its MUST clauses, or else one of its SHOULD clauses, or else every indexed record, and
+      // none of its MUST_NOT clauses. A clause the record does not decide leaves the group undecided unless another clause settles it
+      return record -> {
+        byte answer;
+        if (!musts.isEmpty()) {
+          answer = YES;
+          for (final RecordCheck must : musts) {
+            final byte decided = must.decide(record);
+            if (decided == NO)
+              return NO;
+            if (decided == UNDECIDED)
+              answer = UNDECIDED;
+          }
+        } else if (!shoulds.isEmpty()) {
+          answer = NO;
+          for (int i = 0; i < shoulds.size() && answer != YES; i++) {
+            final byte decided = shoulds.get(i).decide(record);
+            if (decided != NO)
+              answer = decided;
+          }
+          if (answer == NO)
+            return NO;
+        } else
+          // every record the index holds: one without a posting (a value that analyzes to no token) is not told by its postings
+          answer = record.keys.isEmpty() ? UNDECIDED : YES;
+        for (final RecordCheck exclusion : exclusions) {
+          final byte decided = exclusion.decide(record);
+          if (decided == YES)
+            return NO;
+          if (decided == UNDECIDED)
+            answer = UNDECIDED;
+        }
+        return answer;
+      };
+    }
+    if (query instanceof final BoostQuery bq)
+      return recordCheck(bq.getQuery(), fuzzyChoices);
+    if (query instanceof final TermQuery tq) {
+      final String key = storedKey(tq.getTerm().field(), tq.getTerm().text());
+      return record -> record.keys.contains(key) ? YES : NO;
+    }
+    if (query instanceof final PhraseQuery pq)
+      return phraseCheck(pq);
+    if (query instanceof final PrefixQuery pq) {
+      final String field = pq.getPrefix().field();
+      final String prefix = normalizeText(field, pq.getPrefix().text());
+      return prefix.isEmpty() ? record -> NO : tokenCheck(field, prefix, token -> true);
+    }
+    if (query instanceof final WildcardClause wc) {
+      final String field = wc.getTerm().field();
+      final String pattern = normalizeText(field, wc.getTerm().text());
+      return pattern.isEmpty() ? record -> NO : regexCheck(field, extractLiteralPrefix(pattern), wildcardToRegex(pattern));
+    }
+    if (query instanceof final RegexpClause rc) {
+      final String field = rc.getTerm().field();
+      final String asWritten = rc.getTerm().text();
+      final String regexText = FullTextQueryParsers.foldRegexpLiterals(asWritten, literal -> normalizeText(field, literal));
+      return regexText.isEmpty() ? record -> NO : regexCheck(field, "", FullTextQueryParsers.compileRegexp(regexText, asWritten));
+    }
+    if (query instanceof final FuzzyQuery fq)
+      return fuzzyCheck(fq, fuzzyChoices);
+    // collectMatches answers nothing for any other clause; a record is not dropped for a clause this check does not know
+    return record -> UNDECIDED;
+  }
+
+  /** The key {@link LSMTreeFullTextIndex#getPostings a term} is looked up under, as the index stores it: a property with COLLATE CI folds its case. */
+  private String storedKey(final String field, final String text) {
+    return String.valueOf(index.storedPosting(buildSearchKey(field, text)));
+  }
+
+  /** {@link #collectPhraseMatches} for one record: every term among its keys, then at the positions of the phrase in a value. */
+  private RecordCheck phraseCheck(final PhraseQuery query) {
+    final Term[] terms = query.getTerms();
+    if (terms.length == 0)
+      return record -> NO;
+    final String[] phraseKeys = new String[terms.length];
+    for (int i = 0; i < terms.length; i++)
+      phraseKeys[i] = storedKey(terms[i].field(), terms[i].text());
+
+    final String field = terms[0].field();
+    final int property = isUnqualified(field) ? -1 : propertyNames.indexOf(storedField(field));
+    // one term has no position to hold, and a qualifier naming no indexed property is left to its keys, as keepPhraseMatches does
+    final boolean keysOnly = terms.length == 1 || property < 0 && !isUnqualified(field);
+    final PhrasePositions phrase = keysOnly ? null : new PhrasePositions(query);
+    final Analyzer valueAnalyzer = keysOnly ? null : phraseAnalyzer(property);
+    return record -> {
+      for (final String key : phraseKeys)
+        if (!record.keys.contains(key))
+          return NO;
+      if (keysOnly)
+        return YES;
+      for (final Object[] values : record.values)
+        if (holdsPhrase(phrase, property, valueAnalyzer, values))
+          return YES;
+      return NO;
+    };
+  }
+
+  /**
+   * The one walk of the prefix, wildcard and regexp clauses, for one record: whether one of its keys is a token of the clause's field
+   * that starts with {@code prefix} and passes {@code matcher}, read as {@link #matchTokens} reads the keys of the index.
+   */
+  private RecordCheck tokenCheck(final String field, final String prefix, final Predicate<String> matcher) {
+    final String fieldPrefix = fieldPrefix(field);
+    if (!fieldPrefix.isEmpty()) {
+      final String searchPrefix = fieldPrefix + prefix;
+      return record -> {
+        for (final String key : record.keys)
+          if (key.startsWith(searchPrefix) && matcher.test(key.substring(fieldPrefix.length())))
+            return YES;
+        return NO;
+      };
+    }
+    return record -> {
+      for (final String key : record.keys) {
+        final String token = FullTextKeys.unqualifiedToken(propertyNames, key);
+        if (token != null && token.startsWith(prefix) && matcher.test(token))
+          return YES;
+      }
+      return NO;
+    };
+  }
+
+  /**
+   * {@link #tokenCheck} with a pattern the statement wrote, each record under a deadline of its own as long as the one the search had
+   * for the whole index. A pattern that runs past it is not tried on the records that follow: they are left undecided, so what the
+   * check may cost in all is one deadline more than the tokens it decided.
+   */
+  private RecordCheck regexCheck(final String field, final String prefix, final Pattern regex) {
+    final long timeout = GlobalConfiguration.COMMAND_REGEX_TIMEOUT.getValueAsLong(index.getDatabase());
+    final long[] deadline = new long[1];
+    final boolean[] gaveUp = new boolean[1];
+    final RecordCheck check = tokenCheck(field, prefix, token -> TimeBoundRegex.matchesUntil(regex, token, deadline[0]));
+    return record -> {
+      if (gaveUp[0])
+        return UNDECIDED;
+      deadline[0] = TimeBoundRegex.newDeadline(timeout);
+      try {
+        return check.decide(record);
+      } catch (final TimeoutException e) {
+        gaveUp[0] = true;
+        return UNDECIDED;
+      }
+    };
+  }
+
+  /**
+   * {@link #collectFuzzyMatches} for one record: one of its keys is a term within the edits of the clause, read as
+   * {@link #fuzzyExpansions} reads the keys of the index, and among the terms the clause expands to (see {@link FuzzyChoice#holds}).
+   */
+  private RecordCheck fuzzyCheck(final FuzzyQuery query, final Supplier<Map<FuzzyQuery, FuzzyChoice>> fuzzyChoices) {
+    final String term = normalizeText(query.getTerm().field(), query.getTerm().text());
+    if (term.isEmpty())
+      return record -> NO;
+
+    final String requiredPrefix = term.substring(0, Math.min(query.getPrefixLength(), term.length()));
+    final String fieldPrefix = fieldPrefix(query.getTerm().field());
+    final String searchPrefix = fieldPrefix + requiredPrefix;
+    final int[] termPoints = codePointsOf(term);
+    final int maxEdits = query.getMaxEdits();
+    final boolean transpositions = query.getTranspositions();
+    return record -> {
+      FuzzyChoice choice = null;
+      for (final String key : record.keys) {
+        final String token;
+        if (!fieldPrefix.isEmpty())
+          token = key.startsWith(searchPrefix) ? key.substring(fieldPrefix.length()) : null;
+        else {
+          final String unqualified = FullTextKeys.unqualifiedToken(propertyNames, key);
+          token = unqualified != null && unqualified.startsWith(requiredPrefix) ? unqualified : null;
+        }
+        if (token == null)
+          continue;
+        final int distance = fuzzyDistance(token, termPoints, transpositions, maxEdits);
+        if (distance > maxEdits)
+          continue;
+        if (choice == null) {
+          choice = fuzzyChoices.get().get(query);
+          if (choice == null)
+            // no bucket searched parses the clause: nothing tells which terms it expands to
+            return UNDECIDED;
+        }
+        if (choice.holds(key, token, fuzzyBoost(token, distance, termPoints.length)))
+          return YES;
+      }
+      return NO;
+    };
   }
 
   /**
@@ -686,7 +1016,8 @@ public class FullTextQueryExecutor {
     } else if (query instanceof final RegexpClause rc) {
       collectRegexpMatches(rc, scoreMap);
     }
-    // Other Lucene query types (e.g., TermRangeQuery) are intentionally ignored.
+    // A range and the match-all clause never get here: FullTextQueryParsers.checkTree refuses them when the query is parsed, as they
+    // cannot be answered and a clause that is dropped changes the answer (issue #14147). Other Lucene query types are ignored.
   }
 
   /**
@@ -959,9 +1290,7 @@ public class FullTextQueryExecutor {
       return;
 
     final PhrasePositions phrase = new PhrasePositions(query);
-    // a phrase qualified to a property with an analyzer of its own was indexed, and is matched, with it (issue #12163)
-    final Analyzer propertyAnalyzer = property >= 0 ? index.getPropertyAnalyzer(propertyNames.get(property)) : null;
-    final Analyzer valueAnalyzer = propertyAnalyzer != null ? propertyAnalyzer : index.getIndexAnalyzer();
+    final Analyzer valueAnalyzer = phraseAnalyzer(property);
     final DatabaseInternal database = index.getDatabase();
     candidates.removeIf(rid -> {
       tick();
@@ -977,12 +1306,31 @@ public class FullTextQueryExecutor {
         return true;
       final boolean[] found = new boolean[1];
       database.getIndexer().forEachIndexKey(index, document, keys -> {
-        for (int i = 0; i < keys.length && !found[0]; i++)
-          if ((property < 0 || property == i) && keys[i] != null)
-            found[0] = phrase.matches(LSMTreeFullTextIndex.tokenPositions(valueAnalyzer, keys[i], phrase.terms()), this::tick);
+        if (!found[0])
+          found[0] = holdsPhrase(phrase, property, valueAnalyzer, keys);
       });
       return !found[0];
     });
+  }
+
+  /**
+   * The analyzer the values a phrase is looked for in were indexed with: the property's own for a phrase qualified to a property
+   * that has one (issue #12163), the index analyzer otherwise.
+   *
+   * @param property the position of the property the phrase is qualified to, or -1 for an unqualified phrase
+   */
+  private Analyzer phraseAnalyzer(final int property) {
+    final Analyzer propertyAnalyzer = property >= 0 ? index.getPropertyAnalyzer(propertyNames.get(property)) : null;
+    return propertyAnalyzer != null ? propertyAnalyzer : index.getIndexAnalyzer();
+  }
+
+  /** Whether one of the indexed values of a record holds the phrase: the value of {@code property}, or any of them for -1. */
+  private boolean holdsPhrase(final PhrasePositions phrase, final int property, final Analyzer valueAnalyzer, final Object[] values) {
+    for (int i = 0; i < values.length; i++)
+      if ((property < 0 || property == i) && values[i] != null && phrase.matches(
+          LSMTreeFullTextIndex.tokenPositions(valueAnalyzer, values[i], phrase.terms()), this::tick))
+        return true;
+    return false;
   }
 
   /**
@@ -1108,30 +1456,40 @@ public class FullTextQueryExecutor {
 
   /**
    * Matches the terms a fuzzy clause expands to: at most {@link FullTextIndexMetadata#getFuzzyMaxExpansions()} of them, the best
-   * ones as Lucene's FuzzyQuery ranks them (see {@link #BEST_EXPANSION_FIRST}), chosen across the type when the coordinator chose
-   * them (see {@link #withFuzzyExpansions}) and in this bucket otherwise (issue #12462).
+   * ones as Lucene's FuzzyQuery ranks them (see {@link #BEST_EXPANSION_FIRST}), chosen across the buckets searched when the
+   * coordinator chose them (see {@link #withFuzzyExpansions}) and in this bucket otherwise (issue #12462). The walk that chose them
+   * kept their postings, which are matched from there instead of from a second walk of the index (issue #12477).
    */
   private void collectFuzzyMatches(final FuzzyQuery query, final Map<RID, AtomicInteger> scoreMap) {
-    Set<String> expansions = chosenFuzzyExpansions != null ? chosenFuzzyExpansions.get(query) : null;
+    List<FuzzyExpansion> expansions = chosenFuzzyExpansions != null ? chosenFuzzyExpansions.get(query) : null;
     if (expansions == null)
-      expansions = keysOf(fuzzyExpansions(query, maxExpansions()));
+      expansions = fuzzyExpansions(query, maxExpansions());
     if (expansions.isEmpty())
       return;
 
-    // The walk spans the chosen keys only, and decides each posting with one lookup rather than one edit distance. The span is
-    // bounded in the index's own key order (unsigned UTF-8 bytes, i.e. code points), not in String's UTF-16 order. An escaped key
-    // (see FullTextKeys, issue #12162) sorts before every letter: one span over both kinds of key would also read every key between
-    // an escaped one and the last plain one, so each kind is walked over its own span
-    final TreeSet<String> escaped = new TreeSet<>(FullTextQueryExecutor::compareCodePoints);
-    final TreeSet<String> plain = new TreeSet<>(FullTextQueryExecutor::compareCodePoints);
-    for (final String key : expansions)
-      (!key.isEmpty() && key.charAt(0) == FullTextKeys.ESCAPE ? escaped : plain).add(key);
+    // In the order a walk of the index meets them, which decides which terms still score once the query reaches
+    // MAX_EXPANDED_SCORING_TERMS: the escaped keys (see FullTextKeys, issue #12162), then the plain ones, each in key order
+    final List<FuzzyExpansion> ordered = new ArrayList<>(expansions);
+    ordered.sort(INDEX_WALK_ORDER);
 
     final float boost = boostFor(query.getTerm().field());
-    if (!escaped.isEmpty())
-      iterateAndMatch(escaped.first(), escaped.last(), expansions::contains, scoreMap, boost);
-    if (!plain.isEmpty())
-      iterateAndMatch(plain.first(), plain.last(), expansions::contains, scoreMap, boost);
+    for (final FuzzyExpansion expansion : ordered) {
+      recordScoringToken(expansion.key(), boost);
+      long live = 0L;
+      for (final RID rid : expansion.postings()) {
+        tick();
+        // Deletion markers carry a negative bucket id and must not inflate the document frequency
+        if (rid.getBucketId() >= 0)
+          ++live;
+        if (!tokensOnly)
+          scoreMap.computeIfAbsent(rid, k -> new AtomicInteger(0)).incrementAndGet();
+      }
+      recordDocumentFrequency(expansion.key(), live);
+    }
+  }
+
+  private static boolean isEscapedKey(final String key) {
+    return !key.isEmpty() && key.charAt(0) == FullTextKeys.ESCAPE;
   }
 
   /** The most terms a fuzzy clause expands to (issue #12462): Lucene's FuzzyQuery default unless the index sets its own. */
@@ -1141,9 +1499,42 @@ public class FullTextQueryExecutor {
 
   /**
    * One indexed term a fuzzy clause matches: its stored key, the token the edit distance was measured on (the key without its field
-   * prefix), and the boost Lucene's FuzzyTermsEnum gives it, which is what ranks the expansions.
+   * prefix), the boost Lucene's FuzzyTermsEnum gives it, which is what ranks the expansions, and the postings of the bucket under
+   * the key, kept by the walk that chose it so the matching does not read them again (issue #12477).
    */
-  record FuzzyExpansion(String key, String token, float boost) {
+  record FuzzyExpansion(String key, String token, float boost, RID[] postings) {
+  }
+
+  /**
+   * The terms every fuzzy clause of a query expands to, chosen once across all the buckets a search walks (the buckets of one type,
+   * or those of every type of a logical index), with the postings each bucket holds under them (issues #12462, #12477, #12478).
+   */
+  static final class FuzzySelection {
+    /** Nothing chosen across buckets: each bucket chooses the expansions of its clauses itself. */
+    static final FuzzySelection NONE = new FuzzySelection();
+
+    private final Map<LSMTreeFullTextIndex, Map<FuzzyQuery, List<FuzzyExpansion>>> byBucket = new IdentityHashMap<>();
+
+    private void put(final LSMTreeFullTextIndex bucket, final FuzzyQuery query, final List<FuzzyExpansion> expansions) {
+      byBucket.computeIfAbsent(bucket, k -> new HashMap<>()).put(query, expansions);
+    }
+
+    /** Per fuzzy clause, the expansions of {@code bucket}, or null when nothing was chosen for it. */
+    Map<FuzzyQuery, List<FuzzyExpansion>> of(final LSMTreeFullTextIndex bucket) {
+      return byBucket.get(bucket);
+    }
+
+    /** Per fuzzy clause, the stored keys it expands to in any bucket. */
+    Map<FuzzyQuery, Set<String>> keys() {
+      final Map<FuzzyQuery, Set<String>> keys = new HashMap<>();
+      for (final Map<FuzzyQuery, List<FuzzyExpansion>> bucket : byBucket.values())
+        for (final Map.Entry<FuzzyQuery, List<FuzzyExpansion>> clause : bucket.entrySet()) {
+          final Set<String> clauseKeys = keys.computeIfAbsent(clause.getKey(), k -> new HashSet<>());
+          for (final FuzzyExpansion expansion : clause.getValue())
+            clauseKeys.add(expansion.key());
+        }
+      return keys;
+    }
   }
 
   /**
@@ -1179,13 +1570,6 @@ public class FullTextQueryExecutor {
       j += Character.charCount(cb);
     }
     return Integer.compare(a.length() - i, b.length() - j);
-  }
-
-  private static Set<String> keysOf(final List<FuzzyExpansion> expansions) {
-    final Set<String> keys = new HashSet<>(expansions.size() * 2);
-    for (final FuzzyExpansion expansion : expansions)
-      keys.add(expansion.key());
-    return keys;
   }
 
   /**
@@ -1228,8 +1612,12 @@ public class FullTextQueryExecutor {
 
   /**
    * Walks the keys that start with {@code searchPrefix} (every key when it is empty) and keeps in {@code best} the {@code max} best
-   * terms within the clause's edit distance. {@code tokenOf} answers the token a key holds for this clause, or null for a key the
-   * clause does not read.
+   * terms within the clause's edit distance, each with its postings. {@code tokenOf} answers the token a key holds for this clause,
+   * or null for a key the clause does not read.
+   * <p>
+   * A key is measured once, at its first posting. Its postings are kept only while it can still enter {@code best}, and a term pushed
+   * out of {@code best} takes its postings with it, so what the walk holds is bounded by {@code max} terms and their postings: the
+   * postings the matching of the clause would read anyway, which it now takes from here (issue #12477).
    */
   private void walkFuzzyExpansions(final FuzzyQuery query, final int[] term, final String searchPrefix,
       final UnaryOperator<String> tokenOf, final int max, final PriorityQueue<FuzzyExpansion> best) {
@@ -1239,77 +1627,146 @@ public class FullTextQueryExecutor {
     final boolean rangeScan = !searchPrefix.isEmpty();
 
     final IndexCursor cursor = index.iterateUnderlying(true, rangeScan ? new String[] { searchPrefix } : null, true);
-    String lastKey = null;
+    long read = 0L;
+    // The key whose postings are being read, and when it is a candidate for best: its token, its boost and its postings so far
+    String currentKey = null;
+    String candidateToken = null;
+    float candidateBoost = 0.0f;
+    RID[] postings = new RID[16];
+    int count = 0;
+    boolean live = false;
     try {
       while (cursor.hasNext()) {
         tick();
+        ++read;
         final RID rid = cursor.next().getIdentity();
         final Object[] keys = cursor.getKeys();
-        if (keys == null || keys.length == 0 || keys[0] == null || rid.getBucketId() < 0)
+        if (keys == null || keys.length == 0 || keys[0] == null)
           continue;
         final String key = keys[0].toString();
-        if (key.equals(lastKey))
-          continue;
-        lastKey = key;
-        if (!key.startsWith(searchPrefix)) {
-          if (rangeScan && compareCodePoints(key, searchPrefix) > 0)
-            break;
-          continue;
+        if (!key.equals(currentKey)) {
+          if (candidateToken != null && live)
+            offer(best, max, new FuzzyExpansion(currentKey, candidateToken, candidateBoost, Arrays.copyOf(postings, count)));
+          currentKey = key;
+          candidateToken = null;
+          count = 0;
+          live = false;
+          if (!key.startsWith(searchPrefix)) {
+            if (rangeScan && compareCodePoints(key, searchPrefix) > 0)
+              break;
+            continue;
+          }
+          final String token = tokenOf.apply(key);
+          if (token == null)
+            continue;
+          final int distance = fuzzyDistance(token, term, transpositions, maxEdits);
+          chargeCharacters(token.length());
+          if (distance > maxEdits)
+            continue;
+          final float boost = fuzzyBoost(token, distance, termLength);
+          // A term no better than the worst of a full best cannot enter it: its postings are not kept
+          if (best.size() >= max && BEST_EXPANSION_FIRST.compare(new FuzzyExpansion(key, token, boost, null), best.peek()) >= 0)
+            continue;
+          candidateToken = token;
+          candidateBoost = boost;
         }
-        final String token = tokenOf.apply(key);
-        if (token == null)
+        if (candidateToken == null)
           continue;
-        final int distance = fuzzyDistance(token, term, transpositions, maxEdits);
-        chargeCharacters(token.length());
-        if (distance > maxEdits)
-          continue;
-        final FuzzyExpansion expansion = new FuzzyExpansion(key, token, fuzzyBoost(token, distance, termLength));
-        if (best.size() < max)
-          best.add(expansion);
-        else if (BEST_EXPANSION_FIRST.compare(expansion, best.peek()) < 0) {
-          best.poll();
-          best.add(expansion);
-        }
+        if (count == postings.length)
+          postings = Arrays.copyOf(postings, count << 1);
+        postings[count++] = rid;
+        // a term counts once it has a live posting here: a deletion marker alone does not make it an expansion
+        if (rid.getBucketId() >= 0)
+          live = true;
       }
+      if (candidateToken != null && live)
+        offer(best, max, new FuzzyExpansion(currentKey, candidateToken, candidateBoost, Arrays.copyOf(postings, count)));
     } finally {
       cursor.close();
+      postingsRead.addAndGet(read);
+    }
+  }
+
+  /** Keeps {@code expansion} in {@code best} when it is among the {@code max} best, pushing the worst out. */
+  private static void offer(final PriorityQueue<FuzzyExpansion> best, final int max, final FuzzyExpansion expansion) {
+    if (best.size() < max)
+      best.add(expansion);
+    else if (BEST_EXPANSION_FIRST.compare(expansion, best.peek()) < 0) {
+      best.poll();
+      best.add(expansion);
     }
   }
 
   /**
-   * Chooses, for every fuzzy clause of a query, the terms it expands to across all the given buckets of one type (issue #12462).
-   * Lucene's FuzzyQuery keeps the best {@code maxExpansions} terms of the whole index; a bucket choosing its own best ones would let
-   * a type of n buckets expand to n times as many. The ranking depends on the term alone, so the best ones of the type are among
-   * the best ones of each bucket. Answers null when there is nothing to choose across buckets: a single bucket, or no fuzzy clause.
+   * Chooses, for every fuzzy clause of a query, the terms it expands to across all the given buckets (issue #12462): those of one
+   * type, or those of every type of a logical index (issue #12478). Lucene's FuzzyQuery keeps the best {@code maxExpansions} terms of
+   * the whole index; a bucket, or a type, choosing its own best ones would let a search over n of them expand to n times as many.
+   * The ranking depends on the term alone, so the best ones overall are among the best ones of each bucket, and each bucket keeps
+   * the postings of its chosen terms from the one walk that ranked them (issue #12477).
+   * <p>
+   * Each bucket parses the query with its own index, whose analyzer and properties are those of its type, and the terms of a clause
+   * are chosen across the buckets whose parse holds it. The cap of a clause is the largest {@code fuzzyMaxExpansions} of those
+   * buckets: a bucket of a type with a smaller cap is held to the cap of the search, as one Lucene index over them would be.
+   * <p>
+   * Answers {@link FuzzySelection#NONE} when there is nothing to choose across buckets: a single bucket, or no fuzzy clause.
    */
-  static Map<FuzzyQuery, Set<String>> selectFuzzyExpansions(final List<LSMTreeFullTextIndex> bucketIndexes,
-      final String queryText, final WorkGuard guard, final List<String> restrictedFields) {
+  static FuzzySelection selectFuzzyExpansions(final List<LSMTreeFullTextIndex> bucketIndexes, final String queryText,
+      final WorkGuard guard, final List<String> restrictedFields) {
     if (bucketIndexes.size() < 2)
-      return null;
-    final List<FuzzyQuery> fuzzyQueries = new ArrayList<>();
-    collectFuzzyQueries(
-        new FullTextQueryExecutor(bucketIndexes.getFirst(), guard, restrictedFields, null).parseQuery(queryText), fuzzyQueries);
-    if (fuzzyQueries.isEmpty())
-      return null;
+      return FuzzySelection.NONE;
 
     final List<FullTextQueryExecutor> executors = new ArrayList<>(bucketIndexes.size());
-    for (final LSMTreeFullTextIndex ftIndex : bucketIndexes)
-      executors.add(new FullTextQueryExecutor(ftIndex, guard, restrictedFields, null));
-    final int max = executors.getFirst().maxExpansions();
+    final List<List<FuzzyQuery>> clausesByBucket = new ArrayList<>(bucketIndexes.size());
+    // per distinct clause, the cap of the search: the largest of the buckets that hold it
+    final Map<FuzzyQuery, Integer> caps = new LinkedHashMap<>();
+    for (final LSMTreeFullTextIndex ftIndex : bucketIndexes) {
+      final FullTextQueryExecutor executor = new FullTextQueryExecutor(ftIndex, guard, restrictedFields, null);
+      final List<FuzzyQuery> clauses = new ArrayList<>();
+      collectFuzzyQueries(executor.parseQuery(queryText), clauses);
+      executors.add(executor);
+      clausesByBucket.add(clauses);
+      for (final FuzzyQuery clause : clauses)
+        caps.merge(clause, executor.maxExpansions(), Math::max);
+    }
+    if (caps.isEmpty())
+      return FuzzySelection.NONE;
 
-    final Map<FuzzyQuery, Set<String>> selected = new HashMap<>();
-    for (final FuzzyQuery fuzzy : fuzzyQueries) {
-      if (selected.containsKey(fuzzy))
-        continue;
+    final FuzzySelection selection = new FuzzySelection();
+    final List<List<FuzzyExpansion>> perBucket = new ArrayList<>(bucketIndexes.size());
+    for (final Map.Entry<FuzzyQuery, Integer> clause : caps.entrySet()) {
+      final FuzzyQuery fuzzy = clause.getKey();
+      final int max = clause.getValue();
+
+      perBucket.clear();
       final Map<String, FuzzyExpansion> union = new HashMap<>();
-      for (final FullTextQueryExecutor executor : executors)
-        for (final FuzzyExpansion expansion : executor.fuzzyExpansions(fuzzy, max))
-          union.putIfAbsent(expansion.key(), expansion);
+      for (int i = 0; i < executors.size(); i++) {
+        final List<FuzzyExpansion> expansions = clausesByBucket.get(i).contains(fuzzy) ?
+            executors.get(i).fuzzyExpansions(fuzzy, max) :
+            null;
+        perBucket.add(expansions);
+        if (expansions != null)
+          for (final FuzzyExpansion expansion : expansions)
+            union.putIfAbsent(expansion.key(), expansion);
+      }
+
       final List<FuzzyExpansion> ranked = new ArrayList<>(union.values());
       ranked.sort(BEST_EXPANSION_FIRST);
-      selected.put(fuzzy, keysOf(ranked.size() > max ? ranked.subList(0, max) : ranked));
+      final Set<String> chosen = new HashSet<>();
+      for (int i = 0; i < ranked.size() && i < max; i++)
+        chosen.add(ranked.get(i).key());
+
+      for (int i = 0; i < executors.size(); i++) {
+        final List<FuzzyExpansion> expansions = perBucket.get(i);
+        if (expansions == null)
+          continue;
+        final List<FuzzyExpansion> kept = new ArrayList<>(Math.min(expansions.size(), chosen.size()));
+        for (final FuzzyExpansion expansion : expansions)
+          if (chosen.contains(expansion.key()))
+            kept.add(expansion);
+        selection.put(bucketIndexes.get(i), fuzzy, kept);
+      }
     }
-    return selected;
+    return selection;
   }
 
   /** Every fuzzy clause of a query, wherever {@link #collectMatches} reaches it, a prohibited one included. */
@@ -1427,16 +1884,14 @@ public class FullTextQueryExecutor {
 
   private void collectRegexpMatches(final RegexpClause query, final Map<RID, AtomicInteger> scoreMap) {
     final String field = query.getTerm().field();
-    final String regexText = normalizeText(field, query.getTerm().text());
+    final String asWritten = query.getTerm().text();
+    // Only the literal text is folded as the stored tokens are: a letter of the syntax keeps its case, or \D would read \d
+    // and \p{L} would not compile (issue #14673)
+    final String regexText = FullTextQueryParsers.foldRegexpLiterals(asWritten, literal -> normalizeText(field, literal));
     if (regexText.isEmpty())
       return;
 
-    final Pattern regex;
-    try {
-      regex = Pattern.compile(regexText);
-    } catch (final PatternSyntaxException e) {
-      return;
-    }
+    final Pattern regex = FullTextQueryParsers.compileRegexp(regexText, asWritten);
 
     // A user-supplied regexp query (/pattern/ syntax) is matched against every token in what is, absent a literal
     // prefix, a full index scan (issue #5886) - one shared deadline for the whole scan, not a fresh one per token,
@@ -1496,9 +1951,11 @@ public class FullTextQueryExecutor {
     // Per-expanded-key document frequency for this walk, accumulated in a primitive cell (one allocation per distinct key
     // rather than a boxed Long per posting) and flushed once the range has been consumed.
     final Map<String, long[]> walkFrequencies = new HashMap<>();
+    long read = 0L;
     try {
       while (cursor.hasNext()) {
         tick();
+        ++read;
         final RID rid = cursor.next().getIdentity();
         final Object[] keys = cursor.getKeys();
         if (keys == null || keys.length == 0 || keys[0] == null)
@@ -1520,6 +1977,7 @@ public class FullTextQueryExecutor {
       // the walk usually stops on the prefix boundary rather than on exhaustion, so this is the common path, not the
       // exceptional one: a compacted-series cursor left registered would keep a retired file alive until restart
       cursor.close();
+      postingsRead.addAndGet(read);
     }
 
     for (final Map.Entry<String, long[]> frequency : walkFrequencies.entrySet())
@@ -1606,7 +2064,8 @@ public class FullTextQueryExecutor {
    * fold identically whatever the analyzer: lower-casing for the standard analyzer, nothing at all for a
    * case-preserving one such as {@code WhitespaceAnalyzer}, where an unconditional {@code toLowerCase} turned
    * {@code Fo*} into a prefix the stored {@code Foo} could never match (issue #7000). This is also what the Lucene
-   * QueryParser itself does for the prefix, wildcard and fuzzy forms; the regexp form it hands over untouched.
+   * QueryParser itself does for the prefix, wildcard and fuzzy forms. The regexp form reaches the executor as written, and
+   * only its literal text goes through here (see {@link FullTextQueryParsers#foldRegexpLiterals}).
    */
   private String normalizeText(final String field, final String text) {
     if (text == null || text.isEmpty())
@@ -1643,26 +2102,39 @@ public class FullTextQueryExecutor {
 
   /**
    * Converts a Lucene-style wildcard pattern (using {@code *} and {@code ?}) to a {@link Pattern}.
-   * Other regex metacharacters in the input are escaped so they match literally.
+   * Other regex metacharacters in the input are escaped so they match literally. As in Lucene's WildcardQuery, the pattern is read
+   * by code point, so a character above U+FFFF is quoted whole instead of as two halves that never match a token, and {@code ?} and
+   * {@code *} match any character, a line terminator included (issue #14672).
    */
   private static Pattern wildcardToRegex(final String wildcard) {
     final StringBuilder sb = new StringBuilder(wildcard.length() + 8);
+    final StringBuilder literal = new StringBuilder();
     sb.append('^');
-    for (int i = 0; i < wildcard.length(); i++) {
-      final char c = wildcard.charAt(i);
-      if (c == '*') {
-        sb.append(".*");
-      } else if (c == '?') {
-        sb.append('.');
-      } else if (c == '\\' && i + 1 < wildcard.length()) {
-        sb.append(Pattern.quote(String.valueOf(wildcard.charAt(i + 1))));
-        i++;
+    for (int i = 0; i < wildcard.length(); ) {
+      int c = wildcard.codePointAt(i);
+      i += Character.charCount(c);
+      if (c == '*' || c == '?') {
+        appendQuoted(sb, literal);
+        sb.append(c == '*' ? ".*" : ".");
       } else {
-        sb.append(Pattern.quote(String.valueOf(c)));
+        if (c == '\\' && i < wildcard.length()) {
+          c = wildcard.codePointAt(i);
+          i += Character.charCount(c);
+        }
+        literal.appendCodePoint(c);
       }
     }
+    appendQuoted(sb, literal);
     sb.append('$');
-    return Pattern.compile(sb.toString());
+    return Pattern.compile(sb.toString(), Pattern.DOTALL);
+  }
+
+  /** Appends the pending literal run of a wildcard pattern as one quoted block, then empties it. */
+  private static void appendQuoted(final StringBuilder sb, final StringBuilder literal) {
+    if (literal.isEmpty())
+      return;
+    sb.append(Pattern.quote(literal.toString()));
+    literal.setLength(0);
   }
 
   @FunctionalInterface

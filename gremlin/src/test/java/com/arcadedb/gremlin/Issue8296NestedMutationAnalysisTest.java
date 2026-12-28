@@ -18,6 +18,7 @@
  */
 package com.arcadedb.gremlin;
 
+import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -25,9 +26,11 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.io.File;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #8296: {@link ArcadeGremlin#parse()} decided whether a traversal writes by scanning only the root step list, so a
@@ -97,8 +100,29 @@ class Issue8296NestedMutationAnalysisTest {
   }
 
   @Test
-  void anIoWriteOnlyReadsTheGraph() {
-    assertRead("g.io('/nonexistent/out.xml').write()");
+  void anIoStepIsAnAdministrativeOperation() {
+    assertWrite("g.io('/nonexistent/in.xml').read()", OperationType.ADMIN);
+    assertWrite("g.io('/nonexistent/out.xml').write()", OperationType.ADMIN);
+    assertThat(graph.gremlin("g.io('/nonexistent/out.xml').write()").parse().getOperationTypes())
+        .containsExactly(OperationType.ADMIN);
+  }
+
+  @Test
+  void anIoWriteRunsAsACommandAndNotAsAQuery() {
+    final File target = new File("./target/test-gremlin-io-write-command.json").getAbsoluteFile();
+    target.delete();
+    try {
+      final String script = "g.io('" + target.getPath().replace('\\', '/') + "').write()";
+      assertThatThrownBy(() -> graph.getDatabase().query("gremlin", script)).isInstanceOf(QueryNotIdempotentException.class);
+      assertThat(target).doesNotExist();
+
+      try (final ResultSet rs = graph.getDatabase().command("gremlin", script)) {
+        rs.stream().count();
+      }
+      assertThat(target).exists();
+    } finally {
+      target.delete();
+    }
   }
 
   @Test

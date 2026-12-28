@@ -120,6 +120,15 @@ class Issue11451ValueGrammarTest {
   }
 
   @Test
+  void aFloatLiteralOfAScaleBeyondTheDecimalBoundIsRefusedWhereItIsRead() throws Exception {
+    for (final String literal : new String[] { "1e999999999", "1.5e-999999999", "1e100000000", "1e2001" })
+      assertThatThrownBy(arguments("{ f(a: " + literal + ") }").get("a")::getValue).as(literal).isInstanceOf(CommandParsingException.class)
+          .hasMessageContaining("out of range");
+    assertThat(arguments("{ f(a: 1e2000) }").get("a").getValue()).isEqualTo(new BigDecimal("1e2000"));
+    assertThat(arguments("{ f(a: 1e-2000) }").get("a").getValue()).isEqualTo(new BigDecimal("1e-2000"));
+  }
+
+  @Test
   void unterminatedBlockStringIsALexicalError() {
     assertThatThrownBy(() -> GraphQLParser.parse("{ f(a: \"\"\"x) }")).isInstanceOfAny(ParseException.class,
         TokenMgrException.class);

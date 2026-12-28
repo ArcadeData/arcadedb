@@ -19,10 +19,13 @@
 package com.arcadedb;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.PageManager;
+import com.arcadedb.engine.TransactionManager;
 import com.arcadedb.log.DefaultLogger;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.schema.TypeBuilder;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.Callable;
@@ -262,8 +265,8 @@ public enum GlobalConfiguration {
       Boolean.class, true),
 
   TX_WAL_FILES("arcadedb.txWalFiles", SCOPE.DATABASE,
-      "Number of concurrent files to use for tx log. 0 or a negative value = available cores, which is also the default",
-      Integer.class, Math.max(Runtime.getRuntime().availableProcessors(), 1)),
+      "Number of concurrent files to use for tx log, at most 1024. 0 or a negative value = available cores, which is also the default",
+      Integer.class, Math.max(Runtime.getRuntime().availableProcessors(), 1), null, () -> TransactionManager.MAX_WAL_FILES),
 
   TX_WAL_IDLE_TIMEOUT("arcadedb.txWalIdleTimeout", SCOPE.DATABASE, """
       Milliseconds a WAL file of the pool can stay without writes before the WAL housekeeping closes and removes it, \
@@ -280,24 +283,26 @@ public enum GlobalConfiguration {
       "Run a SQL script whose statements are ALL schema definition DDL inside a single schema recording session, so the batch is persisted - and, under HA, replicated as one Raft entry - once instead of once per statement (issue #6990). The trade is that the database write lock, and the schema recording session with it, are held for the whole script instead of once per statement. Under HA an ordinary commit on the leader waits out an active recording session for at most arcadedb.ha.quorumTimeout before proceeding anyway, so a script whose execution outlasts that widens the window the #4083 guard covers - a window a long index build already opens today. Set to false to go back to one session per statement",
       Boolean.class, true),
 
-  TYPE_DEFAULT_BUCKETS("arcadedb.typeDefaultBuckets", SCOPE.DATABASE, "Default number of buckets to create per type", Integer.class,
-      1),
+  TYPE_DEFAULT_BUCKETS("arcadedb.typeDefaultBuckets", SCOPE.DATABASE,
+      "Default number of buckets to create per type, from 1 to 32 (the most a type can be created with)", Integer.class, 1, () -> 1,
+      () -> TypeBuilder.MAX_BUCKETS),
 
   BUCKET_DEFAULT_PAGE_SIZE("arcadedb.bucketDefaultPageSize", SCOPE.DATABASE,
-      "Default page size in bytes for buckets. Existing buckets keep their page size. Minimum is 12298 bytes, the room a page needs for its header, its slot table and 4KB of records. Default is 64KB",
-      Integer.class, 65_536, () -> LocalBucket.minimumPageSize(LocalBucket.CURRENT_VERSION)),
+      "Default page size in bytes for buckets. Existing buckets keep their page size. Minimum is 12298 bytes, the room a page needs for its header, its slot table and 4KB of records. Maximum is 1048576 bytes (1MB). Default is 64KB",
+      Integer.class, 65_536, () -> LocalBucket.minimumPageSize(LocalBucket.CURRENT_VERSION), () -> LocalBucket.MAXIMUM_PAGE_SIZE),
 
   INDEX_DEFAULT_PAGE_SIZE("arcadedb.indexDefaultPageSize", SCOPE.DATABASE,
-      "Default page size in bytes for new plain LSM-tree indexes (not full-text, geo or vector ones) created without an explicit page size (SQL CREATE INDEX has no page-size clause). A transaction that changes an index page works on a private copy of the whole page, so a smaller page makes small write transactions cheaper while a larger one makes lookups slightly faster. Existing indexes keep their page size. Minimum is 8KB. Default is 256KB. In a cluster, keep it identical on all the servers",
-      Integer.class, 262_144),
+      "Default page size in bytes for new plain LSM-tree indexes (not full-text, geo or vector ones) created without an explicit page size (SQL CREATE INDEX has no page-size clause). A transaction that changes an index page works on a private copy of the whole page, so a smaller page makes small write transactions cheaper while a larger one makes lookups slightly faster. Existing indexes keep their page size. Minimum is 8KB. Maximum is 1048576 bytes (1MB). Default is 256KB. In a cluster, keep it identical on all the servers",
+      Integer.class, 262_144, null, () -> LocalBucket.MAXIMUM_PAGE_SIZE),
 
   MATERIALIZED_VIEW_PER_RECORD_MAX_DELTA("arcadedb.materializedViewPerRecordMaxDelta", SCOPE.DATABASE,
       "Maximum number of changed source records a REFRESH INCREMENTAL per-record materialized view re-evaluates in one pass; past it the pass rewrites the whole view instead. Also the cap on the source records one transaction changes, and on the groups one pass updates, for a grouped view maintained by delta; past it the view is rebuilt from its source. Default 10000",
       Integer.class, 10_000),
 
   EXTERNAL_PROPERTY_BUCKET_DEFAULT_PAGE_SIZE("arcadedb.externalPropertyBucketDefaultPageSize", SCOPE.DATABASE,
-      "Default page size in bytes for paired external-property buckets. They hold heavy property payloads (vector embeddings, large strings, embedded JSON) so the default is larger than for primary buckets to reduce multi-page chunking. Existing buckets keep their page size. Minimum is 5130 bytes. Matches the LSM-index default (256KB)",
-      Integer.class, 262_144, () -> LocalBucket.minimumPageSize(LocalBucket.EXTERNAL_BUCKET_VERSION)),
+      "Default page size in bytes for paired external-property buckets. They hold heavy property payloads (vector embeddings, large strings, embedded JSON) so the default is larger than for primary buckets to reduce multi-page chunking. Existing buckets keep their page size. Minimum is 5130 bytes. Maximum is 1048576 bytes (1MB). Matches the LSM-index default (256KB)",
+      Integer.class, 262_144, () -> LocalBucket.minimumPageSize(LocalBucket.EXTERNAL_BUCKET_VERSION),
+      () -> LocalBucket.MAXIMUM_PAGE_SIZE),
 
   EXTERNAL_PROPERTY_BUCKET_PATH("arcadedb.externalPropertyBucketPath", SCOPE.DATABASE,
       "Filesystem directory where new paired external-property buckets are created. If empty (default), external buckets sit alongside primary buckets in the database directory. Set to a path on cheaper/slower storage (HDD, network mount) to tier the heavy payloads away from the topology files. The directory must exist and be writable. Existing external buckets are not relocated when this changes. A value set for one database (ALTER DATABASE, which needs the updateSecurity permission) must lie inside the database directory or inside the directory the server-level value names.",
@@ -354,6 +359,19 @@ public enum GlobalConfiguration {
         return maxHeap == Long.MAX_VALUE ? floor : Math.max(floor, maxHeap / 32);
       }),
 
+  DICTIONARY_MAX_RAM("arcadedb.dictionaryMaxRAM", SCOPE.DATABASE, """
+      Maximum amount of RAM (in MB) the schema dictionary of a database may reach by writing records. The dictionary holds \
+      every type and property name ever used, stays in the heap while the database is open and never shrinks. Once it holds \
+      this much, a record that uses a property name the dictionary does not have yet is refused; records that use the names \
+      already registered are written as before, and creating or altering types and properties is never limited. A name counts \
+      as two bytes per character plus 128 bytes. A database whose dictionary is already larger still opens. 0 or a negative \
+      value disables the limit. When left at the default it auto-scales with the JVM max heap (heap/32, never below 8MB).""",
+      Long.class, 8L, null, value -> {
+        final long maxHeap = Runtime.getRuntime().maxMemory();
+        // Heap is unbounded (no -Xmx): keep the floor rather than a budget derived from a number that means "no limit".
+        return maxHeap == Long.MAX_VALUE ? 8L : Math.max(8L, maxHeap / 32 / 1024 / 1024);
+      }),
+
   BUCKET_REUSE_SPACE_MODE("arcadedb.bucketReuseSpaceMode", SCOPE.DATABASE,
       "How to reuse space in pages. 'high' = more space saved, but slower opening and update/delete time. 'medium' to still reuse space without the initial scan at opening time. 'low' for faster performance, but less space reused. Default is 'high'",
       String.class, "high", Set.of("low", "medium", "high")),
@@ -367,8 +385,9 @@ public enum GlobalConfiguration {
       Boolean.class, false),
 
   ASYNC_WORKER_THREADS("arcadedb.asyncWorkerThreads", SCOPE.DATABASE,
-      "Number of asynchronous worker threads. 0 (default) = available cores minus 1", Integer.class,
-      Runtime.getRuntime().availableProcessors() > 1 ? Runtime.getRuntime().availableProcessors() - 1 : 1),
+      "Number of asynchronous worker threads, at most 1024. 0 (default) = available cores minus 1", Integer.class,
+      Runtime.getRuntime().availableProcessors() > 1 ? Runtime.getRuntime().availableProcessors() - 1 : 1, null,
+      () -> DatabaseAsyncExecutorImpl.MAX_WORKER_THREADS),
 
   QUERY_PARALLELISM_POOL_THREADS("arcadedb.queryParallelismPoolThreads", SCOPE.JVM,
       """
@@ -648,8 +667,8 @@ public enum GlobalConfiguration {
       String.class, "standard", Set.of("standard", "fast")),
 
   ASYNC_OPERATIONS_QUEUE_SIZE("arcadedb.asyncOperationsQueueSize", SCOPE.DATABASE,
-      "Size of the total asynchronous operation queues (it is divided by the number of parallel threads in the pool)",
-      Integer.class, 1024),
+      "Size of the total asynchronous operation queues, at most 1048576 (it is divided by the number of parallel threads in the pool)",
+      Integer.class, 1024, null, () -> DatabaseAsyncExecutorImpl.MAX_OPERATIONS_QUEUE_SIZE),
 
   ASYNC_TX_BATCH_SIZE("arcadedb.asyncTxBatchSize", SCOPE.DATABASE,
       "Maximum number of operations to commit in batch by async thread", Integer.class, 1024 * 10),
@@ -823,7 +842,17 @@ public enum GlobalConfiguration {
   COMMIT_LOCK_TIMEOUT("arcadedb.commitLockTimeout", SCOPE.DATABASE, "Timeout in ms to lock resources during commit", Long.class,
       5000),
 
-  TX_RETRIES("arcadedb.txRetries", SCOPE.DATABASE, "Number of retries in case of MVCC exception", Integer.class, 3),
+  /**
+   * Read with two meanings (issue #14937). As the total number of executions, the first one included, by
+   * {@code Database.transaction()} (LocalDatabase and RemoteDatabase) and by the auto-commit retry of the HTTP handler, gRPC,
+   * Bolt and the Cypher and Gremlin engines. As the number of retries after the first run by the asynchronous executor
+   * ({@code DatabaseAsyncTransaction} and the batch replay of {@code DatabaseAsyncExecutorImpl.commitBatch}), by the apply
+   * retry of a replicated transaction ({@code EntryApplyRetry}) and by the re-read of a multi-page record
+   * ({@code LocalBucket.loadMultiPageRecord}), where a negative value is no retry and so one run (issue #15574).
+   */
+  TX_RETRIES("arcadedb.txRetries", SCOPE.DATABASE,
+      "Retry budget in case of MVCC exception. Transactions run by the API or a server request count every execution: 3 means the first run and at most two retries, a value below 1 runs once. The asynchronous executor and the internal replays (HA apply, multi-page record re-read) count the retries after the first run: 3 means up to four runs, a value below 0 runs once",
+      Integer.class, 3),
 
   TX_RETRY_DELAY("arcadedb.txRetryDelay", SCOPE.DATABASE,
       "Cap in milliseconds on the random wait before the next transaction retry (issue #5587: exponential backoff with full jitter, min(this cap, TX_RETRY_DELAY_BASE * 2^attempt)). Helpful in case of high concurrency on the same pages (multi-thread insertion over the same bucket). Set to 0 to disable the delay entirely",
@@ -986,8 +1015,8 @@ public enum GlobalConfiguration {
       from a slow legitimate query. This is checked on the token stream before any parse is attempted, so a query \
       past the limit is rejected in O(n) time with a normal parse error. Real-world queries rarely nest more than a \
       handful of parentheses, so the default is deliberately generous. Raise it only if a legitimate, deeply-nested \
-      or generated query needs it.""",
-      Integer.class, 200),
+      or generated query needs it. Minimum is 1.""",
+      Integer.class, 200, () -> 1),
 
   // OPENCYPHER
   OPENCYPHER_STATEMENT_CACHE("arcadedb.opencypher.statementCache", SCOPE.DATABASE,
@@ -995,6 +1024,33 @@ public enum GlobalConfiguration {
 
   OPENCYPHER_PLAN_CACHE("arcadedb.opencypher.planCache", SCOPE.DATABASE,
       "Maximum number of OpenCypher execution plans to keep in cache (frequency-based eviction)", Integer.class, 300),
+
+  OPENCYPHER_PERIODIC_JOB_THREADS("arcadedb.opencypher.periodic.jobThreads", SCOPE.JVM,
+      """
+      Threads of the JVM-wide pool that runs the background jobs of apoc.periodic.submit, repeat and countdown, so a long \
+      statement of a job never occupies a query or an async worker. Read once, at the pool's lazy initialization. \
+      0 = available cores (min 2). Default is 2""",
+      Integer.class, 2),
+
+  OPENCYPHER_PERIODIC_MAX_JOBS("arcadedb.opencypher.periodic.maxJobs", SCOPE.JVM,
+      """
+      Maximum number of background jobs (apoc.periodic.submit, repeat and countdown) a database holds at a time, finished \
+      ones included until they are cancelled or a new job needs the room. A call that would go past it is refused. \
+      Default is 100""",
+      Integer.class, 100),
+
+  OPENCYPHER_PERIODIC_MIN_RATE_SECONDS("arcadedb.opencypher.periodic.minRateSeconds", SCOPE.JVM,
+      """
+      Smallest rate, in seconds, of apoc.periodic.repeat and smallest delay of apoc.periodic.countdown. A statement given \
+      a shorter one is refused, so a query cannot flood the server with background runs. Default is 1""",
+      Integer.class, 1),
+
+  OPENCYPHER_OPTIMIZER_STRICT("arcadedb.opencypher.optimizerStrict", SCOPE.JVM, """
+      Makes an openCypher query fail when the cost-based optimizer throws on it, instead of running without the optimizer. \
+      For tests and diagnosis: by default the failure is logged at WARNING, at most once a minute, and the query is answered. \
+      The default follows the JVM system property of the same name, so a test run that sets it keeps it across \
+      GlobalConfiguration.resetAll()""",
+      Boolean.class, false, null, value -> Boolean.getBoolean("arcadedb.opencypher.optimizerStrict")),
 
   OPENCYPHER_BULK_CREATE_BATCH_SIZE("arcadedb.opencypher.bulkCreateBatchSize", SCOPE.DATABASE,
       """
@@ -1040,14 +1096,17 @@ public enum GlobalConfiguration {
       """
       Comma-separated list of CIDR ranges that LOAD CSV remote http(s) fetches are NOT allowed to reach. Enforced against the \
       resolved IP address of the target host and re-checked on every redirect hop to prevent Server-Side Request Forgery (SSRF). \
-      Defaults to loopback, private (RFC 1918), link-local (including the cloud metadata address 169.254.169.254), carrier-grade \
-      NAT, multicast and reserved ranges. Set to an empty string to disable IP filtering (not recommended).""",
+      Defaults to loopback, private (RFC 1918), link-local (including the cloud metadata address 169.254.169.254), the cloud \
+      host endpoint 168.63.129.16, IPv6 site-local, carrier-grade NAT, multicast and reserved ranges. While the list is not \
+      empty the fetch connects directly to the resolved address, and a URL that the JVM is configured to reach through a proxy \
+      is refused. Set to an empty string to disable IP filtering (not recommended).""",
       String.class, IPAddressBlocklist.DEFAULT_RESERVED_RANGES),
 
   OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH("arcadedb.opencypher.loadCsv.maxRecordLength", SCOPE.DATABASE,
       """
-      Maximum length in characters of a LOAD CSV record whose quoted field spans several lines. A statement reading a longer \
-      record fails. A record on a single line is not affected. Set to 0 for no limit.""",
+      Maximum length in characters of a LOAD CSV record, header row included, whether it is on one line or spans several \
+      through a quoted field. A .gz or .zip source is measured after decompression. A statement reading a longer record \
+      fails. Set to 0 for no limit.""",
       Integer.class, 16 * 1024 * 1024),
 
   OPENCYPHER_LABEL_WRITE_DEGREE_WARNING("arcadedb.opencypher.labelWriteDegreeWarning", SCOPE.DATABASE,
@@ -1070,7 +1129,7 @@ public enum GlobalConfiguration {
   OPENCYPHER_ID_BUCKET_BITS("arcadedb.opencypher.idBucketBits", SCOPE.JVM,
       """
       Number of bits reserved for the bucketId when packing a RID into the numeric value returned by the OpenCypher id() function (and SQL's .asCypherRID() method). \
-      Out of the 63 usable bits (the sign bit is always kept clear to preserve the Neo4j id(n) >= 0 semantics), this many go to the bucketId and the rest to the \
+      Out of the 63 usable bits (the sign bit is set only for a record of a linked database, to preserve the Neo4j id(n) >= 0 semantics), this many go to the bucketId and the rest to the \
       record position within the bucket. The default of 16 allows up to 65536 buckets and ~1.4e14 positions per bucket, covering the vast majority of use cases. \
       Increase it for databases with many buckets, decrease it for buckets holding a very high number of records. Must be between 1 and 31. \
       Changing this value alters the numeric id() output, so encode and decode must use the same setting.""",
@@ -1085,7 +1144,8 @@ public enum GlobalConfiguration {
       produces no row for minutes is bounded too, not only one that streams rows. Covers SQL and openCypher, \
       including SELECT/UPDATE/DELETE/MATCH/TRAVERSE and the openCypher algo.* procedures. A per-statement SQL \
       TIMEOUT clause is enforced alongside it and the earlier of the two wins, so a statement may ask for less \
-      time than this setting allows but not for more. Gremlin and the other polyglot scripting \
+      time than this setting allows but not for more. A Gremlin traversal is checked on every pass of a repeat() loop, \
+      whatever the loop does. The other polyglot scripting \
       engines are NOT covered - they have their own arcadedb.polyglotCommand.timeout - and neither is regular \
       expression backtracking, which arcadedb.command.regexTimeout bounds separately. On an HA follower a write \
       forwarded to the leader is waited for this long plus arcadedb.ha.quorumTimeout and \
@@ -1136,7 +1196,7 @@ public enum GlobalConfiguration {
       Port of the Gremlin Server the remote ArcadeGraph client connects to. 0 (default) uses the port the ArcadeDB server \
       advertises for its Gremlin plugin, and falls back to 8182 (the TinkerPop default) when the server advertises none. \
       Set it when the Gremlin port is reached through a mapping the server does not know about (container port publishing, \
-      a load balancer).""",
+      a load balancer). Not used when the RemoteDatabase is opened by https, whose traversals use the HTTP API.""",
       Integer.class, 0),
 
   /**
@@ -1146,6 +1206,14 @@ public enum GlobalConfiguration {
       Long.class, 30_000),
 
   // USER CODE
+  USER_CODE_MAX_NESTING("arcadedb.userCodeMaxNesting", SCOPE.DATABASE, """
+      Maximum number of user functions (SQL, OpenCypher, JavaScript) and triggers running inside one another on a thread: a function \
+      that calls itself, a trigger whose body writes a record of its own type, two triggers that write to each other's types. Past it the \
+      statement fails with a CommandSemanticException instead of overflowing the thread stack. Each level takes a large part of the \
+      stack (a JavaScript function the most), so raise it only together with the thread stack size (-Xss). 0 or a negative number \
+      means no limit.""",
+      Integer.class, 32),
+
   POLYGLOT_COMMAND_TIMEOUT("arcadedb.polyglotCommand.timeout", SCOPE.DATABASE, "Default timeout for polyglot commands (in ms)",
       Long.class, 10_000),
 
@@ -1164,8 +1232,8 @@ public enum GlobalConfiguration {
       a SET value, a CREATE EDGE endpoint: its bytes are charged to the budget while the list is built, and given back when it is returned) and the rows of a user defined SQL function (against this cap only: no bytes are charged for \
       the body of a function) and the elements of the arrays and objects a user defined JavaScript function answers, the records a MATCH prefetches, the vertices a MATCH while:/maxDepth: walk holds along its current path and the \
       values an aggregate that keeps them holds, like list(), set(), percentile() or the ts.* windows; in OpenCypher also the rows \
-      a Cartesian product or a hash join buffers, UNION, collect(), the eager materialization ahead of a write, and the rows the \
-      YIELD/WHERE clause of a SHOW command produces, and the objects a GraphQL query builds for one row of its answer). If exceeded, the query fails with a CommandExecutionException. Negative number means no limit. \
+      a Cartesian product or a hash join buffers, UNION, collect(), the eager materialization ahead of a write, the rows a CALL that only reads holds ahead of a write, and the rows the \
+      YIELD/WHERE clause of a SHOW command produces, the objects a GraphQL query builds for one row of its answer, and the lists an expression builds, like a list comprehension or a concatenation, from 8192 elements on), and the distinct dimensions a sparse vector search names. If exceeded, the query fails with a CommandExecutionException. Negative number means no limit. \
       This setting is intended as a safety measure against excessive resource consumption from a single query (eg. prevent OutOfMemory). \
       When left at the default it auto-scales with the JVM max heap (roughly one element every 2KB of heap, never below 500000), so \
       large-cardinality analytical queries (eg. top-N-by-aggregate over millions of distinct keys) complete out of the box on servers \
@@ -1186,8 +1254,8 @@ public enum GlobalConfiguration {
       Maximum heap (in MB) the in-memory buffers of all the queries running in the JVM may hold at once, across every \
       database: the rows an ORDER BY sorts, the keys a DISTINCT or a UNION remembers, the groups a GROUP BY keeps, the result \
       of a LET subquery, the records a TRAVERSE has visited and the rows it keeps queued to expand, the records a MATCH prefetches, the record addresses an UPDATE reads ahead \
-      of its writes, the values an aggregate like list() or percentile() holds, and in OpenCypher also the values collect() gathers, the rows a Cartesian product or a hash join buffers and the eager \
-      materialization ahead of a write, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, or the record addresses an index range reads ahead of a write to its key. Every \
+      of its writes, the cursors a sparse vector search keeps open for the dimensions it names, the values an aggregate like list() or percentile() holds, and in OpenCypher also the values collect() gathers, the rows a Cartesian product or a hash join buffers, the eager \
+      materialization ahead of a write, the rows a CALL that only reads holds ahead of a write and the records a label write (SET n:Label, REMOVE n:Label) replaced until its statement ends, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, the rows of a buffered HTTP answer (application/json) and of an MCP answer until it has been sent, the rows, portals and prepared statements a Postgres connection holds and the row it is sending, the temporary ids a gRPC graph batch load keeps until it ends, or the record addresses an index range reads ahead of a write to its key; also the texts and lists an expression or a LET builds, from 64KB on (a single text an expression builds is limited to 100 million characters whatever the budget, and so are the JSON of a value in an HTTP or MCP answer and a list or map in a Postgres answer when the budget is disabled). Every \
       buffer reserves its estimated size from this budget as it grows and gives it \
       back when it is released, so many large queries running together cannot exhaust the heap even when each one stays \
       below arcadedb.queryMaxHeapElementsAllowedPerOp. A query whose buffers would take the reservations past the budget \
@@ -1208,7 +1276,8 @@ public enum GlobalConfiguration {
       or when the heap the running queries hold reserved is above arcadedb.queryAdmissionHeapWatermark, waits in a queue \
       and starts in arrival order (FIFO) as soon as both allow it, instead of running at once and risking a refusal from \
       arcadedb.queryMaxHeapRAM. The wait happens before anything of the request runs, never in the middle of it (except \
-      for a large Bolt PULL, which takes a slot for each batch of rows it reads), and a query started from inside a \
+      for a result read over several messages: a large Bolt PULL and a gRPC stream take a slot for each batch of rows they \
+      read, and hold none while they wait for the client), and a query started from inside a \
       running one shares its slot. A request that waits longer than arcadedb.queryQueueTimeout, \
       or that finds arcadedb.queryQueueMaxSize requests already waiting, fails with a QueryAdmissionException, which is \
       transient (HTTP answers it with 503). Waiting requests park the thread that received them, so keep \
@@ -1301,18 +1370,20 @@ public enum GlobalConfiguration {
   QUERY_BATCH_MAX_BYTES("arcadedb.queryBatchMaxBytes", SCOPE.DATABASE,
       """
       Maximum bytes the scan of one bucket reads ahead of the query in one batch (issue #9404): the most one scan may hold, \
-      however idle the JVM is. A scan prefetches up to 1,024 records per bucket, which is cheap for small records but holds 1,024 \
-      whole records when they span several pages (a vertex with a big nested document): that memory is no query's buffer, so no \
-      budget accounts for it, and a few dozen concurrent queries exhaust the heap. The batch ends as soon as the bytes it copied \
-      out of the pages reach this size, whatever the record count (the size is reached or exceeded by at most one record, and a \
-      single record larger than the limit is still assembled whole); records that fit their own page are views of the cached \
-      page and are not counted. The limit applies to each bucket scan on its own, so a type with N buckets can read ahead up to N \
-      times this - but never more than arcadedb.queryScanReadAheadMaxRAM allows all the scans together. A scan starts with this \
-      size and reads less as the JVM-wide pool and the query heap budget (arcadedb.queryMaxHeapRAM) fill: at most a \
-      thirty-second of what is left of the pool, a sixty-fourth of what is left of the budget, down to one record at a time. \
-      Those shares are read once per batch and are not reservations, so scans that start together each take their share of the \
-      same remainder. A batch always holds at least one record. A change applies to the scans opened after it. 0 or a negative \
-      value disables the byte bound, and the shrinking with it (record count only)""",
+      however idle the JVM is. A scan prefetches up to 1,024 records per bucket, which is cheap for small records but holds \
+      1,024 whole records when they span several pages (a vertex with a big nested document): that memory is no query's buffer, \
+      so no budget accounts for it, and a few dozen concurrent queries exhaust the heap. The batch ends as soon as the bytes it \
+      copied out of the pages reach this size, whatever the record count (the size is reached or exceeded by at most one record, \
+      and a single record larger than the limit is still assembled whole). A record that fits its own page is a view that keeps \
+      the whole page image in the heap: the image is counted once for all the records of the batch on that page, and ends the \
+      batch only when the scan moves to another page (issue #15811). The limit applies to each bucket scan on its own, so a type \
+      with N buckets can read ahead up to N times this - but never more than arcadedb.queryScanReadAheadMaxRAM allows all the \
+      scans together. A scan starts with this size and reads less as the JVM-wide pool and the query heap budget \
+      (arcadedb.queryMaxHeapRAM) fill: at most a thirty-second of what is left of the pool, a sixty-fourth of what is left of \
+      the budget, down to one record, or the records of one page, at a time. Those shares are read once per batch and are not \
+      reservations, so scans that start together each take their share of the same remainder. A batch always holds at least one \
+      record. A change applies to the scans opened after it. 0 or a negative value disables the byte bound, and the shrinking \
+      with it (record count only)""",
       Long.class, 1024L * 1024),
 
   QUERY_SCAN_READ_AHEAD_MAX_RAM("arcadedb.queryScanReadAheadMaxRAM", SCOPE.JVM,
@@ -1320,20 +1391,30 @@ public enum GlobalConfiguration {
       Maximum memory (in MB) the scans of all the queries running in the JVM may hold read ahead at once, across every bucket of \
       every database (issue #9404). A scan reads its records in batches of up to arcadedb.queryBatchMaxBytes; this limit bounds \
       the sum of those batches, so many concurrent scans cannot hold that many times the bound. Each scan starts with its full \
-      batch size and gets a smaller one as the pool fills - a thirty-second of what is left of it - down to one record at a time. \
-      The limit is soft: a batch always holds at least one record. The bytes are given back when a batch is handed over, and \
-      by the garbage collector for a scan the caller abandoned. 0 or a negative value disables the pool""",
-      Long.class, 200L),
+      batch size and gets a smaller one as the pool fills - a thirty-second of what is left of it - down to one record, or the \
+      records of one page, at a time. A record that fits its own page is charged with the page image it keeps in the heap, once \
+      per page of the batch (issue #15811). The limit is soft: a batch always holds at least one record. The bytes are given \
+      back when a batch is handed over, and by the garbage collector for a scan the caller abandoned. The rows the workers of a \
+      parallel type scan queue for its consumer are charged to the same pool until the consumer takes them (issue #15491): a \
+      worker waits for room before it loads a batch, except the worker of the part of the scan the consumer is reading, which \
+      may always queue one batch, so a full pool slows a parallel scan down without stopping it. A queued row is charged with \
+      the whole page image it keeps in the heap, not with the size of its record (issue #15315). When left at the default it is \
+      an eighth of the JVM max heap, never below 16 MB nor above 200 MB. 0 or a negative value disables the pool""",
+      Long.class, 200L, null, value -> Math.clamp(Runtime.getRuntime().maxMemory() / 8 / 1024 / 1024, 16L, 200L)),
 
   QUERY_PARALLEL_SCAN_MAX_BATCH_BYTES("arcadedb.queryParallelScanMaxBatchBytes", SCOPE.DATABASE,
       """
       Memory backpressure bound that complements the parallel scan's row-count batch size (256): a producer \
       loads each scanned record's content before queuing it (issue #8265), so unlike the lazy shells the \
       queue used to carry, a batch of wide or multi-page records can retain far more heap than a row count \
-      alone predicts. Once a batch's total loaded bytes reach this bound, the producer stops adding to it \
-      early even if under 256 rows, and starts a new one. The queue holds several such batches (currently \
-      4096 rows' worth) plus one per producer thread in flight, so this is the per-batch slice of that \
-      budget, not the whole of it. 0 or a negative value disables the byte bound (row count only)""",
+      alone predicts. A row counts for the memory it keeps: the buffer of a multi-page record, the whole page image for a record \
+      that fits in its page, once for all the rows of the batch on that page. Once a batch's total bytes reach this bound, the \
+      producer stops adding to it early even if under 256 rows, and starts a new one. Every unit of the scan (a range of pages) has a queue of \
+      its own of up to 16 such batches, and the batches queued across all the units of all the parallel scans of the \
+      JVM are bounded together by arcadedb.queryScanReadAheadMaxRAM (issue #15491), so this is the per-batch slice of \
+      that budget, not the whole of it. A batch is also held to its share of that pool: a quarter of it divided by the threads of \
+      the scan producer pool, never below 512 KB (issue #15315). 0 or a negative value disables this bound only, and that share still holds: a batch is \
+      bounded by its row count alone when the pool is disabled too""",
       Long.class, 16L * 1024 * 1024),
 
   // CYPHER
@@ -1351,8 +1432,9 @@ public enum GlobalConfiguration {
       levels is enough to exhaust the default JVM thread stack with a payload of only a few KB; a query past this \
       limit is rejected as a normal parse error instead of crashing the worker thread with a StackOverflowError. Real-world queries rarely nest \
       more than a handful of levels, so the default is deliberately generous while staying far below the point \
-      where the stack is at risk. Raise it only if a legitimate, deeply-nested or very long generated query needs it.""",
-      Integer.class, 200),
+      where the stack is at risk. Raise it only if a legitimate, deeply-nested or very long generated query needs it. \
+      Minimum is 1.""",
+      Integer.class, 200, () -> 1),
 
   CYPHER_MAX_CLAUSES("arcadedb.cypher.maxClauses", SCOPE.DATABASE,
       """
@@ -1607,16 +1689,21 @@ public enum GlobalConfiguration {
       (dimensions * 4) bytes per vector cached. A BINARY index caches the one-bit codes its searches are \
       scored on instead: cacheSize times (ceil(dimensions / 64) * 8 + 8) bytes, the code \
       held in whole 64-bit words plus two ints per slot (about 200 MB for 1M slots of 1536 dimensions). \
-      0 (default) sizes it automatically from the range of vector ids, rounded up to a power of two for growth, \
-      capped by arcadedb.vectorIndex.searchCacheMaxHeapPercent. -1 disables the cache entirely.""",
+      0 (default) sizes it automatically from the range of vector ids of the index, rounded up to a power of two for \
+      growth, capped by arcadedb.vectorIndex.searchCacheMaxHeapPercent: when the caches of all the indexes together \
+      would plan on more than that share, each is cut to the same level (an index that holds less than the level keeps \
+      all it wants). -1 disables the cache entirely.""",
       Integer.class, 0),
 
   VECTOR_INDEX_SEARCH_CACHE_MAX_HEAP_PERCENT("arcadedb.vectorIndex.searchCacheMaxHeapPercent", SCOPE.DATABASE,
       """
       Upper bound, as a percentage of the JVM heap currently AVAILABLE rather than of the ceiling (issue #6503), \
       on the RAM the automatically sized search caches of a database may use TOGETHER (see \
-      arcadedb.vectorIndex.searchCacheSize): a type has one vector index per bucket, and an index that finds the share \
-      taken by the others' caches gets no cache, so its searches read the vectors from the pages (issue #12391). \
+      arcadedb.vectorIndex.searchCacheSize): a type has one vector index per bucket, and past the share the plans of \
+      all the indexes are scaled down together, so that every index that holds vectors keeps a cache (issues #12391 and #13260). \
+      A cache is never shrunk once it is built: an index that asks later gets what the earlier ones left. \
+      The first cache of a database may take up to 8,192 entries even when the share is smaller; a later one gets a \
+      cache only when the share leaves it at least 1,024 entries. \
       Ignored when the cache size is set explicitly. Values above 90 are clamped to 90: no cache is allowed to \
       plan on the whole heap.""",
       Integer.class, 25),
@@ -1949,20 +2036,22 @@ public enum GlobalConfiguration {
       place.""", Integer.class, 4),
 
   NETWORK_MAX_PREAUTH_CONNECTIONS("arcadedb.network.maxPreAuthConnections", SCOPE.SERVER, """
-      Maximum number of connections a binary wire-protocol listener (Postgres, Redis, BOLT) may hold in the phase
-      before authentication. Each accepted socket costs one thread and one file descriptor before the client has
+      Maximum number of connections a binary wire-protocol listener (Postgres, Redis, BOLT) or the gRPC server may
+      hold in the phase before authentication, which for gRPC lasts until a call of the connection is authenticated.
+      Each accepted socket costs one file descriptor, and one thread or the memory of its calls, before the client has
       proved who it is, and the handshake timeout (arcadedb.network.socketTimeout) only bounds how long each one
       may stay there, not how many there can be. Past this cap the listener closes further connections
       immediately and goes back to accepting. The cap is per listener, so a flood against one protocol cannot use
       up the budget that lets clients of another log in. 0 means unlimited.""", Integer.class, 500),
 
   NETWORK_PREAUTH_TIMEOUT("arcadedb.network.preAuthTimeout", SCOPE.SERVER, """
-      Maximum time, in milliseconds, a binary wire-protocol connection (Postgres, Redis, BOLT) may stay in the phase
-      before authentication, counted from the moment it is accepted: past it the connection is closed whatever it is
+      Maximum time, in milliseconds, a binary wire-protocol connection (Postgres, Redis, BOLT, gRPC) may stay in the
+      phase before authentication, counted from the moment it is accepted: past it the connection is closed whatever it is
       doing. The handshake timeout (arcadedb.network.socketTimeout) closes a connection that sends NOTHING for that
       long, so a client that keeps sending a few bytes, or a command it is refused for, would otherwise hold its
       pre-authentication slot (arcadedb.network.maxPreAuthConnections) for ever, and enough of them lock every other
-      client out of the listener. The deadline is checked once a second, so a connection is closed up to about one
+      client out of the listener. A gRPC connection that only asks for the health of the server is closed too, after the
+      answers it waits for, and its client connects again at its next call. The deadline is checked once a second, so a connection is closed up to about one
       second after it. 0 disables the limit.""", Long.class, 30_000L),
 
   NETWORK_USE_SSL("arcadedb.ssl.enabled", SCOPE.SERVER, "Use SSL for client connections", Boolean.class, false),
@@ -2079,14 +2168,14 @@ public enum GlobalConfiguration {
       plugin starts""", Long.class, 60_000L),
 
   SERVER_METRICS_TRACING_ENABLED("arcadedb.serverMetrics.tracing.enabled", SCOPE.SERVER,
-      "Enable OpenTelemetry distributed tracing (requires the optional tracing plugin on the classpath). Note: query/command spans include the statement text as the db.statement span attribute, which may contain sensitive data, so secure the OTLP collector endpoint",
+      "Enable OpenTelemetry distributed tracing (requires the optional tracing plugin on the classpath). Spans are produced for every HTTP request (continuing an incoming W3C traceparent header) and, as its children, for every query and command at the engine boundary, whatever the protocol; there is no span per gRPC call or per transaction, and requests ArcadeDB sends to other servers (for example a follower forwarding to the leader) carry no traceparent. Note: query/command spans include the statement text as the db.statement span attribute, which may contain sensitive data, so secure the OTLP collector endpoint",
       Boolean.class, false),
 
   SERVER_METRICS_TRACING_ENDPOINT("arcadedb.serverMetrics.tracing.endpoint", SCOPE.SERVER, "OTLP trace export endpoint", String.class,
       "http://localhost:4317"),
 
   SERVER_METRICS_TRACING_SAMPLING_RATE("arcadedb.serverMetrics.tracing.samplingRate", SCOPE.SERVER,
-      "Parent-based trace sampling ratio in [0.0,1.0]", Float.class, 0.0f),
+      "Parent-based trace sampling ratio in [0.0,1.0]: 0 samples no new trace (a trace an upstream caller sampled is still continued), 1 samples every one. A value outside the range is clamped to it, with a WARNING, when the tracing plugin starts", Float.class, 0.0f),
 
   SERVER_METRICS_TRACING_EXCLUDED_PATHS("arcadedb.serverMetrics.tracing.excludedPaths", SCOPE.SERVER, """
       Comma-separated HTTP request paths that never produce a trace span, matched exactly against the request path \
@@ -2176,8 +2265,9 @@ public enum GlobalConfiguration {
       Closes a database no client has used for this long, in milliseconds (0 = never). Used means any query, command, \
       transaction or record operation, from any protocol; a database with a transaction open, a statement running or \
       asynchronous work queued is never closed, however long it has been quiet. The files stay where they are and the \
-      next request of any protocol reopens the database, as one not opened at startup is. A replicated (HA) database is \
-      never closed, nor one listed in arcadedb.server.databaseIdleExclude""", Long.class, 0L),
+      next request of any protocol reopens the database, as one not opened at startup is. In a cluster every node closes \
+      its own copy on its own clock: applying a replicated write counts as a use, and the next one reopens a closed \
+      copy. A database listed in arcadedb.server.databaseIdleExclude is never closed""", Long.class, 0L),
 
   SERVER_DATABASE_IDLE_CHECK_INTERVAL("arcadedb.server.databaseIdleCheckInterval", SCOPE.SERVER, """
       How often, in milliseconds, the server looks for databases to close for idleness \
@@ -2196,7 +2286,7 @@ public enum GlobalConfiguration {
       The most databases kept open at once (0 = no cap). Beyond it, each idle check closes the least recently used \
       databases that are not in use, idle timeout or not, until the count is back under the cap. A database in use is \
       never closed, so the cap can be exceeded while more databases than that are busy. The same exclusions as the idle \
-      timeout apply""", Integer.class, 0),
+      timeout apply. In a cluster each node applies the cap to its own copies""", Integer.class, 0),
 
   SERVER_QUERY_WARM_UP("arcadedb.server.queryWarmUp", SCOPE.SERVER, """
       Once the server is online, warms the query stack in the background: parses a SQL statement and runs a trivial \
@@ -2304,6 +2394,21 @@ public enum GlobalConfiguration {
       and its transaction as they were (issue #9798). Default is true""",
       Boolean.class, true),
 
+  SERVER_HTTP_ALLOWED_ORIGINS("arcadedb.server.httpAllowedOrigins", SCOPE.SERVER,
+      """
+      Comma-separated list of the web origins, besides the server's own, whose pages may send requests to the HTTP and \
+      WebSocket API: scheme, host and port as the browser's address bar shows them, without a path, for example \
+      'https://app.example.com,http://localhost:3000'. A browser tells the server which page a request comes from \
+      (the Origin and Sec-Fetch-Site headers), and a request from a page of another origin is refused with HTTP 403 \
+      unless that origin is listed here. Studio needs no entry, and neither do the clients that are not a browser, \
+      which send no such header. List the address the browser uses when a reverse proxy in front of the server changes \
+      the Host header or its port and requests are refused; a proxy that passes the Host header of the browser unchanged \
+      needs no entry and is the recommended setup, because the address in that header is accepted as the server's own. '*' accepts every origin. The server sends no CORS \
+      header: a page of a listed origin that reads the answers still needs a proxy that adds them. The MCP endpoint \
+      has its own list, 'allowedOrigins' in its configuration. Applied to the next request when changed at runtime. \
+      Empty by default""",
+      String.class, ""),
+
   SERVER_HTTP_CONTENT_SECURITY_POLICY("arcadedb.server.httpContentSecurityPolicy", SCOPE.SERVER,
       """
       Content-Security-Policy sent with Studio's HTML pages and the Swagger UI page at /api/v1/docs (issue #9681). The \
@@ -2376,7 +2481,9 @@ public enum GlobalConfiguration {
       naming this setting, exactly as the gRPC unary ExecuteQuery path answers RESOURCE_EXHAUSTED, rather than \
       silently truncating: a truncated response indistinguishable from a complete one is the defect issue #5711 \
       fixed. A caller that states no limit at all is never refused: 'arcadedb.server.httpQueryDefaultLimit' is \
-      itself lowered to this ceiling, so such a caller gets the ordinary reported truncation instead. Note that \
+      itself lowered to this ceiling, so such a caller gets the ordinary reported truncation instead. A command a follower \
+      forwards to the leader for a caller that is no HTTP client, and that has no LIMIT of its own, is cut at this ceiling too: \
+      the write is applied in full, the follower logs a warning, and its caller gets no flag. Note that \
       this bounds the SIZE of a response, not the peak cost of refusing one - the rows are serialized up to the \
       ceiling before the result is found to exceed it - nor the work a command does before returning: a write \
       that returns its rows applies to every matching record, and is then rolled back with the refusal. Set to \
@@ -2400,17 +2507,19 @@ public enum GlobalConfiguration {
       Budget in milliseconds a single blocking write of a STREAMED HTTP response may make no progress for: \
       the newline-delimited answer of the bulk-load /api/v1/batch endpoint, the newline-delimited query \
       encoding of /query and /command (Accept: application/x-ndjson), the Server-Sent Events of the AI chat and \
-      of the long-running server commands, and a follower's relay of any of them. Their size grows with the \
-      size of a load, a result set or a conversation, so a client that stops reading fills the socket buffers \
-      and the server blocks inside a response write - on /batch, while not reading the upload either (issue \
-      #7381); everywhere else, holding a worker thread for as long as the client keeps the connection open \
-      (issue #7806). This bounds that block instead of leaving it indefinite - the connection is closed, the \
-      failure is logged with a diagnosis and the worker thread is released. It is the write-side counterpart \
-      of 'arcadedb.server.httpStreamingReadTimeout' and is shorter than it on purpose: that budget covers a \
-      pause nobody is at fault for (the server committing), while a write that has made no progress at all \
-      for this long means the peer stopped consuming. The timer is armed around each hand-off of at most \
-      64 KB to the socket and disarmed as soon as it returns, so a long server-side pause BETWEEN two writes \
-      never trips it, and a large response sent to a slow but reading client restarts it with every chunk. \
+      of the long-running server commands, a follower's relay of any of them, and the download of a backup \
+      archive. Their size grows with the size of a load, a result set, a conversation or a database, so a \
+      client that stops reading fills the socket buffers and the server blocks inside a response write - on \
+      /batch, while not reading the upload either (issue #7381); everywhere else, holding a worker thread for \
+      as long as the client keeps the connection open (issue #7806). This bounds that block instead of leaving \
+      it indefinite - the response is ended, the failure is logged with a diagnosis and the worker thread is \
+      released. It is the write-side counterpart of 'arcadedb.server.httpStreamingReadTimeout' and is shorter \
+      than it on purpose: that budget covers a pause nobody is at fault for (the server committing), while a \
+      write that has made no progress at all for this long means the peer stopped consuming. The timer is armed \
+      around each hand-off of at most 64 KB to the socket and disarmed as soon as it returns, so a long \
+      server-side pause BETWEEN two writes never trips it, and a large response sent to a slow but reading \
+      client restarts it with every chunk. It applies on HTTP/2 too, where only the stream of the response is \
+      ended and progress also depends on the client granting window, so a client that reads very slowly can be cut. \
       Set to 0, or to any negative value, to leave streamed writes unbounded (WARNING: restores the indefinite \
       block). Default is 1 minute""",
       Integer.class, 60_000), // 1 MINUTE DEFAULT
@@ -2584,13 +2693,16 @@ public enum GlobalConfiguration {
   SERVER_SECURITY_IMPORT_BLOCK_LOCAL_NETWORKS("arcadedb.server.security.importBlockLocalNetworks", SCOPE.SERVER,
       "When enabled (default), the SQL `IMPORT DATABASE` command refuses HTTP(S) URLs that resolve to loopback, link-local, "
           + "private (site-local), wildcard or multicast addresses. This mitigates Server-Side Request Forgery (SSRF) against "
-          + "cloud metadata endpoints (e.g. 169.254.169.254) and internal services. Disable only in trusted environments that "
-          + "legitimately import from internal hosts", Boolean.class, true),
+          + "cloud metadata endpoints (e.g. 169.254.169.254) and internal services. When enabled, a URL that the "
+          + "JVM is configured to reach through a proxy is refused. Disable only in trusted environments that legitimately import "
+          + "from internal hosts", Boolean.class, true),
 
   SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS("arcadedb.server.security.importAllowedLocalPaths", SCOPE.SERVER,
-      "Comma-separated list of directories the SQL `IMPORT DATABASE` command is allowed to read local files from (`file://` "
-          + "and plain paths). When empty (default) no restriction is applied. When set, any import from a path outside the "
-          + "listed directories is rejected, mitigating arbitrary local file read. `classpath://` resources are always allowed",
+      "Comma-separated list of directories the SQL `IMPORT DATABASE` command and the openCypher `LOAD CSV` clause are allowed to "
+          + "read local files from (`file://` and plain paths). When set, a path outside the listed directories is refused to "
+          + "every user. When empty (default), local paths are available to the server administrator (root) and refused to every "
+          + "other user; an embedded application with no user keeps them. To give the users of a server local files again, list "
+          + "the directories they may read. `classpath://` resources of `IMPORT DATABASE` are always allowed",
       String.class, ""),
 
   // HA
@@ -2801,6 +2913,18 @@ public enum GlobalConfiguration {
       for throwaway/test clusters that intentionally want ephemeral storage.""",
       Boolean.class, true),
 
+  HA_RAFT_LOG_METADATA("arcadedb.ha.raftLogMetadata", SCOPE.SERVER,
+      """
+      If true (the default), the leader follows each advance of the commit position with one more Raft log entry \
+      that records it, replicated and forced to disk on every node like any other. A node restarted without a \
+      majority can then replay its own log up to the last recorded commit. If false, that entry is not written: \
+      commits are faster and the log is smaller, and acknowledged commits are just as safe on a majority, but a \
+      restarted node replays nothing past its last snapshot marker until a leader is elected. If a power loss or an \
+      OS crash also costs the cluster its majority for good, rebuilding from one surviving node can then lose the \
+      commits made after that marker (see HA_SNAPSHOT_INTERVAL). Only the leader writes these entries, so set the \
+      same value on every node. Read when the server starts; it can be changed with a rolling restart.""",
+      Boolean.class, true),
+
   HA_RAFT_STORAGE_DIRECTORY("arcadedb.ha.raftStorageDirectory", SCOPE.SERVER,
       """
       Parent directory where Raft storage sub-folders (raft-storage-<nodeName>) are created. \
@@ -2817,8 +2941,10 @@ public enum GlobalConfiguration {
 
   HA_SNAPSHOT_THRESHOLD("arcadedb.ha.snapshotThreshold", SCOPE.SERVER,
       """
-      Number of Raft log entries after which the leader automatically takes a snapshot. \
-      Lower values cause more frequent snapshots and earlier log compaction.""",
+      Number of Raft log entries after which every node automatically takes a snapshot. \
+      Lower values cause more frequent snapshots and earlier log compaction. The snapshot is normally taken \
+      at three quarters of this count by the log compaction thread, which forces the data files ahead of it \
+      so the apply thread does not stall on them; the count itself is the backstop.""",
       Long.class, 100_000L),
 
   HA_SNAPSHOT_INTERVAL("arcadedb.ha.snapshotInterval", SCOPE.SERVER,
@@ -3072,6 +3198,12 @@ public enum GlobalConfiguration {
       (issue #9763) and is refused by the same interlock, but this setting does NOT switch that refusal off \
       (issue #11195): it can wait for the peer. \
       \
+      A group or API-token change that adds a grant of the 'backupDatabase' permission is refused the same way while \
+      a peer has not proved it knows that permission (issue #11334), and this setting switches that refusal off too. \
+      A change that adds no such grant is not refused for the grants the document already holds (issue #15977), so a \
+      token can be revoked and access removed from a group; the seed of a joining peer is refused while the documents \
+      grant the permission at all. \
+      \
       The peer is asked over POST /api/v1/cluster/capabilities, the #7219 handshake. Every unknown counts as a \
       no: a peer that is unreachable, whose address identifies no single node, or that runs a build without that \
       route all read the same way, because at the transport they ARE the same 404-or-timeout. That is what makes \
@@ -3102,7 +3234,10 @@ public enum GlobalConfiguration {
       """
       Maximum time in milliseconds the bootstrap leader waits for every configured peer to report its \
       (fingerprint, lastTxId) before falling back to majority. A SEVERE log is emitted on timeout so the operator \
-      knows which peer was unreachable.""",
+      knows which peer was unreachable. Also bounds the listing of the leader's databases a follower makes during a \
+      leader snapshot install (with arcadedb.ha.autoAcquireDatabases): it asks for the names alone, and an install \
+      whose listing does not complete in time fails and is retried, rather than finishing without the databases the \
+      follower lacks.""",
       Long.class, 120_000L),
 
   HA_AUTO_ACQUIRE_DATABASES("arcadedb.ha.autoAcquireDatabases", SCOPE.SERVER,
@@ -3585,7 +3720,7 @@ public enum GlobalConfiguration {
       behaviour where a double-quoted token is a string literal. Default is true""", Boolean.class, true),
 
   POSTGRES_MAX_PARAM_SIZE("arcadedb.postgres.maxParamSize", SCOPE.SERVER,
-      "Maximum size in bytes accepted for a single bind-message parameter value on the Postgres wire protocol. Values declaring a larger size are rejected before allocation. Default is 16MB",
+      "Maximum size in bytes accepted on the Postgres wire protocol for a single bind-message parameter value and for the text of a single statement (Parse and simple Query messages). A parameter declaring a larger size is rejected before allocation, a statement text is read as its bytes arrive and refused once it passes the limit. A statement text of up to 32767 bytes is accepted whatever the value, as it was before the setting covered statements. Default is 16MB",
       Integer.class, 16 * 1024 * 1024),
 
   POSTGRES_QUERY_MAX_ROWS("arcadedb.postgres.queryMaxRows", SCOPE.SERVER, """
@@ -3628,7 +3763,8 @@ public enum GlobalConfiguration {
 
   BOLT_WEBSOCKET_MAX_FRAME_SIZE("arcadedb.bolt.websocket.maxFrameSize", SCOPE.SERVER,
       "Maximum payload size in bytes accepted for a single BOLT WebSocket frame. Frames declaring a larger size are rejected before allocation, "
-          + "since the length is read off the wire before authentication. The connection is closed after such a frame. Default is 16MB",
+          + "since the length is read off the wire before authentication. The connection is closed after such a frame. Until the connection "
+          + "has authenticated, frames above 2MB are rejected whatever this setting is. Default is 16MB",
       Integer.class, 16 * 1024 * 1024),
 
   // The three *_SIZE/*_LENGTH settings below are defense in depth at different layers of the same BOLT ingest
@@ -3641,7 +3777,8 @@ public enum GlobalConfiguration {
       Maximum total size in bytes accepted for a single BOLT protocol message after chunk reassembly. BOLT frames \
       a message as a sequence of chunks terminated by a zero-length chunk; without a bound on the reassembled \
       total, a client that never sends the terminator grows the reassembly buffer unbounded, before the BOLT \
-      handshake or authentication. A larger message is refused and the connection is closed. Default is 16MB""",
+      handshake or authentication. A larger message is refused and the connection is closed. Until the connection \
+      has authenticated, messages above 2MB are refused whatever this setting is. Default is 16MB""",
       Integer.class, 16 * 1024 * 1024),
 
   BOLT_PACKSTREAM_MAX_VALUE_LENGTH("arcadedb.bolt.packstream.maxValueLength", SCOPE.SERVER, """
@@ -3707,6 +3844,19 @@ public enum GlobalConfiguration {
   GRPC_TLS_KEY("arcadedb.grpc.tls.key", SCOPE.SERVER,
       "Path of the PEM private key served by the gRPC endpoint when arcadedb.grpc.tls.enabled is true", String.class, null),
 
+  GRPC_TLS_CLIENT_AUTH("arcadedb.grpc.tls.clientAuth", SCOPE.SERVER, """
+      Whether the TLS gRPC endpoint asks connecting clients for a certificate (mutual TLS): 'NONE' never asks, 'OPTIONAL' \
+      asks and verifies a certificate the client presents but also accepts a client that presents none, 'REQUIRE' refuses \
+      the handshake of a client without a certificate chaining to arcadedb.grpc.tls.trustCertificate. Applies to the \
+      standard and the xDS server. Any value other than 'NONE' needs arcadedb.grpc.tls.enabled=true and \
+      arcadedb.grpc.tls.trustCertificate, otherwise the plugin refuses to start. The client certificate secures the \
+      transport only: the user name and password are still required. Default is 'NONE'""",
+      String.class, "NONE"),
+
+  GRPC_TLS_TRUST_CERTIFICATE("arcadedb.grpc.tls.trustCertificate", SCOPE.SERVER, """
+      Path of the PEM bundle of CA certificates a client certificate must chain to when arcadedb.grpc.tls.clientAuth is \
+      'OPTIONAL' or 'REQUIRE'""", String.class, null),
+
   GRPC_MAX_MESSAGE_SIZE("arcadedb.grpc.maxMessageSize", SCOPE.SERVER,
       "Maximum gRPC message size, in megabytes (minimum 1): the largest message the server accepts, and the largest result it "
           + "encodes into one response, streamed batch or materialized result (a larger one fails with RESOURCE_EXHAUSTED). "
@@ -3714,6 +3864,12 @@ public enum GlobalConfiguration {
 
   GRPC_MAX_METADATA_SIZE("arcadedb.grpc.maxMetadataSize", SCOPE.SERVER,
       "Maximum inbound gRPC metadata (headers) size, in kilobytes (minimum 1). Default is 16", Integer.class, 16),
+
+  GRPC_MAX_CONCURRENT_CALLS_PER_CONNECTION("arcadedb.grpc.maxConcurrentCallsPerConnection", SCOPE.SERVER, """
+      Maximum number of gRPC calls one connection may have open at the same time, each stream counting as one call until it \
+      ends. The server announces it when the connection opens, and a client with more to do keeps the rest waiting on its side \
+      until one ends, rather than have them refused, so it matters to an application that sends all its calls over one channel. \
+      Read when the server starts. A non-positive value disables the bound. Default is 1000""", Integer.class, 1000),
 
   GRPC_MAX_CONCURRENT_TRANSACTIONS("arcadedb.grpc.maxConcurrentTransactions", SCOPE.SERVER,
       "Maximum number of gRPC transactions open at the same time. A non-positive value disables the bound. Default is 1000",
@@ -3946,6 +4102,7 @@ public enum GlobalConfiguration {
    * it here would load that class while this enum is still initializing.
    */
   private final        IntSupplier              minimum;
+  private final        IntSupplier              maximum;
   public final static  String                   PREFIX = "arcadedb.";
   // Issue #7281: set for the duration of readConfiguration(), so DUMP_CONFIG_AT_STARTUP's callback can tell a
   // startup pass that has not finished applying the other settings from a later write it can dump straight away.
@@ -4037,6 +4194,12 @@ public enum GlobalConfiguration {
     this(iKey, scope, iDescription, iType, iDefValue, null, null, null, minimum);
   }
 
+  /** A setting with a floor, a ceiling or both: {@code null} for the side that has none. */
+  GlobalConfiguration(final String iKey, final SCOPE scope, final String iDescription, final Class<?> iType, final Object iDefValue,
+                      final IntSupplier minimum, final IntSupplier maximum) {
+    this(iKey, scope, iDescription, iType, iDefValue, null, null, null, minimum, maximum);
+  }
+
   GlobalConfiguration(final String iKey, final SCOPE scope, final String iDescription, final Class<?> iType, final Object iDefValue,
                       final Callable<Object, Object> callback, final Callable<Object, Object> callbackIfNoSet, final Set<Object> allowed) {
     this(iKey, scope, iDescription, iType, iDefValue, callback, callbackIfNoSet, allowed, null);
@@ -4045,6 +4208,12 @@ public enum GlobalConfiguration {
   GlobalConfiguration(final String iKey, final SCOPE scope, final String iDescription, final Class<?> iType, final Object iDefValue,
                       final Callable<Object, Object> callback, final Callable<Object, Object> callbackIfNoSet, final Set<Object> allowed,
                       final IntSupplier minimum) {
+    this(iKey, scope, iDescription, iType, iDefValue, callback, callbackIfNoSet, allowed, minimum, null);
+  }
+
+  GlobalConfiguration(final String iKey, final SCOPE scope, final String iDescription, final Class<?> iType, final Object iDefValue,
+                      final Callable<Object, Object> callback, final Callable<Object, Object> callbackIfNoSet, final Set<Object> allowed,
+                      final IntSupplier minimum, final IntSupplier maximum) {
     this.key = iKey;
     this.scope = scope;
     this.description = iDescription;
@@ -4056,6 +4225,7 @@ public enum GlobalConfiguration {
     this.callbackIfNoSet = callbackIfNoSet;
     this.allowed = allowed;
     this.minimum = minimum;
+    this.maximum = maximum;
   }
 
   /**
@@ -4706,6 +4876,22 @@ public enum GlobalConfiguration {
   }
 
   /**
+   * The value to parse for one that arrived from a configuration source: the ceiling, with a warning, for a setting that caps
+   * such a value instead of ignoring it and keeping the default, otherwise {@code iValue} as it is.
+   */
+  private Object capToMaximumOnLoad(final Object iValue, final String source) {
+    if (iValue == null || (this != ASYNC_WORKER_THREADS && this != ASYNC_OPERATIONS_QUEUE_SIZE))
+      return iValue;
+
+    if (coerce(iValue) instanceof Number number && number.longValue() > maximum.getAsInt()) {
+      LogManager.instance().log(this, Level.WARNING, "Setting '%s=%s' from %s is above its maximum: using %s", null, key, iValue,
+          source, maximum.getAsInt());
+      return maximum.getAsInt();
+    }
+    return iValue;
+  }
+
+  /**
    * Applies the strict parse of {@link #coerceFromAdminCommand(Object)} to a value that arrived from a
    * CONFIGURATION SOURCE - a system property, an environment variable, or the server configuration file - but
    * REPORTS what it cannot read instead of throwing, returning {@code null} to say the value was refused.
@@ -4739,7 +4925,7 @@ public enum GlobalConfiguration {
       // The allow-list check that used to be made here moved INTO coerceFromAdminCommand for issue #7296, so
       // every writer through that entry point gets it rather than this one alone. Nothing is lost here: this
       // path still refuses exactly what it refused before, it just no longer owns the rule.
-      return coerceFromAdminCommand(iValue);
+      return coerceFromAdminCommand(capToMaximumOnLoad(iValue, source));
     } catch (final Exception e) {
       report(iValue, source, e);
       return null;
@@ -4773,11 +4959,22 @@ public enum GlobalConfiguration {
     if (minimum != null && coerced instanceof Number number && number.longValue() < minimum.getAsInt())
       throw new IllegalArgumentException(
           "Global setting '" + key + "=" + coerced + "' is not valid. Minimum is " + minimum.getAsInt());
+    // The ceiling of a setting whose value is a size or a count the engine allocates for or loops over: a value past it is not a
+    // choice, it is a database that cannot be opened (a stored arcadedb.txWalFiles of 2147483647 failed every later open with an
+    // OutOfMemoryError) or a type that cannot be created
+    if (maximum != null && coerced instanceof Number number && number.longValue() > maximum.getAsInt())
+      throw new IllegalArgumentException(
+          "Global setting '" + key + "=" + coerced + "' is not valid. Maximum is " + maximum.getAsInt());
   }
 
   /** The smallest value this setting accepts, or {@code null} when it has no floor. */
   public Integer getMinimum() {
     return minimum != null ? minimum.getAsInt() : null;
+  }
+
+  /** The largest value this setting accepts, or {@code null} when it has no ceiling. */
+  public Integer getMaximum() {
+    return maximum != null ? maximum.getAsInt() : null;
   }
 
   /**
@@ -4997,8 +5194,9 @@ public enum GlobalConfiguration {
       if (iValue instanceof Class)
         return iValue;
       try {
-        return Class.forName(iValue.toString().trim());
-      } catch (final ClassNotFoundException e) {
+        // not initialized: naming a class in a setting must not run its static initializer
+        return Class.forName(iValue.toString().trim(), false, GlobalConfiguration.class.getClassLoader());
+      } catch (final ClassNotFoundException | LinkageError e) {
         throw new IllegalArgumentException(
             "Value '" + iValue + "' of setting '" + key + "' does not name a class that can be loaded", e);
       }
@@ -5052,8 +5250,8 @@ public enum GlobalConfiguration {
    * fractional one rather than truncating it.
    * <p>
    * Issue #6875: the {@code Integer.parseInt}/{@code Long.parseLong} this replaced threw on {@code "6.7"}, and
-   * both routes into here can carry a fraction - {@code FileUtils.getSizeAsNumber} reads a decimal mantissa as a
-   * {@code float} and keeps only the integral part of the result, and {@code ALTER DATABASE ... SETTING} hands
+   * both routes into here can carry a fraction - {@code FileUtils.getSizeAsNumber} scales a decimal mantissa
+   * exactly and keeps only the integral part of the product, and {@code ALTER DATABASE ... SETTING} hands
    * over whatever an arbitrary SQL expression evaluated to, so an unquoted {@code 6.7} arrives already boxed as a
    * {@code Double}.
    * <p>

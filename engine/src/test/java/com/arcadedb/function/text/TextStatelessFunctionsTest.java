@@ -19,6 +19,7 @@
 package com.arcadedb.function.text;
 
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.opencypher.temporal.CypherDate;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
@@ -253,11 +254,11 @@ class TextStatelessFunctionsTest {
   void leftRightSubstringRejectANonStringSource() {
     // Issue #11692: the sliced argument is a STRING, not anything toString() can render
     assertThatThrownBy(() -> new LeftFunction().execute(new Object[]{List.of(1, 2), 1}, null))
-        .isInstanceOf(CommandSemanticException.class).hasMessageContaining("LIST");
+        .isInstanceOf(TypeMismatchException.class).hasMessageContaining("LIST");
     assertThatThrownBy(() -> new RightFunction().execute(new Object[]{true, 1}, null))
-        .isInstanceOf(CommandSemanticException.class).hasMessageContaining("BOOLEAN");
+        .isInstanceOf(TypeMismatchException.class).hasMessageContaining("BOOLEAN");
     assertThatThrownBy(() -> new SubstringFunction().execute(new Object[]{1L, 0}, null))
-        .isInstanceOf(CommandSemanticException.class).hasMessageContaining("INTEGER");
+        .isInstanceOf(TypeMismatchException.class).hasMessageContaining("INTEGER");
   }
 
   // ============ SubstringFunction tests ============
@@ -331,10 +332,10 @@ class TextStatelessFunctionsTest {
     final SubstringFunction fn = new SubstringFunction();
 
     assertThatThrownBy(() -> fn.execute(new Object[]{"hello", List.of(1, 2)}, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("LIST");
     assertThatThrownBy(() -> fn.execute(new Object[]{"hello", 0, List.of(1, 2)}, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("LIST");
   }
 

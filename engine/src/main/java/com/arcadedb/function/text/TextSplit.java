@@ -56,8 +56,8 @@ public class TextSplit extends AbstractTextFunction {
 
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
-    final String str = asString(args[0]);
-    final String regex = asString(args[1]);
+    final String str = requireString(args[0]);
+    final String regex = requireString(args[1]);
     if (str == null || regex == null || args.length > 2 && args[2] == null)
       return null;
 

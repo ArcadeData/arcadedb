@@ -30,6 +30,7 @@ import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
+import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -141,16 +142,26 @@ public class ArcadeDbGrpcServiceExtendedTest extends BaseGrpcServerTest {
 
   // ========== ExecuteQuery Edge Cases ==========
 
+  /**
+   * Issue #13380: a text that holds no statement is an empty statement, which the SQL engine answers with an empty result as
+   * PostgreSQL does. It used to be a syntax error, and this test asserted the error; the service has no blank-query check of its own
+   * (it hands the text to the engine), so the answer is one result with no rows.
+   */
   @Test
-  void executeQueryWithEmptyStringReturnsError() {
-    final ExecuteQueryRequest request = ExecuteQueryRequest.newBuilder()
-        .setDatabase(getDatabaseName())
-        .setCredentials(credentials())
-        .setQuery("")
-        .build();
+  void executeQueryWithEmptyStringReturnsNoRows() {
+    for (final String text : new String[] { "", "   ", ";", "-- ping", "/* keepalive */;" }) {
+      final ExecuteQueryRequest request = ExecuteQueryRequest.newBuilder()
+          .setDatabase(getDatabaseName())
+          .setCredentials(credentials())
+          .setQuery(text)
+          .build();
 
-    assertThatThrownBy(() -> authenticatedStub.executeQuery(request))
-        .isInstanceOf(StatusRuntimeException.class);
+      final ExecuteQueryResponse response = authenticatedStub.executeQuery(request);
+
+      assertThat(response.getResultsCount()).as("'%s'", text).isEqualTo(1);
+      assertThat(response.getResults(0).getRecordsCount()).as("'%s'", text).isZero();
+      assertThat(response.getResults(0).getTotalRecordsInBatch()).as("'%s'", text).isZero();
+    }
   }
 
   @Test
@@ -469,6 +480,42 @@ public class ArcadeDbGrpcServiceExtendedTest extends BaseGrpcServerTest {
         .isInstanceOf(StatusRuntimeException.class);
   }
 
+  @Test
+  void deleteRecordOfANegativePositionIsNotFoundAndDeletesNothing() {
+    // Issue #14518: the record is built from the RID without being loaded, and a negative position was split into page 0 and a
+    // slot of the page HEADER: the delete zeroed the record count of the first page and answered deleted:true
+    final List<String> rids = new ArrayList<>();
+    for (int i = 0; i < 3; i++)
+      rids.add(authenticatedStub.createRecord(CreateRecordRequest.newBuilder()
+          .setDatabase(getDatabaseName())
+          .setCredentials(credentials())
+          .setType("Person")
+          .setRecord(GrpcRecord.newBuilder().setType("Person").putProperties("name", stringValue("Survivor" + i)).build())
+          .build()).getRid());
+
+    final String bucket = rids.getFirst().substring(0, rids.getFirst().indexOf(':'));
+    for (final long position : new long[] { -1, -5, -2049, Long.MIN_VALUE }) {
+      final DeleteRecordRequest request = DeleteRecordRequest.newBuilder()
+          .setDatabase(getDatabaseName())
+          .setCredentials(credentials())
+          .setRid(bucket + ":" + position)
+          .build();
+
+      assertThatThrownBy(() -> authenticatedStub.deleteRecord(request)).as("position %d", position)
+          .isInstanceOfSatisfying(StatusRuntimeException.class,
+              e -> assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.NOT_FOUND));
+    }
+
+    for (int i = 0; i < rids.size(); i++) {
+      final LookupByRidResponse found = authenticatedStub.lookupByRid(LookupByRidRequest.newBuilder()
+          .setDatabase(getDatabaseName())
+          .setCredentials(credentials())
+          .setRid(rids.get(i))
+          .build());
+      assertThat(found.getRecord().getPropertiesMap().get("name").getStringValue()).isEqualTo("Survivor" + i);
+    }
+  }
+
   // ========== Transaction Edge Cases ==========
 
   // ========== StreamQuery Edge Cases ==========
@@ -730,6 +777,33 @@ public class ArcadeDbGrpcServiceExtendedTest extends BaseGrpcServerTest {
     final Map<String, GrpcValue> nested = rows.getListValue().getValues(0).getMapValue().getEntriesMap();
     assertEveryColumn(nested, properties);
     assertThat(nested.get("extra").getInt32Value()).isEqualTo(7);
+  }
+
+  /**
+   * The record attributes of a row are added after its own properties, each only when the row does not carry it already: a vertex
+   * and an edge row must still answer {@code @rid}, {@code @type}, {@code @cat} and, for the edge, both endpoints (issue #13011).
+   */
+  @Test
+  void aVertexRowAndAnEdgeRowCarryTheirRecordAttributes() {
+    command("CREATE VERTEX TYPE Issue13011V IF NOT EXISTS");
+    command("CREATE EDGE TYPE Issue13011E IF NOT EXISTS");
+    command("CREATE VERTEX Issue13011V SET name = 'a'");
+    command("CREATE VERTEX Issue13011V SET name = 'b'");
+    command("CREATE EDGE Issue13011E FROM (SELECT FROM Issue13011V WHERE name = 'a') TO (SELECT FROM Issue13011V WHERE name = 'b') SET w = 3");
+
+    final Map<String, GrpcValue> vertex = query("SELECT FROM Issue13011V WHERE name = 'a'").getResults(0).getRecords(0)
+        .getPropertiesMap();
+    assertThat(vertex.get("@cat").getStringValue()).isEqualTo("v");
+    assertThat(vertex.get("@type").getStringValue()).isEqualTo("Issue13011V");
+    assertThat(vertex.get("@rid").getLinkValue().getRid()).startsWith("#");
+    assertThat(vertex.get("name").getStringValue()).isEqualTo("a");
+
+    final Map<String, GrpcValue> edge = query("SELECT FROM Issue13011E").getResults(0).getRecords(0).getPropertiesMap();
+    assertThat(edge.get("@cat").getStringValue()).isEqualTo("e");
+    assertThat(edge.get("@type").getStringValue()).isEqualTo("Issue13011E");
+    assertThat(edge.get("@out").getLinkValue().getRid()).isEqualTo(vertex.get("@rid").getLinkValue().getRid());
+    assertThat(edge.get("@in").getLinkValue().getRid()).startsWith("#").isNotEqualTo(vertex.get("@rid").getLinkValue().getRid());
+    assertThat(edge.get("w").getInt32Value()).isEqualTo(3);
   }
 
   private static void assertEveryColumn(final Map<String, GrpcValue> row, final int properties) {

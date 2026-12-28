@@ -35,6 +35,8 @@ import org.apache.ratis.server.RaftServer;
 import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.server.impl.BlockRequestHandlingInjection;
 import org.apache.ratis.server.impl.MiniRaftCluster;
+import org.apache.ratis.server.leader.FollowerInfo;
+import org.apache.ratis.server.leader.LogAppender;
 import org.apache.ratis.server.protocol.TermIndex;
 import org.apache.ratis.server.raftlog.RaftLog;
 import org.apache.ratis.server.storage.FileInfo;
@@ -54,11 +56,14 @@ import org.junit.jupiter.api.Test;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Method;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
@@ -220,6 +225,23 @@ class InstallSnapshotNotifyLoopTest {
     assertThat(scenario.mustReinstall.get()).isFalse();
   }
 
+  /**
+   * Issue #16107: the follower received and committed entries past the snapshot it installed, then checkpointed there, and the
+   * leader never learned it because the replies were lost with their stream. The leader is still anchored on the install, so it
+   * sends the same entries again with no previous one, and a follower whose latest snapshot is no longer the anchor used to fail
+   * them with a stack trace, be notified, answer ALREADY_INSTALLED with the old boundary, and so on for good.
+   */
+  @Test
+  @Tag("slow")
+  void followerThatCheckpointedPastTheAnchorTellsTheLeaderWhereItIs() throws Exception {
+    final Scenario scenario = new Scenario();
+    scenario.run(false, true);
+
+    assertThat(scenario.installs.get()).isEqualTo(1);
+    // The append is answered, not failed: a failure is what makes the leader notify again
+    assertThat(scenario.renotifications.get()).isZero();
+  }
+
   /** One leader, one follower that falls behind a compacted log and installs at the leader's log start - 1. */
   private static final class Scenario {
     // RaftServerImpl.APPEND_ENTRIES / INSTALL_SNAPSHOT are package-private; these are their values.
@@ -234,6 +256,10 @@ class InstallSnapshotNotifyLoopTest {
     long                             logStart;
 
     void run(final boolean rejectAnchoredAppendUntilRenotified) throws Exception {
+      run(rejectAnchoredAppendUntilRenotified, false);
+    }
+
+    void run(final boolean rejectAnchoredAppendUntilRenotified, final boolean checkpointWithTheRepliesLost) throws Exception {
       final RaftProperties properties = new RaftProperties();
       // The same wiring as RaftPropertiesBuilder: FixedGrpcRpcType.name() is "GRPC", so Rpc.setType(...) would select
       // the stock GrpcFactory; Ratis instantiates a class name instead.
@@ -296,11 +322,23 @@ class InstallSnapshotNotifyLoopTest {
           cluster.restartServer(followerId, false);
 
           send(client, 5);
-          final long leaderNext = leader.getRaftLog().getNextIndex();
           final RaftServer.Division follower = cluster.getDivision(followerId);
-          await().atMost(30, TimeUnit.SECONDS).pollInterval(200, TimeUnit.MILLISECONDS).untilAsserted(
-              () -> assertThat(follower.getRaftLog().getNextIndex()).as("follower caught up with the leader log")
-                  .isGreaterThanOrEqualTo(leaderNext));
+          awaitCaughtUp(leader, follower);
+
+          if (checkpointWithTheRepliesLost) {
+            final long boundary = installedBoundary.get().getIndex();
+            await().atMost(30, TimeUnit.SECONDS).until(() -> follower.getInfo().getLastAppliedIndex() > boundary + 1);
+            assertThat(follower.getStateMachine().takeSnapshot()).isGreaterThan(boundary + 1);
+            // What the leader knows when it has the reply to the install and none of those to the appends after it
+            followerInfo(leader, followerId).setSnapshotIndex(boundary);
+
+            send(client, 5);
+            awaitCaughtUp(leader, follower);
+            final long last = leader.getRaftLog().getLastEntryTermIndex().getIndex();
+            await().atMost(30, TimeUnit.SECONDS).untilAsserted(
+                () -> assertThat(followerInfo(leader, followerId).getMatchIndex()).as("the leader knows the follower's position")
+                    .isGreaterThanOrEqualTo(last));
+          }
         }
       } finally {
         // Hand the injection points back to Ratis's own (inert unless a test blocks a peer) implementation.
@@ -309,6 +347,28 @@ class InstallSnapshotNotifyLoopTest {
         cluster.shutdown();
       }
     }
+  }
+
+  private static void awaitCaughtUp(final RaftServer.Division leader, final RaftServer.Division follower) {
+    final long leaderNext = leader.getRaftLog().getNextIndex();
+    await().atMost(30, TimeUnit.SECONDS).pollInterval(200, TimeUnit.MILLISECONDS).untilAsserted(
+        () -> assertThat(follower.getRaftLog().getNextIndex()).as("follower caught up with the leader log")
+            .isGreaterThanOrEqualTo(leaderNext));
+  }
+
+  /** The leader's own record of the follower, which Ratis keeps package-private. */
+  private static FollowerInfo followerInfo(final RaftServer.Division leader, final RaftPeerId followerId)
+      throws ReflectiveOperationException {
+    final Object role = invoke(leader, "getRole");
+    final Object leaderState = ((Optional<?>) invoke(role, "getLeaderState")).orElseThrow();
+    return ((Stream<?>) invoke(leaderState, "getLogAppenders")).map(LogAppender.class::cast).map(LogAppender::getFollower)
+        .filter(f -> f.getId().equals(followerId)).findFirst().orElseThrow();
+  }
+
+  private static Object invoke(final Object target, final String method) throws ReflectiveOperationException {
+    final Method m = target.getClass().getDeclaredMethod(method);
+    m.setAccessible(true);
+    return m.invoke(target);
   }
 
   private static void send(final RaftClient client, final int count) throws IOException {

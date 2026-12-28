@@ -21,13 +21,15 @@ package com.arcadedb.query.sql.executor;
 import com.arcadedb.database.Record;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.BucketIterator;
-import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.parser.BooleanExpression;
 import com.arcadedb.utility.ScanPressureReporter;
 
+import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.logging.Level;
 
@@ -46,6 +48,8 @@ public class FetchFromClusterExecutionStep extends AbstractExecutionStep {
   // #8523: the page range [fromPage, toPage) a parallel scan assigned to this step, or -1/-1 for the whole bucket
   private             int               fromPage     = -1;
   private             int               toPage       = -1;
+  // #14290: the @rid bounds of the WHERE a later step applies, which narrow the pages to read, or null for none
+  private             List<BooleanExpression> ridBounds;
 
   private Iterator<Record> iterator;
 
@@ -77,16 +81,7 @@ public class FetchFromClusterExecutionStep extends AbstractExecutionStep {
         if (bucket == null)
           throw new SchemaException("Bucket with id " + bucketId + " does not exist");
 
-        if (fromPage > -1)
-          iterator = ((LocalBucket) bucket).iterator(fromPage, toPage);
-        else
-          iterator = order == ORDER_DESC ? bucket.inverseIterator() : bucket.iterator();
-
-        //TODO check how to support ranges
-//        long minClusterPosition = calculateMinClusterPosition();
-//        long maxClusterPosition = calculateMaxClusterPosition();
-//            new ORecordIteratorCluster((ODatabaseDocumentInternal) context.getDatabase(),
-//            (ODatabaseDocumentInternal) context.getDatabase(), bucketId, minClusterPosition, maxClusterPosition);
+        iterator = RidPageRange.open(bucket, ridBounds, fromPage, toPage, order == ORDER_DESC, context);
       }
       return new ResultSet() {
         int nFetched = 0;
@@ -158,66 +153,6 @@ public class FetchFromClusterExecutionStep extends AbstractExecutionStep {
     }
   }
 
-//  private long calculateMinClusterPosition() {
-//    if (queryPlanning == null || queryPlanning.ridRangeConditions == null || queryPlanning.ridRangeConditions.isEmpty()) {
-//      return -1;
-//    }
-//
-//    long maxValue = -1;
-//
-//    for (final BooleanExpression ridRangeCondition : queryPlanning.ridRangeConditions.getSubBlocks()) {
-//      if (ridRangeCondition instanceof BinaryCondition) {
-//        final BinaryCondition cond = (BinaryCondition) ridRangeCondition;
-//        final Rid condRid = cond.getRight().getRid();
-//        final BinaryCompareOperator operator = cond.getOperator();
-//        if (condRid != null) {
-//          if (condRid.getBucket().getValue().intValue() != this.bucketId) {
-//            continue;
-//          }
-//          if (operator instanceof GtOperator || operator instanceof GeOperator) {
-//            maxValue = Math.max(maxValue, condRid.getPosition().getValue().longValue());
-//          }
-//        }
-//      }
-//    }
-//
-//    return maxValue;
-//  }
-//
-//  private long calculateMaxClusterPosition() {
-//    if (queryPlanning == null || queryPlanning.ridRangeConditions == null || queryPlanning.ridRangeConditions.isEmpty()) {
-//      return -1;
-//    }
-//    long minValue = Long.MAX_VALUE;
-//
-//    for (final BooleanExpression ridRangeCondition : queryPlanning.ridRangeConditions.getSubBlocks()) {
-//      if (ridRangeCondition instanceof BinaryCondition) {
-//        final BinaryCondition cond = (BinaryCondition) ridRangeCondition;
-//        final RID conditionRid;
-//
-//        final Object obj;
-//        if (((BinaryCondition) ridRangeCondition).getRight().getRid() != null) {
-//          obj = ((BinaryCondition) ridRangeCondition).getRight().getRid().toRecordId((Result) null, context);
-//        } else {
-//          obj = ((BinaryCondition) ridRangeCondition).getRight().execute((Result) null, context);
-//        }
-//
-//        conditionRid = ((Identifiable) obj).getIdentity();
-//        final BinaryCompareOperator operator = cond.getOperator();
-//        if (conditionRid != null) {
-//          if (conditionRid.getBucketId() != this.bucketId) {
-//            continue;
-//          }
-//          if (operator instanceof LtOperator || operator instanceof LeOperator) {
-//            minValue = Math.min(minValue, conditionRid.getPosition());
-//          }
-//        }
-//      }
-//    }
-//
-//    return minValue == Long.MAX_VALUE ? -1 : minValue;
-//  }
-
   /**
    * Surfaces #6015's {@link BucketIterator#getSkippedRecordCount()} to a real caller: once the scan is exhausted,
    * log a one-time warning if any record was skipped as corrupted or a confirmed-broken multi-page chain, so a
@@ -268,6 +203,14 @@ public class FetchFromClusterExecutionStep extends AbstractExecutionStep {
     this.toPage = toPage;
   }
 
+  /**
+   * The {@code @rid} bounds ({@link RidPageRange#boundsOf}) of the WHERE clause a later step of the plan filters the records
+   * with: the scan skips the pages they exclude, and still returns records that do not match (issue #14290).
+   */
+  void setRidBounds(final List<BooleanExpression> ridBounds) {
+    this.ridBounds = ridBounds;
+  }
+
   public int getBucketId() {
     return bucketId;
   }
@@ -279,7 +222,13 @@ public class FetchFromClusterExecutionStep extends AbstractExecutionStep {
 
   @Override
   public ExecutionStep copy(final CommandContext context) {
-    return new FetchFromClusterExecutionStep(this.bucketId, this.queryPlanning == null ? null : this.queryPlanning.copy(),
-        this.order, context);
+    final FetchFromClusterExecutionStep copy = new FetchFromClusterExecutionStep(this.bucketId,
+        this.queryPlanning == null ? null : this.queryPlanning.copy(), this.order, context);
+    if (ridBounds != null) {
+      copy.ridBounds = new ArrayList<>(ridBounds.size());
+      for (final BooleanExpression bound : ridBounds)
+        copy.ridBounds.add(bound.copy());
+    }
+    return copy;
   }
 }
