@@ -193,7 +193,9 @@ class GremlinEvaluationTimeoutCapTest extends AbstractGremlinServerIT {
       try (final QueryAdmissionGate.Ticket ignored = QueryAdmissionGate.getInstance().admit()) {
         final CompletableFuture<?> request = client.submitAsync("g.V().count()", options().timeout(0L).create())
             .thenCompose(ResultSet::all);
-        assertThatThrownBy(() -> request.get(WAIT_SECONDS, TimeUnit.SECONDS)).isNotInstanceOf(TimeoutException.class);
+        // THE ANSWER COMES FROM THE WAIT FOR THE SLOT, ENDED BEFORE THE QUEUE'S OWN TIMEOUT
+        assertThatThrownBy(() -> request.get(WAIT_SECONDS, TimeUnit.SECONDS))
+            .hasStackTraceContaining("interrupted while waiting in the queue");
       }
     } finally {
       GlobalConfiguration.QUERY_MAX_CONCURRENT.reset();
