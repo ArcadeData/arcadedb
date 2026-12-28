@@ -66,9 +66,9 @@ import java.util.function.Predicate;
  * {@code ftp://} cannot smuggle a local read out of a remote fetch).
  * <p>
  * <b>Address used by the connection.</b> With an address check, the connection of each hop is made by
- * {@link DirectHttpConnection} to an address {@link #validateHost} returned for that hop. The request keeps the host name of
- * the URL: it is the {@code Host} header and, for https, the server name sent and the name the certificate is checked
- * against. This is the same for the server and for an embedded engine.
+ * {@link DirectHttpConnection} to one of the addresses {@link #validateHost} returned for that hop. The request keeps the
+ * host name of the URL: it is the {@code Host} header and, for https, the server name sent and the name the certificate is
+ * checked against. This is the same for the server and for an embedded engine.
  * <p>
  * Such a connection is always direct: when the {@link ProxySelector} of the JVM selects a proxy for the URL, the fetch is
  * refused. A caller whose address check is turned off passes a null predicate: the fetch is then made by the client of the
@@ -196,7 +196,7 @@ public class SafeHttpFetcher {
       PinnedDnsResolution.bind(netUrl.getHost(), validated);
       try {
         final URLConnection rawConnection =
-            validated != null ? new DirectHttpConnection(netUrl, validated[0]) : netUrl.openConnection();
+            validated != null ? new DirectHttpConnection(netUrl, validated) : netUrl.openConnection();
         if (!(rawConnection instanceof final HttpURLConnection httpConnection))
           throw new SecurityException(context + ": blocked non-HTTP connection for URL: " + current);
         connection = httpConnection;

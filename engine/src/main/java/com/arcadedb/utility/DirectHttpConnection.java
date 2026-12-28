@@ -40,7 +40,7 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * A single HTTP/1.1 {@code GET} over a connection to an {@link InetAddress} given by the caller. The host name of the URL is
+ * A single HTTP/1.1 {@code GET} over a connection to one of the addresses given by the caller. The host name of the URL is
  * never resolved here: it is only sent in the {@code Host} header and, for https, as the TLS server name the certificate of the
  * server is checked against.
  * <p>
@@ -54,23 +54,24 @@ final class DirectHttpConnection extends HttpURLConnection {
   /** The most a response may use for its status line and headers, the same default as the JDK client. */
   private static final int MAX_HEADER_SIZE          = 384 * 1024;
   private static final int MAX_CHUNK_LINE_SIZE      = 8 * 1024;
+  private static final int MAX_INTERIM_RESPONSES    = 16;
   private static final int HTTP_SWITCHING_PROTOCOLS = 101;
 
-  private final InetAddress  address;
+  private final InetAddress[] addresses;
   /** Header names and values by position. Position 0 is the status line, which has no name. */
-  private final List<String> headerNames  = new ArrayList<>();
-  private final List<String> headerValues = new ArrayList<>();
-  private       Socket       socket;
-  private       InputStream  input;
-  private       InputStream  body;
+  private final List<String>  headerNames  = new ArrayList<>();
+  private final List<String>  headerValues = new ArrayList<>();
+  private       Socket        socket;
+  private       InputStream   input;
+  private       InputStream   body;
 
   /**
-   * @param url     an http or https URL
-   * @param address the address to connect to, on the port of the URL
+   * @param url       an http or https URL
+   * @param addresses the addresses to connect to, on the port of the URL, tried in order. At least one
    */
-  DirectHttpConnection(final URL url, final InetAddress address) {
+  DirectHttpConnection(final URL url, final InetAddress[] addresses) {
     super(url);
-    this.address = address;
+    this.addresses = addresses;
   }
 
   @Override
@@ -79,11 +80,8 @@ final class DirectHttpConnection extends HttpURLConnection {
       return;
 
     final int port = url.getPort() != -1 ? url.getPort() : url.getDefaultPort();
-    final InetSocketAddress target = new InetSocketAddress(address, port);
-
-    socket = new Socket(Proxy.NO_PROXY);
+    openSocket(port);
     try {
-      socket.connect(target, getConnectTimeout());
       socket.setSoTimeout(getReadTimeout());
       socket.setTcpNoDelay(true);
       if (url.getProtocol().equalsIgnoreCase("https"))
@@ -94,6 +92,32 @@ final class DirectHttpConnection extends HttpURLConnection {
       throw e;
     }
     connected = true;
+  }
+
+  /** Connects to the first address that answers. The connect timeout covers all the attempts together. */
+  private void openSocket(final int port) throws IOException {
+    final int timeout = getConnectTimeout();
+    final long start = System.nanoTime();
+    IOException failure = null;
+    for (final InetAddress address : addresses) {
+      // Zero is no timeout
+      final long left = timeout == 0 ? 0 : timeout - (System.nanoTime() - start) / 1_000_000L;
+      if (failure != null && timeout > 0 && left <= 0)
+        break;
+
+      socket = new Socket(Proxy.NO_PROXY);
+      try {
+        socket.connect(new InetSocketAddress(address, port), timeout == 0 ? 0 : (int) Math.max(1, left));
+        return;
+      } catch (final IOException e) {
+        disconnect();
+        if (failure == null)
+          failure = e;
+        else
+          failure.addSuppressed(e);
+      }
+    }
+    throw failure;
   }
 
   private SSLSocket startTls(final Socket plain, final int port) throws IOException {
@@ -117,10 +141,13 @@ final class DirectHttpConnection extends HttpURLConnection {
     connect();
     try {
       sendRequest();
-      do {
+      readHeaders();
+      // An interim response (100, 103) comes before the final one
+      for (int i = 0; responseCode >= 100 && responseCode < 200 && responseCode != HTTP_SWITCHING_PROTOCOLS; i++) {
+        if (i == MAX_INTERIM_RESPONSES)
+          throw new IOException("Too many interim responses");
         readHeaders();
-        // An interim response (100, 103) comes before the final one
-      } while (responseCode >= 100 && responseCode < 200 && responseCode != HTTP_SWITCHING_PROTOCOLS);
+      }
       body = openBody();
     } catch (final IOException | RuntimeException e) {
       disconnect();
@@ -178,7 +205,7 @@ final class DirectHttpConnection extends HttpURLConnection {
       final int last = headerNames.size() - 1;
       if ((line.charAt(0) == ' ' || line.charAt(0) == '\t') && last > 0)
         // A value continued on the next line
-        headerValues.set(last, headerValues.get(last) + " " + line.trim());
+        headerValues.set(last, (headerValues.get(last) + " " + line.trim()).trim());
       else {
         final int colon = line.indexOf(':');
         if (colon > 0) {

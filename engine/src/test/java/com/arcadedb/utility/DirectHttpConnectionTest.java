@@ -76,7 +76,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class DirectHttpConnectionTest {
   // A name of a reserved domain, that no name server knows
   private static final String                 HOST              = "data.example.invalid";
-  private static final Predicate<InetAddress> ACCEPT_LOOPBACK   = InetAddress::isLinkLocalAddress;
+  private static final Predicate<InetAddress> BLOCK_LINK_LOCAL  = InetAddress::isLinkLocalAddress;
   private static final String                 KEYSTORE_PASSWORD = "changeit";
 
   /** Runs in a child JVM, whose hosts file and DNS cache lifetime are set on the command line. */
@@ -155,7 +155,7 @@ class DirectHttpConnectionTest {
     final AtomicInteger connections = new AtomicInteger();
     // Closes every connection after the request, with no response
     try (final RawServer server = new RawServer("", connections, new ByteArrayOutputStream())) {
-      assertThatThrownBy(() -> SafeHttpFetcher.open("http://127.0.0.1:" + server.port() + "/", ACCEPT_LOOPBACK, "TEST"))
+      assertThatThrownBy(() -> SafeHttpFetcher.open("http://127.0.0.1:" + server.port() + "/", BLOCK_LINK_LOCAL, "TEST"))
           .isInstanceOf(IOException.class).hasMessageContaining("Unexpected end of file");
     }
     assertThat(connections).hasValue(1);
@@ -186,7 +186,31 @@ class DirectHttpConnectionTest {
   }
 
   @Test
+  void chunksWinOverALengthAndBlankHeaderLinesAreIgnored() throws Exception {
+    assertThat(bodyOf("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n"))
+        .isEqualTo("abcd");
+    assertThat(bodyOf("HTTP/1.1 200 OK\r\n   \r\nContent-Length: 2\r\n \r\n\r\nabcd")).isEqualTo("ab");
+  }
+
+  @Test
+  void triesTheNextAddressWhenOneRefusesTheConnection() throws Exception {
+    try (final RawServer server = new RawServer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", new AtomicInteger(),
+        new ByteArrayOutputStream())) {
+      final String url = "http://" + HOST + ":" + server.port() + "/";
+      // Nothing listens on the port of the server at the IPv6 loopback address, whether the machine has one or not
+      final InetAddress refusing = InetAddress.getByName("::1");
+      final InetAddress answering = InetAddress.getByAddress(new byte[] { 127, 0, 0, 1 });
+      assertThat(read(connectionTo(url, refusing, answering))).isEqualTo("ok");
+      assertThatThrownBy(() -> read(connectionTo(url, refusing))).isInstanceOf(IOException.class);
+    }
+  }
+
+  @Test
   void refusesAnIncompleteOrInvalidResponse() {
+    assertThatThrownBy(() -> bodyOf("HTTP/1.1 103 Early Hints\r\n\r\n".repeat(100) + "HTTP/1.1 200 OK\r\n\r\n"))
+        .isInstanceOf(IOException.class).hasMessageContaining("interim");
+    assertThatThrownBy(() -> bodyOf("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;" + "x".repeat(10_000) + "\r\na\r\n0\r\n\r\n"))
+        .isInstanceOf(IOException.class).hasMessageContaining("too long");
     assertThatThrownBy(() -> bodyOf("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")).isInstanceOf(IOException.class)
         .hasMessageContaining("Premature EOF");
     assertThatThrownBy(() -> bodyOf("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc")).isInstanceOf(IOException.class);
@@ -249,7 +273,7 @@ class DirectHttpConnectionTest {
         factory.open().drop();
       final Database database = factory.create();
       try {
-        assertThatThrownBy(() -> SafeHttpFetcher.open(url, ACCEPT_LOOPBACK, "TEST")).isInstanceOf(SecurityException.class)
+        assertThatThrownBy(() -> SafeHttpFetcher.open(url, BLOCK_LINK_LOCAL, "TEST")).isInstanceOf(SecurityException.class)
             .hasMessageContaining(HOST).hasMessageContaining("proxy");
 
         assertThatThrownBy(() -> loadCsv(database, url)).hasStackTraceContaining("through a proxy");
@@ -265,7 +289,7 @@ class DirectHttpConnectionTest {
       // A selector that answers with a direct connection does not change the fetch
       ProxySelector.setDefault(selecting(Proxy.NO_PROXY));
       final HttpURLConnection direct = SafeHttpFetcher.open("http://127.0.0.1:" + proxy.getAddress().getPort() + "/direct",
-          ACCEPT_LOOPBACK, "TEST");
+          BLOCK_LINK_LOCAL, "TEST");
       assertThat(read(direct)).isEqualTo("a,b\n");
     } finally {
       ProxySelector.setDefault(previous);
@@ -300,7 +324,11 @@ class DirectHttpConnectionTest {
   }
 
   private static HttpURLConnection connectionTo(final String url) throws IOException {
-    final HttpURLConnection connection = new DirectHttpConnection(new URL(url), InetAddress.getByAddress(new byte[] { 127, 0, 0, 1 }));
+    return connectionTo(url, InetAddress.getByAddress(new byte[] { 127, 0, 0, 1 }));
+  }
+
+  private static HttpURLConnection connectionTo(final String url, final InetAddress... addresses) throws IOException {
+    final HttpURLConnection connection = new DirectHttpConnection(new URL(url), addresses);
     connection.setConnectTimeout(30_000);
     connection.setReadTimeout(30_000);
     return connection;
