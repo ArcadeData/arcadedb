@@ -178,6 +178,8 @@ public class SafeHttpFetcher {
       return URI.create(url).toURL();
     } catch (final IllegalArgumentException e) {
       throw new IllegalArgumentException(context + ": the URL cannot be parsed");
+    } catch (final MalformedURLException e) {
+      throw new MalformedURLException(context + ": the URL cannot be parsed");
     }
   }
 

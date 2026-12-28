@@ -68,5 +68,16 @@ class UrlRedactionTest {
     // the characters the entries and their fields are split on, inside the user information of a URL
     assertThat(GlobalConfiguration.SERVER_DEFAULT_DATABASES.publishableValue("a[jay:hunter2]{import:https://u:pa;x:word@h/x}"))
         .isEqualTo("a[jay:*****]{import:https://*****@h/x}");
+    // a credential block is read by its own fields only
+    assertThat(GlobalConfiguration.SERVER_DEFAULT_DATABASES.publishableValue("a[http://u:p@h:secretTail]"))
+        .isEqualTo("a[http:*****]");
+  }
+
+  @Test
+  void aPasswordCutByAPathSeparatorIsMaskedWhole() {
+    assertThat(UrlRedaction.redact("http://jay:hun/ter2@store.example/x?sig=k")).isEqualTo("http://*****@store.example/x?*****");
+    assertThat(UrlRedaction.redact("http://jay:hun?ter2@store.example/x")).isEqualTo("http://*****@store.example/x");
+    assertThat(UrlRedaction.redact("http://store.example:8080/a@b")).isEqualTo("http://store.example:8080/a@b");
+    assertThat(UrlRedaction.redact("http://[::1]/a@b")).isEqualTo("http://[::1]/a@b");
   }
 }

@@ -106,6 +106,17 @@ class RemoteSourceUrlInMessagesTest {
         "-documentType", "Doc", "-forceDatabaseCreate", "true" }).setAllowLocalUrls(true).load()), "/x");
   }
 
+  @Test
+  void importOfAUrlWhosePortCannotBeRead() {
+    final Throwable failure = catchThrowable(() -> new Importer(
+        new String[] { "-url", "http://jay:hunter2/secret@" + address + "/x?sig=k3yOfTheSource", "-database", DATABASE_PATH,
+            "-documentType", "Doc", "-forceDatabaseCreate", "true" }).setAllowLocalUrls(true).load());
+    assertMasked(failure, "/x");
+    final StringWriter trace = new StringWriter();
+    failure.printStackTrace(new PrintWriter(trace));
+    assertThat(trace.toString()).doesNotContain("hunter2");
+  }
+
   private String url(final String path) {
     return "http://jay:hunter2secret@" + address + path + "?sig=k3yOfTheSource";
   }

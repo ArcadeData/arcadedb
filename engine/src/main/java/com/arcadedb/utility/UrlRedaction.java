@@ -72,6 +72,13 @@ public final class UrlRedaction {
         if (c == '@')
           userInfoEnd = position;
       }
+      // a ':' with no port number after it: the authority was cut inside a password holding a '/', '?' or '#'
+      if (userInfoEnd < 0 && !isHostAndPort(text, authorityBegin, position))
+        for (int ahead = position; ahead < length && !endsUrl(text, ahead, quote, commands); ++ahead)
+          if (text.charAt(ahead) == '@') {
+            userInfoEnd = ahead;
+            position = ahead;
+          }
       if (userInfoEnd > authorityBegin) {
         redacted.append(text, copied, authorityBegin).append(MASK);
         copied = userInfoEnd;
@@ -94,6 +101,19 @@ public final class UrlRedaction {
       scheme = text.indexOf("://", position);
     }
     return redacted.append(text, copied, length).toString();
+  }
+
+  /** False when what follows the last ':' of the authority in {@code [begin, end)} is not a port number. */
+  private static boolean isHostAndPort(final String text, final int begin, final int end) {
+    if (begin >= end || text.charAt(begin) == '[')
+      return true;
+    final int colon = text.lastIndexOf(':', end - 1);
+    if (colon < begin)
+      return true;
+    for (int i = colon + 1; i < end; ++i)
+      if (!Character.isDigit(text.charAt(i)))
+        return false;
+    return colon + 1 < end;
   }
 
   /** The quote the URL whose "://" is at {@code scheme} is written in, or 0: only that one ends it, a query may hold others. */
