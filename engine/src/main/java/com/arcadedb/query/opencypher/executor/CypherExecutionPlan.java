@@ -1014,6 +1014,8 @@ public class CypherExecutionPlan {
       HeldCollectionRefresher.inherit(context, outerContext);
       // ...and the record of what the statement created, which the body and the outer clauses write alike (issue #14551)
       CreatedReadonlyRecords.inherit(context, outerContext);
+      // ...and what the records the statement writes held before, which selected the rows of the outer clauses (issue #16158)
+      MatchedContent.inherit(context, outerContext);
     }
     inheritCommandDeadline(context, outerContext);
     CypherFunctionHelper.inheritStatementTime(context, outerContext);
