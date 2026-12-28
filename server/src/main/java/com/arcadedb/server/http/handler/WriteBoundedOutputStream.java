@@ -126,7 +126,7 @@ public final class WriteBoundedOutputStream extends OutputStream {
    */
   public static OutputStream of(final HttpServerExchange exchange, final int timeoutMs, final Supplier<String> what) {
     if (!exchange.isBlocking())
-      exchange.startBlocking();
+      RequestBodyBlockingExchange.start(exchange);
     return new WriteBoundedOutputStream(exchange.getOutputStream(), connectionWatchdog(exchange, timeoutMs, what));
   }
 

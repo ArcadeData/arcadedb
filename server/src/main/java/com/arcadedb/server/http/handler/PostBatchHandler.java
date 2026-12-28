@@ -18,6 +18,11 @@
  */
 package com.arcadedb.server.http.handler;
 
+import java.io.UncheckedIOException;
+import com.arcadedb.server.http.RequestBodyTooSlowException;
+import com.arcadedb.server.http.RequestBodyTooLargeException;
+import com.arcadedb.exception.QueryHeapBudgetExceededException;
+import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
@@ -332,10 +337,8 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
 
   @Override
   protected String parseRequestPayload(final HttpServerExchange e) {
-    // Do NOT load full body. We'll stream from the InputStream in execute().
-    // Just ensure blocking mode is started.
-    if (!e.isInIoThread() && !e.isBlocking())
-      e.startBlocking();
+    // Do NOT load full body. We'll stream from the InputStream in execute(), which starts blocking mode once the request is
+    // authorized: a request refused before that leaves no thread waiting for its body.
     return null;
   }
 
@@ -397,8 +400,12 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
     // The counter is what tells a body that ended early from one that ended (issue #5470): not every premature
     // end of a request body surfaces as an IOException, and a load that silently stops half-way must never be
     // answered with a 200.
+    if (!exchange.isInIoThread() && !exchange.isBlocking())
+      RequestBodyBlockingExchange.start(exchange);
+    final ContextConfiguration configuration = httpServer.getServer().getConfiguration();
     final CountingInputStream inputStream = new CountingInputStream(exchange, exchange.getInputStream(),
-        httpServer.getServer().getConfiguration().getValueAsLong(GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE));
+        configuration.getValueAsLong(GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE),
+        RequestBodyTransferRate.graceNanos(configuration));
 
     // A session id is resolved here, after the body stream exists and before a byte of it is read, so a refusal
     // declines the upload the same way every other early verdict does (issue #7682). See runInSession.
@@ -664,6 +671,7 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
           if (!vertexPropsBatch.isEmpty()) {
             verticesCreated += flushVertexBatch(batch, currentTypeName, vertexPropsBatch, vertexTempIds, vertexRefs,
                 verticesCreated, mappingSink);
+            stream.releaseEarlierRecords();
             progress.chunk(VERTEX_PHASE, verticesCreated, edgesCreated, stream, vertexRefs, inputStream);
           }
 
@@ -681,6 +689,7 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
         if (currentTypeName != null && !currentTypeName.equals(rec.typeName)) {
           verticesCreated += flushVertexBatch(batch, currentTypeName, vertexPropsBatch, vertexTempIds, vertexRefs,
               verticesCreated, mappingSink);
+          stream.releaseEarlierRecords();
           progress.chunk(VERTEX_PHASE, verticesCreated, edgesCreated, stream, vertexRefs, inputStream);
         }
         currentTypeName = rec.typeName;
@@ -690,6 +699,7 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
         if (vertexPropsBatch.size() >= vertexBatchSize) {
           verticesCreated += flushVertexBatch(batch, currentTypeName, vertexPropsBatch, vertexTempIds, vertexRefs,
               verticesCreated, mappingSink);
+          stream.releaseEarlierRecords();
           progress.chunk(VERTEX_PHASE, verticesCreated, edgesCreated, stream, vertexRefs, inputStream);
         }
       }
@@ -698,6 +708,7 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
       if (!vertexPropsBatch.isEmpty()) {
         verticesCreated += flushVertexBatch(batch, currentTypeName, vertexPropsBatch, vertexTempIds, vertexRefs,
             verticesCreated, mappingSink);
+        stream.releaseEarlierRecords();
         progress.chunk(VERTEX_PHASE, verticesCreated, edgesCreated, stream, vertexRefs, inputStream);
       }
 
@@ -719,6 +730,7 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
         processEdge(batch, rec, vertexRefs, stream.getLineNumber());
         edgesCreated++;
         if (++edgesSinceProgress >= progressEveryEdges) {
+          stream.releaseEarlierRecords();
           progress.chunk(EDGE_PHASE, verticesCreated, edgesCreated, stream, vertexRefs, inputStream);
           edgesSinceProgress = 0;
         }
@@ -780,6 +792,19 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
       error.put("partialCommit", verticesCreated > 0 || edgesCreated > 0);
       addLineAccounting(error, stream, vertexRefs, inputStream);
       return new ExecutionResponse(400, error.toString());
+    } catch (final RequestBodyTooLargeException | QueryHeapBudgetExceededException e) {
+      // With nothing written yet the common answer applies. Otherwise the client is given the counts, with a status that does
+      // not invite it to send the same payload again
+      if (verticesCreated == 0 && edgesCreated == 0)
+        throw e;
+      final JSONObject error = new JSONObject();
+      error.put("error", e.getMessage());
+      error.put("exception", e.getClass().getName());
+      error.put("verticesCreated", verticesCreated);
+      error.put("edgesCreated", edgesCreated);
+      error.put("partialCommit", true);
+      addLineAccounting(error, stream, vertexRefs, inputStream);
+      return new ExecutionResponse(413, error.toString());
     } catch (final RequestTooBigException e) {
       // BEFORE the IOException arm below, which it extends. This is not a client that went away: it is this
       // server declining to read past arcadedb.server.httpBodyContentMaxSize, which bounds the INCOMING side of
@@ -1158,7 +1183,7 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
         exchange.getResponseHeaders().put(X_ACCEL_BUFFERING, "no");
         exchange.setStatusCode(200);
         if (!exchange.isBlocking())
-          exchange.startBlocking();
+          RequestBodyBlockingExchange.start(exchange);
         // Every write of this response is bounded, terminal line and close included, because the whole response
         // is what grows with the size of the load (issue #7381).
         stream = new NdJsonResultStream(new WriteBoundedOutputStream(exchange.getOutputStream(), watchdog));
@@ -1476,6 +1501,8 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
      * length, and that is how a chunked bulk load used to be read without any bound at all (issue #7772).
      */
     private final long              maxBodySize;
+    /** The minimum rate the body has to arrive at, or {@code null} when it is not checked. */
+    private final RequestBodyTransferRate rate;
     /**
      * Written only by the thread reading the body, and stored with {@link #BYTES_READ} in opaque mode: a forwarded body
      * is read on another thread - the JDK client's publisher, or {@link DuplexHttpExchange}'s upload thread on the
@@ -1502,9 +1529,15 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
     }
 
     CountingInputStream(final HttpServerExchange exchange, final InputStream in, final long maxBodySize) {
+      this(exchange, in, maxBodySize, -1);
+    }
+
+    CountingInputStream(final HttpServerExchange exchange, final InputStream in, final long maxBodySize,
+        final long rateGraceNanos) {
       super(in);
       this.exchange = exchange;
       this.maxBodySize = maxBodySize;
+      this.rate = rateGraceNanos < 0 ? null : new RequestBodyTransferRate(exchange, rateGraceNanos);
     }
 
     @Override
@@ -1512,7 +1545,10 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
       refuseIfBodyFailed();
       final int read;
       try {
+        final long start = rate != null ? System.nanoTime() : 0;
         read = super.read();
+        if (rate != null)
+          rate.account(start, read < 0 ? -1 : 1);
       } catch (final IOException e) {
         bodyFailure = e;
         throw e;
@@ -1530,7 +1566,10 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
       refuseIfBodyFailed();
       final int read;
       try {
+        final long start = rate != null ? System.nanoTime() : 0;
         read = super.read(b, off, len);
+        if (rate != null)
+          rate.account(start, read);
       } catch (final IOException e) {
         bodyFailure = e;
         throw e;
@@ -1575,6 +1614,12 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
      */
     RequestTooBigException refusedOverCap() {
       return bodyFailure instanceof RequestTooBigException tooBig ? tooBig : null;
+    }
+
+    /** The refusal of this body by this node, over the cap or below the minimum rate, or {@code null}. */
+    IOException refusedByThisNode() {
+      final IOException failure = bodyFailure;
+      return failure instanceof RequestTooBigException || failure instanceof RequestBodyTooSlowException ? failure : null;
     }
 
     /**
@@ -2271,6 +2316,8 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
    */
   private void rethrowIfRefusedOverCap(final CountingInputStream body, final String databaseName)
       throws RequestTooBigException {
+    if (body.refusedByThisNode() instanceof RequestBodyTooSlowException tooSlow)
+      throw new UncheckedIOException(tooSlow);
     final RequestTooBigException tooBig = body.refusedOverCap();
     if (tooBig == null)
       return;
@@ -2452,7 +2499,7 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
     exchange.getResponseHeaders().put(X_ACCEL_BUFFERING, "no");
     exchange.setStatusCode(200);
     if (!exchange.isBlocking())
-      exchange.startBlocking();
+      RequestBodyBlockingExchange.start(exchange);
 
     // Bounded exactly like the leader's own answer (issue #7381): a follower relaying a stream to a client that
     // stopped reading blocks in the same write, and holds one of ITS worker threads while it does.
@@ -2501,7 +2548,10 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
                 : "The client's stream ends with an in-band 413.")
                 + (leaderBody.hasExpired() ? " The leader had also sent nothing for " + readTimeoutMs + " ms." : ""));
         if (!clientGone)
-          writeRelayedCapRefusal(exchange, databaseName, out, tooBig, lastProgress);
+          writeRelayedRefusal(exchange, databaseName, out, tooBig, lastProgress);
+      } else if (body.refusedByThisNode() instanceof RequestBodyTooSlowException tooSlow && !ended) {
+        if (!clientGone)
+          writeRelayedRefusal(exchange, databaseName, out, tooSlow, lastProgress);
       } else if (relayFailure != null)
         logRelayFailure(relayFailure, leaderBody, url, readTimeoutMs, databaseName);
     } catch (final IOException e) {
@@ -2533,15 +2583,15 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
   }
 
   /**
-   * Writes the in-band 413 of a relay cut by this node's body cap (issue #8674): the line the leader's
+   * Writes the in-band refusal of a relay cut by this node, over its body cap (issue #8674) or below the minimum rate: the line the leader's
    * {@link #streamRecordsAsNdJson} writes for the same refusal, built by the same classifier, in the same
    * {@link NdJsonResultStream} envelope. The counters are those of the last progress line relayed, the same
    * "as of the last acknowledgement" bound the leader's own line carries; {@code commitIndex} is the leader's to
    * state and is left out.
    */
-  private void writeRelayedCapRefusal(final HttpServerExchange exchange, final String databaseName,
-      final OutputStream out, final RequestTooBigException tooBig, final long[] lastProgress) {
-    final JSONObject error = buildStreamedErrorLine(exchange, classifyError(tooBig));
+  private void writeRelayedRefusal(final HttpServerExchange exchange, final String databaseName,
+      final OutputStream out, final Exception refusal, final long[] lastProgress) {
+    final JSONObject error = buildStreamedErrorLine(exchange, classifyError(refusal));
     final long vertices = lastProgress[0];
     final long edges = lastProgress[1];
     error.put("verticesCreated", vertices);

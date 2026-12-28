@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server.http.ws.insert;
 
+import com.arcadedb.query.sql.executor.QueryHeapTracker;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.ProtocolContext;
@@ -156,6 +157,14 @@ public class WebSocketInsertProtocol {
    * and must stay free to read the next frame.
    */
   public void dispatch(final WebSocketChannel channel, final String action, final JSONObject message) {
+    dispatch(channel, action, message, null);
+  }
+
+  /**
+   * As {@link #dispatch(WebSocketChannel, String, JSONObject)}, for a frame that holds a heap reservation, which is given back
+   * once the frame is applied or refused.
+   */
+  public void dispatch(final WebSocketChannel channel, final String action, final JSONObject message, final QueryHeapTracker heap) {
     final UUID channelId = (UUID) channel.getAttribute(WebSocketEventBus.CHANNEL_ID);
 
     registerCloseHook(channel, channelId);
@@ -167,7 +176,16 @@ public class WebSocketInsertProtocol {
     if (start)
       pendingStarts(channel).incrementAndGet();
 
-    if (!frameQueue(channel).submit(() -> execute(channel, channelId, action, message))) {
+    final Runnable apply = heap == null ? () -> execute(channel, channelId, action, message) : () -> {
+      try {
+        execute(channel, channelId, action, message);
+      } finally {
+        heap.close();
+      }
+    };
+    if (!frameQueue(channel).submit(apply)) {
+      if (heap != null)
+        heap.close();
       // Refused for a full queue: the frame will never reach a worker, so its grant is released here instead.
       if (start)
         pendingStarts(channel).decrementAndGet();

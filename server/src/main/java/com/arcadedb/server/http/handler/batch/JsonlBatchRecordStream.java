@@ -18,8 +18,12 @@
  */
 package com.arcadedb.server.http.handler.batch;
 
+import com.arcadedb.query.sql.executor.QueryHeapBudget;
+import com.arcadedb.query.sql.executor.QueryHeapTracker;
 import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONHeapEstimator;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.http.JsonHeapReservation;
 import com.arcadedb.server.http.handler.AbstractQueryHandler;
 import com.arcadedb.serializer.json.NonFiniteNumbers;
 
@@ -81,6 +85,11 @@ public class JsonlBatchRecordStream implements BatchRecordStream {
   private       int            lineNumber;
   private       long           linesSkipped;
   private       boolean        ready;
+  // The heap reserved for the large lines, created at the first one. The charge of the current line is kept apart, because the
+  // record of it can still be held when the earlier ones are written
+  private       QueryHeapTracker heap;
+  private       long             currentCharge;
+  private       long             earlierCharge;
 
   public JsonlBatchRecordStream(final InputStream input) {
     this.reader = BatchInput.strictUtf8Reader(input);
@@ -134,7 +143,17 @@ public class JsonlBatchRecordStream implements BatchRecordStream {
   }
 
   @Override
+  public void releaseEarlierRecords() {
+    if (earlierCharge > 0) {
+      heap.release(earlierCharge);
+      earlierCharge = 0;
+    }
+  }
+
+  @Override
   public void close() throws IOException {
+    if (heap != null)
+      heap.close();
     reader.close();
   }
 
@@ -152,6 +171,9 @@ public class JsonlBatchRecordStream implements BatchRecordStream {
     if (first != '{')
       throw new MalformedBatchRecordException("Malformed JSONL at line " + lineNumber
           + ": expected a JSON object starting with '{'");
+
+    if (line.length() > JsonHeapReservation.UNCOUNTED_CHARS)
+      reserveHeap(line);
 
     final JSONObject json;
     try {
@@ -199,6 +221,17 @@ public class JsonlBatchRecordStream implements BatchRecordStream {
       rejectReservedKey(key, value);
       record.addProperty(key, value);
     }
+  }
+
+  private void reserveHeap(final String line) {
+    if (!QueryHeapBudget.isEnabled())
+      return;
+    final long bytes = JSONHeapEstimator.estimateBytes(line);
+    if (heap == null)
+      heap = new QueryHeapTracker();
+    JsonHeapReservation.charge(heap, bytes);
+    earlierCharge += currentCharge;
+    currentCharge = bytes;
   }
 
   /**
