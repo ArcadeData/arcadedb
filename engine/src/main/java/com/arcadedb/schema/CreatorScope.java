@@ -26,11 +26,12 @@ import com.arcadedb.database.Record;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityManager;
+import com.arcadedb.security.StoredCodeUser;
 
 import java.util.List;
 
 /**
- * The span of a refresh of a materialized view or of a continuous aggregate, or of the body of a SQL trigger, which runs with the
+ * The span of a refresh of a materialized view or of a continuous aggregate, or of the body of a trigger, which runs with the
  * permissions its creator has now, whatever thread makes it: the scheduler, a commit of another user, a REFRESH statement, the write
  * that fires the trigger. The user bound to the thread before is put back at the end.
  * <p>
@@ -42,6 +43,8 @@ import java.util.List;
  * runs as whoever the thread runs as, outside any other scope. A refresh with nobody there (the scheduler) runs as {@link NoCreator},
  * and so does a trigger with no creator it fires. That user may do what a refresh does and no more: a thread with no user passes every
  * permission check, and a refresh runs what users of the database wrote.
+ * <p>
+ * The body of a JAVASCRIPT or JAVA trigger runs as a {@link StoredCodeUser}, whoever its user is, and so does what it fires.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -62,28 +65,31 @@ public final class CreatorScope implements AutoCloseable {
    * @throws SecurityException when the creator does not exist any more
    */
   static CreatorScope open(final Database database, final String creator, final String backingTypeName, final String what) {
-    return open(database, creator, "refresh", what, null, backingTypeName);
+    return open(database, creator, "refresh", what, null, backingTypeName, false);
   }
 
   /**
-   * The scope of one run of the body of the SQL trigger {@code triggerName}. Opened at every event, so it only looks up what the
+   * The scope of one run of the body of the trigger {@code triggerName}. Opened at every event, so it only looks up what the
    * security manager holds in memory.
+   *
+   * @param storedCode whether the body is code (a JAVASCRIPT or JAVA trigger) rather than a SQL statement, see {@link StoredCodeUser}
    *
    * @throws SecurityException when the creator does not exist any more
    */
-  public static CreatorScope openForTrigger(final Database database, final String creator, final String triggerName) {
-    return open(database, creator, "run", "trigger", triggerName, null);
+  public static CreatorScope openForTrigger(final Database database, final String creator, final String triggerName,
+      final boolean storedCode) {
+    return open(database, creator, "run", "trigger", triggerName, null, storedCode);
   }
 
   /** @param backingTypeName the type a refresh writes, null for the body of a trigger */
   private static CreatorScope open(final Database database, final String creator, final String action, final String what, final String name,
-      final String backingTypeName) {
+      final String backingTypeName, final boolean storedCode) {
     final boolean trigger = backingTypeName == null;
     if (!isRecorded(creator)) {
       // Run by the refresh of a view or by the body of a trigger, whose creator is bound: this one has nothing to do with that user
       final DatabaseContext.DatabaseContextTL outer = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
       final SecurityDatabaseUser bound = outer != null ? outer.getCurrentUser() : null;
-      final SecurityDatabaseUser caller = callerOf(bound);
+      final SecurityDatabaseUser caller = storedCode ? StoredCodeUser.of(callerOf(bound)) : callerOf(bound);
       if (!trigger && isNobody(caller) && database instanceof final DatabaseInternal internal && internal.getSecurity() != null) {
         final DatabaseContext.DatabaseContextTL context = outer != null ? outer : DatabaseContext.INSTANCE.init(internal);
         context.setCurrentUser(new NoCreator(database, backingTypeName));
@@ -113,19 +119,23 @@ public final class CreatorScope implements AutoCloseable {
     final CreatorScope scope = new CreatorScope(database, context, previous);
     // What the refresh fires and has no creator runs as the caller: with nobody there, it has the permissions of a refresh with none
     final SecurityDatabaseUser caller = callerOf(previous);
-    context.setCurrentUser(new Creator(user, !trigger && isNobody(caller) ? new NoCreator(database, backingTypeName) : caller, trigger,
-        trigger && previous != null ? previous.getReadTimeout() : -1L));
+    final Creator bound = new Creator(user, !trigger && isNobody(caller) ? new NoCreator(database, backingTypeName) : caller, trigger,
+        trigger && previous != null ? previous.getReadTimeout() : -1L);
+    context.setCurrentUser(storedCode || previous instanceof StoredCodeUser ? StoredCodeUser.of(bound) : bound);
     return scope;
   }
 
   /** The user the thread ran as before any creator was bound: {@link NoCreator} inside a refresh made with no user. */
   private static SecurityDatabaseUser callerOf(final SecurityDatabaseUser bound) {
-    return bound instanceof final Creator creator ? creator.caller() : bound;
+    if (!(StoredCodeUser.unwrap(bound) instanceof final Creator creator))
+      return bound;
+    // What stored code fires is a part of it
+    return bound instanceof StoredCodeUser ? StoredCodeUser.of(creator.caller()) : creator.caller();
   }
 
   /** Whether no user started what the thread does: none is bound, or it is inside a refresh made with none. */
   private static boolean isNobody(final SecurityDatabaseUser caller) {
-    return caller == null || caller instanceof NoCreator;
+    return caller == null || StoredCodeUser.unwrap(caller) instanceof NoCreator;
   }
 
   /**
@@ -133,7 +143,7 @@ public final class CreatorScope implements AutoCloseable {
    * transaction, once the scope is over: see {@code TransactionContext.noteWhoQueuesTheUpdate()}.
    */
   public static boolean isOfTrigger(final SecurityDatabaseUser user) {
-    return user instanceof Creator creator && creator.trigger();
+    return StoredCodeUser.unwrap(user) instanceof Creator creator && creator.trigger();
   }
 
   /**

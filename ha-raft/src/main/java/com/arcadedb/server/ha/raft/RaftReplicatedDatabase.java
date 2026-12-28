@@ -118,6 +118,7 @@ import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityManager;
+import com.arcadedb.security.StoredCodeUser;
 import com.arcadedb.serializer.BinarySerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
@@ -7014,6 +7015,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     final boolean noDefaultLimit = wholeRequest == null;
     if (noDefaultLimit)
       builder.header(LeaderForwardContext.FORWARDED_NO_DEFAULT_LIMIT_HEADER, "true");
+
+    // The user travels by name, and the leader binds the user of that name: stored code stays stored code there
+    if (StoredCodeUser.isBound(proxied))
+      builder.header(LeaderForwardContext.FORWARDED_STORED_CODE_HEADER, "true");
 
     // The statement this forward is the work of, on this node (issue #9689). The leader records this node's id for it,
     // so a terminate here reaches the work there: relayed as "terminate query <this id>", which the leader resolves to
