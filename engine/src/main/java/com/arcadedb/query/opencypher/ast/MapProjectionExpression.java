@@ -143,11 +143,12 @@ public class MapProjectionExpression implements Expression {
           // Add single property: .propertyName
           final Object value = getProperty(variable, element.getPropertyName());
           projectedMap.put(element.getPropertyName(), value);
+          limit = ExpressionHeapLimit.addToLiteral(limit, context, "map projection", elements.size(), projectedMap, value);
         } else if (element.isKeyExpression()) {
           // Add computed value: key: expression
           final Object value = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(element.getExpression(), result, context);
           projectedMap.put(element.getKey(), value);
-          limit = ExpressionHeapLimit.addToLiteral(limit, context, "map projection", elements.size(), value);
+          limit = ExpressionHeapLimit.addToLiteral(limit, context, "map projection", elements.size(), projectedMap, value);
         }
       }
     } finally {

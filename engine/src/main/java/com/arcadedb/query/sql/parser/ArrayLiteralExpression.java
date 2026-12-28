@@ -62,10 +62,10 @@ public class ArrayLiteralExpression extends MathExpression {
       for (final Expression item : items) {
         final Object value = item.execute(currentRecord, context);
         result.add(value);
-        limit = ExpressionHeapLimit.addToLiteral(limit, context, "list literal", items.size(), value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "list literal", items.size(), result, value);
       }
       if (limit != null)
-        limit.completeLiteral(result, result.size());
+        limit.completeLiteral(result);
     } finally {
       if (limit != null)
         limit.release();
@@ -81,10 +81,10 @@ public class ArrayLiteralExpression extends MathExpression {
       for (final Expression item : items) {
         final Object value = item.execute(currentRecord, context);
         result.add(value);
-        limit = ExpressionHeapLimit.addToLiteral(limit, context, "list literal", items.size(), value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "list literal", items.size(), result, value);
       }
       if (limit != null)
-        limit.completeLiteral(result, result.size());
+        limit.completeLiteral(result);
     } finally {
       if (limit != null)
         limit.release();

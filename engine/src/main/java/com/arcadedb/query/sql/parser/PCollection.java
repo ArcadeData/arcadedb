@@ -61,10 +61,10 @@ public class PCollection extends SimpleNode {
       for (final Expression exp : expressions) {
         final Object value = exp.execute(currentRecord, context);
         result.add(value);
-        limit = ExpressionHeapLimit.addToLiteral(limit, context, "list literal", expressions.size(), value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "list literal", expressions.size(), result, value);
       }
       if (limit != null)
-        limit.completeLiteral(result, result.size());
+        limit.completeLiteral(result);
     } finally {
       if (limit != null)
         limit.release();
@@ -79,10 +79,10 @@ public class PCollection extends SimpleNode {
       for (final Expression exp : expressions) {
         final Object value = exp.execute(currentRecord, context);
         result.add(value);
-        limit = ExpressionHeapLimit.addToLiteral(limit, context, "list literal", expressions.size(), value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "list literal", expressions.size(), result, value);
       }
       if (limit != null)
-        limit.completeLiteral(result, result.size());
+        limit.completeLiteral(result);
     } finally {
       if (limit != null)
         limit.release();

@@ -75,6 +75,6 @@ final class MeasuredSizes {
 
   /** The size of a value a row is about to hold beside others, its large parts walked once for all the rows. */
   long sizeOf(final Object value) {
-    return new HeapEstimator.Shared(this).add(value);
+    return new HeapEstimator.Shared(this, true).add(value);
   }
 }

@@ -196,7 +196,7 @@ class UnevenValuesHeapEstimateTest extends TestHelper {
     };
     final BasicCommandContext context = new BasicCommandContext();
     for (int i = 0; i < 100; i++) {
-      final ExpressionHeapLimit limit = ExpressionHeapLimit.addToLiteral(null, context, "list literal", 2, List.of(i, carried));
+      final ExpressionHeapLimit limit = ExpressionHeapLimit.addToLiteral(null, context, "list literal", 1, List.of(carried), carried);
       limit.release();
     }
     assertThat(walks[0]).isEqualTo(1);
@@ -204,9 +204,9 @@ class UnevenValuesHeapEstimateTest extends TestHelper {
     // a literal that holds the previous one at every step is measured from it
     Object nested = carried;
     for (int i = 0; i < 5_000; i++) {
-      final ExpressionHeapLimit limit = ExpressionHeapLimit.addToLiteral(null, context, "list literal", 1, nested);
+      final ExpressionHeapLimit limit = ExpressionHeapLimit.addToLiteral(null, context, "list literal", 1, List.of(nested), nested);
       nested = new ArrayList<>(List.of(nested));
-      limit.completeLiteral(nested, 1);
+      limit.completeLiteral(nested);
       limit.release();
     }
     assertThat(walks[0]).isLessThan(100);
@@ -224,6 +224,62 @@ class UnevenValuesHeapEstimateTest extends TestHelper {
     final long before = threads.getCurrentThreadAllocatedBytes();
     assertRefused("opencypher", "RETURN convert.toJson($text) AS n", parameters);
     assertThat(threads.getCurrentThreadAllocatedBytes() - before).isLessThan(10_000_000L);
+  }
+
+  @Test
+  void theSizeOfALiteralIncludesItsSmallValuesAndItsEntries() {
+    final BasicCommandContext context = new BasicCommandContext();
+    final List<Object> carried = new ArrayList<>(Collections.nCopies(1_000, 1L));
+    final List<Object> list = new ArrayList<>();
+    final Map<String, Object> map = new LinkedHashMap<>();
+    ExpressionHeapLimit ofList = null;
+    ExpressionHeapLimit ofMap = null;
+    for (int i = 0; i < 40; i++) {
+      final Object value = i == 39 ? carried : "x".repeat(1_000);
+      list.add(value);
+      ofList = ExpressionHeapLimit.addToLiteral(ofList, context, "list literal", 40, list, value);
+      map.put("k" + i, value);
+      ofMap = ExpressionHeapLimit.addToLiteral(ofMap, context, "map literal", 40, map, value);
+    }
+    ofList.completeLiteral(list);
+    ofMap.completeLiteral(map);
+    assertThat(context.getQueryHeapTracker().sizeOf(list)).isEqualTo(HeapEstimator.estimate(list));
+    assertThat(context.getQueryHeapTracker().sizeOf(map)).isEqualTo(HeapEstimator.estimate(map));
+    ofList.release();
+    ofMap.release();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "sql", "opencypher" })
+  void aLiteralIsNotRefusedForTheValuesItLetGo(final String language) {
+    final boolean sql = "sql".equals(language);
+    final StringBuilder query = new StringBuilder(sql ? "SELECT {" : "UNWIND [{a: 1}] AS m RETURN size(keys(m {");
+    for (int i = 0; i < 60; i++)
+      query.append(i == 0 ? "" : ", ").append(sql ? "'k': :text + '" : "k: $text + '").append(i).append('\'');
+    query.append(sql ? "}.size() AS n" : "})) AS n");
+    try (final ResultSet rs = database.query(language, query.toString(), Map.of("text", "a".repeat(LARGE)))) {
+      assertThat(rs.next().<Number>getProperty("n").intValue()).isEqualTo(1);
+    }
+    QueryHeapBudgetTestSupport.awaitNoReservationLeft();
+  }
+
+  @Test
+  void aListHeldBesideTheOneThatHoldsItIsNotRefused() {
+    final List<Object> child = new ArrayList<>(Collections.nCopies(700_000, 1L));
+    final List<Object> parent = new ArrayList<>(Collections.nCopies(300, child));
+    try (final ResultSet rs = database.query("opencypher", "UNWIND [1, 2] AS i WITH [$parent, $child, i] AS l RETURN size(l) AS n",
+        Map.of("parent", parent, "child", child))) {
+      assertThat(rs.next().<Number>getProperty("n").intValue()).isEqualTo(3);
+    }
+  }
+
+  @Test
+  void theLineSeparatorsOfAJsonTextAreCountedAsTheyAreWritten() {
+    for (final char separator : new char[] { '\u2028', '\u2029' })
+      try (final ResultSet rs = database.query("opencypher", "RETURN size(convert.toJson($text)) AS n",
+          Map.of("text", String.valueOf(separator).repeat(6_000_000)))) {
+        assertThat(rs.next().<Number>getProperty("n").intValue()).isEqualTo(6_000_002);
+      }
   }
 
   private void createItems() {

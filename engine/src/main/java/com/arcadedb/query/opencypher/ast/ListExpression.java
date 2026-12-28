@@ -55,10 +55,10 @@ public class ListExpression implements Expression {
       for (final Expression element : elements) {
         final Object value = subEvaluator.evaluate(element);
         values.add(value);
-        limit = ExpressionHeapLimit.addToLiteral(limit, context, "list literal", elements.size(), value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "list literal", elements.size(), values, value);
       }
       if (limit != null)
-        limit.completeLiteral(values, values.size());
+        limit.completeLiteral(values);
     } finally {
       if (limit != null)
         limit.release();

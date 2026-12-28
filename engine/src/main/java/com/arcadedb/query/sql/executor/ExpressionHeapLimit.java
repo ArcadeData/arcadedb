@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.sql.executor;
 
+import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.serializer.JsonEncodingBudget;
@@ -62,9 +63,12 @@ public final class ExpressionHeapLimit {
   private static final int  SHARED_SIZE  = 1024;
   // From this depth every container is remembered, so that a walk of nested values that share their parts stays linear
   private static final int  SHARED_DEPTH = 3;
-  // A literal of this many values at most, each a scalar or a list or map of a few scalars, is not accounted
-  private static final int  MAX_LIGHT_VALUES   = 256;
+  // A literal of this many values at most, each a scalar or a list or map of a few scalars, is not accounted: it takes about as much as
+  // SMALL_BYTES at most
+  private static final int  MAX_LIGHT_VALUES   = 64;
   private static final int  MAX_LIGHT_ELEMENTS = 16;
+  private static final int  MAX_LIGHT_LENGTH   = 1024;
+  private static final int  MAX_LIGHT_NESTED   = 64;
   // Deeper than this a value is estimated rather than walked
   private static final int  MAX_DEPTH    = 512;
 
@@ -80,6 +84,11 @@ public final class ExpressionHeapLimit {
   // The large parts the values of a literal hold, and the sizes the query measured already: set for a literal only
   private       HeapEstimator.Shared literalParts;
   private       MeasuredSizes        measuredSizes;
+  // How many values of the literal are in its weight, and what the slot or the entry of each takes
+  private       int                  literalValues;
+  private       int                  slotBytes;
+  // The weight of the literal when its values were counted from the first one last
+  private       long                 countedWeight;
   // The depth from which every container is remembered in the walk running now
   private       int    sharedDepth = SHARED_DEPTH;
 
@@ -211,27 +220,77 @@ public final class ExpressionHeapLimit {
    * texts and lists of the values evaluated before are in memory while the next ones are built. A literal is evaluated for every row,
    * so one of a few numbers and short texts is not accounted at all, and a large list that several values or rows hold is walked once.
    *
-   * @param limit  what this method answered for the previous value of the literal, null for the first one
-   * @param values how many values the literal has
+   * @param limit   what this method answered for the previous value of the literal, null for the first one
+   * @param values  how many values the literal has
+   * @param literal the list, map or document being built, which holds {@code value} already
    *
    * @return what the literal holds charged, to be released when it is complete, or null as long as nothing had to be accounted
    */
   public static ExpressionHeapLimit addToLiteral(final ExpressionHeapLimit limit, final CommandContext context, final String operation,
-      final int values, final Object value) {
-    ExpressionHeapLimit current = limit;
-    if (current == null) {
-      if (values <= MAX_LIGHT_VALUES && isLight(value) || context == null || !QueryHeapBudget.isEnabled())
-        return null;
-      final QueryHeapTracker tracker = context.getQueryHeapTracker();
-      if (tracker == null)
-        return null;
-      current = new ExpressionHeapLimit(context, operation);
-      current.measuredSizes = tracker.measuredSizes();
-      current.literalParts = new HeapEstimator.Shared(current.measuredSizes);
+      final int values, final Object literal, final Object value) {
+    if (limit != null) {
+      limit.addValue(value);
+      limit.chargeLiteral(literal);
+      return limit;
     }
-    current.weight = saturated(current.weight + HeapEstimator.REFERENCE_BYTES + current.literalParts.add(value));
-    current.charge(current.weight);
-    return current;
+    if (values <= MAX_LIGHT_VALUES && isLight(value) || context == null || !QueryHeapBudget.isEnabled())
+      return null;
+    final QueryHeapTracker tracker = context.getQueryHeapTracker();
+    if (tracker == null)
+      return null;
+    final ExpressionHeapLimit first = new ExpressionHeapLimit(context, operation);
+    first.measuredSizes = tracker.measuredSizes();
+    // The small values before this one count from now on
+    first.addValues(literal, first.measuredSizes);
+    first.chargeLiteral(literal);
+    return first;
+  }
+
+  private void addValue(final Object value) {
+    weight = saturated(weight + slotBytes + literalParts.add(value));
+    ++literalValues;
+  }
+
+  /** Counts the values {@code literal} holds now, and nothing else. */
+  private void addValues(final Object literal, final MeasuredSizes sizes) {
+    literalParts = new HeapEstimator.Shared(sizes, true);
+    literalValues = 0;
+    if (literal instanceof List<?> list) {
+      slotBytes = HeapEstimator.REFERENCE_BYTES;
+      weight = LIST_BYTES;
+      for (final Object value : list)
+        addValue(value);
+    } else {
+      slotBytes = HeapEstimator.HASH_ENTRY_BYTES;
+      weight = HeapEstimator.MAP_BYTES;
+      for (final Object value : (literal instanceof Document document ? document.propertiesAsMap() : (Map<?, ?>) literal).values())
+        addValue(value);
+    }
+    countedWeight = weight;
+  }
+
+  private static int sizeOfLiteral(final Object literal) {
+    if (literal instanceof List<?> list)
+      return list.size();
+    return literal instanceof Document document ? document.getPropertyNames().size() : ((Map<?, ?>) literal).size();
+  }
+
+  private void chargeLiteral(final Object literal) {
+    if (weight - countedWeight >= Math.max(SMALL_BYTES, countedWeight / 16) && literalValues > sizeOfLiteral(literal))
+      // Values took the place of others under the same key: the ones that went are not held anymore. Counted again only when enough was
+      // added since the last time, so that a literal of many such keys is not walked for each of them
+      addValues(literal, measuredSizes);
+    try {
+      charge(weight);
+    } catch (final HeapLimitExceededException e) {
+      // What was added up may be more than the literal holds: a value that took the place of another under the same key, or a part of a
+      // list whose size was known when another value holds that part too. It is refused for what it holds only
+      final long added = weight;
+      addValues(literal, null);
+      if (weight >= added)
+        throw e;
+      charge(weight);
+    }
   }
 
   /** The list the elements were added to is complete: its size is known, for a literal or a sort that holds it. */
@@ -247,20 +306,21 @@ public final class ExpressionHeapLimit {
    * The literal is complete: its size is remembered when finding it out took a long walk, for the literal of the next row, or the next
    * step of a {@code reduce()}, that holds it.
    */
-  public void completeLiteral(final Object literal, final int values) {
-    if (literalParts.walkedElements() >= MeasuredSizes.MIN_ELEMENTS)
-      measuredSizes.put(literal, values, weight + LIST_BYTES);
+  public void completeLiteral(final Object literal) {
+    final int size = sizeOfLiteral(literal);
+    if (size == literalValues && literalParts.walkedElements() >= MeasuredSizes.MIN_ELEMENTS)
+      measuredSizes.put(literal, size, weight);
   }
 
   /** Whether a value is too small to be accounted: a scalar, a short text, or a few of them in a list or map. */
   static boolean isLight(final Object value) {
-    if (isLightScalar(value))
+    if (isLightScalar(value, MAX_LIGHT_LENGTH))
       return true;
     if (value instanceof List<?> list) {
       if (list.size() > MAX_LIGHT_ELEMENTS)
         return false;
       for (final Object element : list)
-        if (!isLightScalar(element))
+        if (!isLightScalar(element, MAX_LIGHT_NESTED))
           return false;
       return true;
     }
@@ -268,16 +328,16 @@ public final class ExpressionHeapLimit {
       if (map.size() > MAX_LIGHT_ELEMENTS)
         return false;
       for (final Map.Entry<?, ?> entry : map.entrySet())
-        if (!isLightScalar(entry.getKey()) || !isLightScalar(entry.getValue()))
+        if (!isLightScalar(entry.getKey(), MAX_LIGHT_NESTED) || !isLightScalar(entry.getValue(), MAX_LIGHT_NESTED))
           return false;
       return true;
     }
     return false;
   }
 
-  private static boolean isLightScalar(final Object value) {
+  private static boolean isLightScalar(final Object value, final int maxLength) {
     if (value instanceof String string)
-      return string.length() < SHARED_SIZE;
+      return string.length() < maxLength;
     return value == null || value instanceof Number || value instanceof Boolean || value instanceof Identifiable
         || value instanceof Temporal;
   }
@@ -450,11 +510,11 @@ public final class ExpressionHeapLimit {
       next = Math.min(length * 2, MAX_TEXT_LENGTH + 1);
     }
 
-    /** The text has {@code length} characters, and {@code appended} is about to be added to it as a JSON string. */
+    /** The text has {@code length} characters, and {@code appended} is about to be added to it as a JSON string, its line separators as they are. */
     public void checkJsonText(final long length, final String appended) {
       // A character takes six at most: a text too short to matter whatever it holds is not looked at
       if (length + 6L * appended.length() + 2 >= next)
-        check(length + JsonEncodingBudget.writtenLength(appended) + 2);
+        check(length + JsonEncodingBudget.writtenLength(appended, false) + 2);
     }
   }
 }

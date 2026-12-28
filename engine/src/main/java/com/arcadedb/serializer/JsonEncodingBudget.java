@@ -190,10 +190,15 @@ public final class JsonEncodingBudget {
    * short form take two, the other control characters and the two line separators of JavaScript take six.
    */
   public static long writtenLength(final String text) {
+    return writtenLength(text, true);
+  }
+
+  /** {@link #writtenLength(String)} for a writer that may leave the two line separators of JavaScript as they are. */
+  public static long writtenLength(final String text, final boolean lineSeparatorsEscaped) {
     final int length = text.length();
     // Neither separator is in a string of Latin-1 characters, which answers at once
-    if (length < BLOCK_MIN_LENGTH || text.indexOf('\u2028') >= 0 || text.indexOf('\u2029') >= 0)
-      return length + extraCharacters(text, 0, length);
+    if (length < BLOCK_MIN_LENGTH || lineSeparatorsEscaped && (text.indexOf('\u2028') >= 0 || text.indexOf('\u2029') >= 0))
+      return length + extraCharacters(text, 0, length, lineSeparatorsEscaped);
 
     // Few texts have a character to escape: the low bytes of the characters are tested eight at a time, and only a block where one of
     // them can be the byte of such a character is looked at character by character
@@ -205,8 +210,8 @@ public final class JsonEncodingBudget {
       int i = 0;
       for (; i + Long.BYTES <= size; i += Long.BYTES)
         if (mayHoldEscaped((long) EIGHT_BYTES.get(block, i)))
-          written += extraCharacters(text, begin + i, begin + i + Long.BYTES);
-      written += extraCharacters(text, begin + i, begin + size);
+          written += extraCharacters(text, begin + i, begin + i + Long.BYTES, lineSeparatorsEscaped);
+      written += extraCharacters(text, begin + i, begin + size, lineSeparatorsEscaped);
     }
     return written;
   }
@@ -226,13 +231,13 @@ public final class JsonEncodingBudget {
   }
 
   /** The characters the escapes add to the ones of {@code text} from {@code begin} to {@code end}. */
-  private static long extraCharacters(final String text, final int begin, final int end) {
+  private static long extraCharacters(final String text, final int begin, final int end, final boolean lineSeparatorsEscaped) {
     long extra = 0L;
     for (int i = begin; i < end; i++) {
       final char c = text.charAt(i);
       if (c < ESCAPES.length)
         extra += ESCAPES[c];
-      else if (c == '\u2028' || c == '\u2029')
+      else if (lineSeparatorsEscaped && (c == '\u2028' || c == '\u2029'))
         extra += UNICODE_EXTRA;
     }
     return extra;

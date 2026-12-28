@@ -74,7 +74,7 @@ public class Json extends SimpleNode {
           value = item.right.execute(source, context);
         }
         doc.set(name, value);
-        limit = ExpressionHeapLimit.addToLiteral(limit, context, "map literal", items.size(), value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "map literal", items.size(), doc, value);
       }
     } finally {
       if (limit != null)
@@ -94,10 +94,10 @@ public class Json extends SimpleNode {
         }
         final Object value = item.right.execute(source, context);
         doc.put(name, value);
-        limit = ExpressionHeapLimit.addToLiteral(limit, context, "map literal", items.size(), value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "map literal", items.size(), doc, value);
       }
       if (limit != null)
-        limit.completeLiteral(doc, doc.size());
+        limit.completeLiteral(doc);
     } finally {
       if (limit != null)
         limit.release();
@@ -116,10 +116,10 @@ public class Json extends SimpleNode {
         }
         final Object value = item.right.execute(source, context);
         doc.put(name, value);
-        limit = ExpressionHeapLimit.addToLiteral(limit, context, "map literal", items.size(), value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "map literal", items.size(), doc, value);
       }
       if (limit != null)
-        limit.completeLiteral(doc, doc.size());
+        limit.completeLiteral(doc);
     } finally {
       if (limit != null)
         limit.release();

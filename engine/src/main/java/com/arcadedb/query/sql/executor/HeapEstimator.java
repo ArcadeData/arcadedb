@@ -103,7 +103,7 @@ public final class HeapEstimator {
   private static final int LIST_BYTES       = 40;
   // A TraverseHops (HEADER, HEAD, ARRAY, FLAG) AND THE Hop IT ADDS (HEADER, PREVIOUS, IDENTITY, SIZE)
   static final         int TRAVERSE_HOPS_BYTES = 24 + 24;
-  private static final int MAP_BYTES        = 64;
+  static final         int MAP_BYTES        = 64;
   private static final int ARRAY_BYTES      = 16;
   /** From this depth the tree of a JSON value is not followed: the stack that wrote it is what bounds it, and the walk must not need more. */
   private static final int MAX_JSON_DEPTH   = 256;
@@ -134,6 +134,8 @@ public final class HeapEstimator {
   public static final class Shared {
     // Null, or where the size of a large container is remembered beyond this object
     private final MeasuredSizes                 sizes;
+    // Whether a small container held at many positions is counted once, or at each of them
+    private final boolean                       once;
     // Created at the first large container: most operations never meet one
     private       IdentityHashMap<Object, Held> held;
     // The large containers met and not walked yet
@@ -149,16 +151,19 @@ public final class HeapEstimator {
     private       long                          walked;
 
     public Shared() {
-      this(null);
+      this(null, false);
     }
 
     /**
      * @param sizes remembers the size of the large containers across the values that are measured one by one, so that one held by many
-     *              of them is walked once. Only to {@link #add} to: nothing is removed from a registry made with it. A value an expression
-     *              builds is not buffered yet, so a small container it holds at many positions is counted once too
+     *              of them is walked once, or null. Only to {@link #add} to: nothing is removed from a registry made with it. A known size
+     *              includes the parts of the container, which are counted again when another value holds them too
+     * @param once  whether a small container a value holds at many positions is counted once, for a value an expression builds: it is not
+     *              buffered yet
      */
-    Shared(final MeasuredSizes sizes) {
+    Shared(final MeasuredSizes sizes, final boolean once) {
       this.sizes = sizes;
+      this.once = once;
     }
 
     /**
@@ -263,7 +268,7 @@ public final class HeapEstimator {
       }
 
       long bytes = contents(container, depth, this);
-      if (sizes == null) {
+      if (!once) {
         if (bytes > MAX_NESTED) {
           tooLarge = true;
           bytes = MAX_NESTED;

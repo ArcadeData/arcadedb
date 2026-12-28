@@ -67,10 +67,10 @@ public class MapExpression implements Expression {
       for (final Map.Entry<String, Expression> entry : entries.entrySet()) {
         final Object value = subEvaluator.evaluate(entry.getValue());
         map.put(entry.getKey(), value);
-        limit = ExpressionHeapLimit.addToLiteral(limit, context, "map literal", entries.size(), value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "map literal", entries.size(), map, value);
       }
       if (limit != null)
-        limit.completeLiteral(map, map.size());
+        limit.completeLiteral(map);
     } finally {
       if (limit != null)
         limit.release();
