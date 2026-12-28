@@ -1,0 +1,230 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.database;
+
+import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.LinkedPatterns;
+import com.arcadedb.query.opencypher.TargetLabels;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.utility.FileUtils;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * The labels of the end of a hop are tested before a linked vertex is loaded (issue #15819). The source holds
+ * shop -Owns-> order, shop -Holds-> order, order -Holds-> bike, order -Holds-> prototype and order -Holds-> order; the bike, a Bike, and
+ * the prototype, a SecretBike, are in the target.
+ */
+class CrossDatabaseLinkPatternsTest {
+  private static final String ROOT = "target/databases/CrossDatabaseLinkPatternsTest";
+
+  private Database orders;
+  private Database products;
+  private RID      order;
+  private RID      bike;
+  private RID      prototype;
+
+  @BeforeEach
+  void setUp() {
+    FileUtils.deleteRecursively(new File(ROOT));
+    orders = new DatabaseFactory(ROOT + "/orders").setSecurity(db -> {
+    }).create();
+    products = new DatabaseFactory(ROOT + "/products").setSecurity(db -> {
+    }).create();
+
+    products.getSchema().createVertexType("Product");
+    products.getSchema().buildVertexType().withName("Bike").withSuperType("Product").create();
+    products.getSchema().createVertexType("SecretBike");
+    orders.getSchema().createVertexType("Order");
+    orders.getSchema().createVertexType("Shop");
+    orders.getSchema().createEdgeType("Holds");
+    orders.getSchema().createEdgeType("Owns");
+    DatabaseLinks.create(orders, "products");
+
+    products.transaction(() -> {
+      bike = DatabaseLinks.newRID(orders, "products", products.newVertex("Bike").set("name", "bike").save().getIdentity());
+      prototype = DatabaseLinks.newRID(orders, "products", products.newVertex("SecretBike").set("name", "prototype").save().getIdentity());
+    });
+    orders.transaction(() -> {
+      final MutableVertex o = orders.newVertex("Order").set("name", "order").save();
+      o.newEdge("Holds", bike);
+      o.newEdge("Holds", prototype);
+      o.newEdge("Holds", o);
+      order = o.getIdentity();
+      final MutableVertex shop = orders.newVertex("Shop").set("name", "shop").save();
+      shop.newEdge("Owns", o);
+      shop.newEdge("Holds", o);
+    });
+  }
+
+  @AfterEach
+  void tearDown() {
+    for (final Database db : new Database[] { orders, products })
+      if (db != null && db.isOpen())
+        db.drop();
+    FileUtils.deleteRecursively(new File(ROOT));
+  }
+
+  @Test
+  void aLinkedVertexCarriesTheLabelsOfItsTypeInItsDatabase() {
+    orders.transaction(() -> {
+      assertThat(LinkedPatterns.canCarry(orders, bike, List.of("Bike"), false)).isTrue();
+      assertThat(LinkedPatterns.canCarry(orders, bike, List.of("Product"), false)).as("a supertype").isTrue();
+      assertThat(LinkedPatterns.canCarry(orders, prototype, List.of("Product"), false)).isFalse();
+      assertThat(LinkedPatterns.canCarry(orders, bike, List.of("NoSuchType"), false)).isFalse();
+      assertThat(LinkedPatterns.canCarry(orders, bike, List.of("NoSuchType", "Bike"), true)).isTrue();
+      assertThat(LinkedPatterns.canCarry(orders, bike, List.of("NoSuchType", "Bike"), false)).isFalse();
+      assertThat(LinkedPatterns.canCarry(orders, bike, TargetLabels.of(List.of("SecretBike", "Product")))).isTrue();
+      for (final RID node : new RID[] { bike, order }) {
+        assertThat(LinkedPatterns.canCarry(orders, node, null, false)).isTrue();
+        assertThat(LinkedPatterns.canCarry(orders, node, List.of(), false)).isTrue();
+        assertThat(LinkedPatterns.canCarry(orders, node, null)).isTrue();
+      }
+      assertThat(LinkedPatterns.canCarry(orders, order, List.of("Shop"), false)).as("a vertex of this database is tested later").isTrue();
+    });
+  }
+
+  @Test
+  void theFarEndOfAnEdgeIsTheOneTested() {
+    orders.transaction(() -> {
+      final Vertex source = order.asVertex();
+      final Vertex linkedBike = bike.asVertex();
+      final TargetLabels bikes = TargetLabels.of(List.of("Bike"));
+      final TargetLabels secrets = TargetLabels.of(List.of("SecretBike"));
+      int tested = 0;
+      for (final Edge edge : source.getEdges(Vertex.DIRECTION.OUT, "Holds"))
+        if (edge.getIn().equals(bike)) {
+          ++tested;
+          for (final Vertex.DIRECTION direction : new Vertex.DIRECTION[] { Vertex.DIRECTION.OUT, Vertex.DIRECTION.BOTH }) {
+            assertThat(LinkedPatterns.canReach(orders, edge, source, direction, bikes)).as(direction.name()).isTrue();
+            assertThat(LinkedPatterns.canReach(orders, edge, source, direction, secrets)).as(direction.name()).isFalse();
+          }
+          // FROM THE BIKE THE FAR END IS THE ORDER, WHICH IS IN THIS DATABASE
+          for (final Vertex.DIRECTION direction : new Vertex.DIRECTION[] { Vertex.DIRECTION.IN, Vertex.DIRECTION.BOTH })
+            assertThat(LinkedPatterns.canReach(orders, edge, linkedBike, direction, secrets)).as(direction.name()).isTrue();
+          assertThat(LinkedPatterns.canReach(orders, edge, source, Vertex.DIRECTION.OUT, null)).isTrue();
+        }
+      assertThat(tested).isEqualTo(1);
+    });
+  }
+
+  @Test
+  void theNeighboursAreTheOnesTheLabelsLeave() {
+    orders.transaction(() -> {
+      assertThat(neighbours(Vertex.DIRECTION.OUT, "Holds", "Product")).containsExactlyInAnyOrder("bike", "order");
+      assertThat(neighbours(Vertex.DIRECTION.OUT, "Holds", "SecretBike")).containsExactlyInAnyOrder("prototype", "order");
+      assertThat(neighbours(Vertex.DIRECTION.OUT, null, "Bike")).containsExactlyInAnyOrder("bike", "order");
+      assertThat(neighbours(Vertex.DIRECTION.IN, "Holds", "Bike")).containsExactlyInAnyOrder("order", "shop");
+      // THE SELF-LOOP COMES ONCE PER SIDE, AS FROM THE VERTEX API
+      assertThat(neighbours(Vertex.DIRECTION.BOTH, "Holds", "Bike")).containsExactlyInAnyOrder("bike", "order", "order", "shop");
+      final List<String> fromTheVertex = new ArrayList<>();
+      for (final Vertex vertex : order.asVertex().getVertices(Vertex.DIRECTION.BOTH, "Holds"))
+        fromTheVertex.add(vertex.getString("name"));
+      assertThat(neighbours(Vertex.DIRECTION.BOTH, "Holds")).containsExactlyInAnyOrderElementsOf(fromTheVertex);
+    });
+  }
+
+  /** A caller that may not read SecretBike is answered on the vertices next to one, and refused when it asks for that label. */
+  @Test
+  void aLabelIsTestedBeforeTheVertexIsLoaded() {
+    orders.transaction(() -> as(withoutSecretBikes(), () -> {
+      assertThat(neighbours(Vertex.DIRECTION.OUT, "Holds", "Bike")).containsExactlyInAnyOrder("bike", "order");
+      assertThat(LinkedPatterns.canCarry(orders, prototype, List.of("Bike"), false)).isFalse();
+      // WHATEVER THE VERTEX IS
+      for (final RID node : new RID[] { bike, prototype })
+        assertThatThrownBy(() -> LinkedPatterns.canCarry(orders, node, List.of("SecretBike"), false)).isInstanceOf(SecurityException.class);
+      assertThatThrownBy(() -> neighbours(Vertex.DIRECTION.OUT, "Holds", "SecretBike")).isInstanceOf(SecurityException.class);
+    }));
+    orders.transaction(() -> as(new CrossDatabaseLinkTest.StubUser() {
+    }, () -> assertThatThrownBy(() -> LinkedPatterns.canCarry(orders, bike, List.of("NoSuchType"), false)).as("no access to the target")
+        .isInstanceOf(SecurityException.class)));
+  }
+
+  /** The walk that keeps only the distinct ends reads vertices when no two hops can take one edge, and edges when they can. */
+  @Test
+  void theDistinctEndsOfAChainAreTestedBeforeTheyAreLoaded() {
+    for (final String first : new String[] { "Owns", "Holds" }) {
+      final String query = "MATCH (s:Shop)-[:" + first + "]->()-[:Holds]->(b:%s) RETURN count(DISTINCT b) AS c";
+      orders.transaction(() -> {
+        try (final ResultSet plan = orders.query("opencypher", "EXPLAIN " + query.formatted("Bike"))) {
+          assertThat(plan.getExecutionPlan().orElseThrow().prettyPrint(0, 2)).contains("ExpandToDistinctEnds");
+        }
+        assertThat(count(query.formatted("SecretBike"))).isEqualTo(1);
+        as(withoutSecretBikes(), () -> {
+          assertThat(count(query.formatted("Bike"))).as(first).isEqualTo(1);
+          assertThatThrownBy(() -> count(query.formatted("SecretBike"))).as(first).isInstanceOf(SecurityException.class);
+        });
+      });
+    }
+  }
+
+  private long count(final String query) {
+    try (final ResultSet result = orders.query("opencypher", query)) {
+      return result.next().<Number>getProperty("c").longValue();
+    }
+  }
+
+  private List<String> neighbours(final Vertex.DIRECTION direction, final String edgeType, final String... labels) {
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase((DatabaseInternal) orders);
+    final List<String> names = new ArrayList<>();
+    LinkedPatterns.neighbours(context, order.asVertex(), direction, edgeType == null ? null : new String[] { edgeType }, List.of(labels), true)
+        .forEachRemaining(vertex -> names.add(vertex.getString("name")));
+    return names;
+  }
+
+  private void as(final SecurityDatabaseUser user, final Runnable callback) {
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(orders.getDatabasePath());
+    context.setCurrentUser(user);
+    try {
+      callback.run();
+    } finally {
+      context.setCurrentUser(null);
+    }
+  }
+
+  /** Every grant on the source, and on the target all but the one to read SecretBike. */
+  private SecurityDatabaseUser withoutSecretBikes() {
+    final List<Integer> secret = products.getSchema().getType("SecretBike").getBucketIds(false);
+    final SecurityDatabaseUser onProducts = new CrossDatabaseLinkTest.StubUser() {
+      @Override
+      public boolean requestAccessOnFile(final int fileId, final ACCESS access) {
+        return !secret.contains(fileId);
+      }
+    };
+    return new CrossDatabaseLinkTest.StubUser() {
+      @Override
+      public SecurityDatabaseUser onDatabase(final Database database) {
+        return onProducts;
+      }
+    };
+  }
+}

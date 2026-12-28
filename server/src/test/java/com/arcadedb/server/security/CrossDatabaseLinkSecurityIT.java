@@ -395,6 +395,8 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
       source.getSchema().createVertexType("LinkedShop");
       source.getSchema().createEdgeType("Holds");
       source.getSchema().createEdgeType("LocalHolds");
+      source.getSchema().createVertexType("LinkedOwner");
+      source.getSchema().createEdgeType("Owns");
       DatabaseLinks.create(source, TARGET);
 
       final RID[] records = new RID[4];
@@ -409,7 +411,13 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
         order.newEdge("Holds", DatabaseLinks.newRID(source, TARGET, records[1]));
         order.newEdge("LocalHolds", source.newVertex("LinkedShop").save());
         // HOLDS NO SecretBike
-        source.newVertex("LinkedOrder").set("name", "plain").save().newEdge("Holds", DatabaseLinks.newRID(source, TARGET, records[0]));
+        final MutableVertex plain = source.newVertex("LinkedOrder").set("name", "plain").save();
+        plain.newEdge("Holds", DatabaseLinks.newRID(source, TARGET, records[0]));
+        for (final MutableVertex owned : new MutableVertex[] { order, plain }) {
+          final MutableVertex owner = source.newVertex("LinkedOwner").set("name", owned.getString("name")).save();
+          owner.newEdge("Owns", owned);
+          owner.newEdge("Holds", owned);
+        }
       });
       target.transaction(() -> records[3] = target.lookupByRID(records[1], true).asVertex().modify()
           .newEdge("SoldBy", DatabaseLinks.newRID(target, getDatabaseName(), records[2])).getIdentity());
@@ -437,7 +445,10 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
           "MATCH (o:LinkedOrder {name: '%s'}) MATCH (b:%s)<-[h:Holds]-(o) WITH h, b RETURN count(b) AS c",
           "MATCH (o:LinkedOrder {name: '%s'}) OPTIONAL MATCH (o)-[:Holds]->(b:%s) RETURN count(b) AS c",
           "MATCH (o:LinkedOrder {name: '%1$s'})-[h:Holds]->(:%2$s) WITH o, h MATCH (o)-[h]->(b:%2$s) RETURN count(b) AS c",
-          "MATCH (o:LinkedOrder {name: '%s'}) CALL { WITH o MATCH (o)-[:Holds]->(b:%s) RETURN b } RETURN count(b) AS c" };
+          "MATCH (o:LinkedOrder {name: '%s'}) CALL { WITH o MATCH (o)-[:Holds]->(b:%s) RETURN b } RETURN count(b) AS c",
+          // THE DISTINCT ENDS OF A CHAIN, BY VERTICES AND BY EDGES
+          "MATCH (o:LinkedOwner {name: '%s'})-[:Owns]->()-[:Holds]->(b:%s) RETURN count(DISTINCT b) AS c",
+          "MATCH (o:LinkedOwner {name: '%s'})-[:Holds]->()-[:Holds]->(b:%s) RETURN count(DISTINCT b) AS c" };
       for (final String pattern : patterns) {
         for (final String order : new String[] { "order", "plain" }) {
           final String denied = pattern.formatted(order, "SecretBike");
