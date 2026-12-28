@@ -1178,7 +1178,7 @@ public enum GlobalConfiguration {
       Port of the Gremlin Server the remote ArcadeGraph client connects to. 0 (default) uses the port the ArcadeDB server \
       advertises for its Gremlin plugin, and falls back to 8182 (the TinkerPop default) when the server advertises none. \
       Set it when the Gremlin port is reached through a mapping the server does not know about (container port publishing, \
-      a load balancer).""",
+      a load balancer). Not used when the RemoteDatabase is opened by https, whose traversals use the HTTP API.""",
       Integer.class, 0),
 
   /**

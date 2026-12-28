@@ -377,6 +377,14 @@ public class RemoteHttpComponent extends RWLockContext {
     return userPassword;
   }
 
+  /**
+   * Whether the database was opened with an {@code https://} address. For the layers on top of this component that may
+   * open a connection of their own, such as the remote {@code ArcadeGraph}.
+   */
+  public boolean isHttps() {
+    return "https".equals(protocol);
+  }
+
   public CONNECTION_STRATEGY getConnectionStrategy() {
     return connectionStrategy;
   }
