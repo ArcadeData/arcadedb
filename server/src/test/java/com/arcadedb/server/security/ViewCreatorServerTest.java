@@ -160,6 +160,39 @@ class ViewCreatorServerTest extends BaseGraphServerTest {
   }
 
   @Test
+  void aFunctionCalledByAViewReadsWithThePermissionsOfTheCreatorOfTheView() {
+    database.command("sql", "CREATE DOCUMENT TYPE Own").close();
+    allowSource(false);
+    asCreator("DEFINE FUNCTION lib.amounts \"SELECT amount FROM " + SOURCE + "\" LANGUAGE sql");
+    asCreator("CREATE MATERIALIZED VIEW P AS SELECT `lib.amounts`() AS s FROM Own REFRESH EVERY 1 SECOND");
+    asCreator("CREATE MATERIALIZED VIEW I AS SELECT `lib.amounts`() AS s FROM Own REFRESH INCREMENTAL");
+    asCreator("CREATE MATERIALIZED VIEW M AS SELECT `lib.amounts`() AS s FROM Own");
+    assertThat(viewStatus("P")).isEqualTo("VALID");
+
+    database.command("sql", "INSERT INTO Own SET a = 1").close();
+    assertNotRefreshed("P", "I", "M");
+
+    allowSource(true);
+    assertRefreshed("P", "I", "M");
+  }
+
+  @Test
+  void aLinkFollowedByAViewIsReadWithThePermissionsOfTheCreatorOfTheView() {
+    database.command("sql", "CREATE DOCUMENT TYPE Own").close();
+    allowSource(false);
+    asCreator("CREATE MATERIALIZED VIEW P AS SELECT ref.amount AS s FROM Own REFRESH EVERY 1 SECOND");
+    asCreator("CREATE MATERIALIZED VIEW I AS SELECT ref.amount AS s FROM Own REFRESH INCREMENTAL");
+    asCreator("CREATE MATERIALIZED VIEW M AS SELECT ref.amount AS s FROM Own");
+    assertThat(viewStatus("P")).isEqualTo("VALID");
+
+    database.command("sql", "INSERT INTO Own SET ref = (SELECT FROM " + SOURCE + " LIMIT 1)[0].@rid").close();
+    assertNotRefreshed("P", "I", "M");
+
+    allowSource(true);
+    assertRefreshed("P", "I", "M");
+  }
+
+  @Test
   void onlyAUserWhoMayUpdateTheRowsOfAViewCanAskForItsRefresh() {
     database.command("sql", "CREATE TIMESERIES TYPE Sample TIMESTAMP ts TAGS (h STRING) FIELDS (v DOUBLE)").close();
     asCreator("CREATE MATERIALIZED VIEW V AS SELECT name, amount FROM " + SOURCE);
@@ -278,6 +311,27 @@ class ViewCreatorServerTest extends BaseGraphServerTest {
     insert("b", 2);
     database.command("sql", "REFRESH MATERIALIZED VIEW V").close();
     assertThat(count("V")).isEqualTo(2);
+  }
+
+  /** The server itself asks for the refresh of {@code manual}, so nothing but the creator can refuse the read. */
+  private void assertNotRefreshed(final String periodic, final String incremental, final String manual) {
+    assertThatThrownBy(() -> database.command("sql", "REFRESH MATERIALIZED VIEW " + manual)).hasStackTraceContaining("not allowed to read");
+    await().atMost(Duration.ofSeconds(30)).until(() -> "ERROR".equals(viewStatus(periodic)));
+    assertThat(viewStatus(incremental)).isNotEqualTo("VALID");
+    for (final String view : List.of(periodic, incremental, manual))
+      assertThat(count(view)).as(view).isZero();
+    assertThat(currentUser()).isNull();
+  }
+
+  private void assertRefreshed(final String periodic, final String incremental, final String manual) {
+    database.command("sql", "REFRESH MATERIALIZED VIEW " + incremental).close();
+    database.command("sql", "REFRESH MATERIALIZED VIEW " + manual).close();
+    await().atMost(Duration.ofSeconds(30)).until(() -> count(periodic) == 1 && "VALID".equals(viewStatus(periodic)));
+    for (final String view : List.of(periodic, incremental, manual))
+      try (final ResultSet rs = database.query("sql", "SELECT s FROM " + view)) {
+        assertThat(rs.next().<Object>getProperty("s")).as(view).isNotNull();
+        assertThat(rs.hasNext()).as(view).isFalse();
+      }
   }
 
   private void allowSource(final boolean allowed) {
