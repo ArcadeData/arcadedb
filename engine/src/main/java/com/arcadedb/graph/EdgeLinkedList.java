@@ -85,6 +85,14 @@ public class EdgeLinkedList {
         direction);
   }
 
+  /**
+   * {@link #entryIterator} for a caller that takes an entry it does not find for a removed one: a part of the list that cannot be read
+   * right now is a {@link ConcurrentModificationException} to retry, never a shorter list.
+   */
+  public Iterator<Pair<RID, RID>> wholeEntryIterator() {
+    return entryIterator();
+  }
+
   public Iterator<Edge> edgeIterator(final String... edgeTypes) {
     if (isUnfiltered(edgeTypes))
       return withCensus(new EdgeIterator(lastSegment, vertex.getIdentity(), direction));

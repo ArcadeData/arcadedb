@@ -24,6 +24,7 @@ import com.arcadedb.index.columnar.LogCapture;
 import com.arcadedb.log.DefaultLogger;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.log.Logger;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 
 import javax.net.ssl.SSLContext;
@@ -502,6 +503,60 @@ class PreAuthConnectionGateTest {
         delegate.flush();
       }
     };
+  }
+
+  @Test
+  void aConnectionWithoutASocketKeepsItsPermitUntilItIsClosed() {
+    final PreAuthConnectionGate gate = new PreAuthConnectionGate("TEST", 1, 100L);
+    final AtomicInteger expirations = new AtomicInteger();
+    final PreAuthConnectionGate.Ticket ticket = gate.accept(null, () -> {}, expirations::incrementAndGet);
+    assertThat(ticket).isNotNull();
+
+    Awaitility.await().atMost(30, TimeUnit.SECONDS).until(() -> expirations.get() > 0);
+    assertThat(gate.getExpired()).isEqualTo(1);
+    assertThat(gate.getPending()).isEqualTo(1);
+    assertThat(gate.accept(null, () -> {}, expirations::incrementAndGet)).as("the first one is not closed yet").isNull();
+
+    ticket.release();
+    assertThat(gate.getPending()).isZero();
+    assertThat(expirations.get()).isEqualTo(1);
+  }
+
+  @Test
+  void aConnectionWithoutASocketThatAuthenticatedDoesNotExpire() {
+    final PreAuthConnectionGate gate = new PreAuthConnectionGate("TEST", 2, 100L);
+    final AtomicInteger expirations = new AtomicInteger();
+    gate.accept(null, () -> {}, () -> expirations.addAndGet(100)).release();
+
+    // the deadline of the second one passes after that of the first
+    final PreAuthConnectionGate.Ticket second = gate.accept(null, () -> {}, expirations::incrementAndGet);
+    Awaitility.await().atMost(30, TimeUnit.SECONDS).until(() -> expirations.get() > 0);
+    assertThat(expirations.get()).isEqualTo(1);
+    second.release();
+  }
+
+  @Test
+  void aConnectionThatIsEndingAfterItsDeadlineIsClosedAtOnceToAdmitAnother() {
+    final PreAuthConnectionGate gate = new PreAuthConnectionGate("TEST", 1, 100L);
+    final AtomicInteger expirations = new AtomicInteger();
+    final AtomicInteger closes = new AtomicInteger();
+    final InetSocketAddress client = new InetSocketAddress("10.0.0.1", 1234);
+    final PreAuthConnectionGate.Ticket ending = gate.accept(client, closes::incrementAndGet, expirations::incrementAndGet);
+    Awaitility.await().atMost(30, TimeUnit.SECONDS).until(() -> expirations.get() > 0);
+    assertThat(closes.get()).as("the deadline only asks it to end").isZero();
+    assertThat(gate.getPending()).as("and it is counted meanwhile").isEqualTo(1);
+
+    final PreAuthConnectionGate.Ticket newcomer = gate.accept(client, () -> {}, () -> {});
+    assertThat(newcomer).isNotNull();
+    assertThat(closes.get()).isEqualTo(1);
+    assertThat(gate.getDisplaced()).isEqualTo(1);
+    assertThat(gate.getPending()).isEqualTo(1);
+
+    ending.release();
+    ending.release();
+    assertThat(gate.getPending()).as("its permit went to the new one").isEqualTo(1);
+    newcomer.release();
+    assertThat(gate.getPending()).isZero();
   }
 
   // ------------------------------------------------------------------------------------------------------------

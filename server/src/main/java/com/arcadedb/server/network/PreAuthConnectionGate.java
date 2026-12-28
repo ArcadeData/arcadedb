@@ -50,9 +50,9 @@ import java.util.logging.Level;
  * Caps how many connections a wire-protocol listener may hold in the phase before authentication (issue
  * #6412).
  * <p>
- * Each binary protocol listener commits a file descriptor per accepted socket, and all but the MongoDB one (whose connections
- * share the threads of an event loop) an operating-system thread too, before anyone has proved who they are. Bounding how
- * <i>long</i> a connection may stay in that phase - the handshake read timeout of #6377, #5912 and #5978 - only sets the
+ * Each binary protocol listener commits a file descriptor per accepted socket, and all but the MongoDB and gRPC ones (whose
+ * connections share the threads of an event loop) an operating-system thread too, before anyone has proved who they are.
+ * Bounding how <i>long</i> a connection may stay in that phase - the handshake read timeout of #6377, #5912 and #5978 - only sets the
  * rate at which those are reclaimed; it does not bound how <i>many</i> exist at once, so a client that opens
  * connections faster than the timeout reaps them still drives thread and descriptor count arbitrarily high.
  * This is the other half: past the cap, one connection is closed for each one that is admitted.
@@ -85,8 +85,9 @@ import java.util.logging.Level;
  * for, a frame answered with an error - is never idle, and could hold its permit, and so a share of the cap, for ever:
  * enough of them lock every other client out of the listener. A ticket handed the socket ({@link #accept(Socket)}) is
  * closed by the reaper when the deadline passes and it has not been released: the blocked read on the connection's own
- * thread then fails, and the connection ends as one that hung up. The reaper is one JVM-wide daemon thread, created on
- * first use, that walks the outstanding tickets once a second; closing a plain socket never waits on the peer, so a
+ * thread then fails, and the connection ends as one that hung up. A protocol that lets the open calls of a connection end
+ * first says so with {@link #accept(SocketAddress, Closeable, Runnable)}, and the connection keeps its permit
+ * meanwhile. The reaper is one JVM-wide daemon thread, created on first use, that walks the outstanding tickets once a second; closing a plain socket never waits on the peer, so a
  * listener speaking TLS hands over the plain socket the TLS one is layered on, and {@link #accept(Socket)} refuses a TLS
  * socket.</li>
  * <li><b>A bounded log</b> ({@link Ticket#logProtocolError}): what an unauthenticated peer sends is under its control, so a
@@ -167,6 +168,8 @@ public class PreAuthConnectionGate {
   public static class Ticket {
     private final    PreAuthConnectionGate gate;
     private final    Closeable             connection;
+    /** Asks the connection to end once the deadline passed, or null when it is closed at once. */
+    private final    Runnable              onExpired;
     private final    SocketAddress         remoteAddress;
     /** What the connections of the same client are counted under, or null when the address is not known. */
     private final    Object                client;
@@ -174,9 +177,11 @@ public class PreAuthConnectionGate {
     private volatile long                  deadlineNanos;
     private          long                  sequence;
 
-    private Ticket(final PreAuthConnectionGate gate, final SocketAddress remoteAddress, final Closeable connection) {
+    private Ticket(final PreAuthConnectionGate gate, final SocketAddress remoteAddress, final Closeable connection,
+        final Runnable onExpired) {
       this.gate = gate;
       this.connection = connection;
+      this.onExpired = onExpired;
       this.remoteAddress = remoteAddress;
       this.client = connection != null && gate.maxConnections > 0 ? clientOf(remoteAddress) : null;
       this.deadlineNanos = connection != null && gate.preAuthTimeoutMs > 0 ? gate.newDeadline() : 0L;
@@ -230,6 +235,17 @@ public class PreAuthConnectionGate {
     }
 
     private void expire() {
+      if (onExpired != null) {
+        // the connection ends in its own time and keeps its permit until then, so it can still be closed to admit another one
+        if (TRACKED.remove(this) && state == State.HELD)
+          try {
+            gate.countExpiry(remoteAddress);
+          } finally {
+            onExpired.run();
+          }
+        return;
+      }
+
       // the gate decides the race with the connection authenticating at the same moment: only one of the two wins it
       synchronized (gate.lock) {
         if (state != State.HELD)
@@ -239,9 +255,7 @@ public class PreAuthConnectionGate {
 
       try {
         TRACKED.remove(this);
-        gate.expired.incrementAndGet();
-        gate.expiredCounter.increment();
-        gate.logExpiry(remoteAddress);
+        gate.countExpiry(remoteAddress);
       } finally {
         // the close is what the deadline is: nothing above may leave the socket open with its permit already returned
         closeQuietly(connection);
@@ -380,10 +394,22 @@ public class PreAuthConnectionGate {
    * @param connection    closes the connection. Called on any thread, the accepting one included, so it must not wait on the peer
    */
   public Ticket accept(final SocketAddress remoteAddress, final Closeable connection) {
+    return accept(remoteAddress, connection, null);
+  }
+
+  /**
+   * Same as {@link #accept(SocketAddress, Closeable)}, for a connection that is given time to end what it is doing once the
+   * deadline passed. Its permit stays taken until {@link Ticket#release()}, which the caller calls when the connection is closed,
+   * whatever closed it. When the gate needs that permit for another connection, {@code connection} closes this one at once.
+   *
+   * @param onExpired asks the connection to end. Run once, on the thread that looks after every deadline of the JVM, so it must
+   *                  not wait. Null to have {@code connection} close it, as the other forms do
+   */
+  public Ticket accept(final SocketAddress remoteAddress, final Closeable connection, final Runnable onExpired) {
     Ticket ticket = null;
     Ticket displacedTicket = null;
     try {
-      ticket = new Ticket(this, remoteAddress, connection);
+      ticket = new Ticket(this, remoteAddress, connection, onExpired);
       if (ticket.deadlineNanos != 0L)
         Reaper.start();
 
@@ -558,6 +584,12 @@ public class PreAuthConnectionGate {
         "%s: closed connection from %s, not authenticated, to admit a new one: already holding the maximum of %d connections that have "
             + "not authenticated, and its address holds the most (%d closed so far; raise %s to allow more)", protocol, remoteAddress,
         maxConnections, displaced.get(), GlobalConfiguration.NETWORK_MAX_PREAUTH_CONNECTIONS.getKey());
+  }
+
+  private void countExpiry(final Object remoteAddress) {
+    expired.incrementAndGet();
+    expiredCounter.increment();
+    logExpiry(remoteAddress);
   }
 
   /** Logs a connection closed for not authenticating in time, at most once per {@link #LOG_INTERVAL_MS}. */

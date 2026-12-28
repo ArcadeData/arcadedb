@@ -30,12 +30,14 @@ import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.sparsevector.LSMSparseVectorIndex;
 import com.arcadedb.index.sparsevector.RidScore;
+import com.arcadedb.index.sparsevector.SparseQueryTerms;
 import com.arcadedb.index.sparsevector.SparseTransactionOverlay;
 import com.arcadedb.index.sparsevector.SparseVectorScoringPool;
 import com.arcadedb.index.vector.GroupAdmissionState;
 import com.arcadedb.index.vector.GroupedTopUpPlanner;
 import com.arcadedb.index.vector.VectorUtils;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.security.SecurityHelper;
@@ -148,7 +150,11 @@ public class SQLFunctionVectorSparseNeighbors extends SQLFunctionVectorAbstract 
     if (allowedRIDs != null && allowedRIDs.isEmpty())
       return new ArrayList<>(0);
 
-    return executeWithIndexes(sparseIndexes, queryIndices, queryValues, k, allowedRIDs, groupBy, groupSize, minScore, context);
+    // Each dimension once, before anything is done per entry: the searches, and the IDF counts, of every bucket and pass
+    final SparseQueryTerms terms = SparseQueryTerms.of(queryIndices, queryValues);
+    OperationHeapLimit.of(context, "sparse vector query dimensions").check(terms.dims().length);
+
+    return executeWithIndexes(sparseIndexes, terms.dims(), terms.weights(), k, allowedRIDs, groupBy, groupSize, minScore, context);
   }
 
   private TypeIndex resolveTypeIndex(final String indexSpec, final CommandContext context) {
