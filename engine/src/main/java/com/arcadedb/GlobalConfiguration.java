@@ -1087,8 +1087,9 @@ public enum GlobalConfiguration {
 
   OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH("arcadedb.opencypher.loadCsv.maxRecordLength", SCOPE.DATABASE,
       """
-      Maximum length in characters of a LOAD CSV record whose quoted field spans several lines. A statement reading a longer \
-      record fails. A record on a single line is not affected. Set to 0 for no limit.""",
+      Maximum length in characters of a LOAD CSV record, header row included, whether it is on one line or spans several \
+      through a quoted field. A .gz or .zip source is measured after decompression. A statement reading a longer record \
+      fails. Set to 0 for no limit.""",
       Integer.class, 16 * 1024 * 1024),
 
   OPENCYPHER_LABEL_WRITE_DEGREE_WARNING("arcadedb.opencypher.labelWriteDegreeWarning", SCOPE.DATABASE,
