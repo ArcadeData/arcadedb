@@ -2871,14 +2871,61 @@ public class ArcadeStateMachine extends BaseStateMachine {
    * answers any request, a matching catch-up included (that answer confirms the caller's documents), with a 503 so the
    * caller retries.
    * <p>
-   * Today one condition: the documents have not been confirmed against a leader since the last snapshot install (see
-   * {@link SecurityCatchUp#isUnconfirmedSinceInstall}). The snapshot carries none of them, so until then they can be
-   * older than the cluster's, and a seed would replace the newer copies every other node holds. One volatile read.
+   * Two conditions, neither of which waits:
+   * <ul>
+   *   <li>the documents have not been confirmed against a leader since the last snapshot install (see
+   *       {@link SecurityCatchUp#isUnconfirmedSinceInstall}). The snapshot carries none of them, so until then they can
+   *       be older than the cluster's, and a seed would replace the newer copies every other node holds;</li>
+   *   <li>this node is not a leader ready to serve ({@link RaftHAServer#isLeaderReady()}). A node leads as soon as it
+   *       wins the election, before it has applied the entries committed in the earlier terms.</li>
+   * </ul>
+   * A state machine with no {@link RaftHAServer} wired to it has no readiness to read, and only the first one applies.
    */
   String securitySeedRefusal() {
-    return securityCatchUp.isUnconfirmedSinceInstall()
-        ? "this node's security documents are not confirmed against a leader since its last snapshot install; retry later"
-        : null;
+    if (securityCatchUp.isUnconfirmedSinceInstall())
+      return "this node's security documents are not confirmed against a leader since its last snapshot install; retry later";
+    final RaftHAServer raftHA = this.raftHAServer;
+    if (raftHA != null && !raftHA.isLeaderReady())
+      return "this node is not a leader ready to serve; retry later";
+    return null;
+  }
+
+  /**
+   * {@link #securitySeedRefusal()} for a caller about to read the security documents: waits, for the quorum timeout at
+   * most, until this leader is ready and has applied everything committed when it was asked, so the documents read next
+   * include every change committed by then.
+   * <p>
+   * Readiness alone is not enough: a ready leader can still have committed entries to apply.
+   *
+   * @return why the documents must not be read for a seed now, {@code null} when they may
+   */
+  String awaitSecuritySeedAllowed() {
+    final RaftHAServer raftHA = this.raftHAServer;
+    if (raftHA == null || securityCatchUp.isUnconfirmedSinceInstall())
+      return securitySeedRefusal();
+
+    final long deadline = System.currentTimeMillis() + raftHA.getQuorumTimeout();
+    try {
+      // Only a node that leads can become ready: one that does not is refused at once
+      raftHA.awaitApplied(() -> {
+        final RaftHAServer.LeadershipState leadership = raftHA.getLeadershipState();
+        return !leadership.leader() || leadership.leaderReady();
+      }, raftHA.getQuorumTimeout());
+      final String refusal = securitySeedRefusal();
+      if (refusal != null)
+        return refusal;
+
+      final long committed = raftHA.getCommitIndex();
+      if (committed < 0 || !raftHA.awaitApplied(() -> raftHA.getTrustedAppliedIndex() >= committed,
+          deadline - System.currentTimeMillis()))
+        return "this node has not applied every committed entry yet (applied=" + raftHA.getTrustedAppliedIndex()
+            + ", committed=" + committed + "); retry later";
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return "interrupted while waiting for this node to apply the committed entries";
+    }
+    // Both conditions can change during the wait
+    return securitySeedRefusal();
   }
 
   /** Installs the detector {@link RaftHAServer} owns, so it outlives this state machine (issue #7819). */

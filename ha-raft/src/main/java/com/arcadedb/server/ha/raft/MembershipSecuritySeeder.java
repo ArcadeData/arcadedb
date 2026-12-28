@@ -559,10 +559,10 @@ public class MembershipSecuritySeeder implements AutoCloseable {
   /**
    * The seed itself, off the Ratis thread.
    * <p>
-   * Leadership is deliberately <b>not</b> re-checked here. The submit routes to whoever is leader at the time,
-   * so a leadership change between the configuration entry and this call still delivers the documents, whereas
-   * a re-check would silently drop the seed - the new leader's own startup configuration entry adds no peer and
-   * so would not issue one of its own.
+   * Whether this node may still publish its documents is asked again here, through {@link #seedRefusal}, which also
+   * refuses a node that is no longer a leader ready to serve. The new leader's own startup configuration entry adds no
+   * peer and so issues no seed of its own; the node that joined asks the new leader itself, with its once-per-start
+   * catch-up (issue #7833).
    *
    * @param result completed with the outcome, for {@link #seedNowAndReport}'s caller
    */
