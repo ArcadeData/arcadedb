@@ -336,15 +336,6 @@ public class CypherOptimizer {
         return noRowsPlan(logicalPlan, "the pattern names the relationship " + match.unsatisfiableRepeatedRelationshipVariable()
             + " twice");
 
-    // 1c. A variable written in more than one pattern accumulates the labels of every occurrence, and
-    // the merged set can be one no physical operator represents: a conjunction, whose composite type
-    // name a vertex carrying a third label does not extend; a disjunction crossed with a further
-    // label. The planner's AST-level guard sees the occurrences one at a time and admits a query
-    // whose merged sets it never looked at, so the decision is taken here - declining hands the query
-    // to the ordinary pipeline, which evaluates the labels one by one (issue #6322).
-    if (!logicalPlan.hasRepresentableLabelSets())
-      return decline(OptimizerDecline.UNREPRESENTABLE_LABEL_SET);
-
     // 1b. A conjunct of the WHERE that no row can satisfy (WHERE false, WHERE 1 = 2) leaves the whole pattern with nothing to match:
     // no scan, expansion or join is planned for it, nor read when the plan runs (issue #15432)
     if (hasUnsatisfiableConjunct(logicalPlan))
@@ -353,6 +344,8 @@ public class CypherOptimizer {
     // 2. Collect runtime statistics
     final List<String> typeNames = extractTypeNames(logicalPlan);
     statisticsProvider.collectStatistics(typeNames);
+    if (!settleNodesOfSeveralLabels(logicalPlan))
+      return noRowsPlan(logicalPlan, "no type carries all the labels of a node");
 
     // A segment after another clause starts from the rows of that clause, and the first one of a subquery body from its seed row
     if (segment != null && segment.readsInputRows())
@@ -642,6 +635,45 @@ public class CypherOptimizer {
       if (nodes.get(i) != null && Collections.disjoint(nodes.get(i), heldNodes))
         free.add(new PatternPart(nodes.get(i), relationships.get(i)));
     return free;
+  }
+
+  /**
+   * Picks what each node with several labels at once, {@code (n:A:B)}, is found by (#15593): the types that carry all of them, or the
+   * labels of one group, the others being tested on the node. A type created later drops the cached plans. What an index answers a
+   * filter of the node by comes first, then what the fewest nodes carry: the types with all the labels, which have the indexes of each.
+   *
+   * @return false when no type carries the labels of a node the plan has to find: the pattern has no match
+   */
+  private boolean settleNodesOfSeveralLabels(final LogicalPlan logicalPlan) {
+    for (final Map.Entry<String, List<List<String>>> entry : logicalPlan.getNodesOfSeveralLabelGroups().entrySet()) {
+      final String variable = entry.getKey();
+      final List<List<String>> candidates = new ArrayList<>(entry.getValue().size() + 1);
+      // A node of the input row may be one of no type, made by a function: its labels are tested as they are written
+      if (segment == null || !segment.boundNames().contains(variable)) {
+        final List<String> types = statisticsProvider.getVertexRootTypesOfAll(entry.getValue());
+        if (types.isEmpty())
+          return false;
+        statisticsProvider.collectStatistics(types);
+        candidates.add(types);
+      }
+      candidates.addAll(entry.getValue());
+
+      List<String> best = null;
+      int bestRank = 0;
+      double bestCost = 0;
+      for (final List<String> labels : candidates) {
+        final AnchorSelection access = anchorSelector.evaluateNodeDirect(logicalPlan.nodeFoundBy(variable, labels), logicalPlan);
+        final int rank = AnchorSelector.isBoundedByAnIndex(access) ? 0 : 1;
+        final double cost = rank == 0 ? access.getEstimatedCost() : statisticsProvider.getMatchingVertexCardinality(labels, true);
+        if (best == null || rank < bestRank || rank == bestRank && cost < bestCost) {
+          best = labels;
+          bestRank = rank;
+          bestCost = cost;
+        }
+      }
+      logicalPlan.findNodeBy(variable, best);
+    }
+    return true;
   }
 
   /**
@@ -1004,7 +1036,8 @@ public class CypherOptimizer {
       // The scan may carry a case-insensitive index, whose order is that of its folded keys (issue #8700), or one that keys the
       // text of a property declared after it (issue #14484). An index the schema no longer offers cannot give an order either
       final TypeIndex scanIndex = type.getPolymorphicIndexByProperties(rangeScan.getIndexProperties());
-      if (scanIndex == null || SelectExecutionPlanner.keysOrderOtherThanValues(scanIndex))
+      if (scanIndex == null || SelectExecutionPlanner.keysOrderOtherThanValues(scanIndex)
+          || holdsMostlyNodesWithoutAllTheLabels(logicalPlan, variable, type, scanIndex))
         return null;
       final List<String> indexProperties = rangeScan.getIndexProperties();
       if (orderedProperties.size() > indexProperties.size()
@@ -1050,7 +1083,8 @@ public class CypherOptimizer {
     if (!(index instanceof RangeIndex) || WithoutKeyIndexes.isWithheld(index) || !index.supportsOrderedIterations()
         || index.getType() != Schema.INDEX_TYPE.LSM_TREE
         || index.getPropertyNames().size() != 1
-        || SelectExecutionPlanner.keysOrderOtherThanValues(index))
+        || SelectExecutionPlanner.keysOrderOtherThanValues(index)
+        || holdsMostlyNodesWithoutAllTheLabels(logicalPlan, variable, type, index))
       return null;
 
     final boolean nullKeysInIndex = index.getNullStrategy() == LSMTreeIndexAbstract.NULL_STRATEGY.INDEX;
@@ -1077,6 +1111,17 @@ public class CypherOptimizer {
         index.getPropertyNames(), anchorOperator.getEstimatedCost(), anchorOperator.getEstimatedCardinality());
     scan.setIndexOrder(ascending, nullKeys);
     return scan;
+  }
+
+  /**
+   * Whether the walk of {@code index} could pass over many more nodes than {@code (n:A:B)} has (#15593). The index is one of {@code A}
+   * or of {@code B}: where the few nodes that carry both come last in its order, the first of them is found after every other entry,
+   * and to sort those few is faster. An entry passed over costs about a third of a node that is read and sorted.
+   */
+  private boolean holdsMostlyNodesWithoutAllTheLabels(final LogicalPlan logicalPlan, final String variable, final VertexType type,
+      final TypeIndex index) {
+    return logicalPlan.getNodesOfSeveralLabelGroups().containsKey(variable)
+        && database.countType(index.getTypeName(), true) > 3 * database.countType(type.getName(), true);
   }
 
   /**

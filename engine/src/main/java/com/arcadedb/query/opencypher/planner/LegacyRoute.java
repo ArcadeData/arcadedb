@@ -51,8 +51,6 @@ public enum LegacyRoute {
   FILTER_JOINS_ON_A_PATH,
   /** An inline node WHERE or dynamic labels. */
   NODE_WHERE_OR_DYNAMIC_LABELS,
-  /** A label conjunction, (n:A:B). */
-  LABEL_CONJUNCTION,
   /** A node property map given as a whole parameter, (n $props). */
   NODE_PROPERTIES_PARAMETER,
   /** An inline property map on an anonymous node no relationship binds. */
