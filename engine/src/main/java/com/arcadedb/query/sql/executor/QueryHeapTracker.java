@@ -66,6 +66,7 @@ public final class QueryHeapTracker {
   private       Cleaner.Cleanable cleanable;
   // What the variables of a script hold charged, so that a new value of one takes the place of the previous one
   private       Map<String, Long> variables;
+  private       MeasuredSizes     measuredSizes;
 
   /**
    * What the tracker holds reserved from the budget, kept apart from the tracker so the {@link Cleaner} can give it back
@@ -117,6 +118,18 @@ public final class QueryHeapTracker {
     if (variables == null)
       variables = new HashMap<>();
     variables.put(name, bytes);
+  }
+
+  /** The sizes of the large containers the query measured last, for the values of a row that may hold one the previous row held too. */
+  synchronized MeasuredSizes measuredSizes() {
+    if (measuredSizes == null)
+      measuredSizes = new MeasuredSizes();
+    return measuredSizes;
+  }
+
+  /** The estimated heap {@code value} takes, see {@link HeapEstimator#estimate}: a large part another value held too is not walked again. */
+  public long sizeOf(final Object value) {
+    return HeapEstimator.isSmallScalar(value) ? HeapEstimator.estimate(value) : measuredSizes().sizeOf(value);
   }
 
   /** Gives back what the variables hold charged: their script is over. */

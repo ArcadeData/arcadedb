@@ -40,10 +40,8 @@ import java.util.function.Function;
  *   from the {@link QueryHeapBudget} every query in the JVM shares (issue #8591). The operation gives them back with
  *   {@link #release()} when its buffer goes - on close, when it is exhausted, or when it fails.</li>
  * </ul>
- * The size of an element is estimated by {@link HeapEstimator} for the first {@link #EXACT_SAMPLES} elements and for one
- * in {@link #SAMPLE_EVERY} after them, the others being charged the average of those: the elements of one operation
- * share a shape, and a sort of millions of rows then pays for a fraction of the estimates. Charges reach the tracker
- * in batches of {@link #FORWARD_BYTES}, so the tracker's monitor is taken once per several kilobytes, not per row.
+ * The size of every element is estimated by {@link HeapEstimator}: an element says nothing about the size of the next one. Charges
+ * reach the tracker in batches of {@link #FORWARD_BYTES}, so the tracker's monitor is taken once per several kilobytes, not per row.
  * <p>
  * A large collection, map or array that several elements of the operation hold - the same object, not an equal one - is
  * charged once, to the first element that holds it, and as a reference to every other (issue #11812): a list collected once and
@@ -59,10 +57,6 @@ import java.util.function.Function;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public final class OperationHeapLimit {
-  /** Elements whose size is always estimated, before the sampling starts. */
-  static final int EXACT_SAMPLES = 64;
-  /** Past {@link #EXACT_SAMPLES}, one element in this many is estimated and the others charged the average. */
-  static final int SAMPLE_EVERY  = 16;
   /** Charges accumulate on the operation up to this many bytes before they reach the tracker. */
   static final int FORWARD_BYTES = 16 * 1024;
 
@@ -73,10 +67,6 @@ public final class OperationHeapLimit {
   private final OperationHeapLimit   parent;
   private       long                 charged;
   private       long                 pending;
-  private       long                 estimatedElements;
-  private       long                 estimatedBytes;
-  private       int                  sampleCountdown;
-  private       boolean              eachElement;
   // The large containers this operation's elements share, charged once rather than once per element that holds them. Created when
   // the first element is estimated, and dropped by every release: an operation that charges nothing allocates nothing for it
   private       HeapEstimator.Shared shared;
@@ -128,20 +118,6 @@ public final class OperationHeapLimit {
    */
   public OperationHeapLimit child(final String operation) {
     return new OperationHeapLimit(maxElements, "elements", operation, tracker, this);
-  }
-
-  /**
-   * Estimates every element added rather than a sample of them, for an operation that lets elements go one at a time with
-   * {@link #replace}: it gives back the large containers the last element holding them takes away, which only an element
-   * that was estimated is known to hold. A top-K heap holds few rows, and estimates each row it replaces anyway. What it adds is
-   * the estimate of every row the heap is filled with, where the others estimate one in {@link #SAMPLE_EVERY}: measured at about
-   * half a microsecond a row for rows that hold a list of 200 strings, and bounded by the K rows the heap keeps.
-   *
-   * @return this operation
-   */
-  public OperationHeapLimit estimateEachElement() {
-    eachElement = true;
-    return this;
   }
 
   /**
@@ -311,8 +287,7 @@ public final class OperationHeapLimit {
   /**
    * Adjusts the charge, in one step, to what {@code elements} - everything the operation holds now - are estimated to
    * take: a buffer that dropped some of its elements (a top-N sort keeping its best rows) gives back what the dropped
-   * ones took, whatever their size. Every element is estimated, not sampled: the ones kept are the exception, not the
-   * average of what went through.
+   * ones took, whatever their size.
    */
   public void rechargeAll(final Collection<?> elements) {
     if (tracker == null)
@@ -332,7 +307,7 @@ public final class OperationHeapLimit {
   /**
    * Adjusts the charge for {@code added} taking the place of {@code removed}: a full top-K heap keeping a better row. A large
    * container {@code removed} was the last element to hold is given back with it, and one that another element still holds
-   * stays charged once. The operation estimates each element it holds ({@link #estimateEachElement()}).
+   * stays charged once.
    */
   public void replace(final Object removed, final Object added) {
     replace(removed, added, 0L);
@@ -356,15 +331,10 @@ public final class OperationHeapLimit {
 
   /**
    * Gives back {@code bytes} of what the operation charged: its buffer shrank. The large containers its elements share are
-   * forgotten, as which elements went is not known, and so is what was learnt of the size of an element: the average of the
-   * elements estimated so far leaves out the containers they shared, which the next elements are charged for from a registry that
-   * remembers none. The elements held afterwards are a new buffer, whose first ones are estimated again.
+   * forgotten, as which elements went is not known: the elements held afterwards are charged for them again.
    */
   public void release(final long bytes) {
     shared = null;
-    estimatedElements = 0L;
-    estimatedBytes = 0L;
-    sampleCountdown = 0;
     giveBack(bytes);
   }
 
@@ -434,18 +404,6 @@ public final class OperationHeapLimit {
   }
 
   private long estimate(final Object element) {
-    if (eachElement || estimatedElements < EXACT_SAMPLES || ++sampleCountdown == SAMPLE_EVERY) {
-      sampleCountdown = 0;
-      final HeapEstimator.Shared counted = shared();
-      final long sharedBefore = counted.sharedSampleBytes();
-      final long bytes = counted.addSample(element) + HeapEstimator.REFERENCE_BYTES;
-      // The average charged to the elements that are not estimated is what one element holds on its own: a container a
-      // later element shares is charged once, to the element that met it first, and is no part of every other element's share.
-      // A container no other element holds stays in it, as the elements not estimated hold containers of their own as well
-      estimatedBytes += bytes - (counted.sharedSampleBytes() - sharedBefore);
-      ++estimatedElements;
-      return bytes;
-    }
-    return estimatedBytes / estimatedElements;
+    return shared().add(element) + HeapEstimator.REFERENCE_BYTES;
   }
 }

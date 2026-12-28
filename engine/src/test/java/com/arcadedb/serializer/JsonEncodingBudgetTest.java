@@ -36,6 +36,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 
@@ -249,4 +250,44 @@ class JsonEncodingBudgetTest extends TestHelper {
       assertThat(document.toString()).isEqualTo(serializer.serializeDocument(node).toString());
     });
   }
+
+  @Test
+  void theWrittenLengthOfATextIsTheOneOfItsJson() {
+    for (int c = 0; c < 0x3000; c++)
+      assertWrittenLength(String.valueOf((char) c));
+
+    final Random random = new Random(7);
+    final String characters = "abc (){}\"\\\n\t\u0001\u001f\u007f\u00e8\u0122\u2028\u2029\u4e22";
+    for (int round = 0; round < 2_000; round++) {
+      final int length = random.nextInt(round % 10 == 0 ? 5_000 : 200);
+      // from texts of plain characters only to texts that mix every kind
+      final int kinds = 1 + random.nextInt(characters.length());
+      final StringBuilder text = new StringBuilder(length);
+      for (int i = 0; i < length; i++)
+        text.append(characters.charAt(random.nextInt(8) == 0 ? random.nextInt(kinds) : random.nextInt(3)));
+      assertWrittenLength(text.toString());
+    }
+  }
+
+  private static void assertWrittenLength(final String text) {
+    // the text between {"v":" and "}
+    assertThat(JsonEncodingBudget.writtenLength(text)).as("%s", text).isEqualTo(new JSONObject().put("v", text).toString().length() - 8);
+  }
+
+  @Test
+  void anEscapedCharacterIsCountedAtItsWrittenSize() {
+    final JsonSerializer serializer = JsonSerializer.createJsonSerializer();
+    final int length = 1024 * 1024;
+    for (final Object value : new Object[] { "\u0001".repeat(length), Map.of("\u0001".repeat(length), 1),
+        Collections.nCopies(length / 16, "\u0001".repeat(16)) }) {
+      final LimitedHeap heap = new LimitedHeap(Long.MAX_VALUE);
+      final JSONObject row = serializer.serializeResult(database, new ResultInternal(Map.of("v", value)), new JsonEncodingBudget(heap, null));
+      assertThat(heap.charged).isGreaterThanOrEqualTo(row.toString().length() - 5L * JsonEncodingBudget.UNSCANNED_CHARACTERS);
+    }
+
+    // twenty million characters, more than a hundred million once written
+    assertThatThrownBy(() -> serializer.serializeValue(database, "\u0001".repeat(20_000_000), new JsonEncodingBudget(null, null)))
+        .isInstanceOf(HeapLimitExceededException.class);
+  }
+
 }
