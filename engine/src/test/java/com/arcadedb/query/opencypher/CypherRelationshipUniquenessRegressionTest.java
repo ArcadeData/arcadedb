@@ -1195,8 +1195,8 @@ class CypherRelationshipUniquenessRegressionTest {
           "PROFILE MATCH (a:RepeatedRel)-[r:RR]->(b:RepeatedRel), (c:RepeatedRel)-[r:RR]->(d:RepeatedRel) RETURN a")) {
         assertThat(rs.hasNext()).isFalse();
         final String plan = rs.getExecutionPlan().get().prettyPrint(0, 2);
-        assertThat(plan).contains("NO MATCH");
-        assertThat(plan).doesNotContain("MATCH NODE").doesNotContain("MATCH RELATIONSHIP");
+        assertThat(plan).contains("NoRows");
+        assertThat(plan).doesNotContain("Scan").doesNotContain("Expand");
       }
     }
 

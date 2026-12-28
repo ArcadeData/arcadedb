@@ -26,6 +26,7 @@ import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import com.arcadedb.database.async.DatabaseAsyncTask;
 import com.arcadedb.database.async.ErrorCallback;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONArray;
@@ -69,10 +70,13 @@ class AsyncSubmitterServerTest extends BaseGraphServerTest {
     database.command("sql", "CREATE DOCUMENT TYPE Doc").close();
     database.command("sql", "CREATE DOCUMENT TYPE Denied").close();
     database.command("sql", "CREATE VERTEX TYPE Node").close();
+    database.command("sql", "CREATE VERTEX TYPE DeniedNode").close();
     database.command("sql", "CREATE EDGE TYPE Link").close();
+    database.command("sql", "CREATE EDGE TYPE WriteOnlyLink").close();
     ServerSecurityTestAccess.databaseGroups(security, getDatabaseName()).put(GROUP,
         new JSONObject().put("access", new JSONArray()).put("types",
-            new JSONObject().put("*", access("createRecord", "readRecord", "updateRecord", "deleteRecord")).put("Denied", access())));
+            new JSONObject().put("*", access("createRecord", "readRecord", "updateRecord", "deleteRecord")).put("Denied", access())
+                .put("DeniedNode", access("readRecord")).put("WriteOnlyLink", access("createRecord"))));
     security.saveGroups();
     security.updateSchema(database);
     security.createUser(new JSONObject().put("name", USER).put("password", security.encodePassword(PASSWORD))
@@ -139,6 +143,54 @@ class AsyncSubmitterServerTest extends BaseGraphServerTest {
     assertThat(ranAs.values()).containsOnly(USER);
     assertThat(database.countType("Denied", true)).isZero();
     assertThat(database.getSchema().existsType("Extra")).isFalse();
+  }
+
+  /** The vertex an edge ends at may be written by another worker than the one that stored the edge, after its commit. */
+  @Test
+  void anEdgeToAVertexTheSubmitterMayNotWriteIsNotCreated() {
+    final MutableVertex[] nodes = newNodes("Node");
+    final MutableVertex[] denied = newNodes("DeniedNode");
+
+    bind(true);
+    for (final MutableVertex to : denied) {
+      database.async().newEdge(nodes[0], "Link", to.getIdentity(), false, (e, from, t) -> note("denied"));
+      // a batch of its own for each: an edge refused before its commit takes the batch with it
+      database.async().waitCompletion();
+    }
+    bind(false);
+
+    assertThat(ranAs).isEmpty();
+    assertThat(database.countType("Link", true)).isZero();
+    assertThat(nodes[0].getIdentity().asVertex().countEdges(Vertex.DIRECTION.OUT, "Link")).isZero();
+    for (final MutableVertex to : denied)
+      assertThat(to.getIdentity().asVertex().countEdges(Vertex.DIRECTION.IN, "Link")).isZero();
+  }
+
+  /** Whether the edge is still there is asked by the engine, not by the submitter. */
+  @Test
+  void anEdgeOfATypeTheSubmitterMayOnlyCreateIsInBothVertices() {
+    final MutableVertex[] nodes = newNodes("Node");
+
+    bind(true);
+    for (final MutableVertex to : nodes)
+      database.async().newEdge(nodes[0], "WriteOnlyLink", to.getIdentity(), false, (e, from, t) -> note("edge" + to.getIdentity()));
+    database.async().waitCompletion();
+    bind(false);
+
+    assertThat(ranAs).hasSize(nodes.length);
+    assertThat(ranAs.values()).containsOnly(USER);
+    for (final MutableVertex to : nodes)
+      assertThat(to.getIdentity().asVertex().countEdges(Vertex.DIRECTION.IN, "WriteOnlyLink")).isEqualTo(1);
+  }
+
+  /** As many as it takes to have them on several workers. */
+  private MutableVertex[] newNodes(final String type) {
+    final MutableVertex[] nodes = new MutableVertex[8];
+    database.transaction(() -> {
+      for (int i = 0; i < nodes.length; i++)
+        nodes[i] = database.newVertex(type).save();
+    });
+    return nodes;
   }
 
   @Test

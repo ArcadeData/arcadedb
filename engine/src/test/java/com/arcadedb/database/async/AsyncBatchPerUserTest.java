@@ -19,17 +19,25 @@
 package com.arcadedb.database.async;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.CallerUser;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.RID;
+import com.arcadedb.engine.Bucket;
+import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.security.SecurityDatabaseUser;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -43,6 +51,7 @@ class AsyncBatchPerUserTest extends TestHelper {
   private final List<Exception> firstErrors  = new CopyOnWriteArrayList<>();
   private final List<Exception> secondErrors = new CopyOnWriteArrayList<>();
   private final AtomicInteger   commits      = new AtomicInteger();
+  private final List<String>    ranAs        = new CopyOnWriteArrayList<>();
 
   @Override
   protected void beginTest() {
@@ -242,6 +251,212 @@ class AsyncBatchPerUserTest extends TestHelper {
     waitCompletion();
 
     assertThat(committedBefore.get()).isEqualTo(1);
+  }
+
+  /** An edge between two workers: the one of the destination adds it there and calls the callback, after the batch committed. */
+  @Test
+  void anEdgeBetweenTwoWorkersAndItsCallbackAreOfTheUserWhoSubmittedIt() {
+    createGraph(2);
+    final RID from = newVertexInSlot(0);
+    final RID to = newVertexInSlot(1);
+    final List<String> wiredAs = new CopyOnWriteArrayList<>();
+    final AfterRecordReadListener listener = record -> {
+      if (to.equals(record.getIdentity()) && Thread.currentThread() instanceof DatabaseAsyncExecutorImpl.AsyncThread)
+        wiredAs.add(currentUser());
+      return record;
+    };
+    database.getSchema().getType("V").getEvents().registerListener(listener);
+    try {
+      for (final String user : new String[] { "first", "second", null }) {
+        bind(user);
+        async().newEdge(from.asVertex(), "E", to, false, reportUser());
+        waitCompletion();
+      }
+    } finally {
+      database.getSchema().getType("V").getEvents().unregisterListener(listener);
+    }
+
+    assertThat(ranAs).containsExactly("first", "second", "nobody");
+    assertThat(Set.copyOf(wiredAs)).containsExactlyInAnyOrder("first", "second", "nobody");
+    assertThat(to.asVertex().countEdges(Vertex.DIRECTION.IN, "E")).isEqualTo(3);
+  }
+
+  /**
+   * The batch of a user is committed right before the task of the next one, which here fills a batch of its own: the edges of both wait
+   * to be handed over then.
+   */
+  @Test
+  void theEdgesOfTwoUsersAreHandedOverApart() throws Exception {
+    createGraph(2);
+    database.async().setCommitEvery(2);
+    final RID from = newVertexInSlot(0);
+    final RID to = newVertexInSlot(1);
+    final AtomicInteger errors = new AtomicInteger();
+    database.async().onError((ErrorCallback) e -> errors.incrementAndGet());
+
+    // the task that holds the worker is the first of the count, so every batch filled is one of "first", after one of "second"
+    final CountDownLatch release = hold(0);
+    final int turns = 5;
+    for (int i = 0; i < turns; i++) {
+      bind("first");
+      async().newEdge(from.asVertex(), "E", to, false, (edge, createdSource, createdDestination) -> {
+        ranAs.add(currentUser());
+        throw new IllegalStateException("expected");
+      });
+      bind("second");
+      async().newEdge(from.asVertex(), "E", to, false, writeAndReportUser());
+    }
+    release.countDown();
+    waitCompletion();
+
+    assertThat(count()).as("a callback that fails takes back what those of its own user wrote").isEqualTo(turns);
+    assertThat(errors.get()).isEqualTo(turns);
+    assertThat(ranAs).hasSize(2 * turns);
+    assertThat(ranAs.stream().filter("first"::equals)).hasSize(turns);
+    assertThat(ranAs.stream().filter("second"::equals)).hasSize(turns);
+    assertThat(to.asVertex().countEdges(Vertex.DIRECTION.IN, "E")).isEqualTo(2 * turns);
+  }
+
+  /** The worker of the destination left the pool meanwhile, so the one of the source does its part too, between two tasks. */
+  @Test
+  void whatACallbackWritesOnTheWorkerOfTheSourceIsNotInTheBatchOfAnotherUser() throws Exception {
+    createGraph(2);
+    final RID from = newVertexInSlot(0);
+    final RID to = newVertexInSlot(1);
+
+    bind("first");
+    async().newEdge(from.asVertex(), "E", to, false, writeAndReportUser());
+    final CountDownLatch release = hold(0);
+    database.async().setParallelLevel(1);
+    bind("second");
+    database.async().command("sql", "INSERT INTO Doc SET n = 100", collect(secondErrors));
+    database.async().command("sql", "SELECT FROM NoSuchType", collect(secondErrors));
+    release.countDown();
+    waitCompletion();
+
+    assertThat(count()).isEqualTo(2);
+    assertThat(ranAs).containsExactly("first");
+    assertThat(secondErrors).hasSize(1);
+    assertThat(to.asVertex().countEdges(Vertex.DIRECTION.IN, "E")).isEqualTo(1);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void theCallbacksOfTheLastBatchesRunAsTheirUsers(final boolean close) throws Exception {
+    createGraph(2);
+    final RID from = newVertexInSlot(0);
+    final RID to = newVertexInSlot(1);
+
+    final CountDownLatch release = hold(0);
+    for (final String user : new String[] { "first", "second" }) {
+      bind(user);
+      async().newEdge(from.asVertex(), "E", to, false, writeAndReportUser());
+    }
+    release.countDown();
+    bind(null);
+    if (close)
+      reopenDatabase();
+    else
+      ((DatabaseInternal) database).quiesceAsync().close();
+
+    assertThat(ranAs).containsExactly("first", "second");
+    assertThat(count()).isEqualTo(2);
+    assertThat(database.lookupByRID(to, true).asVertex().countEdges(Vertex.DIRECTION.IN, "E")).isEqualTo(2);
+  }
+
+  /** The task that only wakes a worker up is nobody's work. */
+  @Test
+  void wakingUpAWorkerDoesNotEndItsBatch() throws Exception {
+    createGraph(2);
+    final RID from = newVertexInSlot(0);
+    final RID to = newVertexInSlot(1);
+    // ends the transaction every worker starts with
+    waitCompletion();
+    countCommits();
+
+    bind("first");
+    final CountDownLatch release = hold(1);
+    async().newEdge(from.asVertex(), "E", to, false, writeAndReportUser());
+    final DatabaseAsyncCompletion committed = new DatabaseAsyncCompletion();
+    async().scheduleTask(0, committed, true, 0);
+    assertThat(committed.waitCompletion(60_000)).isTrue();
+    // the worker of the destination has the edge and the task that wakes it up, then this one
+    async().scheduleTask(1, new DatabaseAsyncAbstractTask() {
+      @Override
+      public void execute(final DatabaseAsyncExecutorImpl.AsyncThread async, final DatabaseInternal database) {
+        database.newDocument("Doc").save();
+      }
+    }, true, 0);
+    release.countDown();
+    waitCompletion();
+
+    assertThat(count()).isEqualTo(2);
+    assertThat(commits.get()).as("the batch of the edge, and one for all that followed").isEqualTo(2);
+  }
+
+  private void createGraph(final int workers) {
+    database.getSchema().buildVertexType().withName("V").withTotalBuckets(4).create();
+    database.getSchema().createEdgeType("E");
+    database.async().setParallelLevel(workers);
+  }
+
+  private DatabaseAsyncExecutorImpl async() {
+    return (DatabaseAsyncExecutorImpl) database.async();
+  }
+
+  private RID newVertexInSlot(final int slot) {
+    for (final Bucket bucket : database.getSchema().getType("V").getBuckets(false))
+      if (async().getSlot(bucket.getFileId()) == slot) {
+        final RID[] created = new RID[1];
+        database.transaction(() -> created[0] = database.newVertex("V").save(bucket.getName()).getIdentity());
+        return created[0];
+      }
+    throw new AssertionError("no bucket of V is served by the worker " + slot);
+  }
+
+  /** Keeps a worker busy, as the user bound now, until the latch is released. */
+  private CountDownLatch hold(final int slot) throws InterruptedException {
+    final CountDownLatch held = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    async().scheduleTask(slot, new DatabaseAsyncAbstractTask() {
+      @Override
+      public void execute(final DatabaseAsyncExecutorImpl.AsyncThread async, final DatabaseInternal database) {
+        held.countDown();
+        try {
+          release.await();
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+
+      @Override
+      public boolean requiresActiveTx() {
+        return false;
+      }
+
+      @Override
+      public boolean writesToSharedBatch() {
+        return false;
+      }
+    }, true, 0);
+    held.await();
+    return release;
+  }
+
+  private NewEdgeCallback reportUser() {
+    return (edge, createdSource, createdDestination) -> ranAs.add(currentUser());
+  }
+
+  private NewEdgeCallback writeAndReportUser() {
+    return (edge, createdSource, createdDestination) -> {
+      database.newDocument("Doc").save();
+      ranAs.add(currentUser());
+    };
+  }
+
+  private String currentUser() {
+    final SecurityDatabaseUser user = CallerUser.current((DatabaseInternal) database);
+    return user != null ? user.getName() : "nobody";
   }
 
   private void countCommits() {

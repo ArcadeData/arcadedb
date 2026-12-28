@@ -793,7 +793,7 @@ class AsyncWaitCompletionTest {
   /**
    * Regression test for #6462: a bidirectional cross-slot edge schedules its incoming-edge cascade
    * task onto the DESTINATION worker's slot from INSIDE the source task's own callback -
-   * {@code DatabaseAsyncExecutorImpl.newEdge()} schedules {@code CreateIncomingEdgeAsyncTask} onto
+   * {@code DatabaseAsyncExecutorImpl.newEdge()} schedules {@code CreateIncomingEdgesAsyncTask} onto
    * {@code destinationSlot} from inside {@code CreateEdgeAsyncTask}'s completion callback - i.e.
    * AFTER the destination worker may already have confirmed a completion marker to a concurrent
    * {@link DatabaseAsyncExecutorImpl#waitCompletion(long)} caller. The public {@code waitCompletion()}
@@ -803,7 +803,7 @@ class AsyncWaitCompletionTest {
    * <p>
    * This reproduces the shape without touching the graph API at all: a plain task on worker 0 that,
    * once released, schedules a follow-up task onto worker 1 from inside its own execution - mirroring
-   * {@code CreateEdgeAsyncTask}'s callback scheduling {@code CreateIncomingEdgeAsyncTask}. The
+   * {@code CreateEdgeAsyncTask}'s callback scheduling {@code CreateIncomingEdgesAsyncTask}. The
    * follow-up is held open with a latch so the buggy and fixed behaviour can be told apart
    * deterministically (by what has and has not happened when {@code waitCompletion()} returns) rather
    * than by timing.
@@ -828,7 +828,7 @@ class AsyncWaitCompletionTest {
 
       // SOURCE TASK on slot 0 - mirrors CreateEdgeAsyncTask: once released, it schedules a follow-up
       // task onto slot 1 FROM INSIDE its own execution, exactly as newEdge()'s cross-slot callback
-      // schedules CreateIncomingEdgeAsyncTask onto the destination slot.
+      // schedules CreateIncomingEdgesAsyncTask onto the destination slot.
       async.scheduleTask(0, new DatabaseAsyncTask() {
         @Override
         public void execute(final DatabaseAsyncExecutorImpl.AsyncThread asyncThread, final DatabaseInternal database) {

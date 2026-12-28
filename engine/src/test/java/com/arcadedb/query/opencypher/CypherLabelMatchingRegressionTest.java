@@ -652,27 +652,34 @@ class CypherLabelMatchingRegressionTest {
     /**
      * Two different labels on one variable merge into a conjunction, which the composite type name a scan would
      * use does not stand for - a vertex labelled {@code Person:Bot:Admin} carries type {@code Admin~Bot~Person},
-     * which does not extend {@code Bot~Person}. The optimizer declines and the ordinary pipeline, which tests each
-     * label in turn, answers: no vertex here is both, so no row.
+     * which does not extend {@code Bot~Person}. The optimizer finds the node by one label and tests the other
+     * (#15593): no vertex here is both, so no row.
      */
     @Test
-    void aConjunctionArrivedAtByMergingDeclinesTheOptimizer() {
+    void aConjunctionArrivedAtByMergingAsksForBothLabels() {
       final String pattern = "MATCH (p1:Person)-[:KNOWS]->(p2:Person), (p1:Bot)<-[:AUTHORED]-(c:Comment)-[:MENTIONS]->(p2)";
-      assertThat(explainOf(pattern + " RETURN c")).contains("Traditional Execution");
+      assertThat(explainOf(pattern + " RETURN c")).contains("Cost-Based Query Optimizer");
       assertThat(rowCountOf(pattern + " RETURN c")).isEqualTo(0);
     }
 
     // Regression: #6322
     /**
-     * A disjunction crossed with a further label is not a shape one {@code LogicalNode} can hold at all - it
-     * carries one flag for the whole list - so it declines as well rather than being flattened into something
-     * that means neither.
+     * A disjunction crossed with a further label is not a shape one {@code LogicalNode} can hold - it carries one
+     * flag for the whole list - and is not flattened into something that means neither: here the further label is
+     * one of the alternatives, and implies them.
      */
     @Test
-    void aDisjunctionCrossedWithAFurtherLabelDeclinesTheOptimizer() {
+    void aDisjunctionCrossedWithAFurtherLabelAsksForBoth() {
       final String pattern = "MATCH (p1:Person|Bot)-[:KNOWS]->(p2:Person), (p1:Person)<-[:AUTHORED]-(c:Comment)-[:MENTIONS]->(p2)";
-      assertThat(explainOf(pattern + " RETURN c")).contains("Traditional Execution");
+      assertThat(explainOf(pattern + " RETURN c")).contains("Cost-Based Query Optimizer");
       assertThat(rowCountOf(pattern + " RETURN c")).isEqualTo(1);
+
+      // A label that is none of the alternatives: a node needs one of them and the label
+      database.transaction(() -> database.command("opencypher", "CREATE (:Bot:Tester {name: 'both'}), (:Tester {name: 'neither'})"));
+      for (final String both : new String[] { "MATCH (n:Person|Bot), (n:Tester)", "MATCH (n:Tester) MATCH (n:Person|Bot)" }) {
+        assertThat(explainOf(both + " RETURN n")).contains("Cost-Based Query Optimizer");
+        assertThat(rowCountOf(both + " RETURN n")).as(both).isEqualTo(1);
+      }
     }
 
     // Regression: #6322
@@ -697,10 +704,10 @@ class CypherLabelMatchingRegressionTest {
       assertThat(rowCountOf(pattern + " RETURN c")).isEqualTo(2);
 
       // Widening one of the two IS a new constraint - (A|B) AND (A|B|C) is (A|B), not the union - so that one
-      // still declines rather than being flattened into a disjunction over all three.
+      // is not flattened into a disjunction over all three.
       final String widened =
           "MATCH (p1:Person|Bot)-[:KNOWS]->(p2:Person), (p1:Person|Bot|Comment)<-[:AUTHORED]-(c:Comment)-[:MENTIONS]->(p2)";
-      assertThat(explainOf(widened + " RETURN c")).contains("Traditional Execution");
+      assertThat(explainOf(widened + " RETURN c")).contains("Cost-Based Query Optimizer");
       assertThat(rowCountOf(widened + " RETURN c")).isEqualTo(2);
     }
 
