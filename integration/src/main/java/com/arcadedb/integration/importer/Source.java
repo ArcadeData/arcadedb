@@ -20,6 +20,7 @@ package com.arcadedb.integration.importer;
 
 import com.arcadedb.log.LogManager;
 
+import com.arcadedb.utility.UrlRedaction;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
@@ -110,6 +111,6 @@ public class Source implements Closeable {
 
   @Override
   public String toString() {
-    return url + " (compressed=" + compressed + " size=" + totalSize + ")";
+    return UrlRedaction.redact(url) + " (compressed=" + compressed + " size=" + totalSize + ")";
   }
 }

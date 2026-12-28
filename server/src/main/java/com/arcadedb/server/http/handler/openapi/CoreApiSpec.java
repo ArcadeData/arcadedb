@@ -1513,7 +1513,8 @@ public class CoreApiSpec implements OpenApiContributor {
         mode=default only. An open map: the counter set follows the build and the plugins loaded."""));
     schema.addProperty("settings", SpecBuilders.arrayOf(settingSchema(), """
         Every server setting with its current and default value. Present with mode=default only. A setting \
-        marked hidden reports '*****' for both, and so does any setting whose key contains 'password'."""));
+        marked hidden reports '*****' for both, and so does any setting whose key contains 'password'. The \
+        value of arcadedb.server.defaultDatabases is '*****' for a caller other than the server administrator."""));
     schema.addProperty("ha", SpecBuilders.freeFormObject("""
         Cluster topology and per-database replication state. Present with mode=cluster only, and only when \
         this server runs an HA implementation. The per-database rows are scoped to the caller's authorized \

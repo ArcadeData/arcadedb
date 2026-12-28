@@ -62,7 +62,7 @@ public class GetProgressHandler extends AbstractServerHttpHandler {
     checkAuthorizationOnDatabase(user, databaseName);
 
     final JSONArray operations = new JSONArray();
-    for (final OperationProgress op : controlPlane.getProgress(databaseName))
+    for (final OperationProgress op : controlPlane.getProgress(databaseName, user))
       operations.put(op.toJSON());
 
     final JSONObject response = new JSONObject();

@@ -76,6 +76,7 @@ import com.arcadedb.utility.CodeUtils;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.LockException;
 import com.arcadedb.utility.ServerPathUtils;
+import com.arcadedb.utility.UrlRedaction;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Metrics;
@@ -3369,7 +3370,7 @@ public class ArcadeDBServer {
             final int commandSeparator = command.indexOf(":");
             if (commandSeparator < 0) {
               LogManager.instance().log(this, Level.WARNING, "Error in startup command configuration format: '%s'",
-                  commands);
+                  UrlRedaction.redact(commands));
               break;
             }
             final String commandType = command.substring(0, commandSeparator).toLowerCase(Locale.ENGLISH);
@@ -3424,7 +3425,7 @@ public class ArcadeDBServer {
 
             default:
               LogManager.instance().log(this, Level.SEVERE,
-                  "Unsupported command '%s' in startup command: '%s'", null, commandType, command);
+                  "Unsupported command in startup commands: '%s'", null, UrlRedaction.redact(commands));
             }
           }
         } else {

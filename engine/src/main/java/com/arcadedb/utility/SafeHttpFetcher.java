@@ -194,7 +194,7 @@ public class SafeHttpFetcher {
       try {
         final URLConnection rawConnection = netUrl.openConnection();
         if (!(rawConnection instanceof final HttpURLConnection httpConnection))
-          throw new SecurityException(context + ": blocked non-HTTP connection for URL: " + current);
+          throw new SecurityException(context + ": blocked non-HTTP connection for URL: " + UrlRedaction.redact(current));
         connection = httpConnection;
 
         // The whole point: do NOT let the JDK follow the redirect for us, or the target is never revalidated.
@@ -224,7 +224,7 @@ public class SafeHttpFetcher {
         final String location = connection.getHeaderField("Location");
         connection.disconnect();
         if (location == null || location.isEmpty())
-          throw new IOException(context + ": received a redirect with no Location header from: " + current);
+          throw new IOException(context + ": received a redirect with no Location header from: " + UrlRedaction.redact(current));
         // Resolve a relative Location against the current URL; the next iteration revalidates scheme and addresses.
         current = new URL(netUrl, location).toString();
         continue;
@@ -232,7 +232,7 @@ public class SafeHttpFetcher {
 
       if (status >= 400) {
         connection.disconnect();
-        throw new IOException(context + ": received HTTP " + status + " fetching: " + current);
+        throw new IOException(context + ": received HTTP " + status + " fetching: " + UrlRedaction.redact(current));
       }
 
       return connection;
@@ -439,7 +439,7 @@ public class SafeHttpFetcher {
         connectTimeoutMs + "ms to connect / " + readTimeoutMs + "ms to read";
 
     final SocketTimeoutException described = new SocketTimeoutException(
-        context + ": the remote source '" + url + "' did not answer within " + bound + " and the fetch timed out."
+        context + ": the remote source '" + UrlRedaction.redact(url) + "' did not answer within " + bound + " and the fetch timed out."
             + " Raise '" + GlobalConfiguration.NETWORK_REMOTE_FETCH_READ_TIMEOUT.getKey() + "' or '"
             + GlobalConfiguration.NETWORK_REMOTE_FETCH_CONNECT_TIMEOUT.getKey()
             + "' (milliseconds, 0 = wait forever) if the origin is legitimately this slow");

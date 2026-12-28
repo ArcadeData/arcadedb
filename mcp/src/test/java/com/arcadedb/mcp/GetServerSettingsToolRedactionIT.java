@@ -75,6 +75,29 @@ class GetServerSettingsToolRedactionIT extends BaseGraphServerTest {
   }
 
   @Test
+  void defaultDatabasesAreReportedToTheServerAdministratorOnly() throws Exception {
+    testEachServer((serverIndex) -> {
+      final MCPConfiguration config = new MCPConfiguration("./target/test");
+      config.setAllowReads(true);
+
+      final ContextConfiguration configuration = getServer(serverIndex).getConfiguration();
+      final Object previous = configuration.getValue(GlobalConfiguration.SERVER_DEFAULT_DATABASES);
+      configuration.setValue(GlobalConfiguration.SERVER_DEFAULT_DATABASES, "mcpsettingsother[owner:hunter2hunter2]");
+      try {
+        final ServerSecurityUser root = getServer(serverIndex).getSecurity()
+            .authenticate("root", DEFAULT_PASSWORD_FOR_TESTS, null);
+
+        assertThat(GetServerSettingsTool.execute(getServer(serverIndex), root, new JSONObject(), config).toString())
+            .contains("mcpsettingsother[owner:*****]");
+        assertThat(GetServerSettingsTool.execute(getServer(serverIndex), null, new JSONObject(), config).toString())
+            .doesNotContain("mcpsettingsother");
+      } finally {
+        configuration.setValue(GlobalConfiguration.SERVER_DEFAULT_DATABASES, previous);
+      }
+    });
+  }
+
+  @Test
   void clusterTokenIsRedactedInMcpSetServerSetting() throws Exception {
     testEachServer((serverIndex) -> {
       final MCPConfiguration config = new MCPConfiguration("./target/test");

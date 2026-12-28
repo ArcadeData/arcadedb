@@ -39,6 +39,7 @@ import com.arcadedb.security.SecurityDatabaseUser.DATABASE_ACCESS;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
+import com.arcadedb.utility.UrlRedaction;
 import java.io.FileNotFoundException;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.file.NoSuchFileException;
@@ -180,7 +181,7 @@ public class ImportDatabaseStatement extends SimpleExecStatement {
           final Throwable missing = missingSource(cause);
           if (missing != null)
             throw new IllegalArgumentException(
-                "Error on importing database: the source " + (url != null ? "'" + url.getUrlString() + "' " : "") + "was not found ("
+                "Error on importing database: the source " + (url != null ? "'" + UrlRedaction.redact(url.getUrlString()) + "' " : "") + "was not found ("
                     + missing.getMessage() + ")", cause);
           throw new CommandExecutionException("Error on importing database", cause);
         }
