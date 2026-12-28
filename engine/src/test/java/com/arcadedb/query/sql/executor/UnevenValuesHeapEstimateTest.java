@@ -273,6 +273,24 @@ class UnevenValuesHeapEstimateTest extends TestHelper {
     }
   }
 
+  /** With most of the budget held by other queries, or needed by the value that follows. */
+  @ParameterizedTest
+  @ValueSource(ints = { 0, 5, 12, 18, 20 })
+  void aListHeldBesideTheOneThatHoldsItIsCountedOnceWhateverTheRoomLeft(final int reservedMB) {
+    // about 9MB
+    final List<Object> child = new ArrayList<>(Collections.nCopies(300_000, 1L));
+    final List<Object> parent = new ArrayList<>(Collections.nCopies(300, child));
+    final long reserved = reservedMB * 1024L * 1024L;
+    assertThat(QueryHeapBudget.tryReserve(reserved, QueryHeapBudget.getLimitBytes())).isTrue();
+    try (final ResultSet rs = database.query("opencypher",
+        "UNWIND [1, 2] AS i WITH [$parent, $child, text.lpad('', 1000000, 'a') + toString(i)] AS l RETURN size(l) AS n",
+        Map.of("parent", parent, "child", child))) {
+      assertThat(rs.next().<Number>getProperty("n").intValue()).isEqualTo(3);
+    } finally {
+      QueryHeapBudget.release(reserved);
+    }
+  }
+
   @Test
   void theLineSeparatorsOfAJsonTextAreCountedAsTheyAreWritten() {
     for (final char separator : new char[] { '\u2028', '\u2029' })

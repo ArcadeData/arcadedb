@@ -21,6 +21,7 @@ package com.arcadedb.query.sql.executor;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.serializer.JsonEncodingBudget;
 import com.arcadedb.utility.LongRangeList;
 
@@ -69,6 +70,8 @@ public final class ExpressionHeapLimit {
   private static final int  MAX_LIGHT_ELEMENTS = 16;
   private static final int  MAX_LIGHT_LENGTH   = 1024;
   private static final int  MAX_LIGHT_NESTED   = 64;
+  // A literal that takes this fraction of the budget is counted without the sizes measured before
+  private static final int  EXACT_FRACTION     = 4;
   // Deeper than this a value is estimated rather than walked
   private static final int  MAX_DEPTH    = 512;
 
@@ -89,6 +92,8 @@ public final class ExpressionHeapLimit {
   private       int                  slotBytes;
   // The weight of the literal when its values were counted from the first one last
   private       long                 countedWeight;
+  // Whether the values were counted without the sizes the query measured
+  private       boolean              exact;
   // The depth from which every container is remembered in the walk running now
   private       int    sharedDepth = SHARED_DEPTH;
 
@@ -255,6 +260,7 @@ public final class ExpressionHeapLimit {
   private void addValues(final Object literal, final MeasuredSizes sizes) {
     literalParts = new HeapEstimator.Shared(sizes, true);
     literalValues = 0;
+    exact = sizes == null;
     if (literal instanceof List<?> list) {
       slotBytes = HeapEstimator.REFERENCE_BYTES;
       weight = LIST_BYTES;
@@ -279,10 +285,14 @@ public final class ExpressionHeapLimit {
     if (weight - countedWeight >= Math.max(SMALL_BYTES, countedWeight / 16) && literalValues > sizeOfLiteral(literal))
       // Values took the place of others under the same key: the ones that went are not held anymore. Counted again only when enough was
       // added since the last time, so that a literal of many such keys is not walked for each of them
-      addValues(literal, measuredSizes);
+      addValues(literal, exact ? null : measuredSizes);
+    if (!exact && weight >= QueryHeapBudget.getLimitBytes() / EXACT_FRACTION)
+      // The rest of the budget may be what the next values need to be built: worth a walk, which counts once what a list whose size was
+      // known and another value both hold
+      addValues(literal, null);
     try {
       charge(weight);
-    } catch (final HeapLimitExceededException e) {
+    } catch (final HeapLimitExceededException | QueryHeapBudgetExceededException e) {
       // What was added up may be more than the literal holds: a value that took the place of another under the same key, or a part of a
       // list whose size was known when another value holds that part too. It is refused for what it holds only
       final long added = weight;
