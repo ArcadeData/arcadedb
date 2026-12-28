@@ -20,6 +20,7 @@ package com.arcadedb.database.async;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.CallerUser;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
@@ -683,7 +684,7 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
           taskBatchTxForwardedWrites = taskBatchTx != null ? taskBatchTx.getWritesCommittedByAnotherNode() : 0;
         }
 
-        message.execute(this, database);
+        executeAsSubmitter(message);
 
         if (!nested) {
           // #7615: only a message that is still sitting on the (still active) shared batch transaction
@@ -779,6 +780,26 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
         completedTaskCount++;
         executingTask.set(nested);
         message.completed();
+      }
+    }
+
+    /**
+     * Runs the task as the user who scheduled it, so the permission checks of what it does, and of what its callbacks do, are the
+     * ones of the same work done on the thread of that user. The worker is shared: the user is taken off it when the task ends.
+     */
+    private void executeAsSubmitter(final DatabaseAsyncTask message) {
+      final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+      if (context == null) {
+        message.execute(this, database);
+        return;
+      }
+
+      final SecurityDatabaseUser previousUser = context.getCurrentUser();
+      context.setCurrentUser(submitterOf(message));
+      try {
+        message.execute(this, database);
+      } finally {
+        context.setCurrentUser(previousUser);
       }
     }
 
@@ -985,12 +1006,12 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
       try {
         for (final DatabaseAsyncCommand command : abandonedCommands) {
           currentRootEpoch = command.getRootEpoch();
-          command.notifyError(cause);
+          CallerUser.runAs(database, command.requestUser, () -> command.notifyError(cause));
         }
         for (final DatabaseAsyncTask task : abandonedTasks) {
           currentRootEpoch = task.getRootEpoch();
           try {
-            task.notifyBatchAbandoned(cause);
+            CallerUser.runAs(database, submitterOf(task), () -> task.notifyBatchAbandoned(cause));
           } catch (final Throwable notifyError) {
             // #7615 (code review): every current override of notifyBatchAbandoned() already swallows its
             // own callback's failure, same as DatabaseAsyncCommand#notifyError - wrapped here too, at this
@@ -1193,7 +1214,7 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
         try {
           for (int attempt = 0; !rescheduled && attempt < 3 && executorThreads != null; attempt++) {
             try {
-              rescheduled = getOwner().scheduleTask(-1, leftover, true, 0);
+              rescheduled = rescheduleAsSubmitter(leftover);
             } catch (final Throwable e) {
               // Stalled, not necessarily closed - loop around for another attempt, or fall through below.
             }
@@ -1221,6 +1242,13 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
               .log(this, Level.SEVERE, "Error on notifying completion of dropped asynchronous task %s", e, leftover);
         }
       }
+    }
+
+    /** Scheduling a task takes the user bound to the thread, and this worker has none: the task keeps the one it was submitted by. */
+    private boolean rescheduleAsSubmitter(final DatabaseAsyncTask task) {
+      final boolean[] scheduled = new boolean[1];
+      CallerUser.runAs(database, submitterOf(task), () -> scheduled[0] = getOwner().scheduleTask(-1, task, true, 0));
+      return scheduled[0];
     }
 
     DatabaseAsyncExecutorImpl getOwner() {
@@ -1368,12 +1396,23 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
 
   @Override
   public void onOk(final OkCallback callback) {
-    onOkCallback = callback;
+    if (callback == null) {
+      onOkCallback = null;
+      return;
+    }
+    // The callback answers for the batches of everybody: it runs as who registered it, never as the user of the task that ends one
+    final SecurityDatabaseUser user = captureCurrentUser();
+    onOkCallback = () -> CallerUser.runAs(database, user, callback::call);
   }
 
   @Override
   public void onError(final ErrorCallback callback) {
-    onErrorCallback = callback;
+    if (callback == null) {
+      onErrorCallback = null;
+      return;
+    }
+    final SecurityDatabaseUser user = captureCurrentUser();
+    onErrorCallback = e -> CallerUser.runAs(database, user, () -> callback.call(e));
   }
 
   /**
@@ -1991,7 +2030,9 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
           // of it too: it is the record-task channel, and routing a command failure there as well both duplicates
           // the report and lets a callback that throws (a test's assertion, say) escape onto the pool thread ahead
           // of the notification the submitter is actually waiting for. Logged only when it has nowhere else to go.
-          if (!task.notifyError(e))
+          final boolean[] notified = new boolean[1];
+          CallerUser.runAs(database, task.requestUser, () -> notified[0] = task.notifyError(e));
+          if (!notified[0])
             LogManager.instance().log(this, Level.SEVERE, "Error on executing asynchronous command %s", e, task);
         }
       } finally {
@@ -2113,8 +2154,26 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
    * bound; the engine permission gates are then a no-op, preserving the prior behaviour for non-HTTP callers.
    */
   private SecurityDatabaseUser captureCurrentUser() {
-    final DatabaseContext.DatabaseContextTL ctx = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
-    return ctx != null ? ctx.getCurrentUser() : null;
+    return CallerUser.current(database);
+  }
+
+  private static SecurityDatabaseUser submitterOf(final DatabaseAsyncTask task) {
+    return task instanceof final DatabaseAsyncAbstractTask engineTask ? engineTask.getSubmitter() : null;
+  }
+
+  /** The task to queue in place of {@code task}, carrying the user bound to the calling thread. */
+  private DatabaseAsyncTask withSubmitter(final DatabaseAsyncTask task) {
+    final SecurityDatabaseUser user = captureCurrentUser();
+    if (task instanceof final DatabaseAsyncAbstractTask engineTask) {
+      engineTask.setSubmitter(engineTask.runsAsSubmitter() ? user : null);
+      return task;
+    }
+    if (user == null)
+      return task;
+
+    final SubmittedAsyncTask submitted = new SubmittedAsyncTask(database, task);
+    submitted.setSubmitter(user);
+    return submitted;
   }
 
   @Override
@@ -3025,8 +3084,9 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
   public boolean scheduleTask(final int slot, final DatabaseAsyncTask task, final boolean waitIfQueueIsFull,
                               final int applyBackPressureOnPercentage) {
     // #11201: BEFORE the task can reach a queue, where a worker may poll it at once
-    task.setRootEpoch(rootEpochOfCurrentThread());
-    return scheduleTask(slot, task, waitIfQueueIsFull, applyBackPressureOnPercentage, 0);
+    final DatabaseAsyncTask submitted = withSubmitter(task);
+    submitted.setRootEpoch(rootEpochOfCurrentThread());
+    return scheduleTask(slot, submitted, waitIfQueueIsFull, applyBackPressureOnPercentage, 0);
   }
 
   /**

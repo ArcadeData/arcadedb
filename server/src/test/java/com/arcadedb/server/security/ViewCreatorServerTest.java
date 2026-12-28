@@ -313,6 +313,75 @@ class ViewCreatorServerTest extends BaseGraphServerTest {
     assertThat(count("V")).isEqualTo(2);
   }
 
+  @Test
+  void aScheduledRefreshWithNoCreatorOnlyReadsRecordsAndWritesItsOwnRows() {
+    database.command("sql", "CREATE DOCUMENT TYPE Journal").close();
+    database.command("sql", "CREATE MATERIALIZED VIEW V AS SELECT name, amount FROM " + SOURCE + " REFRESH EVERY 1 SECOND").close();
+    assertThat(definition("materializedViews", "V").has("creator")).isFalse();
+    insert("b", 2);
+    await().atMost(Duration.ofSeconds(30)).until(() -> count("V") == 2);
+
+    database.command("sql", "CREATE TRIGGER t BEFORE CREATE ON TYPE V EXECUTE SQL \"INSERT INTO Journal SET a = 1\"").close();
+    insert("c", 3);
+    await().atMost(Duration.ofSeconds(30)).until(() -> "ERROR".equals(viewStatus("V")));
+    assertThat(count("Journal")).isZero();
+    assertThat(count("V")).isEqualTo(2);
+
+    database.command("sql", "DROP TRIGGER t").close();
+    database.command("sql", "CREATE TRIGGER t BEFORE CREATE ON TYPE V EXECUTE SQL \"ALTER DATABASE DATEFORMAT 'yyyy'\"").close();
+    assertThatThrownBy(() -> database.command("sql", "REFRESH MATERIALIZED VIEW V")).hasStackTraceContaining("User 'refresh of V' is not allowed to update");
+    assertThat(database.getSchema().getDateFormat()).isNotEqualTo("yyyy");
+    assertThat(currentUser()).isNull();
+
+    database.command("sql", "DROP TRIGGER t").close();
+    await().atMost(Duration.ofSeconds(30)).until(() -> count("V") == 3 && "VALID".equals(viewStatus("V")));
+  }
+
+  @Test
+  void aTriggerOnAViewWithNoCreatorRunsAsItsOwnCreatorAndTheOnesWithNoneStayLimited() {
+    database.command("sql", "CREATE DOCUMENT TYPE Journal").close();
+    database.command("sql", "CREATE DOCUMENT TYPE Archive").close();
+    database.command("sql", "CREATE MATERIALIZED VIEW V AS SELECT name, amount FROM " + SOURCE + " REFRESH EVERY 1 SECOND").close();
+    asCreator("CREATE TRIGGER t AFTER CREATE ON TYPE V EXECUTE SQL \"INSERT INTO Journal SET a = 1\"");
+    insert("b", 2);
+    await().atMost(Duration.ofSeconds(30)).until(() -> count("V") == 2 && count("Journal") > 0 && "VALID".equals(viewStatus("V")));
+
+    // Fired by the body above, which has a creator, inside the refresh, which has none
+    database.command("sql", "CREATE TRIGGER nested AFTER CREATE ON TYPE Journal EXECUTE SQL \"INSERT INTO Archive SET a = 1\"").close();
+    insert("c", 3);
+    await().atMost(Duration.ofSeconds(30)).until(() -> "ERROR".equals(viewStatus("V")));
+    assertThatThrownBy(() -> database.command("sql", "REFRESH MATERIALIZED VIEW V")).hasStackTraceContaining("User 'refresh of V' is not allowed to create");
+    assertThat(count("Archive")).isZero();
+    assertThat(count("V")).isEqualTo(2);
+    assertThat(currentUser()).isNull();
+  }
+
+  @Test
+  void aTriggerWithNoCreatorFiredByTheScheduledRefreshOfAViewWithOneStaysLimited() {
+    database.command("sql", "CREATE DOCUMENT TYPE Journal").close();
+    asCreator("CREATE MATERIALIZED VIEW V AS SELECT name, amount FROM " + SOURCE + " REFRESH EVERY 1 SECOND");
+    database.command("sql", "CREATE TRIGGER t AFTER CREATE ON TYPE V EXECUTE SQL \"INSERT INTO Journal SET a = 1\"").close();
+    insert("b", 2);
+    await().atMost(Duration.ofSeconds(30)).until(() -> "ERROR".equals(viewStatus("V")));
+    assertThat(count("Journal")).isZero();
+    assertThat(count("V")).isEqualTo(1);
+
+    database.command("sql", "DROP TRIGGER t").close();
+    asCreator("CREATE TRIGGER t AFTER CREATE ON TYPE V EXECUTE SQL \"INSERT INTO Journal SET a = 1\"");
+    await().atMost(Duration.ofSeconds(30)).until(() -> count("V") == 2 && count("Journal") > 0 && "VALID".equals(viewStatus("V")));
+  }
+
+  @Test
+  void aContinuousAggregateWithNoCreatorKeepsRefreshing() {
+    database.command("sql", "CREATE TIMESERIES TYPE Sample TIMESTAMP ts TAGS (h STRING) FIELDS (v DOUBLE)").close();
+    database.command("sql", "CREATE CONTINUOUS AGGREGATE A AS SELECT ts.timeBucket('1h', ts) AS hr, sum(v) AS total FROM Sample GROUP BY hr").close();
+    assertThat(definition("continuousAggregates", "A").has("creator")).isFalse();
+    database.command("sql", "INSERT INTO Sample SET ts = 1700000000000, h = 'x', v = 1.0").close();
+    database.command("sql", "REFRESH CONTINUOUS AGGREGATE A").close();
+    assertThat(count("A")).isEqualTo(1);
+    assertThat(currentUser()).isNull();
+  }
+
   /** The server itself asks for the refresh of {@code manual}, so nothing but the creator can refuse the read. */
   private void assertNotRefreshed(final String periodic, final String incremental, final String manual) {
     assertThatThrownBy(() -> database.command("sql", "REFRESH MATERIALIZED VIEW " + manual)).hasStackTraceContaining("not allowed to read");

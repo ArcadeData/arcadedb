@@ -39,6 +39,35 @@ public final class CallerUser {
   private CallerUser() {
   }
 
+  /** The user bound to the calling thread for {@code database}, null when none is. */
+  public static SecurityDatabaseUser current(final DatabaseInternal database) {
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+    return context != null ? context.getCurrentUser() : null;
+  }
+
+  /**
+   * Runs {@code task} on the calling thread as {@code user}, null for no user, and puts back the user the thread had before, however
+   * the task ends. For code handed over earlier by another thread, a callback for example.
+   */
+  public static void runAs(final DatabaseInternal database, final SecurityDatabaseUser user, final Runnable task) {
+    DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+    if (context == null) {
+      if (user == null) {
+        task.run();
+        return;
+      }
+      context = DatabaseContext.INSTANCE.init(database);
+    }
+
+    final SecurityDatabaseUser previous = context.getCurrentUser();
+    context.setCurrentUser(user);
+    try {
+      task.run();
+    } finally {
+      context.setCurrentUser(previous);
+    }
+  }
+
   /**
    * Wraps {@code task} so that, wherever it runs, it runs as the user bound to the CALLING thread at the time of this call.
    * Called on the thread that owns the command, as the user is read from it here.

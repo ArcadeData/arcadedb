@@ -449,9 +449,12 @@ class TriggerCreatorServerTest extends BaseGraphServerTest {
     as(null, "INSERT INTO Source SET name = 'a'");
     asCreator("CREATE MATERIALIZED VIEW V AS SELECT name FROM Source");
     as(null, "CREATE TRIGGER T AFTER READ ON TYPE Source EXECUTE SQL 'INSERT INTO Restricted SET name = 1'");
-    as(null, "REFRESH MATERIALIZED VIEW V");
+    final long before = count("Restricted");
+    assertThatThrownBy(() -> as(null, "REFRESH MATERIALIZED VIEW V")).hasStackTraceContaining("User 'refresh of V' is not allowed to create");
+    assertThat(count("Restricted")).isEqualTo(before);
+    as(security.getUser("root"), "REFRESH MATERIALIZED VIEW V");
     final long rows = count("Restricted");
-    assertThat(rows).isGreaterThan(1);
+    assertThat(rows).isGreaterThan(before);
 
     as(null, "DROP TRIGGER T");
     as(security.getUser("root"), "CREATE TRIGGER T AFTER READ ON TYPE Source EXECUTE SQL 'INSERT INTO Restricted SET name = 1'");

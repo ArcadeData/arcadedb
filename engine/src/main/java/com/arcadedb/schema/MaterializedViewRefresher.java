@@ -302,7 +302,8 @@ public class MaterializedViewRefresher {
         view.markPassRunning();
         final long startNs = System.nanoTime();
 
-        try (final CreatorScope creator = CreatorScope.open(database, view.getCreator(), "materialized view '" + view.getName() + "'")) {
+        try (final CreatorScope creator = CreatorScope.open(database, view.getCreator(), view.getBackingTypeName(),
+            "materialized view '" + view.getName() + "'")) {
           if (!tracksDelta)
             refreshOnce(database, view);
           else if (!creator.mayReadEveryRecordOf(view.getSourceTypeNames())) {

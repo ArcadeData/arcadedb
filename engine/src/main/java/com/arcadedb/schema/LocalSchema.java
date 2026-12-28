@@ -7017,9 +7017,8 @@ public class LocalSchema implements Schema {
   private void warnAboutMissingCreator(final String kind, final String name, final String creator, final String whatRuns) {
     if (!CreatorScope.isRecorded(creator) && database.getSecurity() != null && reportedWithoutCreator.add(kind + " " + name))
       LogManager.instance().log(this, Level.WARNING,
-          "%s '%s' of database '%s' has no creator recorded (created by an earlier version, or by the server itself), so %s as "
-              + "whoever causes it and not with the permissions of a user of its own. Drop it and create it again to record one", null, kind,
-          name, database.getName(), whatRuns);
+          "%s '%s' of database '%s' has no creator recorded (created by an earlier version, or by the server itself), so %s. "
+              + "Drop it and create it again to record one", null, kind, name, database.getName(), whatRuns);
   }
 
   private synchronized int restoreSchemaMembersFromJSONLocked(final JSONObject root, final SchemaMemberSource source) {
@@ -7111,7 +7110,7 @@ public class LocalSchema implements Schema {
           // to the type's own name, so the next save repairs the file
           trigger = bindToTypeName(trigger);
           if (trigger.getActionType() == Trigger.ActionType.SQL)
-            warnAboutMissingCreator("SQL trigger", triggerName, trigger.getCreator(), "its body runs");
+            warnAboutMissingCreator("SQL trigger", triggerName, trigger.getCreator(), "its body runs as whoever fires it");
 
           // A trigger of this name already installed is being REPLACED by this one, not joined by it - the map
           // holds one entry per name either way. The sweep above covers that on the replace path; on the MERGE
@@ -7164,7 +7163,7 @@ public class LocalSchema implements Schema {
           if (!replaceExisting)
             // Whoever imports a file creates what is in it: the name in the file is of a user of another server
             view.setCreator(CreatorScope.current(database));
-          warnAboutMissingCreator("Materialized view", viewName, view.getCreator(), "its refreshes run");
+          warnAboutMissingCreator("Materialized view", viewName, view.getCreator(), "its scheduled refreshes may only read records and write its own rows");
           adoptEveryReadType(view);
 
           // Same replacement rule as the trigger above, and the same merge-path hole: a same-named view already
@@ -7245,7 +7244,7 @@ public class LocalSchema implements Schema {
           final ContinuousAggregateImpl ca = ContinuousAggregateImpl.fromJSON(database, caDef);
           if (!replaceExisting)
             ca.setCreator(CreatorScope.current(database));
-          warnAboutMissingCreator("Continuous aggregate", caName, ca.getCreator(), "its refreshes run");
+          warnAboutMissingCreator("Continuous aggregate", caName, ca.getCreator(), "its scheduled refreshes may only read records and write its own rows");
           aggregateTarget.put(caName, ca);
 
           // Crash recovery: if status is BUILDING, it was interrupted
