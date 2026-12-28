@@ -21,6 +21,8 @@ package com.arcadedb.integration.importer.format;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.integration.importer.AnalyzedEntity;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.integration.importer.AnalyzedSchema;
 import com.arcadedb.integration.importer.ImportException;
@@ -220,6 +222,12 @@ public class XMLImporterFormat implements FormatImporter {
       database.async().waitCompletion();
 
     } catch (final Exception e) {
+      // THE RECORDS ALREADY HANDED TO THE ASYNC WORKERS SETTLE BEFORE THE FAILURE REACHES THE CALLER
+      try {
+        database.async().waitCompletion();
+      } catch (final Exception completionFailure) {
+        e.addSuppressed(completionFailure);
+      }
       throw new ImportException("Error on importing from source '" + parser.getSource() + "'", e);
     }
   }
@@ -418,11 +426,18 @@ public class XMLImporterFormat implements FormatImporter {
    * of elements a parsing limit leaves out can be loaded by a later import.
    */
   private static void replacePlaceholderTypes(final DatabaseInternal database, final ImporterContext context) {
-    for (final String typeName : context.placeholderTypes)
-      if (database.getSchema().existsType(typeName) && database.countType(typeName, true) == 0) {
-        database.getSchema().dropType(typeName);
-        database.getSchema().createVertexType(typeName);
-      }
+    for (final String typeName : context.placeholderTypes) {
+      if (!database.getSchema().existsType(typeName))
+        continue;
+
+      // ONLY WHAT IS STILL AN EMPTY PLAIN DOCUMENT TYPE, AS IT WAS CREATED
+      final DocumentType type = database.getSchema().getType(typeName);
+      if (type instanceof VertexType || type instanceof EdgeType || database.countType(typeName, true) > 0)
+        continue;
+
+      database.getSchema().dropType(typeName);
+      database.getSchema().createVertexType(typeName);
+    }
     context.placeholderTypes.clear();
   }
 

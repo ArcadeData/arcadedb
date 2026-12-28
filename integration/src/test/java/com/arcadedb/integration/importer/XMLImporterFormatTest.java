@@ -189,6 +189,18 @@ class XMLImporterFormatTest extends TestHelper {
     assertThat(database.countType("v_account", true)).isEqualTo(1);
   }
 
+  /** The records read before the refused element are written when the error reaches the caller. */
+  @Test
+  void recordsReadBeforeTheRefusedElementAreSettled() throws Exception {
+    database.command("sql", "CREATE DOCUMENT TYPE v_account");
+
+    // AN ELEMENT WITHOUT CONTENT IS NOT ANALYZED, SO THE REFUSAL COMES FROM THE LOAD, AFTER THE FIRST ELEMENT
+    assertImportRefused("<order id=\"1\"/><account/>", "v_account");
+
+    assertThat(database.countType("v_order", true)).isEqualTo(1);
+    assertThat(database.getSchema().getType("v_account")).isNotInstanceOf(VertexType.class);
+  }
+
   @Test
   void existingEmptyDocumentTypeIsKept() throws Exception {
     database.command("sql", "CREATE DOCUMENT TYPE v_account");
