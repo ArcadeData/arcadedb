@@ -185,10 +185,20 @@ public interface DocumentType {
    */
   default Property createProperty(final String propName, final JSONObject prop,
       final BiConsumer<String, RuntimeException> onRefusedAttribute) {
+    return createProperty(propName, prop, onRefusedAttribute, Property::setDefaultValue);
+  }
+
+  /**
+   * As {@link #createProperty(String, JSONObject, BiConsumer)}, with the default handed to {@code defaultSetter} together with the
+   * property. {@link Property#setDefaultValue} records the calling user as the creator of the default, whatever {@code prop} says: a
+   * caller that puts back a default this database already has sets it with the creator it had.
+   */
+  default Property createProperty(final String propName, final JSONObject prop,
+      final BiConsumer<String, RuntimeException> onRefusedAttribute, final BiConsumer<Property, Object> defaultSetter) {
     final Property p = createProperty(propName, prop.getString("type"));
 
     applyAttribute(prop, "of", onRefusedAttribute, () -> p.setOfType(prop.getString("of")));
-    applyAttribute(prop, "default", onRefusedAttribute, () -> p.setDefaultValue(prop.get("default")));
+    applyAttribute(prop, "default", onRefusedAttribute, () -> defaultSetter.accept(p, prop.get("default")));
     applyAttribute(prop, "readonly", onRefusedAttribute, () -> p.setReadonly(prop.getBoolean("readonly")));
     applyAttribute(prop, "mandatory", onRefusedAttribute, () -> p.setMandatory(prop.getBoolean("mandatory")));
     applyAttribute(prop, "notNull", onRefusedAttribute, () -> p.setNotNull(prop.getBoolean("notNull")));
