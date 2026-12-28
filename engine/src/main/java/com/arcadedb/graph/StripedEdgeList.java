@@ -415,6 +415,14 @@ public class StripedEdgeList extends EdgeLinkedList {
   }
 
   @Override
+  public Iterator<Pair<RID, RID>> wholeEntryIterator() {
+    final MultiIterator<Pair<RID, RID>> iterator = new MultiIterator<>();
+    for (final EdgeLinkedList chain : allChains(true))
+      iterator.addIterator(chain.wholeEntryIterator());
+    return iterator;
+  }
+
+  @Override
   public Iterator<Edge> edgeIterator(final String... edgeTypes) {
     return interleaved(chain -> chain.edgeIterator(edgeTypes));
   }

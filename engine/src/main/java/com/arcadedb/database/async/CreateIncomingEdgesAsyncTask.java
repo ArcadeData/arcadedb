@@ -220,7 +220,7 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
       if (!(database.getRecordFactory().newImmutableRecord(database, database.getSchema().getTypeByBucketId(source.getBucketId()), source,
           content, null) instanceof VertexInternal vertex))
         return;
-      // THE STRICT READER: A LIST THAT CANNOT BE READ RIGHT NOW IS A CONFLICT TO RETRY, NOT A LIST WITHOUT THESE EDGES
+      // THE STRICT READERS, HERE AND FOR THE ENTRIES: A LIST THAT CANNOT BE READ RIGHT NOW IS A CONFLICT TO RETRY, NOT A LIST WITHOUT THESE EDGES
       outgoing = database.getGraphEngine().getEdgeHeadChunkForWrite(vertex, Vertex.DIRECTION.OUT);
     } catch (final RecordNotFoundException e) {
       return;
@@ -232,7 +232,7 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
     for (final List<Integer> positions : pending.values())
       left += positions.size();
 
-    final Iterator<Pair<RID, RID>> entries = outgoing.entryIterator();
+    final Iterator<Pair<RID, RID>> entries = outgoing.wholeEntryIterator();
     while (left > 0 && entries.hasNext()) {
       final Pair<RID, RID> entry = entries.next();
       if (entry.getFirst().getPosition() >= 0)

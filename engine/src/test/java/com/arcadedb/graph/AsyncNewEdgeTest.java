@@ -18,6 +18,7 @@
  */
 package com.arcadedb.graph;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
@@ -710,6 +711,41 @@ class AsyncNewEdgeTest extends TestHelper {
       Thread.sleep(20);
     final RID head = ((VertexInternal) a.asVertex()).getOutEdgesHeadChunk();
     database.transaction(() -> database.getSchema().getBucketById(head.getBucketId()).deleteRecord(head));
+    release.countDown();
+    async.waitCompletion();
+
+    assertThat(errors.get()).as("not taken for an edge deleted meanwhile").isEqualTo(1);
+    database.command("sql", "CHECK DATABASE FIX").close();
+    assertCheckDatabaseClean();
+  }
+
+  // Regression: #15856
+  @Test
+  @Timeout(120)
+  void aLightweightEdgeWhoseSourceStripeCannotBeReadIsReported() throws Exception {
+    createCrossSlotSchema();
+    database.command("sql", "CREATE EDGE TYPE L LIGHTWEIGHT").close();
+    database.getConfiguration().setValue(GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD, 64);
+    final RID a = newVertexInSlot(0);
+    final RID b = newVertexInSlot(1);
+    for (int i = 0; i < 20; i++)
+      database.transaction(() -> {
+        for (int j = 0; j < 50; j++)
+          a.asVertex().newEdge("F", database.newVertex("V").save());
+      });
+    final RID directoryRID = ((VertexInternal) a.asVertex()).getOutEdgesHeadChunk();
+    assertThat(database.lookupByRID(directoryRID, true)).isInstanceOf(StripeDirectory.class);
+    final AtomicInteger errors = new AtomicInteger();
+    async.onError((ErrorCallback) e -> errors.incrementAndGet());
+
+    final CountDownLatch release = hold(1);
+    async.newEdge(a.asVertex(), "L", b, true, null);
+    while (a.asVertex().countEdges(Vertex.DIRECTION.OUT, "L") < 1)
+      Thread.sleep(20);
+    final StripeDirectory directory = (StripeDirectory) database.lookupByRID(directoryRID, true);
+    final int generation = directory.getNewestGeneration();
+    final RID stripe = directory.getHead(generation, StripeDirectory.stripeOf(b, directory.getStripes(generation)));
+    database.transaction(() -> database.getSchema().getBucketById(stripe.getBucketId()).deleteRecord(stripe));
     release.countDown();
     async.waitCompletion();
 
