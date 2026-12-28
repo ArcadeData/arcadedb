@@ -22,11 +22,14 @@ import com.arcadedb.database.BaseRecord;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
+import com.arcadedb.query.opencypher.ast.MergeClause;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -66,11 +69,12 @@ public final class MatchedContent {
   }
 
   // By record, in the order they were taken. A vertex a label write moved shares the notes of the one it replaced
-  private final Map<RID, List<Note>>                 notes = new HashMap<>();
-  // When the current run of each body began: a body runs again for every outer row, and matches what its earlier runs wrote
-  private final IdentityHashMap<List<ClauseEntry>, Long> runs = new IdentityHashMap<>();
-  private       long                                 time;
-  private       boolean                              started;
+  private final Map<RID, List<Note>>          notes = new HashMap<>();
+  // When the current run of each body began, by its clauses, and when each MERGE matched last, by the clause: a body runs again for
+  // every outer row and a MERGE matches again for every row, on what was written until then
+  private final IdentityHashMap<Object, Long> runs  = new IdentityHashMap<>();
+  private       long                          time;
+  private       boolean                       started;
 
   private MatchedContent() {
   }
@@ -93,6 +97,11 @@ public final class MatchedContent {
   public void bodyRuns(final List<ClauseEntry> clauses) {
     if (clauses != null)
       runs.put(clauses, time);
+  }
+
+  /** Called when {@code merge} has matched the records of a row, before its actions write. */
+  public void merged(final MergeClause merge) {
+    runs.put(merge, time);
   }
 
   /** Called when the transaction of a batch ended: what its records held before is not kept for the batches after it. */
@@ -123,40 +132,59 @@ public final class MatchedContent {
     if (rid == null || rid.getPosition() < 0)
       return;
     final List<Note> taken = notes.get(rid);
-    if (!writer.needsNote(this, rid))
+    if (!isNoteNeeded(taken, writer))
       return;
     final Object content;
     if (!(record instanceof MutableDocument copy))
-      content = record;
+      content = record instanceof ImmutableDocument read ? read.withExternalValues() : record;
     else {
       final Binary read = ((BaseRecord) copy).getBuffer();
-      content = read == null || copy.arePropertiesAssigned() ? copy.snapshot() : read;
+      // The buffer of a record with EXTERNAL properties names the values, which a write replaces in place: a snapshot holds them
+      content = read == null || copy.arePropertiesAssigned()
+          || record.getType() instanceof LocalDocumentType type && type.hasExternalProperties() ? copy.snapshot() : read;
     }
     final Note note = new Note(time++, writer, record.getType(), rid, content);
-    if (taken != null)
+    if (taken != null) {
+      // What only the earlier runs of a body needed goes, so a record every run writes does not gather a note for each of them
+      taken.removeIf(earlier -> !isNeeded(earlier, taken, writer));
       taken.add(note);
-    else {
+    } else {
       final List<Note> first = new ArrayList<>(1);
       first.add(note);
       notes.put(rid, first);
     }
   }
 
-  /** Called when a label write gave the vertex {@code from} the new identity {@code to}. */
+  /** Called when a label write gave the vertex, or the relationship of it, {@code from} the new identity {@code to}. */
   public void moved(final RID from, final RID to) {
     final List<Note> taken = notes.get(from);
     if (taken != null)
       notes.put(to, taken);
   }
 
-  /** Whether the current run of the statement or body whose clauses are {@code clauses} is known. */
-  boolean knowsRun(final List<ClauseEntry> clauses, final boolean body) {
-    return !body || runs.containsKey(clauses);
+  /** Whether a clause whose rows {@code writer} selects matched the record before this write, and no note says yet what it held. */
+  private boolean isNoteNeeded(final List<Note> taken, final SelectionPredicates writer) {
+    // The predicates of the enclosing statement a body does not see are evaluated again by the clauses after the body
+    for (SelectionPredicates level = writer; level != null; level = level.enclosing())
+      if (knowsRun(level))
+        for (final int position : level.positionsReadingRecords())
+          if (noteOf(taken, level.clauses(), position) == null)
+            return true;
+    return false;
   }
 
-  /** Whether {@link #asMatched} answers from a note for {@code rid}. */
-  boolean isNoted(final RID rid, final List<ClauseEntry> clauses, final int position) {
-    return noteOf(rid, clauses, position) != null;
+  /** Whether {@code note} answers for one of the clauses that selected the rows of {@code writer}. */
+  private boolean isNeeded(final Note note, final List<Note> taken, final SelectionPredicates writer) {
+    for (SelectionPredicates level = writer; level != null; level = level.enclosing())
+      if (knowsRun(level))
+        for (final int position : level.positionsReadingRecords())
+          if (noteOf(taken, level.clauses(), position) == note) // NOPMD: the very note
+            return true;
+    return false;
+  }
+
+  private boolean knowsRun(final SelectionPredicates level) {
+    return level.enclosing() == null || runs.containsKey(level.clauses());
   }
 
   /**
@@ -165,7 +193,7 @@ public final class MatchedContent {
    */
   Document asMatched(final Document record, final List<ClauseEntry> clauses, final int position) {
     final RID rid = record.getIdentity();
-    final Note note = rid != null ? noteOf(rid, clauses, position) : null;
+    final Note note = rid != null ? noteOf(notes.get(rid), clauses, position) : null;
     if (note == null)
       return record;
     if (note.content() instanceof Document kept)
@@ -176,14 +204,13 @@ public final class MatchedContent {
     return (Document) database.getRecordFactory().newImmutableRecord(database, note.type(), note.rid(), content, null);
   }
 
-  private Note noteOf(final RID rid, final List<ClauseEntry> clauses, final int position) {
-    final List<Note> taken = notes.get(rid);
+  private Note noteOf(final List<Note> taken, final List<ClauseEntry> clauses, final int position) {
     if (taken == null)
       return null;
-    final Long began = runs.get(clauses);
+    final long began = Math.max(runs.getOrDefault(clauses, 0L), runs.getOrDefault(clauses.get(position).getClause(), 0L));
     for (int i = 0; i < taken.size(); i++) {
       final Note note = taken.get(i);
-      if ((began == null || note.time() >= began) && note.writer().writesAfter(clauses, position))
+      if (note.time() >= began && note.writer().writesAfter(clauses, position))
         return note;
     }
     return null;

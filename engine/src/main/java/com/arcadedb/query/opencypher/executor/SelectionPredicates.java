@@ -42,6 +42,7 @@ import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.utility.LongRangeList;
 
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -109,6 +110,9 @@ public final class SelectionPredicates {
   // one at a time
   private       List<InlineMap>     inlineMaps;
   private       List<Condition>     conditions;
+  // The place of the clause in the clauses, -1 until asked for, and those of positionsReadingRecords(), null until asked for
+  private       int                 writePosition = -1;
+  private       int[]               positionsReadingRecords;
 
   private SelectionPredicates(final SelectionPredicates enclosing, final Set<String> visible, final String hidden,
       final List<ClauseEntry> clauses, final Object clause, final boolean inclusive) {
@@ -230,43 +234,55 @@ public final class SelectionPredicates {
     return false;
   }
 
+  SelectionPredicates enclosing() {
+    return enclosing;
+  }
+
+  List<ClauseEntry> clauses() {
+    return clauses;
+  }
+
   /**
-   * Whether the content of {@code rid} has to be noted before the clause these predicates are in force at writes it: one of them reads
-   * two records, and no note says yet what the clause that added it matched.
+   * The places in {@link #clauses()} of those that matched the rows of this one with a predicate that reads two records, those of the
+   * enclosing statement left out.
    */
-  boolean needsNote(final MatchedContent content, final RID rid) {
-    collectIfNeeded();
-    final int writes = position();
-    if (content.knowsRun(clauses, enclosing != null)) {
+  int[] positionsReadingRecords() {
+    if (positionsReadingRecords == null) {
+      collectIfNeeded();
+      final BitSet positions = new BitSet();
       for (final InlineMap inlineMap : inlineMaps)
-        if (inlineMap.clauses() == clauses && inlineMap.position() < writes && inlineMap.readsAnotherRecord()
-            && !content.isNoted(rid, clauses, inlineMap.position()))
-          return true;
+        if (inlineMap.clauses() == clauses && inlineMap.readsAnotherRecord())
+          positions.set(inlineMap.position());
       for (final Condition condition : conditions)
-        if (condition.clauses() == clauses && condition.position() < writes && condition.readsAnotherRecord()
-            && !content.isNoted(rid, clauses, condition.position()))
-          return true;
+        if (condition.clauses() == clauses && condition.readsAnotherRecord())
+          positions.set(condition.position());
+      positionsReadingRecords = positions.stream().toArray();
     }
-    // The predicates of the enclosing statement a body does not see are evaluated again by the clauses after the body
-    return enclosing != null && enclosing.needsNote(content, rid);
+    return positionsReadingRecords;
   }
 
   /**
    * Whether the clause these predicates are in force at writes after the one at {@code position} of {@code statement} has matched: it
-   * is a later clause of it, or one of a body inside a later clause, or it is not in {@code statement} at all.
+   * is a later clause of it, an action of that very MERGE, or one of a body inside a later clause, or it is not in {@code statement}
+   * at all.
    */
   boolean writesAfter(final List<ClauseEntry> statement, final int position) {
     for (SelectionPredicates level = this; level != null; level = level.enclosing)
       if (level.clauses == statement && level.clause != null)
-        return level.position() > position;
+        return level.inclusive ? level.position() >= position : level.position() > position;
     return true;
   }
 
   private int position() {
-    for (int i = 0; i < clauses.size(); i++)
-      if (clauses.get(i).getClause() == clause) // NOPMD: the clause itself, as collectIfNeeded() finds it
-        return i;
-    return clauses.size();
+    if (writePosition < 0) {
+      writePosition = clauses.size();
+      for (int i = 0; i < clauses.size(); i++)
+        if (clauses.get(i).getClause() == clause) { // NOPMD: the clause itself, as collectIfNeeded() finds it
+          writePosition = i;
+          break;
+        }
+    }
+    return writePosition;
   }
 
   private boolean holdFor(final RID rid, final Result row, final CommandContext context) {

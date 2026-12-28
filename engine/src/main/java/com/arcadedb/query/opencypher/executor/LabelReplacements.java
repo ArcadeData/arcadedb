@@ -142,6 +142,8 @@ public final class LabelReplacements {
   private final Map<Edge, Edge>        lightweightOrigins = new IdentityHashMap<>();
   // The context of the statement this map belongs to, which alone ends it (see endOfStatement); null for a private map
   private final CommandContext   owner;
+  // What the records the statement wrote held before, which follows a re-attached edge to its new identity (issue #16158)
+  private       MatchedContent   matchedContent;
   // The database the held positions live in, set by the first hold
   private       Database         database;
   // Set once the holds were given back: each one is released exactly once, since a hold is counted per holder in the bucket
@@ -948,6 +950,11 @@ public final class LabelReplacements {
         && !type.isBidirectional();
   }
 
+  /** Tells {@code matchedContent} the identities the edges the next replacements re-attach are given. */
+  public void trackIn(final MatchedContent matchedContent) {
+    this.matchedContent = matchedContent;
+  }
+
   private void track(final Edge original, final Edge replacement) {
     final RID rid = original.getIdentity();
     // Every edge reached through a vertex is keyed here, lightweight ones included: a lightweight edge has no
@@ -962,6 +969,8 @@ public final class LabelReplacements {
     final Identifiable origin = originOf(original);
     final Identifiable root = origin != null ? origin : original;
     final RID replacementRid = replacement.getIdentity();
+    if (matchedContent != null)
+      matchedContent.moved(rid, replacementRid);
     if (replacementRid instanceof LightEdgeRID)
       put(lightweightOrigins, replacement, (Edge) root);
     else if (replacementRid != null)

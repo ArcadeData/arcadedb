@@ -1209,6 +1209,7 @@ public final class SetClauseApplier {
     // A node or relationship the statement created keeps being one it is still creating when the move gives it a new record (#14551)
     final Vertex toMove = prepareForLabelMove(vertex);
     matchedContent.beforeWrite(toMove, selection);
+    labelReplacements.trackIn(matchedContent);
     final MutableVertex moved = labelReplacements.replace(toMove, newTypeName, true);
     matchedContent.moved(originalRid, moved.getIdentity());
     movedVertices.add(moved);

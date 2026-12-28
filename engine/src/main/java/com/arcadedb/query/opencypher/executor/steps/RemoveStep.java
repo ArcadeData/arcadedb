@@ -473,6 +473,7 @@ public class RemoveStep extends AbstractExecutionStep {
     // Rewrite the vertex under the reduced type. The record moves, so the replacement is recorded and every
     // alias of this node in the row - and in every later row - follows it.
     matchedContent.beforeWrite(vertex, selection);
+    replacements.trackIn(matchedContent);
     matchedContent.moved(vertex.getIdentity(), replacements.replace(vertex, newTypeName).getIdentity());
 
     context.getStatistics().addLabelsRemoved(removedLabelsCount);

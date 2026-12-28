@@ -178,6 +178,58 @@ class CypherOwnWritesKeepRowsSelectedTest extends TestHelper {
     assertValues(7, 7);
   }
 
+  /** The predicate is the pattern of a MERGE, whose own actions, or the clauses after it, write the record it reads. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "MATCH (o:O) MERGE (x:X {id: 0, n: o.max}) ON MATCH SET o.max = 0, o.z = race16158.interleave(x), x.claimed = true",
+      "MATCH (o:O) MERGE (x:X {id: 0, n: o.max}) SET o.max = 0, o.z = race16158.interleave(x) SET x.claimed = true",
+      "MATCH (o:O) FOREACH (i IN [1] | MERGE (x:X {id: 0, n: o.max}) SET o.max = 0, o.z = race16158.interleave(x) SET x.claimed = true)",
+      "MATCH (o:O) CALL (o) { MERGE (x:X {id: 0, n: o.max}) SET o.max = 0, o.z = race16158.interleave(x) SET x.claimed = true }" })
+  void aRowAMergeMatchedStaysSelected(final String statement) {
+    database.transaction(() -> database.command("opencypher", "CREATE (:X {id: 0, n: 10}), (:O {max: 10})").close());
+    assertThat(runWithConcurrentCommit("UPDATE X SET note = 'kept' WHERE id = 0", statement)).isTrue();
+    assertThat(cypherValue("MATCH (x:X {claimed: true, note: 'kept'}) RETURN count(x) AS value")).isEqualTo(1L);
+  }
+
+  /** Every run of the body matches on what the run before it wrote, and writes it again: each one still selects its row. */
+  @Test
+  void aBodyThatRunsAgainMatchesOnWhatItsEarlierRunsWrote() {
+    createGuarded();
+    database.transaction(() -> database.command("opencypher", "MATCH (o:O) UNWIND range(1, 200) AS i "
+        + "CALL (o) { MATCH (x:X {id: 0}) WHERE x.n < o.max SET o.max = o.max + 1, x.n = x.n + 1 }").close());
+    assertThat(cypherValue("MATCH (o:O) RETURN o.max AS value")).isEqualTo(210L);
+    assertThat(cypherValue("MATCH (x:X {id: 0}) RETURN x.n AS value")).isEqualTo(201L);
+  }
+
+  /** The label write gives the relationship a new identity, after the statement wrote it. */
+  @Test
+  void aRelationshipALabelWriteCreatedAgainKeepsTheRow() {
+    database.transaction(
+        () -> database.command("opencypher", "CREATE (:X {id: 0}), (:X {id: 1}), (o:O)-[:T {v: 1}]->(o)").close());
+    assertThat(runWithConcurrentCommit("UPDATE X SET note = 'kept' WHERE id = 0",
+        "MATCH (o:O)-[r:T]->(o), (x:X) WHERE x.id * 0 + r.v = 1 AND race16158.interleave(x) WITH o, r, x ORDER BY x.id DESC "
+            + "SET r.v = 7, o:L, x.claimed = true")).isTrue();
+    assertThat(cypherValue("MATCH (x:X {claimed: true}) RETURN count(x) AS value")).isEqualTo(2L);
+  }
+
+  @Test
+  void anExternalValueTheStatementWroteKeepsTheRow() {
+    database.command("sqlscript", "CREATE VERTEX TYPE E1; CREATE PROPERTY E1.big STRING (EXTERNAL true)").close();
+    database.transaction(() -> database.command("opencypher", "CREATE (:X {id: 0}), (:X {id: 1}), (:E1 {big: 'before'})").close());
+    arm("UPDATE X SET note = 'kept' WHERE id = 0");
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+    try {
+      database.command("opencypher", "MATCH (o:E1) SET o.big = 'matched'").close();
+      assertThat(isRefused("MATCH (o:E1), (x:X) WHERE x.id * 0 + size(o.big) = 7 AND race16158.interleave(x) WITH o, x ORDER BY x.id DESC "
+          + "SET o.big = 'after the write', x.claimed = true")).isFalse();
+      database.commit();
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
+    assertThat(cypherValue("MATCH (x:X {claimed: true}) RETURN count(x) AS value")).isEqualTo(2L);
+  }
+
   /** What an earlier statement of the transaction left in the second record is what the row was matched on, and not what was read. */
   @ParameterizedTest
   @ValueSource(strings = { "MATCH (n:A {id: 1}) SET n.v = 1", "MATCH (n:A {id: 1}) DETACH DELETE n "
