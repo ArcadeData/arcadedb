@@ -23,6 +23,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.function.graph.IdFunction;
 import com.arcadedb.index.RangeIndex;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.parser.AndBlock;
 import com.arcadedb.query.sql.parser.ContainsCondition;
 import com.arcadedb.query.sql.parser.Expression;
@@ -535,8 +536,8 @@ class DecimalDoubleBoundTest extends TestHelper {
     assertThat(cypherProfile(optional, "p", new BigDecimal("0.3"))).contains("NodeIndexSeek(n:HU)").doesNotContain("NodeByLabelScan");
     assertThat(cypherProfile(optional, "p", 0.3d)).contains(scanned);
 
-    // the steps, which a path variable keeps
-    final String steps = "OPTIONAL MATCH z = (n:HU {m: $p}) RETURN n.id AS id";
+    // the steps
+    final String steps = "OPTIONAL MATCH /*steps*/ (n:HU {m: $p}) RETURN n.id AS id";
     assertThat(cypherProfile(steps, "p", new BigDecimal("0.3"))).contains("HU[m]");
     assertThat(cypherProfile(steps, "p", 0.3d)).doesNotContain("HU[m]");
   }
@@ -1078,7 +1079,7 @@ class DecimalDoubleBoundTest extends TestHelper {
     final Map<String, Object> params = new HashMap<>();
     for (int i = 0; i + 1 < parameters.length; i += 2)
       params.put((String) parameters[i], parameters[i + 1]);
-    try (final ResultSet rs = database.query("opencypher", "PROFILE " + query, params)) {
+    try (final ResultSet rs = LegacySteps.queryAsMarked(database, "PROFILE " + query, params)) {
       while (rs.hasNext())
         rs.next();
       return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
@@ -1090,7 +1091,7 @@ class DecimalDoubleBoundTest extends TestHelper {
     final Map<String, Object> params = new HashMap<>();
     for (int i = 0; i + 1 < parameters.length; i += 2)
       params.put((String) parameters[i], parameters[i + 1]);
-    try (final ResultSet rs = database.query("opencypher", query, params)) {
+    try (final ResultSet rs = LegacySteps.queryAsMarked(database, query, params)) {
       while (rs.hasNext())
         ids.add(rs.next().<Number>getProperty("id").intValue());
     }

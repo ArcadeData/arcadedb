@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.security.SecurityDatabaseUser;
 
@@ -148,7 +149,7 @@ class CypherMatchNodeRangeSeekTest {
     for (final String statement : new String[] {
         "WITH $lo AS lo MATCH (n:P) WHERE n.id > lo RETURN n.id AS id",
         "UNWIND [1, 2, 3] AS x MATCH (n:P) WHERE n.id <= x RETURN n.id AS id",
-        "MATCH (a:P {id: 5}) OPTIONAL MATCH z = (n:P) WHERE n.id > $lo RETURN n.id AS id",
+        "MATCH (a:P {id: 5}) OPTIONAL MATCH /*steps*/ (n:P) WHERE n.id > $lo RETURN n.id AS id",
         "WITH $lo AS lo MATCH (n:P) WHERE n.id >= lo AND n.id < lo + 3 RETURN n.id AS id",
         "WITH $lo AS lo MATCH (n:P) WHERE lo < n.id RETURN n.id AS id" })
       assertThat(profile(statement, parameters)).as(statement).contains("MATCH NODE (n:P) [index: P[id], range");
@@ -683,7 +684,7 @@ class CypherMatchNodeRangeSeekTest {
   }
 
   private String profile(final String statement, final Map<String, Object> parameters) {
-    try (final ResultSet rs = database.query("opencypher", "PROFILE " + statement, parameters)) {
+    try (final ResultSet rs = LegacySteps.queryAsMarked(database, "PROFILE " + statement, parameters)) {
       rs.stream().count();
       return rs.getExecutionPlan().get().prettyPrint(0, 2);
     }
@@ -695,7 +696,7 @@ class CypherMatchNodeRangeSeekTest {
 
   /** The ids the statement answers, sorted, or the class of the exception at the bottom of what it threw. */
   private String run(final String statement, final Map<String, Object> parameters, final boolean catchErrors) {
-    try (final ResultSet rs = database.query("opencypher", statement, parameters)) {
+    try (final ResultSet rs = LegacySteps.queryAsMarked(database, statement, parameters)) {
       final List<String> ids = new ArrayList<>();
       while (rs.hasNext())
         ids.add(String.valueOf(rs.next().<Object>getProperty("id")));

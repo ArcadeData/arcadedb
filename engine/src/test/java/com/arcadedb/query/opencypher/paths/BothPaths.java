@@ -91,6 +91,20 @@ public final class BothPaths {
   private BothPaths() {
   }
 
+  /** The plan of the statement on the legacy steps, not told to a {@link ShadowObserver}: the statement is no work of the engine. */
+  static CypherExecutionPlan planOnTheSteps(final DatabaseInternal database, final CypherStatement statement,
+      final Map<String, Object> parameters, final String query) {
+    final boolean outermost = !COMPARING.get();
+    COMPARING.set(true);
+    try {
+      return new LegacyPlanner(database, statement, parameters, OpenCypherQueryEngine.getExpressionEvaluator(), query)
+          .createExecutionPlan(database.getConfiguration());
+    } finally {
+      if (outermost)
+        COMPARING.set(false);
+    }
+  }
+
   /** Whether this thread is running a comparison, whose plans a {@link ShadowObserver} does not count. */
   static boolean isComparing() {
     return COMPARING.get();

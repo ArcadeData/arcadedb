@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -522,8 +523,8 @@ class CypherUnlabelledNodePlanningTest {
       assertThat(lineOf(profile(withRow, Map.of()), "IndexNestedLoopJoin")).contains(":Doc) [index=Doc[key], key=k]");
       assertThat(ints(withRow, Map.of())).containsExactlyInAnyOrder(5, 15, 25, 35, 45, 55);
 
-      // a path variable keeps the statement on the steps, which start from the Doc once per row
-      final String onTheSteps = "UNWIND $keys AS k MATCH (x)-[:OF]->(:Doc {key: k}) OPTIONAL MATCH p = (x)-[:NONE]->(z) RETURN x.i AS i";
+      // the steps start from the Doc once per row
+      final String onTheSteps = "UNWIND $keys AS k MATCH (x)-[:OF]->(:Doc {key: k}) OPTIONAL MATCH /*steps*/ (x)-[:NONE]->(z) RETURN x.i AS i";
       final String stepPlan = profile(onTheSteps, params);
       assertThat(stepPlan).doesNotContain("Cost-Based");
       assertThat(stepPlan.indexOf(":Doc)")).as(stepPlan).isLessThan(stepPlan.indexOf("MATCH RELATIONSHIP"));
@@ -695,9 +696,9 @@ class CypherUnlabelledNodePlanningTest {
       for (final String query : queries)
         assertKeepsTheWrittenOrder(query, Map.of());
 
-      // with a path variable an OPTIONAL MATCH binds its pattern in the order written, without one it starts from the Doc of the index
+      // on the steps an OPTIONAL MATCH binds its pattern in the order written, on the optimizer it starts from the Doc of the index
       assertThat(profile("OPTIONAL MATCH (x)-[:OF]->(d:Doc {key: 1}) RETURN x.i AS i", Map.of())).contains("NodeIndexSeek(d:Doc)");
-      final String optional = "OPTIONAL MATCH p = (x)-[:OF]->(d:Doc {key: 1}) RETURN x.i AS i";
+      final String optional = "OPTIONAL MATCH /*steps*/ (x)-[:OF]->(d:Doc {key: 1}) RETURN x.i AS i";
       assertThat(lineOf(profile(optional, Map.of()), "MATCH NODE")).contains("MATCH NODE (x");
 
       assertThat(ints(STEPS + "MATCH (x)-[:U]->(d:Doc {key: 1}) RETURN x.i AS i", Map.of())).hasSize(6);
@@ -743,7 +744,7 @@ class CypherUnlabelledNodePlanningTest {
 
     private List<Integer> ints(final String query, final Map<String, Object> params) {
       final List<Integer> values = new ArrayList<>();
-      try (final ResultSet rs = database.query("opencypher", query, params)) {
+      try (final ResultSet rs = LegacySteps.queryAsMarked(database, query, params)) {
         while (rs.hasNext())
           values.add(((Number) rs.next().getProperty("i")).intValue());
       }
@@ -751,7 +752,7 @@ class CypherUnlabelledNodePlanningTest {
     }
 
     private String profile(final String query, final Map<String, Object> params) {
-      try (final ResultSet rs = database.query("opencypher", "PROFILE " + query, params)) {
+      try (final ResultSet rs = LegacySteps.queryAsMarked(database, "PROFILE " + query, params)) {
         while (rs.hasNext())
           rs.next();
         return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
