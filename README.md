@@ -221,7 +221,7 @@ builder supports interactive mode, Docker image generation, and offline builds f
 
 An experimental GraalVM **native-image** build (fast startup, low RAM, no JVM required) is also available - see
 [docs/native-image.md](docs/native-image.md) for prerequisites, the build/target matrix, and Docker usage.
-The x86-64 native server selects [vector distance kernels](docs/native-image.md#jvector-and-simd) at runtime in the default and compatibility builds.
+The x86-64 compatibility build can select [vector distance kernels](docs/native-image.md#jvector-and-simd) at runtime.
 
 ### Java Versions
 

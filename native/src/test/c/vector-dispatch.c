@@ -62,6 +62,11 @@ static void check_distances(int n) {
   const double got[] = { arcadedb_vector_dot(a + 1, b + 3, n), arcadedb_vector_l2(a + 1, b + 3, n), sums[0], sums[1], sums[2] };
   for (int i = 0; i < 5; ++i)
     assert(fabs(expected[i] - got[i]) < 1e-4 * (1 + fabs(expected[i])));
+  /* Modern build hosts normally bypass the compatibility implementation. Exercise it directly as well. */
+  arcadedb_vector_cosine_base(a + 1, b + 3, n, sums);
+  const double base[] = { arcadedb_vector_dot_base(a + 1, b + 3, n), arcadedb_vector_l2_base(a + 1, b + 3, n), sums[0], sums[1], sums[2] };
+  for (int i = 0; i < 5; ++i)
+    assert(fabs(expected[i] - base[i]) < 1e-4 * (1 + fabs(expected[i])));
 }
 
 int main(void) {

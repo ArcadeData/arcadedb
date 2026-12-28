@@ -567,17 +567,18 @@ native-image does not vectorize a plain Java loop either, so the three distances
 cosine, and squared Euclidean distance) are written in C: `native/src/main/resources/com/arcadedb/nativeimage/vector-kernels.c`.
 
 `VectorKernelsFeature` compiles that file while the image is built with the C compiler native-image links with.
-The amd64 `compatibility` and `x86-64-v3` builds link the image's baseline code and versions for AVX2 with FMA and AVX-512.
+On amd64, a `compatibility` build with GCC 8+, Clang 8+, or MSVC links the baseline code and versions for AVX2 with FMA and AVX-512.
 On the first distance calculation, the process checks the CPU features and the register state enabled by the OS.
 It caches the widest version enabled at that point. On Intel Macs with lazy AVX-512 state activation this can select AVX2
 even on AVX-512 hardware. This does not lower the CPU requirements of the executable.
-Use the compatibility archive on an older x86-64 host. ARM64 and custom targets keep their build-time settings.
+Use the compatibility archive on an older x86-64 host. The default `x86-64-v3` build still calls the AVX2 kernels directly.
+ARM64 and custom targets keep their build-time settings.
 
 There is no library to ship or to load, so it also works in the fully static `linux/amd64`
 executable, which cannot load one. `VectorKernelsSubstitution` puts the C functions in the place of JVector's scalar ones. The other methods
 of JVector's scalar provider are unchanged, and so is the JVM distribution.
 
-On x86-64, run `bash native/src/test/scripts/check-vector.sh` to check the CPU and OS feature masks and compare the selected
+On x86-64 with GCC 8+ or Clang 8+, run `bash native/src/test/scripts/check-vector.sh` to check the CPU and OS feature masks and compare the selected
 distance functions with double-precision sums. The mask tests cover AVX-512 selection on any x86-64 host. Running the AVX-512
 instructions themselves requires a host with the required extensions and OS support.
 
