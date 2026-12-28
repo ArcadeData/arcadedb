@@ -31,7 +31,6 @@ import java.net.InetAddress;
 import java.net.Proxy;
 import java.net.ProxySelector;
 import java.net.URI;
-import java.net.URISyntaxException;
 import java.net.URL;
 import java.net.URLConnection;
 import java.net.SocketTimeoutException;
@@ -183,7 +182,7 @@ public class SafeHttpFetcher {
 
       final InetAddress[] validated;
       if (blocked != null) {
-        requireDirectConnection(netUrl, context);
+        requireDirectConnection(netUrl.toString(), context);
         validated = validateHost(netUrl.getHost(), blocked, context);
       } else
         validated = null;
@@ -504,21 +503,25 @@ public class SafeHttpFetcher {
   /**
    * Refuses a URL the JVM is configured to fetch through a proxy. As in the JDK client, the first proxy selected is the one
    * that counts, and no selector or no answer means a direct connection.
+   * <p>
+   * {@link #open} calls it on every hop. It is public for a caller that has to know before it changes something for the fetch.
+   *
+   * @throws SecurityException if the JVM selects a proxy for the URL
    */
-  private static void requireDirectConnection(final URL url, final String context) throws IOException {
+  public static void requireDirectConnection(final String url, final String context) throws IOException {
     final ProxySelector selector = ProxySelector.getDefault();
     if (selector == null)
       return;
 
     final List<Proxy> proxies;
     try {
-      proxies = selector.select(url.toURI());
-    } catch (final URISyntaxException | IllegalArgumentException e) {
-      throw new IOException(context + ": could not select a proxy for host '" + url.getHost() + "'", e);
+      proxies = selector.select(URI.create(url));
+    } catch (final IllegalArgumentException e) {
+      throw new IOException(context + ": could not select a proxy for the URL", e);
     }
 
     if (proxies != null && !proxies.isEmpty() && proxies.getFirst().type() != Proxy.Type.DIRECT)
-      throw new SecurityException(context + ": the JVM is configured to reach host '" + url.getHost()
+      throw new SecurityException(context + ": the JVM is configured to reach host '" + new URL(url).getHost()
           + "' through a proxy, which is not supported while the address check of this feature is enabled. Exclude the host"
           + " from the proxy, or disable the address check");
   }

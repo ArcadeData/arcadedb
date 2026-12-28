@@ -45,7 +45,7 @@ import java.util.Objects;
  * server is checked against.
  * <p>
  * It makes one direct connection, without a proxy, sends one request on it and closes it at the end of the response. It does
- * not follow redirects, reuse connections or repeat a request. {@link SafeHttpFetcher} is its only user and reads it through
+ * not follow redirects, reuse connections or repeat a request, and it sends no credentials or cookies of the JVM. {@link SafeHttpFetcher} is its only user and reads it through
  * the {@link HttpURLConnection} API, so request properties, request methods and request bodies are not supported.
  *
  * @author lvca
@@ -129,9 +129,21 @@ final class DirectHttpConnection extends HttpURLConnection {
     final SSLSocket tls = (SSLSocket) HttpsURLConnection.getDefaultSSLSocketFactory().createSocket(plain, host, port, true);
     final SSLParameters parameters = tls.getSSLParameters();
     parameters.setEndpointIdentificationAlgorithm("HTTPS");
+    // The settings of the JVM for its own https client
+    final String[] protocols = listProperty("https.protocols");
+    if (protocols != null)
+      parameters.setProtocols(protocols);
+    final String[] cipherSuites = listProperty("https.cipherSuites");
+    if (cipherSuites != null)
+      parameters.setCipherSuites(cipherSuites);
     tls.setSSLParameters(parameters);
     tls.startHandshake();
     return tls;
+  }
+
+  private static String[] listProperty(final String name) {
+    final String value = System.getProperty(name);
+    return value == null || value.isBlank() ? null : value.trim().split("\\s*,\\s*");
   }
 
   private void readResponse() throws IOException {
@@ -195,22 +207,26 @@ final class DirectHttpConnection extends HttpURLConnection {
     headerNames.add(null);
     headerValues.add(statusLine);
 
+    // The value of the last header, which the next lines may continue
+    final StringBuilder value = new StringBuilder();
     while (true) {
       final String line = readLine(available);
+      final boolean continued = !line.isEmpty() && (line.charAt(0) == ' ' || line.charAt(0) == '\t');
+      if (!continued && headerNames.size() > headerValues.size())
+        headerValues.add(value.toString().trim());
       if (line.isEmpty())
         return;
       // The line end counts too, so that a header block of very short lines is bounded as well
       available -= line.length() + 2;
 
-      final int last = headerNames.size() - 1;
-      if ((line.charAt(0) == ' ' || line.charAt(0) == '\t') && last > 0)
-        // A value continued on the next line
-        headerValues.set(last, (headerValues.get(last) + " " + line.trim()).trim());
+      if (continued)
+        value.append(' ').append(line.trim());
       else {
         final int colon = line.indexOf(':');
         if (colon > 0) {
           headerNames.add(line.substring(0, colon).trim());
-          headerValues.add(line.substring(colon + 1).trim());
+          value.setLength(0);
+          value.append(line, colon + 1, line.length());
         }
       }
     }
@@ -243,15 +259,23 @@ final class DirectHttpConnection extends HttpURLConnection {
       return new Body(true, 0);
     }
 
+    return new Body(false, contentLength());
+  }
+
+  /** The length the response declares, or -1 when it declares none and the body ends with the connection. */
+  private long contentLength() throws IOException {
     long length = -1;
-    final String contentLength = getStoredHeader("Content-Length");
-    if (contentLength != null)
-      try {
-        length = Math.max(-1, Long.parseLong(contentLength));
-      } catch (final NumberFormatException e) {
-        // Not a length: the body ends with the connection
+    for (int i = 1; i < headerNames.size(); i++)
+      if (headerNames.get(i).equalsIgnoreCase("Content-Length")) {
+        final String value = headerValues.get(i);
+        if (value.isEmpty() || value.length() > 18 || !value.chars().allMatch(c -> c >= '0' && c <= '9'))
+          throw new IOException("Invalid Content-Length in the response");
+        final long declared = Long.parseLong(value);
+        if (length != -1 && length != declared)
+          throw new IOException("Different Content-Length values in the response");
+        length = declared;
       }
-    return new Body(false, length);
+    return length;
   }
 
   /** Reads up to the next line end, which is not part of the result. */

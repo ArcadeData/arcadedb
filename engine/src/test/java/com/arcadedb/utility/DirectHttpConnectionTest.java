@@ -181,6 +181,7 @@ class DirectHttpConnectionTest {
     assertThat(bodyOf("HTTP/1.0 200 OK\r\n\r\nuntil the end")).isEqualTo("until the end");
     assertThat(bodyOf("HTTP/1.1 200\nContent-Length: 3\n\nabc")).isEqualTo("abc");
     assertThat(bodyOf("HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")).isEqualTo("x");
+    assertThat(bodyOf("HTTP/1.1 200 OK\r\nContent-Length:\r\n 2\r\nX: a\r\n b\r\n\r\nabc")).isEqualTo("ab");
     assertThat(bodyOf("HTTP/1.1 204 No Content\r\n\r\n")).isEmpty();
     assertThat(bodyOf("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")).isEmpty();
   }
@@ -216,6 +217,10 @@ class DirectHttpConnectionTest {
     assertThatThrownBy(() -> bodyOf("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc")).isInstanceOf(IOException.class);
     assertThatThrownBy(() -> bodyOf("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n-5\r\nabcde\r\n0\r\n\r\n"))
         .isInstanceOf(IOException.class).hasMessageContaining("chunk size");
+    for (final String length : List.of("Content-Length: abc", "Content-Length: -1", "Content-Length: 99999999999999999999",
+        "Content-Length: 3\r\nContent-Length: 4"))
+      assertThatThrownBy(() -> bodyOf("HTTP/1.1 200 OK\r\n" + length + "\r\n\r\nabc")).as(length).isInstanceOf(IOException.class)
+          .hasMessageContaining("Content-Length");
     assertThatThrownBy(() -> bodyOf("SSH-2.0-server\r\n")).isInstanceOf(IOException.class).hasMessageContaining("Invalid HTTP response");
     assertThatThrownBy(() -> bodyOf("HTTP/1.1 200 OK\r\nX: " + "x".repeat(400 * 1024) + "\r\n\r\n")).isInstanceOf(IOException.class)
         .hasMessageContaining("too long");
@@ -225,12 +230,14 @@ class DirectHttpConnectionTest {
   void theCertificateIsCheckedAgainstTheHostNameOfTheUrl(@TempDir final Path dir) throws Exception {
     final SSLContext context = contextWithCertificateFor(dir);
     final List<String> requestedNames = new CopyOnWriteArrayList<>();
+    final List<String> protocols = new CopyOnWriteArrayList<>();
 
     final HttpsServer server = HttpsServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
     server.setHttpsConfigurator(new HttpsConfigurator(context));
     server.createContext("/", exchange -> {
       ((ExtendedSSLSession) ((HttpsExchange) exchange).getSSLSession()).getRequestedServerNames()
           .forEach(name -> requestedNames.add(new String(name.getEncoded(), StandardCharsets.US_ASCII)));
+      protocols.add(((HttpsExchange) exchange).getSSLSession().getProtocol());
       exchange.sendResponseHeaders(200, 6);
       exchange.getResponseBody().write("secure".getBytes(StandardCharsets.UTF_8));
       exchange.close();
@@ -243,6 +250,18 @@ class DirectHttpConnectionTest {
       final int port = server.getAddress().getPort();
       assertThat(read(connectionTo("https://" + HOST + ":" + port + "/"))).isEqualTo("secure");
       assertThat(requestedNames).containsExactly(HOST);
+
+      final String configured = System.getProperty("https.protocols");
+      System.setProperty("https.protocols", "TLSv1.2");
+      try {
+        assertThat(read(connectionTo("https://" + HOST + ":" + port + "/"))).isEqualTo("secure");
+      } finally {
+        if (configured == null)
+          System.clearProperty("https.protocols");
+        else
+          System.setProperty("https.protocols", configured);
+      }
+      assertThat(protocols).hasSize(2).last().isEqualTo("TLSv1.2");
 
       // The same trusted certificate does not match another name, nor the address the connection is made to
       assertThatThrownBy(() -> read(connectionTo("https://other.example.invalid:" + port + "/"))).isInstanceOf(SSLException.class);
