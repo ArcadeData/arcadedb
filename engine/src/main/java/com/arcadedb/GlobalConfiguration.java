@@ -358,6 +358,19 @@ public enum GlobalConfiguration {
         return maxHeap == Long.MAX_VALUE ? floor : Math.max(floor, maxHeap / 32);
       }),
 
+  DICTIONARY_MAX_RAM("arcadedb.dictionaryMaxRAM", SCOPE.DATABASE, """
+      Maximum amount of RAM (in MB) the schema dictionary of a database may reach by writing records. The dictionary holds \
+      every type and property name ever used, stays in the heap while the database is open and never shrinks. Once it holds \
+      this much, a record that uses a property name the dictionary does not have yet is refused; records that use the names \
+      already registered are written as before, and creating or altering types and properties is never limited. A name counts \
+      as two bytes per character plus 128 bytes. A database whose dictionary is already larger still opens. 0 or a negative \
+      value disables the limit. When left at the default it auto-scales with the JVM max heap (heap/32, never below 8MB).""",
+      Long.class, 8L, null, value -> {
+        final long maxHeap = Runtime.getRuntime().maxMemory();
+        // Heap is unbounded (no -Xmx): keep the floor rather than a budget derived from a number that means "no limit".
+        return maxHeap == Long.MAX_VALUE ? 8L : Math.max(8L, maxHeap / 32 / 1024 / 1024);
+      }),
+
   BUCKET_REUSE_SPACE_MODE("arcadedb.bucketReuseSpaceMode", SCOPE.DATABASE,
       "How to reuse space in pages. 'high' = more space saved, but slower opening and update/delete time. 'medium' to still reuse space without the initial scan at opening time. 'low' for faster performance, but less space reused. Default is 'high'",
       String.class, "high", Set.of("low", "medium", "high")),
