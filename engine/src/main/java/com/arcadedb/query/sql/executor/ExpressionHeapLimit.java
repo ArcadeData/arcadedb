@@ -319,6 +319,7 @@ public final class ExpressionHeapLimit {
    *
    * @return whether something was given back
    */
+  @SuppressWarnings("PMD.CompareObjectsWithEquals") // identity on purpose: a literal belongs to the thread that builds it
   static boolean recount(final List<ExpressionHeapLimit> literals) {
     final Thread thread = Thread.currentThread();
     for (final ExpressionHeapLimit literal : literals)
