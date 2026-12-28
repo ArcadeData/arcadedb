@@ -2428,8 +2428,10 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
    * living on exactly the node that was already behind.
    * <p>
    * What closes the window instead is having a single seeder: one node, one monitor, one read-and-submit
-   * sequence per admission (issue #7834). The residual window - a security change committed on ANOTHER node
-   * between this read and this entry's apply - is pre-existing and is not made worse by any of that.
+   * sequence per admission (issue #7834). Each read also waits until this node has applied every committed entry it
+   * knows of, see {@link HAServerPlugin#requireCurrentSecurityDocuments()}. The residual window - a security change
+   * committed on ANOTHER node between this read and this entry's apply - is pre-existing and is not made worse by any of
+   * that.
    * <p>
    * This form makes one attempt per document. An admission path wants
    * {@link #seedSecurityStateClusterWide(long)} instead, which retries the ones that failed (issue #7521).
@@ -2555,25 +2557,35 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     }
   }
 
+  /**
+   * Runs {@code readAndSubmit} under this monitor, once this node has applied every committed entry it knows of. When it
+   * cannot get there in time nothing is read, and the document is reported as not seeded.
+   * <p>
+   * Asked twice on purpose: outside the monitor, so a long backlog does not hold up the other security changes of this
+   * node, and again inside it, where the answer is normally immediate, because entries can commit while this thread waits
+   * for the monitor.
+   */
+  private void submitCurrentDocument(final HAServerPlugin ha, final Runnable readAndSubmit) {
+    ha.requireCurrentSecurityDocuments();
+    synchronized (this) {
+      ha.requireCurrentSecurityDocuments();
+      readAndSubmit.run();
+    }
+  }
+
   /** Reads and submits the user list under this monitor. See {@link #seedSecurityStateClusterWide}. */
   private void seedUsersClusterWide(final HAServerPlugin ha) {
-    synchronized (this) {
-      ha.replicateSecurityUsers(getUsersJsonPayload());
-    }
+    submitCurrentDocument(ha, () -> ha.replicateSecurityUsers(getUsersJsonPayload()));
   }
 
   /** Reads and submits the group document under this monitor. See {@link #seedSecurityStateClusterWide}. */
   private void seedGroupsClusterWide(final HAServerPlugin ha) {
-    synchronized (this) {
-      ha.replicateSecurityGroups(getGroupsJsonPayload());
-    }
+    submitCurrentDocument(ha, () -> ha.replicateSecurityGroups(getGroupsJsonPayload()));
   }
 
   /** Reads and submits the API-token document under this monitor. See {@link #seedSecurityStateClusterWide}. */
   private void seedApiTokensClusterWide(final HAServerPlugin ha) {
-    synchronized (this) {
-      ha.replicateSecurityApiTokens(getApiTokensJsonPayload());
-    }
+    submitCurrentDocument(ha, () -> ha.replicateSecurityApiTokens(getApiTokensJsonPayload()));
   }
 
   /**
