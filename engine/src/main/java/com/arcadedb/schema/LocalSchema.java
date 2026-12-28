@@ -3148,17 +3148,25 @@ public class LocalSchema implements Schema {
 
   /**
    * Refuses a page a bucket of the file format {@code version} could not write a record into ({@link LocalBucket#minimumPageSize}),
-   * naming the setting the size comes from when the caller did not choose one (issue #10876). Asked before anything is created, so
-   * the refusal comes where the size was given, and not at the first insert into a bucket that cannot take one.
+   * or one above {@link LocalBucket#MAXIMUM_PAGE_SIZE}, naming the setting the size comes from when the caller did not choose one
+   * (issue #10876). Asked before anything is created, so the refusal comes where the size was given, and not at the first insert
+   * into a bucket.
    */
   public static void checkBucketPageSize(final String bucketName, final int pageSize, final int version) {
     final int minimum = LocalBucket.minimumPageSize(version);
     if (pageSize < minimum)
-      throw new SchemaException("Cannot create bucket '" + bucketName + "' with a page size of " + pageSize
-          + " bytes: the minimum is " + minimum + " bytes, the room a page needs for its header, its slot table and 4KB of record area. "
-          + "Without an explicit page size it comes from the database setting '" + (version >= LocalBucket.EXTERNAL_BUCKET_VERSION ?
-          GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_DEFAULT_PAGE_SIZE.getKey() :
-          GlobalConfiguration.BUCKET_DEFAULT_PAGE_SIZE.getKey()) + "'");
+      throw invalidBucketPageSize(bucketName, pageSize, version,
+          "the minimum is " + minimum + " bytes, the room a page needs for its header, its slot table and 4KB of record area");
+    if (pageSize > LocalBucket.MAXIMUM_PAGE_SIZE)
+      throw invalidBucketPageSize(bucketName, pageSize, version, "the maximum is " + LocalBucket.MAXIMUM_PAGE_SIZE + " bytes");
+  }
+
+  private static SchemaException invalidBucketPageSize(final String bucketName, final int pageSize, final int version,
+      final String limit) {
+    return new SchemaException("Cannot create bucket '" + bucketName + "' with a page size of " + pageSize + " bytes: " + limit
+        + ". Without an explicit page size it comes from the database setting '" + (version >= LocalBucket.EXTERNAL_BUCKET_VERSION ?
+        GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_DEFAULT_PAGE_SIZE.getKey() :
+        GlobalConfiguration.BUCKET_DEFAULT_PAGE_SIZE.getKey()) + "'");
   }
 
   /**
