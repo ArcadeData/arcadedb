@@ -58,6 +58,7 @@ import com.arcadedb.server.security.ServerSecurityUser;
 import com.arcadedb.server.security.UserNameCheck;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.IPAddressBlocklist;
+import com.arcadedb.utility.SafeHttpFetcher;
 import com.arcadedb.utility.SystemVariableResolver;
 
 import java.io.EOFException;
@@ -3284,6 +3285,13 @@ public class ServerControlPlane {
     final String host = uri.getHost();
     if (host == null || host.isBlank())
       throw new RestoreImportUrlNotAllowedException("Restore/import URL host is missing");
+
+    // The fetch refuses it as well, but only once the operation has started
+    try {
+      SafeHttpFetcher.requireDirectConnection(uri.toString(), "Restore/import");
+    } catch (final IOException | SecurityException e) {
+      throw new RestoreImportUrlNotAllowedException(e.getMessage());
+    }
 
     if (isBlockedRestoreImportHost(host))
       throw new RestoreImportUrlNotAllowedException("Restore/import from private, loopback or link-local hosts is blocked. Enable '"

@@ -36,7 +36,7 @@ public class SQLFunctionGeoIntersects extends SQLFunctionGeoPredicate {
 
   @Override
   protected Boolean evaluate(final Shape geom1, final Shape geom2, final Object[] params) {
-    return geom1.relate(geom2) != SpatialRelation.DISJOINT;
+    return GeoUtils.relate(geom1, geom2) != SpatialRelation.DISJOINT;
   }
 
   @Override

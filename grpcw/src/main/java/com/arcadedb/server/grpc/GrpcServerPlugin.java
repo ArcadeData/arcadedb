@@ -94,6 +94,8 @@ public class GrpcServerPlugin implements ServerPlugin {
 
   // One for the standard and the xDS server: what it limits is the memory of the process
   private final    GrpcUnauthenticatedCallLimit unauthenticatedCallLimit;
+  // Also one for both servers, created with the first of them
+  private volatile GrpcUnauthenticatedConnectionLimit unauthenticatedConnectionLimit;
   private          ArcadeDBServer      arcadeServer;
   private volatile Server              grpcServer;
   private volatile Server              xdsServer;
@@ -260,12 +262,19 @@ public class GrpcServerPlugin implements ServerPlugin {
         port, GlobalConfiguration.GRPC_HOST.getKey());
   }
 
-  /** The limits of one connection, whoever opened it. */
-  void limitConnections(final NettyServerBuilder builder, final ContextConfiguration config) {
+  /** The limits of one connection, whoever opened it, and of the connections whose user is not known yet. */
+  synchronized void limitConnections(final NettyServerBuilder builder, final ContextConfiguration config) {
     builder.maxConnectionIdle(MAX_CONNECTION_IDLE_MINUTES, TimeUnit.MINUTES);
     final int maxConcurrentCalls = getConfigInt(config, GlobalConfiguration.GRPC_MAX_CONCURRENT_CALLS_PER_CONNECTION);
     if (maxConcurrentCalls > 0)
       builder.maxConcurrentCallsPerConnection(maxConcurrentCalls);
+
+    // Without users no call is ever authenticated
+    if (GrpcAuthInterceptor.isSecurityEnabled(arcadeServer.getSecurity())) {
+      if (unauthenticatedConnectionLimit == null)
+        unauthenticatedConnectionLimit = new GrpcUnauthenticatedConnectionLimit(config);
+      unauthenticatedConnectionLimit.install(builder);
+    }
   }
 
   // synchronized so the check-then-act initialization of the shared grpcService/healthManager fields stays thread-safe
@@ -667,6 +676,8 @@ public class GrpcServerPlugin implements ServerPlugin {
         xdsServer.shutdownNow();
     } finally {
       unauthenticatedCallLimit.close();
+      if (unauthenticatedConnectionLimit != null)
+        unauthenticatedConnectionLimit.close();
     }
   }
 
@@ -679,6 +690,10 @@ public class GrpcServerPlugin implements ServerPlugin {
 
   GrpcUnauthenticatedCallLimit getUnauthenticatedCallLimit() {
     return unauthenticatedCallLimit;
+  }
+
+  GrpcUnauthenticatedConnectionLimit getUnauthenticatedConnectionLimit() {
+    return unauthenticatedConnectionLimit;
   }
 
   /**

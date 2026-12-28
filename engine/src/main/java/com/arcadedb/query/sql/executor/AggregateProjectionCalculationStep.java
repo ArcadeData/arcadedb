@@ -68,8 +68,9 @@ public class AggregateProjectionCalculationStep extends ProjectionCalculationSte
   private       int                       rowCap;
   // THE GROUPS HELD, UNDER THE PER-OPERATION CAP AND THE HEAP BUDGET OF ALL THE QUERIES (ISSUES #8585, #8591)
   private final OperationHeapLimit        groupsLimit;
-  // #8591: THE PARTIAL AGGREGATIONS OF THE WORKERS OF A PARALLEL SCAN, SO A FAILURE CAN GIVE BACK WHAT THEY CHARGED
-  private final Queue<PartialAggregation> workerPartials = new ConcurrentLinkedQueue<>();
+  // #8591: THE PARTIAL AGGREGATIONS OF THE WORKERS OF A PARALLEL SCAN, SO A FAILURE CAN GIVE BACK WHAT THEY CHARGED. NOT
+  // PRIVATE ONLY FOR THE TESTS
+  final         Queue<PartialAggregation> workerPartials = new ConcurrentLinkedQueue<>();
 
   // #9402: A WORKER THAT HOLDS MORE THAN THIS MANY CHARGED BYTES FOLDS ITS GROUPS INTO sharedGroups AND STARTS OVER, SO THE
   // MEMORY OF A GROUP BY WITH MANY GROUPS IS ABOUT ONE COPY OF THE GROUPS PLUS ONE BOUNDED PARTIAL PER WORKER, NOT ONE
@@ -451,14 +452,24 @@ public class AggregateProjectionCalculationStep extends ProjectionCalculationSte
       return result;
 
     } finally {
-      // A NO-OP ON SUCCESS; ON A FAILURE IT GIVES BACK WHAT THE WORKERS CHARGED, THE ONES STILL STOPPING INCLUDED
-      for (final PartialAggregation partial : workerPartials)
-        partial.releaseHeap();
-      workerPartials.clear();
+      releaseWorkerPartials();
       exchange = null;
       if (context.isProfiling())
         cost += System.nanoTime() - begin;
     }
+  }
+
+  /**
+   * Gives back what the workers charged when the aggregation failed, the ones still stopping included; a no-op on success.
+   * <p>
+   * The queue is emptied with {@code poll()}, not iterated: a worker still stopping may add the shared groups while its own
+   * release waits for its monitor, and an iterator that already looked past that worker would miss them. A worker that registers
+   * later than this charges nothing: the scan interrupted it before, and it checks that before it aggregates its first batch.
+   */
+  void releaseWorkerPartials() {
+    PartialAggregation partial;
+    while ((partial = workerPartials.poll()) != null)
+      partial.releaseHeap();
   }
 
   /**
@@ -591,8 +602,12 @@ public class AggregateProjectionCalculationStep extends ProjectionCalculationSte
    * One worker's partial aggregation, on the worker's own copies of the expressions. Its groups are spread over
    * partitions by the hash of their key, the same way in every worker, so partition {@code p} of every worker can be
    * merged independently of the others.
+   * <p>
+   * The monitor of a partial guards its {@link #heapLimit} and {@link #heapReleased}, for the shared groups and the exchange too,
+   * which several workers charge. A worker that flushes takes the monitor of the shared groups inside its own, never the
+   * other way round.
    */
-  private final class PartialAggregation {
+  final class PartialAggregation {
     private final FilterByTypeStep[]           types;
     private final WhereClause[]                conditions;
     // NULL FOR THE GROUPS THE WORKERS FLUSH THEIRS INTO, WHICH EVALUATE NO ROW
@@ -635,6 +650,25 @@ public class AggregateProjectionCalculationStep extends ProjectionCalculationSte
     synchronized void releaseHeap() {
       heapReleased = true;
       heapLimit.release();
+    }
+
+    /**
+     * The shared groups: takes over what a worker charged for the groups it flushes here.
+     *
+     * @return false, taking nothing over, when the caller released these groups already - it would never give the charge back - or
+     * when the budget was switched on or off between the creations of the two
+     */
+    private synchronized boolean takeOverHeap(final OperationHeapLimit workerLimit) {
+      return !heapReleased && heapLimit.transferFrom(workerLimit);
+    }
+
+    /** The shared groups: gives back what was taken over for groups they held already, and asks the budget for the rest. */
+    private synchronized void giveBackDuplicates(final long bytes) {
+      if (heapReleased)
+        return;
+      heapLimit.release(bytes);
+      // WHAT THE WORKER HAD NOT REPORTED YET CAME ALONG WITH ITS CHARGE: THE BUDGET ANSWERS FOR IT NOW
+      heapLimit.settle();
     }
 
     /** Hands what this worker charged for its groups over to {@code holder}, which holds them now, and stops charging. */
@@ -854,29 +888,19 @@ public class AggregateProjectionCalculationStep extends ProjectionCalculationSte
      * ones that merged into groups the shared side held already are given back, so the query is never charged twice for
      * the same bytes nor free of them in between.
      */
-    private void flushToShared(final CommandContext context) {
-      PartialAggregation target = sharedGroups;
-      if (target == null)
-        synchronized (sharedGroupsLock) {
-          target = sharedGroups;
-          if (target == null) {
-            target = new PartialAggregation(types, conditions, null, partitions.length,
-                OperationHeapLimit.of(context, "groups", "GROUP BY"), groupOverhead);
-            workerPartials.add(target);
-            sharedGroups = target;
-          }
-        }
-
+    void flushToShared(final CommandContext context) {
+      final PartialAggregation target;
       final boolean transferred;
       synchronized (this) {
         if (heapReleased)
           // CANCELLED: THE GROUPS ARE DISCARDED WITH THE QUERY, AND THE CHARGE IS GIVEN BACK BY THE CALLER
           return;
-        synchronized (target.heapLimit) {
-          transferred = target.heapLimit.transferFrom(heapLimit);
-        }
-        // NOT TRANSFERRED ONLY WHEN THE BUDGET WAS SWITCHED ON OR OFF BETWEEN THE CREATIONS OF THE TWO: THE WORKER CHARGED
-        // NOTHING THE SHARED SIDE COULD TAKE OVER, SO IT HAS NOTHING TO GIVE BACK FOR THE DUPLICATES EITHER
+        // CREATED UNDER THIS MONITOR: THE CALLER HAS NOT RELEASED THIS WORKER YET, SO IT STILL MEETS THE NEW TARGET IN
+        // workerPartials AFTER IT (releaseWorkerPartials())
+        target = sharedGroups(context);
+        transferred = target.takeOverHeap(heapLimit);
+        // NOT TRANSFERRED: THE SHARED SIDE HOLDS NO CHARGE FOR THIS WORKER'S GROUPS, SO IT HAS NOTHING TO GIVE BACK FOR THE
+        // DUPLICATES EITHER
         if (!transferred)
           heapLimit.release();
       }
@@ -893,15 +917,27 @@ public class AggregateProjectionCalculationStep extends ProjectionCalculationSte
       }
       groupCount = 0;
       if (transferred)
-        synchronized (target.heapLimit) {
-          target.heapLimit.release(duplicateBytes[0]);
-          // WHAT THE WORKER HAD NOT REPORTED YET CAME ALONG WITH ITS CHARGE: THE BUDGET ANSWERS FOR IT NOW
-          target.heapLimit.settle();
-        }
+        target.giveBackDuplicates(duplicateBytes[0]);
       // THE SAME CONVENTION AS THE FINAL CHECK: checkGroupCount(n) ASKS FOR n + 1, SO PASSING THE COUNT MINUS ONE CHECKS THE
       // COUNT. A FAILURE HERE LEAVES THE STEP TO RELEASE EVERY CHARGE: THE TARGET IS IN workerPartials, AND THE WORKER'S
       // GROUPS ARE DISCARDED WITH THE QUERY
       checkGroupCount(sharedGroupCount.addAndGet(adopted) - 1);
+    }
+
+    /** The groups the workers flush theirs into, created by the first one that does. */
+    private PartialAggregation sharedGroups(final CommandContext context) {
+      PartialAggregation target = sharedGroups;
+      if (target == null)
+        synchronized (sharedGroupsLock) {
+          target = sharedGroups;
+          if (target == null) {
+            target = new PartialAggregation(types, conditions, null, partitions.length,
+                OperationHeapLimit.of(context, "groups", "GROUP BY"), groupOverhead);
+            workerPartials.add(target);
+            sharedGroups = target;
+          }
+        }
+      return target;
     }
   }
 

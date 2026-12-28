@@ -37,6 +37,9 @@ import java.util.Map;
  * @author Luca Garulli (l.garulli--(at)--arcadedata.com)
  */
 public class SparseVector {
+  /** The most dimensions {@link #toDense()} expands: the dense array takes 4 bytes for each of them. */
+  public static final int MAX_DENSE_DIMENSIONS = 10_000_000;
+
   private final Map<Integer, Float> values;
   private final int                 dimensions;
 
@@ -137,8 +140,13 @@ public class SparseVector {
 
   /**
    * Convert to dense float array.
+   *
+   * @throws CommandSQLParsingException when the dimensions are more than {@link #MAX_DENSE_DIMENSIONS}
    */
   public float[] toDense() {
+    if (dimensions > MAX_DENSE_DIMENSIONS)
+      throw new CommandSQLParsingException(
+          "Sparse vector dimensions exceed the maximum allowed for a dense vector (" + MAX_DENSE_DIMENSIONS + "): " + dimensions);
     final float[] dense = new float[dimensions];
     for (final Map.Entry<Integer, Float> entry : values.entrySet()) {
       dense[entry.getKey()] = entry.getValue();

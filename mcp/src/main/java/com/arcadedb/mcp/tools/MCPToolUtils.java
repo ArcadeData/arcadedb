@@ -33,6 +33,7 @@ import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.mcp.MCPToolArgumentException;
 import com.arcadedb.query.QueryEngine;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
@@ -374,7 +375,7 @@ public class MCPToolUtils {
    * {@code MERGE ... SET} yields {@code {CREATE, UPDATE}}, so both insert and update must be allowed. Values are
    * supplied through {@code params} as bound parameters; identifiers must already be quoted by the caller. The
    * command runs inside a transaction and each result row is serialized with the same configuration the other
-   * write/read tools use.
+   * write/read tools use. With reads denied the reply carries the count of the rows and none of them.
    */
   public static JSONObject executeParameterizedWrite(final Database database, final String cypher,
       final Map<String, Object> params, final MCPPermissions permissions, final ResponseHeap heap) {
@@ -387,14 +388,39 @@ public class MCPToolUtils {
         .setUseCollectionSize(false)
         .setUseCollectionSizeForEdges(false);
 
+    final boolean withRecords = permissions.isAllowReads();
+    final long[] affected = new long[1];
     final JSONArray records = collectInTransaction(database, heap, attemptRecords -> {
       try (final ResultSet resultSet = database.command("cypher", cypher, params)) {
-        while (resultSet.hasNext())
-          attemptRecords.put(serializer.serializeResult(database, resultSet.next(), heap.encodingBudget(database)));
+        if (withRecords)
+          while (resultSet.hasNext())
+            attemptRecords.put(serializer.serializeResult(database, resultSet.next(), heap.encodingBudget(database)));
+        else
+          affected[0] = countAffected(resultSet, false, Integer.MAX_VALUE);
       }
     });
 
-    return new JSONObject().put("records", records).put("count", records.length());
+    return new JSONObject().put("records", records).put("count", withRecords ? records.length() : affected[0]);
+  }
+
+  /**
+   * How much a write affected, for a reply that carries no record: the number of rows the statement answered with, except where a
+   * row only states a count ({@code UPDATE} and {@code DELETE} with no {@code RETURN}), which is that count.
+   *
+   * @param acknowledgementOnly whether the rows only acknowledge the write ({@code AnalyzedQuery.returnsAcknowledgementOnly()}):
+   *                            a {@code count} property of any other row is data of the caller's and is not read
+   * @param limit               how many rows to read at most, as for a reply that carries them
+   */
+  static long countAffected(final ResultSet resultSet, final boolean acknowledgementOnly, final int limit) {
+    long affected = 0;
+    for (int rows = 0; rows < limit && resultSet.hasNext(); rows++) {
+      final Result row = resultSet.next();
+      if (acknowledgementOnly && !row.isElement() && row.getProperty("count") instanceof Number count)
+        affected += count.longValue();
+      else
+        ++affected;
+    }
+    return affected;
   }
 
   /**

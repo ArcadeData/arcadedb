@@ -150,7 +150,7 @@ final class MatchStepBuilder {
     // A relationship variable named by two patterns of this clause is a relationship that would be in the row twice, which
     // relationship uniqueness forbids: the clause cannot match, and answers no row (issue #13867). Decided here, before any
     // scan is built, rather than by binding the variable again in the second pattern, which answered the same edge twice.
-    // CypherExecutionPlanner.legacyRoute() keeps such a clause off the optimizer, so this is its only plan.
+    // The optimizer decides it alike (CypherOptimizer).
     final String repeatedRelationshipVariable = matchClause.unsatisfiableRepeatedRelationshipVariable();
     if (repeatedRelationshipVariable != null)
       return buildUnsatisfiableMatchStep(matchClause, UnsatisfiableMatchStep.repeatedRelationshipVariable(repeatedRelationshipVariable,

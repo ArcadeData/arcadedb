@@ -940,6 +940,18 @@ public interface HAServerPlugin extends ServerPlugin {
   }
 
   /**
+   * Returns once the security documents this node holds include every change it knows to be committed, and throws when
+   * they do not within a bounded time. Asked before each document of a cluster security seed is read: a seed submits
+   * whole documents, so it must carry the committed ones. Unlike {@link #awaitLocalApply()} it is not best effort.
+   * Default is a no-op, for an implementation whose nodes have no log to apply.
+   *
+   * @throws NeedRetryException when the documents cannot be seeded from this node now
+   */
+  default void requireCurrentSecurityDocuments() {
+    // No-op by default; Raft implementation overrides.
+  }
+
+  /**
    * Creates {@code databaseName} on every node through the replicated log, and returns once THIS node has it (issue #11848).
    * <p>
    * Log first, files second: the entry is submitted before any node creates the database, and its apply creates it on every

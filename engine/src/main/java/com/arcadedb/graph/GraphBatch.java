@@ -1588,7 +1588,7 @@ public class GraphBatch implements AutoCloseable {
 
     for (int p = 0; p < propCount; p++) {
       names[p] = (String) props[p * 2];
-      dictIds[p] = dictionary.getIdByName(names[p], true);
+      dictIds[p] = dictionary.getIdByNameForRecord(names[p]);
       final Property schemaProp = edgeType.getPropertyIfExists(names[p]);
       if (schemaProp != null)
         types[p] = schemaProp.getType().getBinaryType();

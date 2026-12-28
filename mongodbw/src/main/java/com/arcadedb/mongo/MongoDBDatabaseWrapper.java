@@ -57,6 +57,7 @@ import de.bwaldvogel.mongo.backend.QueryParameters;
 import de.bwaldvogel.mongo.backend.QueryResult;
 import de.bwaldvogel.mongo.backend.Utils;
 import de.bwaldvogel.mongo.backend.aggregation.Aggregation;
+import de.bwaldvogel.mongo.backend.aggregation.stage.AggregationStage;
 import de.bwaldvogel.mongo.backend.aggregation.stage.ProjectStage;
 import de.bwaldvogel.mongo.bson.BsonRegularExpression;
 import de.bwaldvogel.mongo.bson.Decimal128;
@@ -76,6 +77,7 @@ import java.security.SecureRandom;
 import java.time.temporal.Temporal;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
 import java.util.function.UnaryOperator;
@@ -253,7 +255,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       new Route("insert", (wrapper, channel, document, opLog, quota) -> wrapper.insertDocument(document)),
       new Route("delete", (wrapper, channel, document, opLog, quota) -> wrapper.deleteDocuments(document)),
       new Route("update", (wrapper, channel, document, opLog, quota) -> wrapper.updateDocuments(document)),
-      new Route("aggregate", (wrapper, channel, document, opLog, quota) -> wrapper.aggregateCollection(document, opLog, quota)),
+      new Route("aggregate", (wrapper, channel, document, opLog, quota) -> wrapper.aggregateCollection(channel, document, opLog, quota)),
       new Route("createIndexes", (wrapper, channel, document, opLog, quota) -> wrapper.createIndexes(document)));
 
   private static Map<String, Route> routes(final Route... routes) {
@@ -509,7 +511,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     };
   }
 
-  private Document aggregateCollection(final Document document, final Oplog oplog, final long quota) throws MongoServerException {
+  private Document aggregateCollection(final Channel channel, final Document document, final Oplog oplog, final long quota)
+      throws MongoServerException {
     final String collectionName = document.get("aggregate").toString();
     // a stage this database cannot run is refused before the collection or any document is looked at, so the answer is the same whether
     // the collection exists or not, and a stage nested in a $facet or in the pipeline of a $lookup is refused as one at the top is
@@ -532,21 +535,37 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     final MongoCollection<Long> collection = getCollection(collectionName);
 
     // an array cannot hold a missing value: where mongod writes a null for one, the expression is told to before the library runs it
-    final List<Document> pipeline = MongoMissingValues.nullWhereAnArrayTakesMissing(boundedPipeline(document.get("pipeline")));
+    final MongoPipelineLimits limits = new MongoPipelineLimits(database);
+    final List<Document> pipeline = limits.bounded(
+        MongoMissingValues.nullWhereAnArrayTakesMissing(boundedPipeline(document.get("pipeline"))));
     if (!pipeline.isEmpty()) {
       final Document changeStream = (Document) pipeline.getFirst().get("$changeStream");
       if (changeStream != null) {
         final Aggregation aggregation = Aggregation.fromPipeline(pipeline.subList(1, pipeline.size()), plugin, this, collection,
             oplog);
         aggregation.validate(document);
+        limits.detach();
+        // each event is a document of its own for the limits of the expressions
+        aggregation.getStages().addFirst(new AggregationStage() {
+          @Override
+          public String name() {
+            return "$changeStream";
+          }
+
+          @Override
+          public Stream<Document> apply(final Stream<Document> events) {
+            return events.peek(event -> limits.nextDocument());
+          }
+        });
         return commandChangeStreamPipeline(document, oplog, collectionName, changeStream, aggregation);
       }
     }
     final Aggregation aggregation = Aggregation.fromPipeline(pipeline, plugin, this, collection, oplog);
     aggregation.validate(document);
+    limits.watch(MongoClientWatch.of(channel));
 
     // THE PIPELINE RUNS OVER EVERY DOCUMENT: THE QUOTA CAPS THE DOCUMENTS IT ANSWERS
-    return firstBatchCursorResponse(collectionName, "firstBatch", computeResult(aggregation, pipeline, collection, oplog, quota), 0);
+    return firstBatchCursorResponse(collectionName, "firstBatch", computeResult(aggregation, pipeline, collection, oplog, quota, limits), 0);
   }
 
   /**
@@ -564,14 +583,14 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * the answer they end in. The pipeline runs over every document: only the answer is cut at the quota.
    */
   private List<Document> computeResult(final Aggregation aggregation, final List<Document> pipeline, final MongoCollection<?> collection,
-      final Oplog oplog, final long quota) {
+      final Oplog oplog, final long quota, final MongoPipelineLimits limits) {
     // a malformed $match or $sort is refused before any document is read, as mongod refuses it when it parses the pipeline
     validateStages(pipeline);
 
     final OperationHeapLimit heap = MongoResultHeap.of(database, "MongoDB aggregation");
     final Stream<Document> input = collection.queryAllAsStream();
     try {
-      final Stream<Document> stream = runPipeline(input, pipeline, aggregation, collection, oplog, heap, null);
+      final Stream<Document> stream = runPipeline(input, pipeline, aggregation, collection, oplog, heap, limits, null);
 
       final boolean computes = MongoMissingValues.computesValues(pipeline);
       final List<Document> result = new ArrayList<>();
@@ -588,6 +607,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     } finally {
       // the list is the answer by now: the limits count what a query buffers, not a reply on its way out
       heap.release();
+      limits.release();
       input.close();
     }
   }
@@ -647,10 +667,13 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    *                  documents of its own (an inclusion, a group, a new root) is given them back, for the stages after it
    */
   private Stream<Document> runPipeline(final Stream<Document> input, final List<Document> pipeline, final Aggregation whole,
-      final MongoCollection<?> collection, final Oplog oplog, final OperationHeapLimit heap, final Document variables) {
+      final MongoCollection<?> collection, final Oplog oplog, final OperationHeapLimit heap, final MongoPipelineLimits limits,
+      final Document variables) {
     final boolean libraryMatch = variables != null;
     final boolean bound = variables != null && !variables.isEmpty();
-    Stream<Document> stream = input;
+    // what the $lookup stages of this pipeline attach to the document they are at
+    final OperationHeapLimit attached = heap.child("MongoDB aggregation $lookup");
+    Stream<Document> stream = nextDocuments(input, limits, attached);
     List<Document> segment = new ArrayList<>();
     // whether a stage was run here: the library then runs what is left of the pipeline, and no longer the whole of it
     boolean split = false;
@@ -666,7 +689,17 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         stream = runSegment(segment, stream, collection, oplog);
         segment = new ArrayList<>();
         split = true;
-        stream = joined(stream, lookup, oplog, heap);
+        stream = joined(stream, lookup, oplog, heap, attached, limits);
+      } else if (fieldLookupOf(stage) instanceof Document onField) {
+        stream = runSegment(segment, stream, collection, oplog);
+        segment = new ArrayList<>();
+        split = true;
+        stream = joinedOnField(stream, onField, attached);
+      } else if (sampleSizeOf(stage) >= 0) {
+        stream = runSegment(segment, stream, collection, oplog);
+        segment = new ArrayList<>();
+        split = true;
+        stream = nextDocuments(sampled(stream, sampleSizeOf(stage), heap), limits, attached);
       } else if (!libraryMatch && stage.size() == 1 && stage.get("$match") instanceof Document query) {
         stream = runSegment(segment, stream, collection, oplog);
         segment = new ArrayList<>();
@@ -687,14 +720,14 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
           // a mutable list, as the library answers: its bytes are counted with the answer, the one document that holds it
           final List<Document> answered = new ArrayList<>();
           // the branches share the documents: no stage changes the ones it reads (an $addFields copies what it writes into)
-          runPipeline(held.stream(), stages, null, collection, oplog, heap, variables).forEach(document -> {
+          runPipeline(held.stream(), stages, null, collection, oplog, heap, limits, variables).forEach(document -> {
             // the variables of a lookup are no fields of the documents a branch answers
             answered.add(bound ? withoutVariables(document, variables) : document);
             heap.check(answered.size());
           });
           answer.put(branch.getKey(), answered);
         }
-        stream = Stream.of(answer);
+        stream = nextDocuments(Stream.of(answer), limits, attached);
       } else if (stage.size() == 1 && stage.containsKey("$sortByCount")) {
         stream = runSegment(segment, stream, collection, oplog);
         segment = new ArrayList<>();
@@ -703,12 +736,24 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         final Document group = new Document("_id", stage.get("$sortByCount")).append("count", new Document("$sum", 1));
         final Document order = new Document("count", -1).append("_id", 1);
         stream = runPipeline(stream, List.of(new Document("$group", group), new Document("$sort", order)), null, collection, oplog, heap,
-            variables);
+            limits, variables);
       } else if (groupOf(stage) instanceof MongoGroupStage group) {
         stream = runSegment(segment, stream, collection, oplog);
         segment = new ArrayList<>();
         split = true;
-        stream = group.apply(stream, heap);
+        stream = nextDocuments(group.apply(stream, heap, limits), limits, attached);
+      } else if (libraryMatch && sortOf(stage) != null) {
+        // the sort of the pipeline of a $lookup is the library's, and holds its documents all the same
+        stream = runSegment(segment, stream, collection, oplog);
+        segment = new ArrayList<>();
+        split = true;
+        stream = nextDocuments(runSegment(List.of(stage), heldBy(stream, heap), collection, oplog), limits, attached);
+      } else if (stage.size() == 1 && stage.containsKey("$unwind")) {
+        segment.add(stage);
+        // each document it makes is evaluated on its own
+        stream = nextDocuments(runSegment(segment, stream, collection, oplog), limits, attached);
+        segment = new ArrayList<>();
+        split = true;
       } else {
         final Document sort = libraryMatch ? null : sortOf(stage);
         if (sort != null) {
@@ -717,7 +762,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
           stream = runSegment(segment, stream, collection, oplog);
           segment = new ArrayList<>();
           split = true;
-          stream = sortedBy(heldBy(stream, heap), new MongoSortOrder(sort));
+          stream = nextDocuments(sortedBy(heldBy(stream, heap), new MongoSortOrder(sort)), limits, attached);
         } else
           segment.add(stage);
       }
@@ -729,6 +774,86 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       }
     }
     return split || whole == null ? runSegment(segment, stream, collection, oplog) : whole.runStagesAsStream(stream);
+  }
+
+  /**
+   * {@code stream} with what is counted for one document started again at each: a document evaluated by the stages that follow.
+   */
+  private static Stream<Document> nextDocuments(final Stream<Document> stream, final MongoPipelineLimits limits,
+      final OperationHeapLimit attached) {
+    return stream.peek(document -> {
+      limits.nextDocument();
+      attached.release();
+    });
+  }
+
+  /** The options of a {@code $lookup} on a field, or {@code null}: for another stage, and for one the library refuses. */
+  private static Document fieldLookupOf(final Document stage) {
+    return stage.size() == 1 && stage.get("$lookup") instanceof Document options && !options.containsKey("pipeline")
+        && options.get("from") instanceof String && options.get("localField") instanceof String
+        && options.get("foreignField") instanceof String && options.get("as") instanceof String ? options : null;
+  }
+
+  /**
+   * The documents of {@code stream}, each with the documents of the collection a {@code $lookup} joins on a field, as the library's
+   * stage joins them, but counted against {@code attached} as they are read.
+   */
+  private Stream<Document> joinedOnField(final Stream<Document> stream, final Document options, final OperationHeapLimit attached) {
+    final MongoCollection<?> from = resolveCollection((String) options.get("from"), false);
+    final String localField = (String) options.get("localField");
+    final String foreignField = (String) options.get("foreignField");
+    final String as = (String) options.get("as");
+
+    return stream.map(document -> {
+      final List<Document> joined = new ArrayList<>();
+      if (from != null)
+        lookupValue(from, foreignField, Utils.getSubdocumentValue(document, localField), joined, attached);
+      final Document result = document.clone();
+      result.put(as, joined);
+      return result;
+    });
+  }
+
+  private static void lookupValue(final MongoCollection<?> from, final String foreignField, final Object value,
+      final List<Document> joined, final OperationHeapLimit attached) {
+    if (value instanceof List<?> values) {
+      for (final Object item : values)
+        lookupValue(from, foreignField, item, joined, attached);
+    } else
+      from.handleQueryAsStream(new Document(foreignField, value)).forEach(found -> {
+        joined.add(found);
+        MongoResultHeap.add(attached, joined.size(), found);
+      });
+  }
+
+  /** The size of a {@code $sample} stage, or -1: for another stage, and for one the library refuses. */
+  private static int sampleSizeOf(final Document stage) {
+    return stage.size() == 1 && stage.get("$sample") instanceof Document options && options.get("size") instanceof Number size
+        && size.intValue() >= 0 ? size.intValue() : -1;
+  }
+
+  /**
+   * {@code size} documents of {@code stream} picked at random, in random order. The stream is read here, to its end, and only the
+   * documents picked so far are held, each counted against {@code heap} when the sample takes one more.
+   */
+  private static Stream<Document> sampled(final Stream<Document> stream, final int size, final OperationHeapLimit heap) {
+    final List<Document> sample = new ArrayList<>();
+    final long[] seen = { 0L };
+    stream.forEachOrdered(document -> {
+      ++seen[0];
+      if (sample.size() < size) {
+        sample.add(document);
+        MongoResultHeap.add(heap, sample.size(), document);
+      } else {
+        final long slot = ThreadLocalRandom.current().nextLong(seen[0]);
+        if (slot < size) {
+          heap.replace(sample.get((int) slot), document);
+          sample.set((int) slot, document);
+        }
+      }
+    });
+    Collections.shuffle(sample, ThreadLocalRandom.current());
+    return sample.stream();
   }
 
   /**
@@ -752,7 +877,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * @param options the options of the stage, which the library has validated
    */
   private Stream<Document> joined(final Stream<Document> stream, final Document options, final Oplog oplog,
-      final OperationHeapLimit heap) {
+      final OperationHeapLimit heap, final OperationHeapLimit attached, final MongoPipelineLimits limits) {
     final MongoCollection<?> from = resolveCollection((String) options.get("from"), false);
     final String as = (String) options.get("as");
     final Document let = options.get("let") instanceof Document variables ? variables : new Document();
@@ -781,7 +906,14 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         variables.put(names[v], value instanceof Missing ? new Document() : new Document("v", value));
       }
       final Document result = document.clone();
-      result.put(as, from == null ? new ArrayList<>() : joinedWith(from, stages.getFirst(), variables, oplog, heap));
+      // the pipeline evaluates documents of its own: the count of this one is taken back afterwards
+      final MongoPipelineLimits.Mark mark = limits.mark();
+      final List<Document> answered =
+          from == null ? new ArrayList<>() : joinedWith(from, stages.getFirst(), variables, oplog, heap, limits);
+      limits.restore(mark);
+      for (int d = 0; d < answered.size(); d++)
+        MongoResultHeap.add(attached, d + 1L, answered.get(d));
+      result.put(as, answered);
       return result;
     });
   }
@@ -794,13 +926,16 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * @param heap      the limits of the command: what the stages of the pipeline hold is counted against them until the join is done
    */
   private List<Document> joinedWith(final MongoCollection<?> from, final List<Document> stages, final Document variables,
-      final Oplog oplog, final OperationHeapLimit heap) {
+      final Oplog oplog, final OperationHeapLimit heap, final MongoPipelineLimits limits) {
     final OperationHeapLimit held = heap.child("MongoDB aggregation");
     final Stream<Document> input = from.queryAllAsStream();
     try {
       final Stream<Document> bound = variables.isEmpty() ? input : input.map(document -> withVariables(document, variables));
       final List<Document> result = new ArrayList<>();
-      runPipeline(bound, stages, null, from, oplog, held, variables).forEach(document -> result.add(withoutVariables(document, variables)));
+      runPipeline(bound, stages, null, from, oplog, held, limits, variables).forEach(document -> {
+        result.add(withoutVariables(document, variables));
+        held.check(result.size());
+      });
       return result;
     } catch (final MongoServerError e) {
       throw planExecutorError(e);
@@ -1847,10 +1982,12 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     final List<Document> upserted = new ArrayList<>();
     int n = 0;
     int modified = 0;
+    // the arrays an update pads are held by the transaction until it ends
+    final OperationHeapLimit padding = MongoResultHeap.of(database, "MongoDB update");
     final OwnTransaction tx = OwnTransaction.begin((DatabaseInternal) database);
     try {
       for (int i = from; i < to; i++) {
-        final UpdateCount updated = executeUpdateStatement(collectionName, updates.get(i), i, budget, upserted, locked);
+        final UpdateCount updated = executeUpdateStatement(collectionName, updates.get(i), i, budget, upserted, locked, padding);
         n += updated.matched();
         modified += updated.modified();
       }
@@ -1858,6 +1995,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       return new Applied(n, modified, upserted);
     } finally {
       tx.rollbackIfMine();
+      padding.release();
     }
   }
 
@@ -1867,7 +2005,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * holds the collection's lock: without it nothing is read or written, the statement is only validated.
    */
   private UpdateCount executeUpdateStatement(final String collectionName, final Document statement, final int index,
-      final MongoFilter.RegexBudget budget, final List<Document> upserted, final boolean locked) {
+      final MongoFilter.RegexBudget budget, final List<Document> upserted, final boolean locked, final OperationHeapLimit padding) {
     final Document q = (Document) statement.get("q");
     final Document u = updateOf(statement.get("u"));
     final boolean multi = Utils.isTrue(statement.get("multi"));
@@ -1877,12 +2015,12 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       throw new MongoServerError(ErrorCode.FailedToParse.getValue(), ErrorCode.FailedToParse.getName(),
           "multi update is not supported for replacement-style update");
 
-    final UpdateCount updated = executeUpdate(collectionName, q, u, multi, budget, locked);
+    final UpdateCount updated = executeUpdate(collectionName, q, u, multi, budget, locked, padding);
 
     // only a filter that matched nothing upserts: a match whose update a listener vetoed is not "no match", or the upsert would insert
     // a second document for it (issue #9974)
     if (updated.matched() == 0 && upsert) {
-      final Object id = executeUpsert(collectionName, q, u);
+      final Object id = executeUpsert(collectionName, q, u, padding);
       // a create a BeforeRecordCreateListener vetoed upserted nothing (issue #9974)
       if (id != UPSERT_VETOED) {
         final Document upDoc = new Document("index", index);
@@ -1994,7 +2132,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   }
 
   private UpdateCount executeUpdate(final String collectionName, final Document q, final Document u, final boolean multi,
-      final MongoFilter.RegexBudget budget, final boolean locked) {
+      final MongoFilter.RegexBudget budget, final boolean locked, final OperationHeapLimit padding) {
     // built first: an invalid filter is an error whether or not the collection exists
     final MongoFilter filter = new MongoFilter(database, q, budget);
     // so is an invalid update, whether or not a document would be updated (issue #12070)
@@ -2008,7 +2146,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     // the answer is exact for any shape of data): only there can an update that leaves a document as it was be told from one that
     // changed it, and skip the write (issue #11445). An update without a filter used to be one SQL UPDATE, which answered every
     // matched record as modified and applied the operators with semantics of its own (SQL "+=" concatenated a string, issue #12070)
-    return executeUpdateOnRecords(collectionName, filter, u, multi);
+    return executeUpdateOnRecords(collectionName, filter, u, multi, padding);
   }
 
   /**
@@ -2107,7 +2245,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     return new MongoServerError(IMMUTABLE_FIELD, "ImmutableField", "Performing an update on the path '_id' would modify the immutable field '_id'");
   }
 
-  private UpdateCount executeUpdateOnRecords(final String collectionName, final MongoFilter filter, final Document u, final boolean multi) {
+  private UpdateCount executeUpdateOnRecords(final String collectionName, final MongoFilter filter, final Document u, final boolean multi,
+      final OperationHeapLimit padding) {
     // collect the RIDs first (the records are modified while the result set would still be open on them), and load each record
     // in turn: only identities are held on the heap, not every matching document. An update of one record selects again, a few times,
     // when its candidate stopped matching since the selection while another record still matches. A candidate that still matched
@@ -2115,14 +2254,14 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     UpdateCount count = UpdateCount.NONE;
     for (int attempt = 0; attempt < (multi ? 1 : SINGLE_RECORD_ATTEMPTS); attempt++) {
       final List<RID> rids = filter.select(database, collectionName, multi ? 0 : 1);
-      count = updateRecords(rids, filter, u);
+      count = updateRecords(rids, filter, u, padding);
       if (count.matched() > 0 || rids.isEmpty())
         break;
     }
     return count;
   }
 
-  private UpdateCount updateRecords(final List<RID> rids, final MongoFilter filter, final Document u) {
+  private UpdateCount updateRecords(final List<RID> rids, final MongoFilter filter, final Document u, final OperationHeapLimit padding) {
     final boolean replacement = isReplacement(u);
     // the top-level properties the operators touch: only their values can change
     final String[] touched = replacement ? null : touchedProperties(u);
@@ -2164,7 +2303,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         final Object[] before = new Object[touched.length];
         for (int i = 0; i < touched.length; i++)
           before[i] = record.getIfPresent(touched[i], ABSENT);
-        applyOperatorsToDocument(record, u);
+        applyOperatorsToDocument(record, u, new ArrayWrites(padding));
         // an _id set to the value it has is not rewritten in the form the client sent it
         if (storedId != null)
           record.set("_id", storedId);
@@ -2258,7 +2397,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * @return the {@code _id} of the document inserted, which may legitimately be {@code null}, or {@link #UPSERT_VETOED} when a
    * {@code BeforeRecordCreateListener} refused it
    */
-  private Object executeUpsert(final String collectionName, final Document q, final Document u) {
+  private Object executeUpsert(final String collectionName, final Document q, final Document u, final OperationHeapLimit padding) {
     // first: a filter mongod cannot infer the document from is refused (a statement error) before anything is created
     final Document seed = upsertSeed(q);
     final MutableDocument record = database.newDocument(database.getSchema().getOrCreateDocumentType(collectionName).getName());
@@ -2266,12 +2405,14 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     // Seed the new document with what the filter's equalities infer, as mongod does (issue #12071): a dotted path makes the embedded
     // documents on its way. A replacement takes the _id alone from the filter, its own fields are the whole document.
     final boolean replacement = isReplacement(u);
+    // the paths of the filter and the ones of the update write into one document
+    final ArrayWrites writes = new ArrayWrites(padding);
     for (final Map.Entry<String, Object> entry : seed.entrySet()) {
       final String path = entry.getKey();
       final boolean id = "_id".equals(path);
       if (replacement && !id)
         continue;
-      setPath(record, path, id ? idValue(entry.getValue()) : toMapValue(entry.getValue()));
+      setPath(record, path, id ? idValue(entry.getValue()) : toMapValue(entry.getValue()), writes);
     }
 
     if (replacement) {
@@ -2281,7 +2422,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         record.set(entry.getKey(), MongoBsonValues.toStored(entry.getKey(), entry.getValue()));
       }
     } else
-      applyOperatorsToDocument(record, u);
+      applyOperatorsToDocument(record, u, writes);
 
     // has(), not get() == null: an explicit "_id": null in the filter/update is a legal (if unusual) BSON _id and
     // must be preserved, whereas a genuinely absent _id needs one generated.
@@ -2422,7 +2563,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * Applies the update operators to a record, in the order they are given: {@link #checkUpdate} has refused two of them on the same
    * path, so the order cannot change the result.
    */
-  private void applyOperatorsToDocument(final MutableDocument record, final Document u) {
+  private void applyOperatorsToDocument(final MutableDocument record, final Document u, final ArrayWrites writes) {
     // Asked of the document as it is stored, before any operator: an update that sets an element past the end of an array fills the
     // ones in between with nulls, and another path of the same update may go through one of those
     for (final String op : new String[] { "$set", "$inc" })
@@ -2436,18 +2577,19 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       switch (op) {
       case "$set" -> {
         for (final Map.Entry<String, Object> f : operand.entrySet())
-          setPath(record, f.getKey(), "_id".equals(f.getKey()) ? idValue(f.getValue()) : toMapValue(f.getValue()));
+          setPath(record, f.getKey(), "_id".equals(f.getKey()) ? idValue(f.getValue()) : toMapValue(f.getValue()), writes);
       }
       case "$unset" -> {
         for (final String f : operand.keySet())
-          unsetPath(record, f);
+          unsetPath(record, f, writes);
       }
       case "$inc" -> {
         for (final Map.Entry<String, Object> f : operand.entrySet()) {
           final Object current = getPath(record, f.getKey());
           final Number delta = (Number) f.getValue();
           // toStored: a Decimal128 delta added to a missing field is a Number that must still become a DECIMAL
-          setPath(record, f.getKey(), MongoBsonValues.toStored(current == MISSING ? delta : inc(current, delta, record, f.getKey())));
+          setPath(record, f.getKey(), MongoBsonValues.toStored(current == MISSING ? delta : inc(current, delta, record, f.getKey())),
+              writes);
         }
       }
       default -> throw new UnsupportedOperationException("Unsupported update operator '" + op + "'");
@@ -2469,16 +2611,63 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   }
 
   /**
+   * What the dotted paths of the operators write into one document: the nulls they pad its arrays with, held to
+   * {@link #MAX_ARRAY_PADDING} for all the paths together, and the maps and lists they have copied, each copied once whatever the
+   * number of paths that go through it.
+   */
+  private static final class ArrayWrites {
+    /** Charged with the bytes of the padding: the transaction holds the arrays of every document it writes. */
+    private final OperationHeapLimit heap;
+    private       int                padded;
+    /** The containers of the document that are copies of these writes, by identity; allocated at the first one. */
+    private       Set<Object>        copies;
+
+    private ArrayWrites(final OperationHeapLimit heap) {
+      this.heap = heap;
+    }
+
+    private void pad(final String field, final int nulls) {
+      if (nulls > MAX_ARRAY_PADDING - padded)
+        throw new MongoServerError(ErrorCode.BadValue.getValue(), ErrorCode.BadValue.getName(),
+            "Cannot create field '" + field + "' in an array: the arrays of a document would be padded with more than "
+                + MAX_ARRAY_PADDING + " nulls");
+      padded += nulls;
+      heap.charge((long) nulls * Long.BYTES);
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Object> writable(final List<?> list) {
+      if (copies != null && copies.contains(list))
+        return (List<Object>) list;
+      return copied(new ArrayList<>(list));
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<Object, Object> writableEmbedded(final Object container) {
+      if (copies != null && copies.contains(container))
+        return (Map<Object, Object>) container;
+      return copied(copyOfEmbedded(container));
+    }
+
+    private <T> T copied(final T copy) {
+      if (copies == null)
+        copies = Collections.newSetFromMap(new IdentityHashMap<>());
+      copies.add(copy);
+      return copy;
+    }
+  }
+
+  /**
    * Sets a value on a possibly dotted path, creating the embedded documents on the way like MongoDB's {@code $set}. An embedded
    * map of the record is never modified in place: it is copied, so the record sees a changed property.
    */
-  private static void setPath(final MutableDocument record, final String path, final Object value) {
+  private static void setPath(final MutableDocument record, final String path, final Object value, final ArrayWrites writes) {
     final int dot = path.indexOf('.');
     if (dot < 0)
       record.set(path, value);
     else {
       final String head = path.substring(0, dot);
-      record.set(head, setNested(record.get(head), path, dot + 1, value));
+      record.set(head, setNested(record.get(head), path, dot + 1, value, writes));
     }
   }
 
@@ -2486,8 +2675,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * Sets {@code value} at the fields of {@code path} from offset {@code from}: the path is read in place, never copied from field to
    * field.
    */
-  @SuppressWarnings("unchecked")
-  private static Object setNested(final Object container, final String path, final int from, final Object value) {
+  private static Object setNested(final Object container, final String path, final int from, final Object value,
+      final ArrayWrites writes) {
     final int dot = path.indexOf('.', from);
     final String head = dot < 0 ? path.substring(from) : path.substring(from, dot);
 
@@ -2496,21 +2685,24 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       if (index > MAX_ARRAY_PADDING)
         throw new MongoServerError(ErrorCode.BadValue.getValue(), ErrorCode.BadValue.getName(),
             "Cannot create field '" + head + "' in an array: the index is too large");
-      final List<Object> copy = new ArrayList<>(list);
+      // counted before the nulls are allocated
+      if (index > list.size())
+        writes.pad(head, index - list.size());
+      final List<Object> copy = writes.writable(list);
       while (copy.size() <= index)
         copy.add(null);
-      copy.set(index, dot < 0 ? value : setNested(copy.get(index), path, dot + 1, value));
+      copy.set(index, dot < 0 ? value : setNested(copy.get(index), path, dot + 1, value, writes));
       return copy;
     }
 
     requireEmbedded(container, head);
-    final Map<Object, Object> copy = copyOfEmbedded(container);
+    final Map<Object, Object> copy = writes.writableEmbedded(container);
     final Object key = keyNamed(copy, head);
-    copy.put(key, dot < 0 ? value : setNested(copy.get(key), path, dot + 1, value));
+    copy.put(key, dot < 0 ? value : setNested(copy.get(key), path, dot + 1, value, writes));
     return copy;
   }
 
-  private static void unsetPath(final MutableDocument record, final String path) {
+  private static void unsetPath(final MutableDocument record, final String path, final ArrayWrites writes) {
     final int dot = path.indexOf('.');
     if (dot < 0)
       record.remove(path);
@@ -2518,13 +2710,12 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       final String head = path.substring(0, dot);
       final Object container = record.get(head);
       if (container != null)
-        record.set(head, unsetNested(container, path, dot + 1));
+        record.set(head, unsetNested(container, path, dot + 1, writes));
     }
   }
 
   /** Removes what is at the fields of {@code path} from offset {@code from}, read in place like {@link #setNested}. */
-  @SuppressWarnings("unchecked")
-  private static Object unsetNested(final Object container, final String path, final int from) {
+  private static Object unsetNested(final Object container, final String path, final int from, final ArrayWrites writes) {
     final int dot = path.indexOf('.', from);
     final String head = dot < 0 ? path.substring(from) : path.substring(from, dot);
 
@@ -2532,9 +2723,9 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       if (!isArrayIndex(head) || Integer.parseInt(head) >= list.size())
         return container;
       // MongoDB sets an unset array element to null instead of shifting the others
-      final List<Object> copy = new ArrayList<>(list);
+      final List<Object> copy = writes.writable(list);
       final int index = Integer.parseInt(head);
-      copy.set(index, dot < 0 ? null : unsetNested(copy.get(index), path, dot + 1));
+      copy.set(index, dot < 0 ? null : unsetNested(copy.get(index), path, dot + 1, writes));
       return copy;
     }
 
@@ -2542,12 +2733,12 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     if (!isEmbedded(container))
       return container;
 
-    final Map<Object, Object> copy = copyOfEmbedded(container);
+    final Map<Object, Object> copy = writes.writableEmbedded(container);
     final Object key = keyNamed(copy, head);
     if (dot < 0)
       copy.remove(key);
     else if (copy.get(key) != null)
-      copy.put(key, unsetNested(copy.get(key), path, dot + 1));
+      copy.put(key, unsetNested(copy.get(key), path, dot + 1, writes));
     return copy;
   }
 
