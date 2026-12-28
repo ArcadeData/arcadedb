@@ -53,6 +53,9 @@ class SchemaStatementPermissionTest {
     database = (DatabaseInternal) factory.create();
     database.command("sql", "CREATE DOCUMENT TYPE Payroll").close();
     database.command("sql", "CREATE DOCUMENT TYPE Book").close();
+    database.command("sql", "CREATE VERTEX TYPE Person").close();
+    database.transaction(() -> database.command("sql", "INSERT INTO Person SET name = 'one'").close());
+    database.command("sql", "CREATE BUCKET archive").close();
     database.command("sql", "CREATE PROPERTY Payroll.salary INTEGER").close();
     database.command("sql", "CREATE INDEX ON Payroll (salary) NOTUNIQUE").close();
     database.command("sql", "CREATE TRIGGER audit AFTER UPDATE ON TYPE Payroll EXECUTE SQL 'SELECT true'").close();
@@ -164,6 +167,48 @@ class SchemaStatementPermissionTest {
   }
 
   @Test
+  void typeStatementsRequireTheSchemaPermission() {
+    bindUser();
+
+    for (final String name : new String[] { "Payroll", "Person", "Absent" }) {
+      for (final String kind : new String[] { "DOCUMENT", "VERTEX", "EDGE" })
+        for (final String guard : new String[] { "", "IF NOT EXISTS" })
+          assertRefused("sql", "CREATE " + kind + " TYPE " + name + " " + guard, "update schema");
+      for (final String guard : new String[] { "", "IF EXISTS" }) {
+        assertRefused("sql", "DROP TYPE " + name + " " + guard, "update schema");
+        assertRefused("sql", "DROP TYPE " + name + " " + guard + " UNSAFE", "update schema");
+      }
+      assertRefused("sql", "ALTER TYPE " + name + " CUSTOM owner = 'me'", "update schema");
+    }
+    for (final String superType : new String[] { "Payroll", "Absent" })
+      assertRefused("sql", "CREATE DOCUMENT TYPE Invoice EXTENDS " + superType, "update schema");
+  }
+
+  @Test
+  void timeSeriesTypeCreationRequiresTheSchemaPermission() {
+    bindUser();
+
+    for (final String name : new String[] { "Metric", "Book", "Absent" })
+      for (final String guard : new String[] { "", "IF NOT EXISTS" })
+        assertRefused("sql", "CREATE TIMESERIES TYPE " + name + " " + guard + " TIMESTAMP ts FIELDS (v DOUBLE)", "update schema");
+  }
+
+  @Test
+  void bucketStatementsRequireTheSchemaPermission() {
+    bindUser();
+
+    for (final String name : new String[] { "archive", "absent" }) {
+      for (final String guard : new String[] { "", "IF NOT EXISTS" })
+        assertRefused("sql", "CREATE BUCKET " + name + " " + guard, "update schema");
+      for (final String guard : new String[] { "", "IF EXISTS" })
+        assertRefused("sql", "DROP BUCKET " + name + " " + guard, "update schema");
+    }
+    for (final int id : new int[] { database.getSchema().getBucketByName("archive").getFileId(), 9999 })
+      for (final String guard : new String[] { "", "IF EXISTS" })
+        assertRefused("sql", "DROP BUCKET " + id + " " + guard, "update schema");
+  }
+
+  @Test
   void openCypherSchemaStatementsRequireTheSchemaPermission() {
     database.command("opencypher", "CREATE CONSTRAINT bookTitle FOR (n:Book) REQUIRE n.title IS UNIQUE").close();
     database.command("opencypher", "CREATE INDEX bookYear FOR (n:Book) ON (n.year)").close();
@@ -195,6 +240,11 @@ class SchemaStatementPermissionTest {
     assertFlag("DROP MATERIALIZED VIEW IF EXISTS absent", "dropped");
     assertFlag("DROP CONTINUOUS AGGREGATE IF EXISTS absent", "dropped");
     database.command("sql", "DROP INDEX `Payroll[absent]` IF EXISTS").close();
+    assertFlag("CREATE DOCUMENT TYPE Payroll IF NOT EXISTS", "created");
+    assertFlag("DROP TYPE Absent IF EXISTS", "dropped");
+    assertFlag("CREATE TIMESERIES TYPE Metric IF NOT EXISTS TIMESTAMP ts FIELDS (v DOUBLE)", "created");
+    assertFlag("CREATE BUCKET archive IF NOT EXISTS", "created");
+    assertFlag("DROP BUCKET absent IF EXISTS", "dropped");
     database.command("opencypher", "DROP INDEX absent IF EXISTS").close();
   }
 
