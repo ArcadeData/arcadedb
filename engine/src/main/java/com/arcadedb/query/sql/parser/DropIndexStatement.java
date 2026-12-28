@@ -32,6 +32,7 @@ import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.MultiTypeIndexes;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -57,6 +58,8 @@ public class DropIndexStatement extends DDLStatement {
 
   @Override
   public ResultSet executeDDL(final CommandContext context) {
+    // The schema permission is required for the whole statement, IF [NOT] EXISTS included
+    context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final InternalResultSet rs = new InternalResultSet();
     final Database db = context.getDatabase();
 

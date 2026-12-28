@@ -30,6 +30,7 @@ import com.arcadedb.query.sql.parser.FromItem;
 import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.query.sql.parser.SelectStatement;
 import com.arcadedb.query.sql.parser.Statement;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.Locale;
 import java.util.logging.Level;
@@ -137,6 +138,9 @@ public class ContinuousAggregateBuilder {
     if (!(database instanceof DatabaseInternal databaseInternal))
       throw new SchemaException("Cannot create the continuous aggregate '" + name + "' in place: "
           + database.getClass().getSimpleName() + " is not an embedded database. Use the builder returned by its own Schema");
+
+    // The schema permission is required to create, also when the aggregate is already there and ignored
+    databaseInternal.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
 
     final LocalSchema schema = (LocalSchema) databaseInternal.getSchema();
 

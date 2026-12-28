@@ -23,6 +23,7 @@ import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.LabelCheckExpression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.MatchClause;
@@ -32,6 +33,7 @@ import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.PathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.ReturnClause;
+import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 
 import java.util.ArrayList;
@@ -89,8 +91,11 @@ public class LogicalPlan {
    * variable written twice carries two maps and both are predicates on the same vertex.
    */
   private final List<Map.Entry<String, Map<String, Object>>> inlinePropertyOccurrences = new ArrayList<>();
-  /** Variables whose merged label set combines a disjunction with a further label - see {@link #hasRepresentableLabelSets()}. */
-  private final Set<String> mixedLabelDisjunctions = new HashSet<>();
+  /**
+   * For each node with labels in the pattern, the groups of labels it must carry one of each: {@code (n:A:B)} and
+   * {@code (n:A), (n:B)} are {@code [A], [B]}, {@code (n:A|B), (n:C)} is {@code [A, B], [C]} (#15593). In the order they are written.
+   */
+  private final Map<String, List<List<String>>> labelGroups = new LinkedHashMap<>();
   /** The named paths of the patterns nothing reads: planned as patterns with no path (#15593). */
   private final Set<String> unreadPaths;
   private final ReturnClause returnClause;
@@ -193,6 +198,7 @@ public class LogicalPlan {
 
   private static LogicalPlan build(final LogicalPlan plan) {
     plan.extractPatterns();
+    plan.settleNodesOfOneLabelGroup();
     plan.extractFilters();
     plan.lowerInlinePropertiesToFilters();
     plan.setPathFiltersApart();
@@ -248,6 +254,7 @@ public class LogicalPlan {
       namesOnlyNewNodes &= !patternNodes.containsKey(nodeVars[i]);
       final LogicalNode merged = mergeOccurrence(patternNodes.get(nodeVars[i]), nodeVars[i], np);
       patternNodes.put(nodeVars[i], merged);
+      addLabelGroups(nodeVars[i], np);
       if (variable != null)
         nodes.put(variable, merged);
 
@@ -311,11 +318,8 @@ public class LogicalPlan {
    * repeats a variable to mean the same vertex, so the constraints accumulate: the labels are ANDed
    * and the inline property maps are unioned.
    * <p>
-   * The union of two disjunctions, or of a disjunction with a plain label, is not a shape a single
-   * {@link LogicalNode} can express - it carries one flag for the whole list - so the variable is
-   * recorded as one {@link #hasRepresentableLabelSets()} rejects, which sends the query to the
-   * ordinary pipeline. The merge never drops a constraint, so no caller can under-filter on the
-   * strength of it.
+   * A scan, a seek or a hop takes one label, or several of which a node carries any. The merged node holds every label written, and
+   * {@link #findNodeBy} leaves it the ones it is found by when they are more than that.
    */
   private LogicalNode mergeOccurrence(final LogicalNode existing, final String variable,
       final NodePattern occurrence) {
@@ -334,9 +338,7 @@ public class LogicalPlan {
     } else if (existing.isLabelDisjunction() == occurrence.isLabelDisjunction()
         && sameLabelSet(existing.getLabels(), occurrence.getLabels())) {
       // The same constraint written twice - `(a:A|B)-[:R]->(b), (a:A|B)-[:S]->(c)` - intersects with itself,
-      // so there is nothing to fold in and nothing about it a single node cannot express. Taking the union
-      // below would reach the same list, but would also record the variable as a mixed disjunction and
-      // decline a query the operators can perfectly well run.
+      // so there is nothing to fold in.
       labels = existing.getLabels();
       disjunction = existing.isLabelDisjunction();
     } else {
@@ -346,8 +348,6 @@ public class LogicalPlan {
           union.add(label);
       labels = union;
       disjunction = existing.isLabelDisjunction() || occurrence.isLabelDisjunction();
-      if (disjunction)
-        mixedLabelDisjunctions.add(variable);
     }
 
     final Map<String, Object> properties;
@@ -389,24 +389,68 @@ public class LogicalPlan {
     return first.containsAll(second) && second.containsAll(first);
   }
 
+  /** Adds what one occurrence of a node asks of its labels, without what the others ask already: a group implies any that holds it. */
+  private void addLabelGroups(final String variable, final NodePattern occurrence) {
+    final List<String> labels = occurrence.getLabels();
+    if (labels == null || labels.isEmpty())
+      return;
+    final List<List<String>> groups = labelGroups.computeIfAbsent(variable, ignored -> new ArrayList<>(2));
+    if (occurrence.isLabelDisjunction())
+      addLabelGroup(groups, labels);
+    else
+      for (final String label : labels)
+        addLabelGroup(groups, List.of(label));
+  }
+
+  private static void addLabelGroup(final List<List<String>> groups, final List<String> group) {
+    for (final List<String> other : groups)
+      if (group.containsAll(other))
+        return;
+    groups.removeIf(other -> other.containsAll(group));
+    groups.add(group);
+  }
+
+  /** The nodes that come down to one group of labels are found by it, whatever their occurrences wrote: {@code (n:A), (n:A|B)}. */
+  private void settleNodesOfOneLabelGroup() {
+    for (final Map.Entry<String, List<List<String>>> entry : labelGroups.entrySet())
+      if (entry.getValue().size() == 1 && !sameLabelSet(patternNodes.get(entry.getKey()).getLabels(), entry.getValue().getFirst()))
+        findNodeBy(entry.getKey(), entry.getValue().getFirst(), false);
+    labelGroups.values().removeIf(groups -> groups.size() == 1);
+  }
+
   /**
-   * Returns true when every node in the pattern carries a label set the physical operators can
-   * represent: exactly one label, a disjunction the anchor scan can enumerate, or no label at all.
-   * <p>
-   * {@code (a:A:B)} - written that way, or arrived at by merging {@code (a:A)} with a later
-   * {@code (a:B)} - names the composite type {@code A~B}, which a vertex labelled {@code A:B:C} does
-   * not extend, so a scan of it would miss rows. A disjunction merged with any further label is not
-   * expressible at all. Both send the query to the ordinary pipeline, which evaluates the labels one
-   * by one (issue #6322). A node with no label is reached by an expansion, which accepts any vertex, or scanned
-   * over every vertex type (#15730).
+   * The nodes that must carry a label of each of several groups, with their groups (#15593). No operator finds a node by more than
+   * one: {@link #findNodeBy} is to be called for each before the pattern is planned. The scan of the composite type {@code A~B} is no
+   * way to find {@code (n:A:B)}, which a node labelled {@code A:B:C} is as well (#6322).
    */
-  public boolean hasRepresentableLabelSets() {
-    if (!mixedLabelDisjunctions.isEmpty())
-      return false;
-    for (final LogicalNode node : patternNodes.values())
-      if (node.getLabels().size() > 1 && !node.isLabelDisjunction())
-        return false;
-    return true;
+  public Map<String, List<List<String>>> getNodesOfSeveralLabelGroups() {
+    return labelGroups;
+  }
+
+  /** The node of {@code variable} as it is when it is found by {@code group} alone. */
+  public LogicalNode nodeFoundBy(final String variable, final List<String> group) {
+    return new LogicalNode(variable, group, patternNodes.get(variable).getProperties(), group.size() > 1);
+  }
+
+  /**
+   * Makes the plan find the node by {@code group}: one of its groups of labels, the others being tested as {@code WHERE n:B} is, or the
+   * types that carry a label of each, which leave nothing to test.
+   *
+   * @param carriesAll whether {@code group} is those types: it may read as one of the groups, {@code A~B} in {@code (n:A:`A~B`)}
+   */
+  public void findNodeBy(final String variable, final List<String> group, final boolean carriesAll) {
+    final LogicalNode node = nodeFoundBy(variable, group);
+    patternNodes.put(variable, node);
+    if (nodes.containsKey(variable))
+      nodes.put(variable, node);
+    final List<List<String>> groups = labelGroups.get(variable);
+    if (carriesAll)
+      return;
+    for (final List<String> other : groups)
+      if (other != group) // NOPMD: by identity, the group is one of them
+        whereFilters.add(new WhereClause(new LabelCheckExpression(new VariableExpression(variable), other,
+            other.size() > 1 ? LabelCheckExpression.LabelOperator.OR : LabelCheckExpression.LabelOperator.AND,
+            variable + ":" + String.join("|", other))));
   }
 
   /**

@@ -205,9 +205,11 @@ public class RemoteHttpComponent extends RWLockContext {
 
     this.txRetries = this.configuration.getValueAsInteger(GlobalConfiguration.TX_RETRIES);
 
+    // HTTP/2 only over TLS, where the version is agreed in the handshake. On plain HTTP the JDK client upgrades an HTTP/1.1 connection, and
+    // can lose its place in an answer that arrives meanwhile: the request fails with "exceeds MAX_FRAME_SIZE" (issue #16200)
     httpClient = HttpClient.newBuilder()
         .connectTimeout(Duration.ofSeconds(60))
-        .version(HttpClient.Version.HTTP_2)
+        .version("https".equals(protocol) ? HttpClient.Version.HTTP_2 : HttpClient.Version.HTTP_1_1)
         .build();
 
     requestClusterConfiguration();
@@ -375,6 +377,14 @@ public class RemoteHttpComponent extends RWLockContext {
 
   public String getUserPassword() {
     return userPassword;
+  }
+
+  /**
+   * Whether the database was opened with an {@code https://} address. For the layers on top of this component that may
+   * open a connection of their own, such as the remote {@code ArcadeGraph}.
+   */
+  public boolean isHttps() {
+    return "https".equals(protocol);
   }
 
   public CONNECTION_STRATEGY getConnectionStrategy() {
@@ -1115,9 +1125,9 @@ public class RemoteHttpComponent extends RWLockContext {
   }
 
   /**
-   * The shared JDK client, reused for the {@code /ws} handshake (issue #7403). Its HTTP/2 preference does not
-   * reach the upgrade: the JDK's own opening handshake pins the request to HTTP/1.1, which is the only version
-   * a WebSocket upgrade is defined over.
+   * The shared JDK client, reused for the {@code /ws} handshake (issue #7403). Its HTTP/2 preference
+   * over TLS does not reach the upgrade: the JDK's own opening handshake pins the request to HTTP/1.1, which is the
+   * only version a WebSocket upgrade is defined over.
    */
   HttpClient getHttpClient() {
     return httpClient;

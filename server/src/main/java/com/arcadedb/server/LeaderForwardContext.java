@@ -107,6 +107,14 @@ public final class LeaderForwardContext {
   public static final String FORWARDED_NO_DEFAULT_LIMIT_HEADER = "X-ArcadeDB-No-Default-Limit";
 
   /**
+   * Request header of a command that code stored in the database (the body of a JAVASCRIPT or JAVA trigger, or of a js function) ran on
+   * the forwarding node: the receiving node runs it as stored code too. The user travels by name, which does not say it. It needs no
+   * peer capability: the rest of the request is unchanged, and an older node ignores it and runs the command as it always did.
+   * Honoured under the same cluster-token gate as the headers above.
+   */
+  public static final String FORWARDED_STORED_CODE_HEADER = "X-ArcadeDB-Stored-Code";
+
+  /**
    * Why a request that arrived already forwarded to the leader landed on a node that is not the leader
    * (issue #7603). The one-hop refusal used to answer both causes the same way - HTTP 400 blaming
    * {@code arcadedb.ha.serverList} - which told every client not to retry a routine election.

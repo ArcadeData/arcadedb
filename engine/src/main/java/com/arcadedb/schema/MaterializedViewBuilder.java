@@ -31,6 +31,7 @@ import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.parser.Identifier;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.List;
 import java.util.logging.Level;
@@ -242,6 +243,9 @@ public class MaterializedViewBuilder {
     if (!(database instanceof DatabaseInternal databaseInternal))
       throw new SchemaException("Cannot create the materialized view '" + name + "' in place: "
           + database.getClass().getSimpleName() + " is not an embedded database. Use the builder returned by its own Schema");
+
+    // The schema permission is required to create, also when the view is already there and ignored
+    databaseInternal.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
 
     final LocalSchema schema = (LocalSchema) databaseInternal.getSchema();
 

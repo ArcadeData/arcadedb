@@ -25,6 +25,7 @@ import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.FileUtils;
@@ -179,6 +180,68 @@ class CypherRelationshipFilterReadersTest {
     assertOnTheOptimizer("MATCH p = (a:A)-[:C]->(b) RETURN [n IN nodes(p) | n.id]", List.of(1, 1), List.of(1, 2));
     assertOnTheOptimizer("MATCH p = (a:A)-[:C]->(m)-[:H*0..1]->(b) RETURN length(p)", 1L, 1L, 2L);
     assertOnTheOptimizer("MATCH p = (a:A)-[:C]->(m)-[:H]->(b) RETURN [r IN relationships(p) | r.w]", List.of(1, 1));
+  }
+
+  /** The schema of this database does not tell which labels a node of the linked one has, nor that none has two at once. */
+  @Test
+  void aNodeOfALinkedDatabaseWithSeveralLabels() {
+    DatabaseContext.INSTANCE.getContext(database.getDatabasePath()).setCurrentUser(null);
+    products.command("sql", "CREATE VERTEX TYPE N");
+    products.transaction(() -> products.command("opencypher", "MATCH (p:P {id: 2}) CREATE (:P:N {id: 3})-[:H {w: 3}]->(p)"));
+    final RID[] p3 = new RID[1];
+    try (final ResultSet rs = products.query("opencypher", "MATCH (n:P:N) RETURN n")) {
+      p3[0] = rs.next().<Vertex>getProperty("n").getIdentity();
+    }
+    database.transaction(() -> {
+      try (final ResultSet rs = database.query("opencypher", "MATCH (a:A {id: 2}) RETURN a")) {
+        rs.next().<Vertex>getProperty("a").modify().newEdge("C", DatabaseLinks.newRID(database, "products", p3[0])).set("w", 3).save();
+      }
+    });
+
+    assertSeveralLabels();
+    // With the labels here too, and a node that has both
+    for (final String type : new String[] { "P", "N" })
+      database.command("sql", "CREATE VERTEX TYPE " + type);
+    assertSeveralLabels();
+    database.transaction(() -> database.command("opencypher", "CREATE (:N:P:B {id: 8})"));
+    assertSeveralLabels();
+    assertOnTheOptimizer("MATCH (n:N:P) RETURN n.id", 8);
+  }
+
+  private void assertSeveralLabels() {
+    assertOnTheOptimizer("MATCH (a:A)-[:C]->(b:P:N) RETURN b.id", 3);
+    assertOnTheOptimizer("MATCH (a:A)-[:C]->(b:P) MATCH (b:N) RETURN b.id", 3);
+    assertOnTheOptimizer("MATCH (a:A)-[:C]->(b:P:N)-[:H]->(c) RETURN c.id", 2);
+    assertOnTheOptimizer("MATCH (a:A {id: 2}) OPTIONAL MATCH (a)-[:C]->(b:N:P) RETURN b.id", 3);
+  }
+
+  @Test
+  void aRelationshipIntoALinkedDatabaseNamedAgain() {
+    DatabaseContext.INSTANCE.getContext(database.getDatabasePath()).setCurrentUser(null);
+    assertOnTheOptimizer("MATCH (a:A)-[r:C]->(b) MATCH (a)-[r]->(c) RETURN c.id", 1, 2);
+    assertOnTheOptimizer("MATCH (a:A)-[r:C]->(b) MATCH (a)-[r]->(c:P) RETURN c.id", 1, 2);
+    assertOnTheOptimizer("MATCH (a:A)-[r:C]->(b) WITH r MATCH (d:A)-[r]->(c:P) RETURN c.id", 1, 2);
+    assertOnTheOptimizer("MATCH (a:A)-[:C]->(b)-[r:H]->(c) MATCH (d:P)-[r]->(e:P) RETURN e.id", 2);
+    assertOnTheOptimizer("MATCH (a:A)-[r:C]->(b) MATCH (a)-[r]->(c:B) RETURN c.id");
+  }
+
+  /** The index belongs to a type above the labels, with a type below it the user may not read and the statement does not name. */
+  @Test
+  void theOrderOfAnIndexThatHoldsNodesTheUserMayNotRead() {
+    DatabaseContext.INSTANCE.getContext(database.getDatabasePath()).setCurrentUser(null);
+    for (final String statement : new String[] { "VERTEX TYPE Top", "VERTEX TYPE L EXTENDS Top", "VERTEX TYPE M EXTENDS Top",
+        "VERTEX TYPE Hidden EXTENDS Top", "VERTEX TYPE LM EXTENDS L, M", "PROPERTY Top.id INTEGER", "INDEX ON Top (id) NOTUNIQUE" })
+      database.command("sql", "CREATE " + statement);
+    database.transaction(() -> database.command("opencypher", "UNWIND range(1, 60) AS i CREATE (:LM {id: i}), (:Hidden {id: -i})"));
+    deny("Hidden");
+    DatabaseContext.INSTANCE.getContext(database.getDatabasePath()).setCurrentUser(user());
+
+    assertOnTheOptimizer("MATCH (n:L:M) RETURN n.id ORDER BY n.id LIMIT 2", 1, 2);
+    assertOnTheOptimizer("MATCH (n:L:M) WHERE n.id > 1 RETURN n.id ORDER BY n.id LIMIT 2", 2, 3);
+    assertOnTheOptimizer("MATCH (n:L:M {id: 7}) RETURN n.id", 7);
+    assertOnTheOptimizer("MATCH (n:L:M) WHERE n.id IN [7, 9] RETURN n.id", 7, 9);
+    assertOnTheOptimizer("MATCH (n:L:M) WHERE n.id > 58 RETURN n.id", 59, 60);
+    assertOnTheOptimizer("UNWIND [3, 4] AS x MATCH (n:L:M {id: x}) RETURN n.id", 3, 4);
   }
 
   private void assertOnTheOptimizer(final String query, final Object... expected) {

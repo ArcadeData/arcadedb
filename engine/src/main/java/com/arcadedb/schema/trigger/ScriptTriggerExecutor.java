@@ -32,6 +32,8 @@ import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.polyglot.GraalPolyglotEngine;
 import com.arcadedb.query.polyglot.HostClassLookupFilter;
 import com.arcadedb.query.polyglot.PolyglotEngineManager;
+import com.arcadedb.schema.CreatorScope;
+import com.arcadedb.schema.Trigger;
 import org.graalvm.polyglot.PolyglotException;
 import org.graalvm.polyglot.Value;
 
@@ -80,6 +82,8 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
 
   private final     String              triggerName;
   private final     String              script;
+  /** The trigger the script is the body of, null when it runs on its own: its creator is read at every run. */
+  private final     Trigger             trigger;
   /**
    * Serializes the runs of the script: the context is shared by every firing of the trigger, on any thread, so the
    * bindings of a run have to be set, used and removed before another run can touch them. Reentrant, because a script
@@ -90,9 +94,19 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
   private final     Object              engineLock = new Object();
   private volatile  GraalPolyglotEngine scriptEngine;
 
+  public ScriptTriggerExecutor(final Trigger trigger) {
+    this(trigger.getName(), trigger.getActionCode(), trigger);
+  }
+
+  /** A script that is the body of no trigger of a schema, so it has no creator. */
   public ScriptTriggerExecutor(final String triggerName, final String script) {
+    this(triggerName, script, null);
+  }
+
+  private ScriptTriggerExecutor(final String triggerName, final String script, final Trigger trigger) {
     this.triggerName = triggerName;
     this.script = script;
+    this.trigger = trigger;
   }
 
   /**
@@ -150,7 +164,7 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
           Map.of("record", scriptRecord, "$record", scriptRecord) :
           Map.of("record", scriptRecord, "$record", scriptRecord, "oldRecord", scriptOldRecord, "$oldRecord", scriptOldRecord);
 
-      final Value result = run(database, bindings);
+      final Value result = runAsCreator(database, bindings, record, oldRecord);
 
       // If script returns a boolean false, abort the operation
       if (result != null && result.isBoolean() && !result.asBoolean()) {
@@ -229,7 +243,7 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
 
   private boolean executeBeforeReadNested(final Database database, final RID rid) {
     try {
-      final Value result = run(database, Map.of("rid", rid, "$rid", rid));
+      final Value result = runAsCreator(database, Map.of("rid", rid, "$rid", rid), null, null);
 
       return result == null || !result.isBoolean() || result.asBoolean();
     } catch (final QueryTerminatedException | UserCodeNesting.UserCodeNestingException e) {
@@ -242,6 +256,17 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
       LogManager.instance().log(this, TriggerFailures.logLevel(e), "Error executing JavaScript trigger '%s': %s", e,
           triggerName, e.getMessage());
       throw new TriggerExecutionException("JavaScript trigger '" + triggerName + "' failed: " + e.getMessage(), e);
+    }
+  }
+
+  /** Runs the script as the creator of the trigger, whoever fired it, see {@link CreatorScope}. */
+  private Value runAsCreator(final Database database, final Map<String, Object> bindings, final Record record, final Record oldRecord)
+      throws IOException {
+    try (final CreatorScope scope = CreatorScope.openForTrigger(database, trigger != null ? trigger.getCreator() : null, triggerName,
+        true)) {
+      scope.checkMayReceive(record);
+      scope.checkMayReceive(oldRecord);
+      return run(database, bindings);
     }
   }
 

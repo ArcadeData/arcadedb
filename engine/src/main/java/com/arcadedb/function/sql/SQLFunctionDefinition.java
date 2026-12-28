@@ -21,6 +21,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.function.FunctionDefinition;
+import com.arcadedb.function.FunctionMemberWithCreator;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
@@ -34,7 +35,7 @@ import java.util.*;
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-public class SQLFunctionDefinition implements FunctionDefinition {
+public class SQLFunctionDefinition extends FunctionMemberWithCreator implements FunctionDefinition {
   /** How many functions can call one another before the one at the bottom is taken to write: a chain no real library holds. */
   private static final int MAX_CALL_DEPTH = 16;
 

@@ -25,6 +25,7 @@ import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.MaterializedViewSources;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
@@ -64,6 +65,30 @@ public final class SecurityHelper {
       database.checkPermissionsOnFile(bucketIds.getFirst(), access);
     else
       database.checkPermissionsOnType(type.getName(), access);
+  }
+
+  /**
+   * Throws a {@link SecurityException} if the current user (if any) may create the records of no vertex and no edge type of
+   * {@code database}. Asked once when a graph load starts: the records are still checked one by one when they are written. A
+   * database that has no such type yet is answered by the access the user has on a type nothing names.
+   */
+  public static void checkCreateOnAnyGraphType(final Database database) {
+    final SecurityDatabaseUser user = currentUser(database);
+    if (user == null)
+      return;
+
+    boolean found = false;
+    for (final DocumentType type : database.getSchema().getTypes())
+      if (type instanceof VertexType || type instanceof EdgeType) {
+        if (canAccessType(user, type, SecurityDatabaseUser.ACCESS.CREATE_RECORD))
+          return;
+        found = true;
+      }
+
+    if (found || !user.requestAccessOnType(SecurityManager.ANY, SecurityDatabaseUser.ACCESS.CREATE_RECORD))
+      throw new SecurityException(
+          "User '" + user.getName() + "' is not allowed to create records on any vertex or edge type of database '" + database.getName()
+              + "'");
   }
 
   /**

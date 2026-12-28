@@ -946,10 +946,10 @@ public class FullBackupFormat extends AbstractBackupFormat {
     return explicitValue != null ? explicitValue : database.getConfiguration().getValueAsInteger(fallback);
   }
 
-  private int resolveThreads() {
+  int resolveThreads() {
     final int configured = resolveSetting(settings.compressionThreads, GlobalConfiguration.BACKUP_COMPRESSION_THREADS);
     if (configured >= 0)
-      return configured;
+      return ParallelDeflater.boundThreads(configured);
     return autoCompressionThreads(Runtime.getRuntime().availableProcessors());
   }
 

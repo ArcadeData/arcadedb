@@ -383,11 +383,11 @@ class CypherUnlabelledNodeIndexSeekTest extends TestHelper {
   // Regression: #12522
   @Test
   void aPatternWithSeveralLabelsIsAnsweredByTheIndexesOfTheTypesTheyName() {
-    // (n:A:B) is the composite type under both, which holds no index of its own: the indexes of A and of B answer for its bucket
+    // (n:A:B) is found by the index of one label, and the other is tested
     final Database db = newMultiLabel();
 
     final String both = "MATCH (n:A:B {uuid: $u}) RETURN n.uuid AS uuid";
-    assertThat(profilePlan(db, both, params("multi-1"))).contains("[index:");
+    assertThat(profilePlan(db, both, params("multi-1"))).contains("NodeIndexSeek");
     assertThat(uuidsOf(db, both, params("multi-1"))).containsExactly("multi-1");
     assertThat(uuidsOf(db, both, params("a-1"))).as("a vertex that only carries A is not an A and B").isEmpty();
 
@@ -917,11 +917,11 @@ class CypherUnlabelledNodeIndexSeekTest extends TestHelper {
   // Regression: #12546
   @Test
   void aPatternWithSeveralLabelsIsAnsweredByTheIndexesOfTheTypesTheyNameInList() {
-    // (n:A:B) is the composite type under both, which holds no index of its own: the indexes of A and of B answer for its bucket
+    // (n:A:B) is found by the index of one label, and the other is tested
     final Database db = newMultiLabel();
 
     final String both = "MATCH (n:A:B) WHERE n.uuid IN $keys RETURN n.uuid AS uuid";
-    assertThat(profilePlan(db, both, keys("multi-1", "a-1"))).contains("[index:");
+    assertThat(profilePlan(db, both, keys("multi-1", "a-1"))).contains("NodeIndexSeek");
     assertThat(uuidsOf(db, both, keys("multi-1", "a-1", "b-1"))).as("a vertex that only carries A is not an A and B").containsExactly("multi-1");
 
     // (n:A|B) is A, B and the composite

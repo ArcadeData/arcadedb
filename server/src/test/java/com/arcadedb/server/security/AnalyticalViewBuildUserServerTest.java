@@ -125,6 +125,15 @@ class AnalyticalViewBuildUserServerTest extends BaseGraphServerTest {
   }
 
   @Test
+  void aTriggerWithACreatorRunsAsThatUserWhoeverBuildsTheView() {
+    as(security.getUser("root"), "CREATE TRIGGER P BEFORE READ ON TYPE City EXECUTE JAVA '" + ProbeTrigger.class.getName() + "'");
+    as(user(), "CREATE GRAPH ANALYTICAL VIEW " + VIEW + " VERTEX TYPES (City)");
+
+    assertThat(view().awaitReady(60, TimeUnit.SECONDS)).isTrue();
+    assertThat(ProbeTrigger.USERS).containsExactly("root");
+  }
+
+  @Test
   void theTriggersOfABuildNoUserAskedForMayOnlyReadRecords() {
     createProbe();
     as(null, "CREATE TRIGGER W BEFORE READ ON TYPE City EXECUTE SQL 'INSERT INTO Log SET name = \"read\"'");
@@ -161,8 +170,9 @@ class AnalyticalViewBuildUserServerTest extends BaseGraphServerTest {
     assertThat(view().getBuildError()).isNull();
   }
 
+  /** With no creator recorded, as a trigger of an older version: one that has a creator runs as that user, whoever builds the view. */
   private void createProbe() {
-    as(security.getUser("root"), "CREATE TRIGGER P BEFORE READ ON TYPE City EXECUTE JAVA '" + ProbeTrigger.class.getName() + "'");
+    as(null, "CREATE TRIGGER P BEFORE READ ON TYPE City EXECUTE JAVA '" + ProbeTrigger.class.getName() + "'");
   }
 
   private GraphAnalyticalView view() {

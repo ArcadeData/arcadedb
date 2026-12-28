@@ -463,11 +463,11 @@ class TriggerCreatorServerTest extends BaseGraphServerTest {
   }
 
   @Test
-  void aJavaTriggerRunsAsWhoFiresIt() {
+  void aJavaTriggerRunsAsItsCreator() {
     as(security.getUser("root"),
         "CREATE TRIGGER J AFTER CREATE ON TYPE Log EXECUTE JAVA '" + ProbeTrigger.class.getName() + "'");
     asCreator("INSERT INTO Log SET name = 'a'");
-    assertThat(ProbeTrigger.user).isEqualTo(USER);
+    assertThat(ProbeTrigger.user).isEqualTo("root");
   }
 
   @Test
@@ -482,7 +482,7 @@ class TriggerCreatorServerTest extends BaseGraphServerTest {
     asCreator("CREATE TRIGGER T AFTER CREATE ON TYPE Source EXECUTE SQL 'INSERT INTO Log SET name = 1'");
 
     as(security.getUser("root"), "INSERT INTO Source SET name = 'a'");
-    assertThat(ProbeTrigger.user).isEqualTo(USER);
+    assertThat(ProbeTrigger.user).isEqualTo("root");
     assertThat(ProbeTrigger.readTimeout).isNegative();
     assertThat(ProbeTrigger.resultSetLimit).isNegative();
 

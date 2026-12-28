@@ -994,11 +994,21 @@ public class GraphBatch implements AutoCloseable {
 
     linkedEdges.add(new LinkedEdgeToLoad(sourceVertexRID, edgeTypeName, destVertexRID, hasProps ? propertyPairs(properties) : NO_PROPERTIES));
 
-    if (linkedEdges.size() >= batchSize) {
+    if (linkedEdges.size() >= batchSize)
+      flushAll();
+  }
+
+  /**
+   * {@link #flush()}, and then the buffered edges that end in a linked database, which flush() leaves for {@link #close()} or for a
+   * buffer full of them. For a caller that bounds what the batch holds in memory by something else than the number of edges.
+   */
+  public void flushAll() {
+    flush();
+    if (!linkedEdges.isEmpty()) {
+      requireNoCallerTransaction("flushAll");
       final WALFile.FlushType walFlushBefore = threadWalFlush();
       try {
         // The vertices get the heads of their lists, which the edges below extend: what the batch remembers of them is no longer true
-        flush();
         if (bidirectional && inEdgeCount > 0)
           connectDeferredIncomingEdges();
         if (!deferredHeads.isEmpty())
@@ -1588,7 +1598,7 @@ public class GraphBatch implements AutoCloseable {
 
     for (int p = 0; p < propCount; p++) {
       names[p] = (String) props[p * 2];
-      dictIds[p] = dictionary.getIdByName(names[p], true);
+      dictIds[p] = dictionary.getIdByNameForRecord(names[p]);
       final Property schemaProp = edgeType.getPropertyIfExists(names[p]);
       if (schemaProp != null)
         types[p] = schemaProp.getType().getBinaryType();

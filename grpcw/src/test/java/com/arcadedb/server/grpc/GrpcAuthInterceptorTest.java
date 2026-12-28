@@ -28,6 +28,7 @@ import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
 import com.google.protobuf.Message;
+import io.grpc.Attributes;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.ServerCall;
@@ -92,6 +93,7 @@ class GrpcAuthInterceptorTest {
 
     // Setup method descriptor to return a method name
     when(mockCall.getMethodDescriptor()).thenReturn(mockMethodDescriptor);
+    when(mockCall.getAttributes()).thenReturn(Attributes.EMPTY);
     when(mockMethodDescriptor.getFullMethodName()).thenReturn("com.arcadedb.grpc.TestService/TestMethod");
   }
 
@@ -300,6 +302,7 @@ class GrpcAuthInterceptorTest {
 
       final MethodDescriptor<Object, Object> method = mock(MethodDescriptor.class);
       when(call.getMethodDescriptor()).thenReturn(method);
+      when(call.getAttributes()).thenReturn(Attributes.EMPTY);
       when(method.getFullMethodName()).thenReturn("com.arcadedb.grpc.ArcadeDbService/ExecuteQuery");
 
       // Security is enabled: at least one principal is configured.
@@ -487,6 +490,7 @@ class GrpcAuthInterceptorTest {
       methodDescriptor = mock(MethodDescriptor.class);
       downstream = mock(ServerCall.Listener.class);
       when(call.getMethodDescriptor()).thenReturn(methodDescriptor);
+      when(call.getAttributes()).thenReturn(Attributes.EMPTY);
       when(handler.startCall(any(), any())).thenReturn(downstream);
 
       // The logger stays at the default INFO: what is asserted is what an operator sees without turning anything on

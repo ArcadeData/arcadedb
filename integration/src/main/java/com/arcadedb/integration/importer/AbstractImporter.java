@@ -245,7 +245,11 @@ public abstract class AbstractImporter {
         type = getOrCreateEdgeType(entity.getName());
         break;
       case DOCUMENT:
+        type = getOrCreateDocumentType(entity.getName());
+        break;
       case DATABASE:
+        if (!database.getSchema().existsType(entity.getName()))
+          context.placeholderTypes.add(entity.getName());
         type = getOrCreateDocumentType(entity.getName());
         break;
       default:
@@ -269,9 +273,10 @@ public abstract class AbstractImporter {
           type.createProperty(propName, propValue.getType());
         }
 
-        for (final String sample : propValue.getContents()) {
-          dictionary.getIdByName(sample, true);
-        }
+        // THE SAMPLES ONLY MAKE THE RECORDS SMALLER: THEY ARE LEFT OUT WHEN THE DICTIONARY HAS NO ROOM FOR THEM
+        for (final String sample : propValue.getContents())
+          if (dictionary.hasRoomForRecordName(sample))
+            dictionary.getIdByNameForRecord(sample);
       }
     }
 

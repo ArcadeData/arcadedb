@@ -18,6 +18,7 @@
  */
 package com.arcadedb.integration.importer;
 
+import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -128,5 +129,13 @@ class ImporterNumericSettingValuesTest {
   void parallelIsAtLeastOne() {
     assertThatThrownBy(() -> parse("parallel", "0")).hasMessageContaining("Invalid value '0' for -parallel");
     assertThat(parse("parallel", "4").parallel).isEqualTo(4);
+  }
+
+  @Test
+  void parallelAboveTheMaximumIsCapped() {
+    final ImporterSettings settings = parse("parallel", "2147483647");
+
+    assertThat(settings.parallel).isEqualTo(DatabaseAsyncExecutorImpl.MAX_WORKER_THREADS);
+    assertThat(settings.getIntValue("parallel", 0)).isEqualTo(DatabaseAsyncExecutorImpl.MAX_WORKER_THREADS);
   }
 }

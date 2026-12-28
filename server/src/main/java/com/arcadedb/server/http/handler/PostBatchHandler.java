@@ -32,6 +32,7 @@ import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 import com.arcadedb.network.SilenceBoundedInputStream;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.HAReplicatedDatabase;
 import com.arcadedb.server.HAServerPlugin;
@@ -554,6 +555,14 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
       // The principal bound on the database this load runs against: checkAuthorizationOnDatabase could not bind one when
       // the database was on disk but not open yet, which is what getDatabaseForRequest has just changed
       bindPrincipal(user, database);
+      try {
+        // Before the body is read and the batch is opened: the database runs one batch at a time
+        SecurityHelper.checkCreateOnAnyGraphType(database);
+      } catch (final SecurityException e) {
+        // The upload is declined, not drained first, as the other refusals do
+        inputStream.close();
+        throw e;
+      }
       final boolean isCsv = contentType.contains("text/csv");
 
       // Configure GraphBatch from query parameters

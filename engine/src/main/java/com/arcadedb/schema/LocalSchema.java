@@ -73,6 +73,7 @@ import com.arcadedb.exception.ValidationException;
 import com.arcadedb.function.FunctionDefinition;
 import com.arcadedb.function.FunctionLibraryDefinition;
 import com.arcadedb.function.FunctionLibraryFactory;
+import com.arcadedb.function.FunctionMemberWithCreator;
 import com.arcadedb.function.polyglot.PolyglotFunctionDefinition;
 import com.arcadedb.function.polyglot.PolyglotFunctionLibraryDefinition;
 import com.arcadedb.graph.EdgeSegment;
@@ -549,7 +550,7 @@ public class LocalSchema implements Schema {
   private final       Set<String>                           reportedPendingIndexRebuildProblems = new HashSet<>();
   // Concurrent: its emptiness is read on every record write, to skip the trigger walk on a database without triggers
   private final       Map<String, TriggerListenerAdapter> triggerAdapters = new ConcurrentHashMap<>();
-  // The views, aggregates and SQL triggers with no creator the log has named already, so a schema reload does not repeat them
+  // The views, aggregates and triggers with no creator the log has named already, so a schema reload does not repeat them
   private final       Set<String>                         reportedWithoutCreator = ConcurrentHashMap.newKeySet();
   // INCREMENTAL MATERIALIZED VIEWS LISTENING ON THE POLYMORPHIC (TRIGGER) REGISTRIES OF THEIR SOURCE TYPES (issue #10205)
   private final       AtomicInteger                       polymorphicViewListeners = new AtomicInteger();
@@ -1939,9 +1940,13 @@ public class LocalSchema implements Schema {
             unrestored.put("custom", customKept);
           }
           customKept.put(customKey, definition.getJSONObject("custom", new JSONObject()).opt(customKey));
-        } else
+        } else {
           unrestored.put(attribute, definition.get(attribute));
-      });
+          if ("default".equals(attribute) && definition.has(AbstractProperty.DEFAULT_CREATOR))
+            unrestored.put(AbstractProperty.DEFAULT_CREATOR, definition.get(AbstractProperty.DEFAULT_CREATOR));
+        }
+      }, (created, value) -> ((LocalProperty) created).restoreDefaultValue(value,
+          definition.getString(AbstractProperty.DEFAULT_CREATOR, null)));
     } catch (final RuntimeException e) {
       LogManager.instance().log(this, Level.SEVERE,
           "Cannot restore property '%s.%s' from the schema (%s): the property is not loaded, and the schema keeps its definition "
@@ -1950,8 +1955,13 @@ public class LocalSchema implements Schema {
       return;
     }
 
-    if (!unrestored.isEmpty() && property instanceof LocalProperty local)
-      local.keepUnrestoredAttributes(unrestored);
+    if (property instanceof final LocalProperty local) {
+      if (!unrestored.isEmpty())
+        local.keepUnrestoredAttributes(unrestored);
+      if (local.isDefaultWithoutCreator())
+        warnAboutMissingCreator("The default value of property", type.getName() + "." + propName, null,
+            "it is evaluated as whoever creates the record");
+    }
   }
 
   /**
@@ -3148,17 +3158,25 @@ public class LocalSchema implements Schema {
 
   /**
    * Refuses a page a bucket of the file format {@code version} could not write a record into ({@link LocalBucket#minimumPageSize}),
-   * naming the setting the size comes from when the caller did not choose one (issue #10876). Asked before anything is created, so
-   * the refusal comes where the size was given, and not at the first insert into a bucket that cannot take one.
+   * or one above {@link LocalBucket#MAXIMUM_PAGE_SIZE}, naming the setting the size comes from when the caller did not choose one
+   * (issue #10876). Asked before anything is created, so the refusal comes where the size was given, and not at the first insert
+   * into a bucket.
    */
   public static void checkBucketPageSize(final String bucketName, final int pageSize, final int version) {
     final int minimum = LocalBucket.minimumPageSize(version);
     if (pageSize < minimum)
-      throw new SchemaException("Cannot create bucket '" + bucketName + "' with a page size of " + pageSize
-          + " bytes: the minimum is " + minimum + " bytes, the room a page needs for its header, its slot table and 4KB of record area. "
-          + "Without an explicit page size it comes from the database setting '" + (version >= LocalBucket.EXTERNAL_BUCKET_VERSION ?
-          GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_DEFAULT_PAGE_SIZE.getKey() :
-          GlobalConfiguration.BUCKET_DEFAULT_PAGE_SIZE.getKey()) + "'");
+      throw invalidBucketPageSize(bucketName, pageSize, version,
+          "the minimum is " + minimum + " bytes, the room a page needs for its header, its slot table and 4KB of record area");
+    if (pageSize > LocalBucket.MAXIMUM_PAGE_SIZE)
+      throw invalidBucketPageSize(bucketName, pageSize, version, "the maximum is " + LocalBucket.MAXIMUM_PAGE_SIZE + " bytes");
+  }
+
+  private static SchemaException invalidBucketPageSize(final String bucketName, final int pageSize, final int version,
+      final String limit) {
+    return new SchemaException("Cannot create bucket '" + bucketName + "' with a page size of " + pageSize + " bytes: " + limit
+        + ". Without an explicit page size it comes from the database setting '" + (version >= LocalBucket.EXTERNAL_BUCKET_VERSION ?
+        GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_DEFAULT_PAGE_SIZE.getKey() :
+        GlobalConfiguration.BUCKET_DEFAULT_PAGE_SIZE.getKey()) + "'");
   }
 
   /**
@@ -3741,10 +3759,10 @@ public class LocalSchema implements Schema {
 
   @Override
   public void createTrigger(final Trigger definition) {
-    // A JAVASCRIPT or JAVA trigger is arbitrary host code that fires with the engine's own privileges: the JS
-    // executor binds the real database object into a GraalVM context (HostAccess.ALL minus reflection), so the
-    // script reaches the public API of the database as whoever fires the trigger, and the JAVA executor
-    // loads and runs an arbitrary class. Creating one therefore requires security-admin (UPDATE_SECURITY), not
+    // A JAVASCRIPT or JAVA trigger is host code: the JS executor binds the real database object
+    // into a GraalVM context (HostAccess.ALL minus reflection), so the script reaches the public API of the
+    // database as the creator of the trigger, and the JAVA executor loads and runs an arbitrary class.
+    // Creating one therefore requires security-admin (UPDATE_SECURITY), not
     // merely UPDATE_SCHEMA - mirroring the DEFINE FUNCTION ... LANGUAGE js gate (GHSA-vwjc-v7x7-cm6g) and closing
     // the UPDATE_SCHEMA -> server-admin escalation (GHSA-38pf-6hp2-pxww). A declarative SQL trigger is not host
     // code and keeps the standard schema-level protection: its body runs with the permissions of its creator (see CreatorScope).
@@ -4140,9 +4158,9 @@ public class LocalSchema implements Schema {
     if (trigger.getActionType() == Trigger.ActionType.SQL) {
       executor = new SQLTriggerExecutor(trigger);
     } else if (trigger.getActionType() == Trigger.ActionType.JAVASCRIPT) {
-      executor = new ScriptTriggerExecutor(trigger.getName(), trigger.getActionCode());
+      executor = new ScriptTriggerExecutor(trigger);
     } else if (trigger.getActionType() == Trigger.ActionType.JAVA) {
-      executor = new JavaClassTriggerExecutor(trigger.getName(), trigger.getActionCode());
+      executor = new JavaClassTriggerExecutor(trigger);
     } else {
       throw new SchemaException("Unknown trigger action type: " + trigger.getActionType());
     }
@@ -7109,8 +7127,8 @@ public class LocalSchema implements Schema {
           // A schema written before #10750 can name the type by an alias: the trigger registered and saved below is the one bound
           // to the type's own name, so the next save repairs the file
           trigger = bindToTypeName(trigger);
-          if (trigger.getActionType() == Trigger.ActionType.SQL)
-            warnAboutMissingCreator("SQL trigger", triggerName, trigger.getCreator(), "its body runs as whoever fires it");
+          warnAboutMissingCreator(trigger.getActionType() + " trigger", triggerName, trigger.getCreator(),
+              "its body runs as whoever fires it");
 
           // A trigger of this name already installed is being REPLACED by this one, not joined by it - the map
           // holds one entry per name either way. The sweep above covers that on the replace path; on the MERGE
@@ -7293,7 +7311,18 @@ public class LocalSchema implements Schema {
             }
           }
 
+          if (source == SchemaMemberSource.IMPORTED_FILE) {
+            // The library of the file takes the place of the one installed under its name, with all its functions
+            final FunctionLibraryDefinition<?> installed = libraryTarget.get(libraryName);
+            if (installed != null && installed.getLanguage() != null)
+              checkMayRemoveFunctionLibrary(installed);
+          }
+
           final FunctionLibraryDefinition library = FunctionLibraryFactory.createLibrary(database, libraryName, language);
+          // As for the members above: whoever imports a file creates what is in it, the name in the file is of a user of another server
+          final String importer = replaceExisting ? null : CreatorScope.current(database);
+          setFunctionCreator(library,
+              replaceExisting ? libraryJSON.getString(FunctionMemberWithCreator.CREATOR, null) : importer);
 
           final JSONObject funcsJSON = libraryJSON.getJSONObject("functions");
           for (final String funcName : funcsJSON.keySet()) {
@@ -7309,8 +7338,10 @@ public class LocalSchema implements Schema {
 
             final JSONObject funcJSON = funcsJSON.getJSONObject(funcName);
             final String[] params = funcJSON.getJSONArray("parameters").toListOfStrings().toArray(new String[0]);
-            library.registerFunction(FunctionLibraryFactory.createFunction(database, language, funcName,
-                funcJSON.getString("code"), params));
+            final FunctionDefinition function = FunctionLibraryFactory.createFunction(database, language, funcName,
+                funcJSON.getString("code"), params);
+            setFunctionCreator(function, replaceExisting ? funcJSON.getString(FunctionMemberWithCreator.CREATOR, null) : importer);
+            library.registerFunction(function);
           }
 
           libraryTarget.put(libraryName, library);
@@ -7958,9 +7989,14 @@ public class LocalSchema implements Schema {
       FunctionLibraryFactory.checkNotBuiltInName(library.getName(), function.getName());
 
     recordFileChanges(() -> {
-      if (functionLibraries.putIfAbsent(library.getName(), library) != null)
+      if (functionLibraries.containsKey(library.getName()))
         throw new AlreadyExistsException(AlreadyExistsException.Kind.FUNCTION_LIBRARY,
             "Function library '" + library.getName() + "' already registered");
+      final String creator = CreatorScope.current(database);
+      setFunctionCreator(library, creator);
+      for (final FunctionDefinition function : typedLibrary.getFunctions())
+        setFunctionCreator(function, creator);
+      functionLibraries.put(library.getName(), library);
       return null;
     });
     return this;
@@ -7972,6 +8008,9 @@ public class LocalSchema implements Schema {
    * removal was neither saved, so the library came back on reopen, nor replicated, so under HA the followers kept it.
    * A library backed by native Java code is never in the schema file, so its removal stays in memory only and costs no
    * schema save.
+   * <p>
+   * Removing a library written to the schema file removes its functions, so it is for the user who created it and all of them, or for
+   * one who may update the security.
    */
   @Override
   public Schema unregisterFunctionLibrary(final String name) {
@@ -7987,7 +8026,10 @@ public class LocalSchema implements Schema {
 
     // remove(name, library): only the library whose language was checked above, never one swapped in since
     recordFileChanges(() -> {
-      functionLibraries.remove(name, library);
+      if (functionLibraries.get(name) == library) {
+        checkMayRemoveFunctionLibrary(library);
+        functionLibraries.remove(name, library);
+      }
       return null;
     });
     return this;
@@ -8024,6 +8066,7 @@ public class LocalSchema implements Schema {
     // as CREATE TRIGGER refuses its own (issue #12904): accepted, the function failed every call
     FunctionLibraryFactory.checkBodyParses(database, libraryName, function);
     recordFileChanges(() -> {
+      final String creator = CreatorScope.current(database);
       final FunctionLibraryDefinition existing = functionLibraries.get(libraryName);
       if (existing != null) {
         if (newLibrary != null)
@@ -8034,10 +8077,15 @@ public class LocalSchema implements Schema {
         final String functionLanguage = FunctionLibraryFactory.languageOf(function);
         if (functionLanguage != null)
           FunctionLibraryFactory.checkLibraryLanguage(existing, functionLanguage);
+        // One already there is refused by the library, and keeps its creator
+        if (!existing.hasFunction(function.getName()))
+          setFunctionCreator(function, creator);
         existing.registerFunction(function);
       } else {
         if (newLibrary == null)
           throw new UnknownFunctionException(libraryName, "Function library '" + libraryName + "' not defined");
+        setFunctionCreator(newLibrary, creator);
+        setFunctionCreator(function, creator);
         newLibrary.registerFunction(function);
         functionLibraries.put(libraryName, newLibrary);
       }
@@ -8047,16 +8095,68 @@ public class LocalSchema implements Schema {
 
   /**
    * Removes a user-defined function from its library: the schema change behind {@code DELETE FUNCTION}. Runs inside a
-   * schema recording session for the reason {@link #defineFunction} does (issue #8404).
+   * schema recording session for the reason {@link #defineFunction} does (issue #8404). It is for the user who created the function, or
+   * for one who may update the security. A function is replaced by deleting it and defining it again.
    *
+   * @throws SecurityException        if the function has another creator, or none recorded, and the user may not update the security
    * @throws UnknownFunctionException if the library is not defined
    */
   public void deleteFunction(final String libraryName, final String functionName) {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     recordFileChanges(() -> {
-      getFunctionLibrary(libraryName).unregisterFunction(functionName);
+      final FunctionLibraryDefinition<?> library = getFunctionLibrary(libraryName);
+      if (library.getLanguage() != null && library.hasFunction(functionName))
+        checkIsCreatorOrMayUpdateSecurity(library.getFunction(functionName), "function '" + libraryName + "." + functionName + "'");
+      library.unregisterFunction(functionName);
       return null;
     });
+  }
+
+  private void checkMayRemoveFunctionLibrary(final FunctionLibraryDefinition<?> library) {
+    checkIsCreatorOrMayUpdateSecurity(library, "function library '" + library.getName() + "'");
+    for (final FunctionDefinition function : library.getFunctions())
+      checkIsCreatorOrMayUpdateSecurity(function, "function '" + library.getName() + "." + function.getName() + "'");
+  }
+
+  /** @param member the function or the library to replace or remove */
+  private void checkIsCreatorOrMayUpdateSecurity(final Object member, final String what) {
+    final String creator = member instanceof final FunctionMemberWithCreator withCreator ? withCreator.getCreator() : null;
+    final String caller = CreatorScope.current(database);
+    if (CreatorScope.isRecorded(creator) && creator.equals(caller))
+      return;
+    try {
+      database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY);
+    } catch (final SecurityException e) {
+      throw new SecurityException("User '" + caller + "' is not allowed to replace or remove the " + what
+          + ": it was not created by this user, so the permission to update the security is needed", e);
+    }
+  }
+
+  private static void setFunctionCreator(final Object member, final String creator) {
+    if (member instanceof final FunctionMemberWithCreator withCreator)
+      withCreator.setCreator(creator);
+  }
+
+  /**
+   * Takes the creators of the function libraries and of their functions out of {@code schema}, a schema document that comes from another
+   * server: a creator is recorded by name, and the name is of a user of that server.
+   *
+   * @return the names of the libraries that had one
+   */
+  public static Set<String> removeFunctionCreators(final JSONObject schema) {
+    final Set<String> changed = new TreeSet<>();
+    if (schema.get("functions", null) instanceof final JSONObject libraries)
+      for (final String libraryName : libraries.keySet())
+        if (libraries.get(libraryName, null) instanceof final JSONObject library) {
+          if (library.remove(FunctionMemberWithCreator.CREATOR) != null)
+            changed.add(libraryName);
+          if (library.get("functions", null) instanceof final JSONObject functions)
+            for (final String functionName : functions.keySet())
+              if (functions.get(functionName, null) instanceof final JSONObject function
+                  && function.remove(FunctionMemberWithCreator.CREATOR) != null)
+                changed.add(libraryName);
+        }
+    return changed;
   }
 
   @Override
@@ -9608,7 +9708,8 @@ public class LocalSchema implements Schema {
 
   /**
    * Refuses detaching a bucket that holds records from {@code typeName} when per-type permissions restrict the type: a bucket
-   * of no type is restricted by none. An empty bucket opens no record, so it is never refused.
+   * of no type is restricted by none. An empty bucket is not refused here; ALTER TYPE asks for the caller's own record grants on
+   * the type whatever the bucket holds.
    */
   void checkBucketDetachKeepsAccess(final Bucket bucket, final String typeName) {
     // THE CACHED COUNTER, NOT count(): THAT ONE ASKS THE CALLER FOR THE READ GRANT THIS CHECK IS ABOUT. AN UNKNOWN COUNT (-1)

@@ -178,6 +178,12 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    */
   private static final   int                       MINIMUM_RECORD_AREA_IN_PAGE      = 4096;
   /**
+   * The largest page a bucket can be created with, and the largest value of the default page size settings: 16 times the default
+   * page of a bucket and 4 times the one of an external-property bucket. Enforced where a size is chosen only: a bucket that
+   * already has larger pages is opened, read and written as before.
+   */
+  public static final    int                       MAXIMUM_PAGE_SIZE                = 1024 * 1024;
+  /**
    * Bytes a {@link #RECORD_PLACEHOLDER_POINTER} takes in its slot: the marker plus the 8-byte position of the content
    * record. The same 1 + 8 every page walk charges a pointer slot ({@code getPageOccupiedInBytes}), and more than the
    * smallest slot holds, which is why the spill that writes one has to make room for it first (#10617).

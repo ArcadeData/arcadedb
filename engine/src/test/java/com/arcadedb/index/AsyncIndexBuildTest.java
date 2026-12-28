@@ -1101,7 +1101,7 @@ class AsyncIndexBuildTest {
 
       // SOURCE TASK on the OTHER slot - mirrors CreateEdgeAsyncTask: once released, it creates a
       // record targeting the index's own bucket FROM INSIDE its own execution, exactly as newEdge()'s
-      // cross-slot callback schedules CreateIncomingEdgeAsyncTask onto the destination slot.
+      // cross-slot callback schedules CreateIncomingEdgesAsyncTask onto the destination slot.
       async.scheduleTask(sourceSlot, new DatabaseAsyncTask() {
         @Override
         public void execute(final DatabaseAsyncExecutorImpl.AsyncThread asyncThread, final DatabaseInternal database) {
