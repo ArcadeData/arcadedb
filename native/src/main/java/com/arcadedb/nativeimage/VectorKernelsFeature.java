@@ -78,12 +78,9 @@ public final class VectorKernelsFeature implements Feature {
       Files.copy(in, source);
     }
     final String march = NativeImageOptions.MicroArchitecture.getValue();
-    // Keep the direct call on v3. It already has AVX2, and dispatch can cost more than it saves for short vectors.
-    // GCC before 8 lacks -mprefer-vector-width. Unknown toolchains keep the single target too.
-    final var compiler = invoker.compilerInfo;
-    final boolean multiTarget = windows || ("gcc".equals(compiler.shortName) || "clang".equals(compiler.shortName))
-        && compiler.versionMajor >= 8;
-    if (Platform.includedIn(Platform.AMD64.class) && "compatibility".equals(march) && multiTarget)
+    final CCompilerInvoker.CompilerInfo compiler = invoker.compilerInfo;
+    if (VectorKernelTargets.useDispatch(Platform.includedIn(Platform.AMD64.class), windows, march,
+        compiler.shortName, compiler.versionMajor))
       return List.of(compile(invoker, source, windows, march, "DISPATCH"),
           compile(invoker, source, windows, "x86-64-v3", "AVX2"),
           compile(invoker, source, windows, "x86-64-v4", "AVX512"));
@@ -122,8 +119,8 @@ public final class VectorKernelsFeature implements Feature {
     }
 
     if (!variant.isEmpty())
-      options.add((windows ? "/D" : "-D") + "ARCADEDB_" + variant);
-    if (!windows && "AVX512".equals(variant))
+      options.add("-DARCADEDB_" + variant);
+    if ("AVX512".equals(variant))
       options.add("-mprefer-vector-width=512");
 
     final Process compiler = new ProcessBuilder(invoker.createCompilerCommand(options, null, source)).redirectErrorStream(true).start();

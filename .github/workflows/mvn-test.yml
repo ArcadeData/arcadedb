@@ -95,6 +95,8 @@ jobs:
       # anyone to notice it changing (#10581). Explicit, never `native`, and documented.
       - name: Check native image CPU baseline
         run: ./.github/scripts/check-native-march.py
+      - name: Check native vector build targets and x86-64 distance kernels
+        run: bash native/src/test/scripts/check-vector.sh
       # `gh release upload` hard-errors on an asset pattern that matches nothing, and the release
       # steps that call it run only on a published release - so a wrong asset list is discovered by
       # losing the release's assets. Run 33796693420 did exactly that to every 26.9.1 native binary.

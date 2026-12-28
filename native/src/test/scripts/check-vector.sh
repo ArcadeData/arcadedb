@@ -19,11 +19,18 @@
 #
 set -euo pipefail
 
-# Run on x86-64 with GCC or Clang. A runner without AVX-512 still checks all selection conditions.
+# Exercise the build policy on every architecture, including hosts without native-image.
 cd "$(dirname "$0")/../.."
 src=main/resources/com/arcadedb/nativeimage
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
+javac -d "$tmp" main/java/com/arcadedb/nativeimage/VectorKernelTargets.java test/scripts/VectorKernelTargetsTest.java
+java -ea -cp "$tmp" com.arcadedb.nativeimage.VectorKernelTargetsTest
+
+case "$(uname -m)" in
+  x86_64|amd64) ;;
+  *) echo "Skipping x86-64 kernel checks on $(uname -m)"; exit 0 ;;
+esac
 cc=("${CC:-cc}" -std=c99 -O3 -ffp-contract=fast -fPIC -march=x86-64 -Wall -Wextra -Werror)
 "${cc[@]}" -mavx2 -mfma -DARCADEDB_AVX2 -c "$src/vector-kernels.c" -o "$tmp/avx2.o"
 "${cc[@]}" -mavx512f -mavx512bw -mavx512dq -mavx512vl -mfma -mprefer-vector-width=512 -DARCADEDB_AVX512 \

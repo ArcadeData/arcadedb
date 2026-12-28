@@ -133,35 +133,18 @@ void arcadedb_vector_cosine(const float *a, const float *b, int n, float *out) {
  * Check the OS register state as well as CPUID. A guest can see AVX2 without FMA, or AVX-512F without the other subsets.
  * No IFUNC, dynamic loader or allocation: this also runs in a fully static image with the GC waiting.
  */
-#ifdef _MSC_VER
-#include <intrin.h>
-#else
 #include <cpuid.h>
-#endif
 
 static unsigned cpu_leaf(unsigned leaf, unsigned *b, unsigned *c) {
-#ifdef _MSC_VER
-  int regs[4];
-  __cpuidex(regs, leaf, 0);
-  *b = (unsigned) regs[1];
-  *c = (unsigned) regs[2];
-  return (unsigned) regs[0];
-#else
   unsigned a, d;
   __cpuid_count(leaf, 0, a, *b, *c, d);
   return a;
-#endif
 }
 
 static int supported_width(unsigned features, unsigned extended, unsigned state) {
   const unsigned avx = (1u << 27) | (1u << 28) | (1u << 12); /* OSXSAVE, AVX, FMA */
   if ((features & avx) != avx || (state & 6) != 6 || !(extended & (1u << 5))) /* XMM, YMM, AVX2 */
     return 128;
-#ifdef _MSC_VER
-  /* /arch:AVX2 can also enable BMI instructions. */
-  if (!(extended & (1u << 3)) || !(extended & (1u << 8)))
-    return 128;
-#endif
   const unsigned avx512 = (1u << 16) | (1u << 17) | (1u << 28) | (1u << 30) | (1u << 31); /* F, DQ, CD, BW, VL */
   return (state & 0xe0) == 0xe0 && (extended & avx512) == avx512 ? 512 : 256;
 }
@@ -173,34 +156,20 @@ static int detect_width(void) {
   cpu_leaf(1, &b, &c);
   if (!(c & (1u << 27))) /* Never execute XGETBV without OSXSAVE. */
     return 128;
-#ifdef _MSC_VER
-  const unsigned state = (unsigned) _xgetbv(0);
-#else
   unsigned state, high;
   __asm__ volatile ("xgetbv" : "=a"(state), "=d"(high) : "c"(0));
-#endif
   cpu_leaf(7, &b, &unused);
   return supported_width(c, b, state);
 }
 
 /* Concurrent first callers may both probe. No thread waits for another thread to finish initialization. */
 static int vector_width(void) {
-#ifdef _MSC_VER
-  static volatile long cached;
-  /* An aligned 32-bit read is atomic on x64. Keep locked operations off the hot path. */
-  long width = cached;
-  if (!width) {
-    width = detect_width();
-    _InterlockedExchange(&cached, width);
-  }
-#else
   static int cached;
   int width = __atomic_load_n(&cached, __ATOMIC_RELAXED);
   if (!width) {
     width = detect_width();
     __atomic_store_n(&cached, width, __ATOMIC_RELAXED);
   }
-#endif
   return width;
 }
 
