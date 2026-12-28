@@ -67,6 +67,14 @@ static void check_distances(int n) {
   const double base[] = { arcadedb_vector_dot_base(a + 1, b + 3, n), arcadedb_vector_l2_base(a + 1, b + 3, n), sums[0], sums[1], sums[2] };
   for (int i = 0; i < 5; ++i)
     assert(fabs(expected[i] - base[i]) < 1e-4 * (1 + fabs(expected[i])));
+  /* An AVX-512 host skips the AVX2 implementation in the public calls above. */
+  if (vector_width() >= 256) {
+    arcadedb_vector_cosine_avx2(a + 1, b + 3, n, sums);
+    const double avx2[] = { arcadedb_vector_dot_avx2(a + 1, b + 3, n), arcadedb_vector_l2_avx2(a + 1, b + 3, n),
+        sums[0], sums[1], sums[2] };
+    for (int i = 0; i < 5; ++i)
+      assert(fabs(expected[i] - avx2[i]) < 1e-4 * (1 + fabs(expected[i])));
+  }
 }
 
 int main(void) {
