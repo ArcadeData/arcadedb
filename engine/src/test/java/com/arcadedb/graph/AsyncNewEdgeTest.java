@@ -21,6 +21,7 @@ package com.arcadedb.graph;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.async.AsyncQuiesce;
 import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import com.arcadedb.database.async.DatabaseAsyncParkWorker;
 import com.arcadedb.database.async.DatabaseAsyncTask;
@@ -605,6 +606,90 @@ class AsyncNewEdgeTest extends TestHelper {
       release.countDown();
     }
     async.waitCompletion();
+    assertCheckDatabaseClean();
+  }
+
+  // Regression: #15856
+  @Test
+  @Timeout(120)
+  void aQuiescenceFindsTheEdgesOfTheLastWorkerToParkWired() throws Exception {
+    createCrossSlotSchema();
+    final RID a = newVertexInSlot(1);
+    final RID b = newVertexInSlot(0);
+    final AtomicInteger reported = new AtomicInteger();
+
+    // The worker of the source commits its batch when it parks, long after the worker of the destination got there
+    final CountDownLatch start = hold(1);
+    async.newEdge(a.asVertex(), "F", b, false, (edge, createdSource, createdDestination) -> reported.incrementAndGet());
+    final Thread releaser = new Thread(() -> {
+      try {
+        Thread.sleep(300);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      start.countDown();
+    });
+    releaser.start();
+    try (final AsyncQuiesce quiesced = ((DatabaseInternal) database).quiesceAsync()) {
+      assertThat(outEdges(a, "F")).hasSize(1);
+      assertThat(inEdges(b, "F")).as("wired while the workers are parked").hasSize(1);
+      assertThat(reported.get()).isEqualTo(1);
+    }
+    releaser.join();
+    assertCheckDatabaseClean();
+  }
+
+  // Regression: #15856
+  @Test
+  @Timeout(120)
+  void anErrorInTheErrorCallbackDoesNotCostTheOtherEdges() {
+    createCrossSlotSchema();
+    final RID a = newVertexInSlot(0);
+    final RID refused = newVertexInSlot(1);
+    final RID c = newVertexInSlot(1);
+    final List<RID> reported = new CopyOnWriteArrayList<>();
+    async.onError((ErrorCallback) e -> {
+      throw new AssertionError("error callback");
+    });
+
+    final AfterRecordReadListener conflict = failingOnWorker(refused, new AtomicInteger(), Integer.MAX_VALUE);
+    try {
+      for (final RID to : List.of(refused, c, c))
+        async.newEdge(a.asVertex(), "F", to, false, (edge, createdSource, createdDestination) -> reported.add(edge.getIn()));
+      async.waitCompletion();
+    } finally {
+      database.getSchema().getType("V").getEvents().unregisterListener(conflict);
+    }
+
+    assertThat(inEdges(c, "F")).hasSize(2);
+    assertThat(reported).containsExactly(c, c);
+    // The refused edge is without its incoming entry
+    database.command("sql", "CHECK DATABASE FIX").close();
+    assertCheckDatabaseClean();
+  }
+
+  // Regression: #15856
+  @Test
+  @Timeout(120)
+  void aLightweightEdgeWhoseSourceIsHiddenByAReadListenerIsWired() throws Exception {
+    createCrossSlotSchema();
+    database.command("sql", "CREATE EDGE TYPE L LIGHTWEIGHT").close();
+    final RID a = newVertexInSlot(0);
+    final RID b = newVertexInSlot(1);
+
+    final CountDownLatch release = hold(1);
+    async.newEdge(a.asVertex(), "L", b, true, null);
+    while (a.asVertex().countEdges(Vertex.DIRECTION.OUT, "L") < 1)
+      Thread.sleep(20);
+    final AfterRecordReadListener hidden = record -> a.equals(record.getIdentity()) ? null : record;
+    database.getSchema().getType("V").getEvents().registerListener(hidden);
+    try {
+      release.countDown();
+      async.waitCompletion();
+    } finally {
+      database.getSchema().getType("V").getEvents().unregisterListener(hidden);
+    }
+    assertThat(inEdges(b, "L")).hasSize(1);
     assertCheckDatabaseClean();
   }
 

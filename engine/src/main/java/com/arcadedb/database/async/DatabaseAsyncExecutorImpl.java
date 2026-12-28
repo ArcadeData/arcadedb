@@ -730,6 +730,17 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
       }
     }
 
+    /** The same from inside a task, and with what the callbacks wrote committed too. */
+    void wireIncomingEdgesHandedOver() {
+      for (int left = incomingEdges.size(); left > 0 && !forceShutdown; --left) {
+        final CreateIncomingEdgesAsyncTask incoming = pollIncomingEdges();
+        if (incoming == null)
+          break;
+        runHere(incoming);
+      }
+      flushBatchBeforeTask();
+    }
+
     private CreateIncomingEdgesAsyncTask pollIncomingEdges() {
       final CreateIncomingEdgesAsyncTask incoming = incomingEdges.poll();
       if (incoming != null)
@@ -3252,7 +3263,8 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
     if (onErrorCallback != null) {
       try {
         onErrorCallback.call(e);
-      } catch (final Exception e1) {
+      } catch (final Throwable e1) {
+        // AN ERROR TOO: THE WORKER THAT REPORTS HERE HAS MORE TO DO (#15856)
         LogManager.instance()
             .log(this, Level.SEVERE, "Error on invoking onError() callback for asynchronous operation %s", e1, this);
       }
@@ -3750,6 +3762,7 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
       // duplicates queued behind it never run: a latch sized for the old pool that can no longer reach zero, and a
       // caller - an index build - that waits out the whole quiesce timeout before failing. Measured: 60s and a
       // NeedRetryException where the answer should have been immediate.
+      final CountDownLatch flushed = new CountDownLatch(threads.length);
       final CountDownLatch parked = new CountDownLatch(threads.length);
       release = new CountDownLatch(1);
 
@@ -3758,7 +3771,7 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
         // the hole this method exists to close, and a `false` here would be one - which is why the old call
         // site's discarded boolean mattered. Any refusal (a worker that has shut down) throws, and the finally
         // below releases whatever was already parked.
-        if (!scheduleTask(i, new DatabaseAsyncParkWorker(parked, release), true, 0))
+        if (!scheduleTask(i, new DatabaseAsyncParkWorker(flushed, parked, release), true, 0))
           throw new NeedRetryException(
               "Cannot quiesce the asynchronous executor of database '" + database.getName() + "': worker " + i
                   + " refused the park task");

@@ -52,6 +52,10 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
   /** Failures in a row, other than a destination that is gone, after which the next edges get one attempt each: the database is refusing. */
   private static final int MAX_FAILURES_IN_A_ROW = 3;
 
+  /** Lightweight edges have no record, and a RID with a negative position: these are all that tells those of one source apart. */
+  private record LightweightKey(RID destination, int bucketId) {
+  }
+
   /** @param rootEpoch the one of the task that created the edge, for what its callback schedules */
   record IncomingEdge(Edge edge, NewEdgeCallback callback, long rootEpoch) {
   }
@@ -127,7 +131,8 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
   private boolean delete(final DatabaseInternal database, final Edge edge) {
     try {
       database.transaction(edge::delete, false);
-      return true;
+      // A LISTENER CAN REFUSE THE DELETE, WHICH THROWS NOTHING
+      return edge.getIdentity().getPosition() < 0 || !database.existsRecord(edge.getIdentity());
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.WARNING, "Error on deleting the edge %s, whose destination %s was deleted", e,
           edge.getIdentity(), edge.getIn());
@@ -168,8 +173,8 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
 
   /** The edges are committed, so anybody may have deleted one since. */
   private void findDeleted(final DatabaseInternal database, final int from, final int to, final boolean[] skipped) {
-    // LIGHTWEIGHT EDGES BY SOURCE AND BUCKET (THE RID WITH A NEGATIVE POSITION): POSITIONS IN THE GROUP BY DESTINATION
-    Map<RID, Map<RID, List<Integer>>> lightweight = null;
+    // LIGHTWEIGHT EDGES BY SOURCE: THEIR POSITIONS IN THE GROUP
+    Map<RID, Map<LightweightKey, List<Integer>>> lightweight = null;
     for (int i = from; i < to; ++i) {
       final Edge edge = edges.get(i).edge;
       if (edge.getIdentity().getPosition() >= 0)
@@ -178,12 +183,13 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
         skipped[i] = true;
         if (lightweight == null)
           lightweight = new HashMap<>();
-        lightweight.computeIfAbsent(edge.getOut(), k -> new HashMap<>()).computeIfAbsent(edge.getIn(), k -> new ArrayList<>()).add(i);
+        lightweight.computeIfAbsent(edge.getOut(), k -> new HashMap<>())
+            .computeIfAbsent(new LightweightKey(edge.getIn(), edge.getIdentity().getBucketId()), k -> new ArrayList<>()).add(i);
       }
     }
 
     if (lightweight != null)
-      for (final Map.Entry<RID, Map<RID, List<Integer>>> entry : lightweight.entrySet())
+      for (final Map.Entry<RID, Map<LightweightKey, List<Integer>>> entry : lightweight.entrySet())
         findStoredLightweight(database, entry.getKey(), entry.getValue(), skipped);
   }
 
@@ -202,23 +208,26 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
 
   /**
    * A lightweight edge has no record: it is there as long as its source lists it. One walk for all the edges of a source, from the newest
-   * entry until the last of them is found, so it does not depend on the degree of the vertex unless one was deleted.
+   * entry until the last of them is found, so it does not depend on the degree of the vertex unless one was deleted. The source is read
+   * from the bucket for the same reason as in {@link #isStored}.
    */
-  private void findStoredLightweight(final DatabaseInternal database, final RID source, final Map<RID, List<Integer>> byDestination,
-      final boolean[] skipped) {
+  private static void findStoredLightweight(final DatabaseInternal database, final RID source,
+      final Map<LightweightKey, List<Integer>> pending, final boolean[] skipped) {
     final EdgeLinkedList outgoing;
     try {
-      outgoing = database.getGraphEngine().getEdgeHeadChunk((VertexInternal) database.lookupByRID(source, true), Vertex.DIRECTION.OUT);
+      final Binary content = database.getSchema().getBucketById(source.getBucketId()).getRecord(source);
+      if (!(database.getRecordFactory().newImmutableRecord(database, database.getSchema().getTypeByBucketId(source.getBucketId()), source,
+          content, null) instanceof VertexInternal vertex))
+        return;
+      outgoing = database.getGraphEngine().getEdgeHeadChunk(vertex, Vertex.DIRECTION.OUT);
     } catch (final RecordNotFoundException e) {
-      if (database.existsRecord(source))
-        throw e;
       return;
     }
     if (outgoing == null)
       return;
 
     int left = 0;
-    for (final List<Integer> positions : byDestination.values())
+    for (final List<Integer> positions : pending.values())
       left += positions.size();
 
     final Iterator<Pair<RID, RID>> entries = outgoing.entryIterator();
@@ -226,15 +235,12 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
       final Pair<RID, RID> entry = entries.next();
       if (entry.getFirst().getPosition() >= 0)
         continue;
-      final List<Integer> positions = byDestination.get(entry.getSecond());
-      if (positions != null)
-        for (final Integer position : positions)
-          if (skipped[position] && edges.get(position).edge.getIdentity().getBucketId() == entry.getFirst().getBucketId()) {
-            // ONE ENTRY STANDS FOR ONE EDGE: TWINS ARE STORED ONCE EACH
-            skipped[position] = false;
-            --left;
-            break;
-          }
+      final List<Integer> positions = pending.get(new LightweightKey(entry.getSecond(), entry.getFirst().getBucketId()));
+      if (positions != null && !positions.isEmpty()) {
+        // ONE ENTRY STANDS FOR ONE EDGE: TWINS ARE STORED ONCE EACH
+        skipped[positions.removeLast()] = false;
+        --left;
+      }
     }
   }
 
