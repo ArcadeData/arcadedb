@@ -106,7 +106,7 @@ class CypherPathVariableBenchmark extends TestHelper {
     measure(prefix + "variable alone, unread", "MATCH p = (a:A)-[:R|S*1..2]->(b) WHERE a.id < 1000 RETURN sum(b.v)", 1);
     measure(prefix + "one node", "MATCH p = (a:A) RETURN p", 10);
     measure(prefix + "two hops, unread", "MATCH p = (a:A)-[:R]->(b)-[:S]->(c) RETURN sum(c.v)", 1);
-    measure(prefix + "ACYCLIC", "MATCH ACYCLIC p = (a:A)-[:R]->(b)-[:S]->(c) RETURN sum(length(p))", 1);
+    measure(prefix + "ACYCLIC", "MATCH p = ACYCLIC (a:A)-[:R]->(b)-[:S]->(c) RETURN sum(length(p))", 1);
     measure(prefix + "OPTIONAL MATCH", "MATCH (a:A) OPTIONAL MATCH p = (a)-[:R]->(b) RETURN p", 1);
     measure(prefix + "subquery body", "MATCH (a:A) CALL (a) { MATCH p = (a)-[:R]->(b) RETURN max(length(p)) AS m } RETURN sum(m)", 1);
     measure(prefix + "LIMIT 5", "MATCH p = (a:A)-[:R]->(b)-[:S]->(c) RETURN p LIMIT 5", ONE_ROW);

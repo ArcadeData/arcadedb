@@ -61,6 +61,7 @@ import com.arcadedb.query.opencypher.executor.RowIndependentPredicates;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.executor.VariableLengthDistinctEndpoints;
 import com.arcadedb.query.opencypher.executor.operators.AllNodesScan;
+import com.arcadedb.query.opencypher.executor.operators.BindPath;
 import com.arcadedb.query.opencypher.executor.operators.CartesianProduct;
 import com.arcadedb.query.opencypher.executor.operators.EdgeIndexSeek;
 import com.arcadedb.query.opencypher.executor.operators.EdgeTypeScan;
@@ -193,6 +194,8 @@ public class CypherOptimizer {
   private final boolean      readsViews;
   /** The conjuncts of the WHERE of the segment its input rows are filtered with before the walk, null when there is none. */
   private       Set<BooleanExpression> decidedOnInput;
+  /** The named paths the plan being built assembles above its hops. */
+  private       List<LogicalPlan.NamedPath> namedPaths = List.of();
 
   public CypherOptimizer(final DatabaseInternal database,
       final CypherStatement statement,
@@ -320,7 +323,9 @@ public class CypherOptimizer {
 
   private PhysicalPlan buildPhysicalPlan() {
     // 1. Build logical plan from AST
+    namedPaths = List.of();
     final LogicalPlan logicalPlan = buildLogicalPlan();
+    namedPaths = logicalPlan.getNamedPaths();
 
     // 1a. A variable written in more than one pattern accumulates the labels of every occurrence, and
     // the merged set can be one no physical operator represents: a conjunction, whose composite type
@@ -485,15 +490,19 @@ public class CypherOptimizer {
 
     // 9a. Answer the ORDER BY from the index order, so that the LIMIT stops the scan (issue #8422): the RETURN's, or that of the
     // WITH the matched rows reach first (issue #12141)
-    final OrderedProjection orderedProjection = segment == null && components.size() <= 1 && isolatedNodes.isEmpty() ?
-        orderedProjection() : null;
+    // A predicate on a path filters a whole label as any other predicate does, though no filter of the plan so far shows it
+    final OrderedProjection orderedProjection = segment == null && components.size() <= 1 && isolatedNodes.isEmpty()
+        && (logicalPlan.getPathFilters().isEmpty() || !(anchorOperator instanceof NodeByLabelScan)) ? orderedProjection() : null;
     final PhysicalOperator indexOrdered = orderedProjection != null ?
         orderByIndex(logicalPlan, rootOperator, anchorOperator, orderedProjection) : null;
     if (indexOrdered != null)
       rootOperator = indexOrdered;
-    else if (segment == null)
+    else if (segment == null && !logicalPlan.bindsAPath())
       // 9b. A statement that reads only the distinct far ends of its top chain of anonymous hops gets each far end once
       rootOperator = DistinctEndsRewrite.apply(statement, rootOperator);
+
+    // 9c. Assemble the named paths from what their hops bound, whatever the order the hops were planned in (#15593)
+    rootOperator = bindNamedPaths(logicalPlan, rootOperator);
 
     // 10. Calculate total cost and cardinality
     final double totalCost = rootOperator.getEstimatedCost();
@@ -572,6 +581,7 @@ public class CypherOptimizer {
     if (!rowsAfterTheSegmentCanBeCutShort())
       rootOperator = fuseGAVExpandChain(rootOperator, relVarsPerClause, logicalPlan);
     applyDeferredVertexLoading(rootOperator);
+    rootOperator = bindNamedPaths(logicalPlan, rootOperator);
 
     return new PhysicalPlan(logicalPlan, anchor, rootOperator, rootOperator.getEstimatedCost(), rootOperator.getEstimatedCardinality());
   }
@@ -763,8 +773,24 @@ public class CypherOptimizer {
     if (!rowsAfterTheSegmentCanBeCutShort())
       root = fuseGAVExpandChain(root, relVarsPerClause, logicalPlan);
     applyDeferredVertexLoading(root);
+    root = bindNamedPaths(logicalPlan, root);
 
     return new PhysicalPlan(logicalPlan, anchor, root, root.getEstimatedCost(), root.getEstimatedCardinality());
+  }
+
+  /**
+   * Puts the operator that assembles the named paths of the pattern above {@code root}, and the predicates that read one above it: a
+   * path is whole only when every hop is done, and only the rows that passed every other predicate need one (#15593).
+   */
+  private PhysicalOperator bindNamedPaths(final LogicalPlan logicalPlan, final PhysicalOperator root) {
+    if (namedPaths.isEmpty())
+      return root;
+    final long rows = root.getEstimatedCardinality();
+    final PhysicalOperator bound = new BindPath(root, namedPaths, root.getEstimatedCost() + rows * costModel.FILTER_COST_PER_ROW, rows);
+    if (logicalPlan.getPathFilters().isEmpty())
+      return bound;
+    return new FilterOperator(bound, and(logicalPlan.getPathFilters()), bound.getEstimatedCost() + rows * costModel.FILTER_COST_PER_ROW,
+        (long) (rows * DEFAULT_FILTER_SELECTIVITY));
   }
 
   /** Adds what a relationship of the pattern binds: its two ends, its variable and its path variable. */
@@ -1174,7 +1200,8 @@ public class CypherOptimizer {
 
     final DisconnectedPatternJoinPlanner joinPlanner = new DisconnectedPatternJoinPlanner(database, logicalPlan, statisticsProvider,
         buffersMayReloadRecords());
-    final PhysicalOperator rootOperator = joinPlanner.plan(units, whereConditions(logicalPlan), Collections.emptyMap());
+    final PhysicalOperator rootOperator = bindNamedPaths(logicalPlan,
+        joinPlanner.plan(units, whereConditions(logicalPlan), Collections.emptyMap()));
 
     return new PhysicalPlan(logicalPlan, joinPlanner.getDriver().anchor, rootOperator,
         rootOperator.getEstimatedCost(), rootOperator.getEstimatedCardinality());
@@ -1464,7 +1491,35 @@ public class CypherOptimizer {
    */
   private LogicalPlan buildLogicalPlan() {
     // Extract nodes, relationships, filters, and returns from AST
-    return segment == null ? LogicalPlan.fromAST(statement) : LogicalPlan.fromMatches(statement, segment.matches(), segment.firstClause());
+    final Set<String> unreadPaths = unreadPaths();
+    return segment == null ? LogicalPlan.fromAST(statement, unreadPaths) :
+        LogicalPlan.fromMatches(statement, segment.matches(), segment.firstClause(), unreadPaths);
+  }
+
+  /**
+   * The named paths of the planned clauses that nothing reads (#15593): their patterns are planned as if they had no name, so that they
+   * keep the plans that hold no relationship, such as those over a view. None in a statement that writes, and never the path of an
+   * {@code ACYCLIC} pattern, which is checked whole.
+   */
+  private Set<String> unreadPaths() {
+    Set<String> unread = null;
+    Set<String> read = null;
+    if (statement.isReadOnly())
+      for (final MatchClause match : segment != null ? segment.matches() : statement.getMatchClauses())
+        if (match.hasPathPatterns())
+          for (final PathPattern path : match.getPathPatterns()) {
+            if (!path.hasPathVariable() || path.needsAcyclicPathCheck())
+              continue;
+            if (read == null)
+              read = collectDownstreamVariables();
+            final String variable = path.getPathVariable();
+            if (read.contains(variable) || CypherVariableUsage.isEdgeVariableReferenced(statement, variable))
+              continue;
+            if (unread == null)
+              unread = new HashSet<>();
+            unread.add(variable);
+          }
+    return unread != null ? unread : Set.of();
   }
 
   /**
@@ -2082,8 +2137,9 @@ public class CypherOptimizer {
       // same query treats an unread variable as anonymous on one branch and as edge-carrying on the
       // other depending only on whether the hop happened to land on ExpandAll or ExpandInto (#5691).
       // readLater() counts every name as read once a clause writes: a segment of such a statement asks what the steps ask (#15799).
+      // A named path is made of the relationships of its hops, whoever reads their names (#15593).
       final boolean edgeIsMaterialized = rel.getVariable() != null && !rel.getVariable().isEmpty()
-          && (needsEdgeTracking.contains(rel)
+          && (needsEdgeTracking.contains(rel) || logicalPlan.isHopOfANamedPath(rel)
               || (segment != null && statement.isReadOnly() && segment.readLater().contains(rel.getVariable()))
               || CypherVariableUsage.isEdgeVariableReferenced(statement, rel.getVariable()));
 
@@ -2904,6 +2960,11 @@ public class CypherOptimizer {
     if (!statement.isReadOnly())
       return null;
 
+    // The fused chain emits only what it binds, which is no relationship: the hops of a named path below it would be lost (#15593)
+    for (final LogicalPlan.NamedPath path : namedPaths)
+      if (!path.hops().isEmpty())
+        return null;
+
     final List<GAVExpandAll> chain = new ArrayList<>();
     for (PhysicalOperator current = chainTop; current instanceof GAVExpandAll gav; current = gav.getChild())
       chain.add(gav);
@@ -3060,6 +3121,8 @@ public class CypherOptimizer {
    */
   private Set<String> collectDownstreamVariables() {
     final Set<String> usedVariables = new HashSet<>();
+    for (final LogicalPlan.NamedPath path : namedPaths)
+      usedVariables.addAll(path.nodes());
     for (final MatchClause mc : segment != null ? segment.matches() : statement.getMatchClauses())
       if (mc.hasWhereClause())
         addVariablesRead(mc.getWhereClause().getConditionExpression(), usedVariables);

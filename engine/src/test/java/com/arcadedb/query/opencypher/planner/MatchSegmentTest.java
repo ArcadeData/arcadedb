@@ -124,7 +124,7 @@ class MatchSegmentTest extends TestHelper {
             List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of(), LegacyRoute.RELATIONSHIP_BOUND_BEFORE))),//
         // the shape of the pattern itself
         Arguments.of("MATCH (a:A) WITH a MATCH p = (a)-[:R]->(b) RETURN p",
-            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.PATH_VARIABLE))),//
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
         Arguments.of("MATCH (a:A) WITH a MATCH (a)-[r:R {w: 1}]->(b) RETURN b",
             List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
         // the filter of a relationship reads the input row, or a name another hop binds
@@ -215,7 +215,7 @@ class MatchSegmentTest extends TestHelper {
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) MERGE (:B {id: k}) MERGE (:C {id: k})", null),//
         // what keeps a segment of a statement that only reads on the steps keeps these too
         Arguments.of("UNWIND [1] AS k MATCH (n:A) WHERE n.id > k SET n.x = k", LegacyRoute.RANGE_FROM_THE_INPUT_ROW),//
-        Arguments.of("UNWIND [1] AS k MATCH p = (n:A {id: k})-[:R]->(b) SET n.x = k", LegacyRoute.PATH_VARIABLE),//
+        Arguments.of("UNWIND [1] AS k MATCH p = (n:A {id: k})-[:R]->(b) SET n.x = k", null),//
         Arguments.of("UNWIND [1] AS k CALL (k) { CREATE (:B {id: k}) } MATCH (n:A {id: k}) SET n.x = k", LegacyRoute.CALL_OR_FOREACH));
   }
 
@@ -309,10 +309,10 @@ class MatchSegmentTest extends TestHelper {
 
   @Test
   void aSegmentOnTheStepsHasNoPlan() {
-    final String query = "MATCH (a:A) WITH a MATCH p = (a)-[:R]->(b) RETURN p";
+    final String query = "MATCH (a:A) WITH a MATCH (a)-[:R]->(b:$('B')) RETURN b";
     final CypherStatement statement = parse(query);
     final CypherExecutionPlanner planner = planner(statement, query);
-    assertThat(planner.segmentRoute(MatchSegment.of(statement).get(1))).isEqualTo(LegacyRoute.PATH_VARIABLE);
+    assertThat(planner.segmentRoute(MatchSegment.of(statement).get(1))).isEqualTo(LegacyRoute.NODE_WHERE_OR_DYNAMIC_LABELS);
     // and the statement, refused for the shape of that clause, keeps the steps of its every run
     assertThat(planner.createExecutionPlan(database.getConfiguration()).getPhysicalPlan()).isNull();
   }

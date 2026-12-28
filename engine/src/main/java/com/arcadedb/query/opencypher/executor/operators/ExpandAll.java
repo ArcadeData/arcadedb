@@ -26,6 +26,7 @@ import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
+import com.arcadedb.query.opencypher.InternalVariables;
 import com.arcadedb.query.opencypher.TargetLabels;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.executor.SelfLoops;
@@ -385,7 +386,7 @@ public class ExpandAll extends AbstractPhysicalOperator {
     sb.append(indent).append("+ ExpandAll");
     sb.append("(").append(sourceVariable);
     sb.append(")-[");
-    if (edgeVariable != null) {
+    if (edgeVariable != null && !InternalVariables.isInternal(edgeVariable)) {
       sb.append(edgeVariable);
     }
     if (edgeTypes != null && edgeTypes.length > 0) {

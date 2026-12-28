@@ -59,7 +59,8 @@ import java.util.Set;
  * Being wrong is not symmetric: a refused statement keeps the plain walk, a wrongly accepted one returns different counts.
  * So the statement must provably not tell how many times a row comes:
  * <ul>
- *   <li>read-only, one MATCH that is not OPTIONAL, then the RETURN, with no path variable, no {@code *}, no SKIP or LIMIT;</li>
+ *   <li>read-only, one MATCH that is not OPTIONAL, then the RETURN, with no path variable that is read (the caller asks),
+ *   no {@code *}, no SKIP or LIMIT;</li>
  *   <li>the RETURN either is {@code RETURN DISTINCT} without aggregations, or aggregates only with {@code count}, {@code sum},
  *   {@code avg}, {@code min} or {@code max} over {@code DISTINCT} arguments ({@code min} and {@code max} also without), every
  *   other item being a grouping key;</li>
@@ -255,9 +256,6 @@ final class DistinctEndsRewrite {
     final MatchClause match = clauses.get(0).getTypedClause();
     if (match.isOptional())
       return false;
-    for (final PathPattern pattern : match.getPathPatterns())
-      if (pattern.hasPathVariable())
-        return false;
 
     final ReturnClause returnClause = statement.getReturnClause();
     if (returnClause == null || returnClause.hasStar())

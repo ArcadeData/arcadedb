@@ -437,10 +437,10 @@ class CrossDatabaseLinkEquivalenceTest {
     assertSameAnswers(one, products, "opencypher", CYPHER_FROM_DESTINATION);
     assertSameAnswers(one, products, "sql", SQL_FROM_DESTINATION);
 
-    // Documented limitation: a path with both ends in the other database cannot be walked from its middle
+    // Both ends of the path are in the other database: it is walked from its middle
     final String path = "MATCH path = (o:Order)-[:Contains]->(p:Product)<-[:Contains]-(o2:Order) RETURN length(path)";
     assertThat(answer(one, "opencypher", path)).hasSize(2);
-    assertThat(answer(products, "opencypher", path)).isEmpty();
+    assertThat(answer(products, "opencypher", path)).isEqualTo(answer(one, "opencypher", path));
   }
 
   private static RID vertex(final Database database, final String name) {

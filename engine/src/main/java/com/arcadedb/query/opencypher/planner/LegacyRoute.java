@@ -39,8 +39,6 @@ public enum LegacyRoute {
   DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE,
   /** shortestPath or allShortestPaths. */
   SHORTEST_PATH,
-  /** A path variable on anything but a single variable-length hop. */
-  PATH_VARIABLE,
   /** A quantified path pattern (#4531). */
   QUANTIFIED_PATH,
   /** A relationship property map given as a whole parameter, -[r $props]->. */

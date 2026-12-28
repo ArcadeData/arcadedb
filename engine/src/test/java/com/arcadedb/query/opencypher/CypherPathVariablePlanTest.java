@@ -111,7 +111,7 @@ class CypherPathVariablePlanTest extends TestHelper {
         .containsExactlyInAnyOrder("2 72 3 73 4 74 5", "2 72 3 82 4 74 5");
     assertThat(paths("MATCH p = (c:A {id: 5})<-[:T]-(b)<-[:T*2..2]-(a) RETURN p"))
         .containsExactlyInAnyOrder("5 74 4 73 3 72 2", "5 74 4 82 3 72 2");
-    assertThat(paths("MATCH ACYCLIC p = (a)-[:T]->(b:A {id: 1})-[:T]->(c) RETURN p")).containsExactly("0 70 1 71 2");
+    assertThat(paths("MATCH p = ACYCLIC (a)-[:T]->(b:A {id: 1})-[:T]->(c) RETURN p")).containsExactly("0 70 1 71 2");
   }
 
   @ParameterizedTest
@@ -168,13 +168,13 @@ class CypherPathVariablePlanTest extends TestHelper {
       "MATCH p = (a:A)-[:T*0..0]->(b)-[:T]->(c) RETURN p",
       "MATCH p = (a:A)-[:T*1..2]->(b)-[:T]->(a) RETURN p",
       // ACYCLIC, named by the query and by the parser
-      "MATCH ACYCLIC p = (a:A)-[:T]->(b)-[:T]->(c) RETURN p",
-      "MATCH ACYCLIC p = (a:A)-[:T]-(b)-[:T*1..2]-(c) RETURN p",
+      "MATCH p = ACYCLIC (a:A)-[:T]->(b)-[:T]->(c) RETURN p",
+      "MATCH p = ACYCLIC (a:A)-[:T]-(b)-[:T*1..2]-(c) RETURN p",
       "MATCH ACYCLIC (a:A)-[:T]-(b)-[:T*1..2]-(c) RETURN a.id, b.id, c.id",
       "MATCH ACYCLIC (a:A)-[:T]->(b)-[:T]->(c) RETURN a.id, b.id, c.id",
-      "MATCH ACYCLIC p = (a:A)-[:T*1..3]->(b) RETURN p",
-      "MATCH ACYCLIC p = (a:A)-[:T]->(b)-[:T]->(c) RETURN count(*)",
-      "MATCH TRAIL p = (a:A)-[:T]-(b)-[:T*1..2]-(c) RETURN p",
+      "MATCH p = ACYCLIC (a:A)-[:T*1..3]->(b) RETURN p",
+      "MATCH p = ACYCLIC (a:A)-[:T]->(b)-[:T]->(c) RETURN count(*)",
+      "MATCH p = TRAIL (a:A)-[:T]-(b)-[:T*1..2]-(c) RETURN p",
       // several paths
       "MATCH p = (a:A)-[:R]->(b), q = (b)-[:S]->(c) RETURN p, q",
       "MATCH p = (a:A)-[:R]->(b) MATCH q = (b)-[:S]->(c) RETURN p, q",
@@ -272,12 +272,12 @@ class CypherPathVariablePlanTest extends TestHelper {
       "MATCH p = (a:A)-[:T]->(b) SET a.x = length(p)",
       "MATCH p = (a:A)-[:T]->(b) SET a.v = 9 RETURN p",
       "MATCH p = (a:A)-[:T]->(b)-[:R]->(c) SET b.v = 9, c.v = 8 RETURN p, [n IN nodes(p) | n.v] AS vs",
-      "MATCH p = (a:A)-[r:T]->(b) SET r.w = 1 RETURN p, relationships(p)[0].w AS w",
+      "MATCH p = (a:A)-[r:T]->(b) SET r.w = r.w + 100 RETURN p, relationships(p)[0].w AS w",
       "MATCH p = (a:A {id: 5})-[r:T]->(b) DELETE r RETURN length(p)",
       "MATCH p = (a:A {id: 5})-[:T]->(b) DETACH DELETE p",
       "MATCH p = (a:A)-[:R]->(b)-[:S]->(c) DETACH DELETE p",
       "MATCH p = (a:A {id: 9}) DELETE p",
-      "MATCH p = (a:A)-[:T]->(b) FOREACH (n IN nodes(p) | SET n.seen = true)",
+      "MATCH p = (a:A)-[:T]->(b) UNWIND nodes(p) AS n SET n.seen = true",
       "MATCH p = (a:A)-[:T]->(b) CREATE (:N {l: length(p), a: a.id, b: b.id})",
       "MATCH p = (a:A)-[:T]->(b) WITH p, a MERGE (n:N {a: a.id}) SET n.l = length(p)",
       "MATCH (a:A) CALL (a) { MATCH p = (a)-[:R]->(b) RETURN sum(length(p)) AS s } SET a.s = s",
@@ -286,6 +286,57 @@ class CypherPathVariablePlanTest extends TestHelper {
   })
   void theTwoPathsLeaveTheSameGraph(final String query) {
     BothPaths.assertBothPathsWriteAlike(CypherPathVariablePlanTest::createGraph, query, Map.of());
+  }
+
+  /** A path is assembled where something reads it, or may; an ACYCLIC one is needed for its check. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "MATCH p = (a:A)-[:T]->(b) RETURN p",
+      "MATCH p = (a:A) RETURN length(p)",
+      "MATCH p = (a:A)-[:T]->(b) WHERE length(p) > 0 RETURN a.id",
+      "MATCH p = (a:A)-[:T]->(b) RETURN *",
+      "MATCH p = (a:A)-[:T]->(b) RETURN a.id ORDER BY length(p)",
+      "MATCH p = (a:A)-[:T]->(b) WITH *, 1 AS one RETURN p",
+      "MATCH p = (a:A)-[:T]->(b) MATCH (c:B {id: length(p)}) RETURN c.id",
+      "MATCH p = (a:A)-[:T]->(b) RETURN EXISTS { MATCH (b)-[:T]->(c) WHERE c.id > length(p) } AS e",
+      "MATCH p = ACYCLIC (a:A)-[:T]->(b)-[:T]->(c) RETURN count(*)",
+      "MATCH ACYCLIC (a:A)-[:T]->(b)-[:T]->(c) RETURN a.id, c.id",
+      "MATCH p = (a:A)-[:T]->(b) SET a.x = 1"
+  })
+  void aPathSomethingReadsIsAssembled(final String query) {
+    assertThat(plan(query)).contains("BindPath");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "MATCH p = (a:A)-[:T]->(b) RETURN a.id, b.id",
+      "MATCH p = (a:A) RETURN a.id",
+      "MATCH p = (a:A)-[:T]->(b)-[:T]->(c) WHERE c.v = 1 RETURN a.id",
+      "MATCH p = (a:A)-[:T]->(b) WITH *, 1 AS one RETURN a.id, one",
+      "MATCH p = (a:A)-[:T]->(b) WITH a RETURN a.id",
+      "MATCH p = (a:A)-[:T]->(b)-[:T*1..2]->(c) RETURN c.id"
+  })
+  void aPathNothingReadsIsNotAssembled(final String query) {
+    assertThat(plan(query)).doesNotContain("BindPath");
+  }
+
+  /** The patterns of a path nothing reads keep the operators that hold no relationship. */
+  @Test
+  void aPathNothingReadsCostsNoPlan() throws Exception {
+    assertThat(plan("MATCH p = (a:A)-[:T*1..3]->(b) RETURN DISTINCT b.id")).contains("DISTINCT ENDPOINTS");
+    assertThat(plan("MATCH p = (a:A)-[:T*1..3]->(b) RETURN DISTINCT b.id, length(p)")).doesNotContain("DISTINCT ENDPOINTS");
+    assertThat(plan("MATCH p = (a:A)-[:T]->()-[:T]->(b) RETURN count(DISTINCT b)")).contains("ExpandToDistinctEnds");
+
+    database.command("sql", "CREATE GRAPH ANALYTICAL VIEW v VERTEX TYPES (A, B, C) EDGE TYPES (R, S, T)");
+    assertThat(GraphAnalyticalViewRegistry.get(database, "v").awaitReady(60, TimeUnit.SECONDS)).isTrue();
+    assertThat(plan("MATCH p = (a:A)-[:R]->(b)-[:S]->(c) RETURN a.id, c.id")).contains("GAV");
+    assertThat(plan("MATCH p = (a:A)-[:R]->(b)-[:S]->(c) RETURN p")).doesNotContain("GAV").contains("BindPath");
+  }
+
+  private String plan(final String query) {
+    try (final ResultSet rs = database.command("opencypher", "EXPLAIN " + query)) {
+      return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+    }
   }
 
   /** Each path of the rows as the ids of its nodes with the {@code w} of its relationships between them. */

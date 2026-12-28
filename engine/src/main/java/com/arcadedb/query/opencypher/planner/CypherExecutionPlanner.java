@@ -633,21 +633,13 @@ public class CypherExecutionPlanner {
       if (match.hasDisconnectedPathPatterns() && hasInlineRelationshipPredicates(match))
         return LegacyRoute.DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE;
 
-      // Check that there are no named path variables and no unsupported label or property constraints
+      // Check that there are no unsupported label or property constraints
       if (match.hasPathPatterns()) {
         for (final PathPattern path : match.getPathPatterns()) {
           // shortestPath/allShortestPaths have minimum-distance semantics rather than exhaustive
           // variable-length expansion and remain an explicit traditional-plan capability.
           if (path instanceof ShortestPathPattern)
             return LegacyRoute.SHORTEST_PATH;
-
-          // The physical operator preserves written order for a named variable-length segment,
-          // including when a selective target makes the optimizer traverse it in reverse. Joining
-          // several independently reordered segments back into one named path is a separate
-          // capability, so retain the traditional plan for that shape.
-          if (path.hasPathVariable()
-              && (path.getRelationshipCount() != 1 || !path.getRelationship(0).isVariableLength()))
-            return LegacyRoute.PATH_VARIABLE;
 
           // The hop tests the property map and the WHERE of its relationship itself (#5093, #15593), on a row that
           // binds the input names and both its ends: a filter that reads any other name of the pattern waits for a

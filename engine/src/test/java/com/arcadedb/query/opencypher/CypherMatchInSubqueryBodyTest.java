@@ -158,7 +158,7 @@ class CypherMatchInSubqueryBodyTest extends TestHelper {
   /** Bodies the gate keeps on the steps. */
   static Stream<Pin> onTheSteps() {
     return Stream.of(//
-        new Pin("MATCH (a:A) CALL (a) { OPTIONAL MATCH p = (a)-[:L]->(t) RETURN t.name AS x } RETURN a.id, x", "1-b", "2-c", "3-null",
+        new Pin("MATCH (a:A) CALL (a) { OPTIONAL MATCH (a)-[:L]->(t:$('T')) RETURN t.name AS x } RETURN a.id, x", "1-b", "2-c", "3-null",
             "4-null"),
         new Pin("MATCH (a:A)-[r:R]->(b) WHERE EXISTS { MATCH (a)-[r]->(c) WHERE c.id = 3 } RETURN a.id, b.id", "1-3", "2-3", "3-3"),
         new Pin("MATCH (a:A) RETURN a.id, COLLECT { MATCH (t:T) WHERE t.id > a.id RETURN t.id } AS l", "1-[2, 3, 5]", "2-[3, 5]", "3-[5]",

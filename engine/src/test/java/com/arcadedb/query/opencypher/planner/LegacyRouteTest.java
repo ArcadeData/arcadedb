@@ -56,7 +56,7 @@ class LegacyRouteTest extends TestHelper {
         Arguments.of("MATCH (a:A)-[r:R]->(b:B) MATCH (b)<-[r:R]-(a) RETURN a", LegacyRoute.REPEATED_RELATIONSHIP_VARIABLE),//
         Arguments.of("MATCH (a:A) OPTIONAL MATCH (a)-->(b) RETURN b", LegacyRoute.MATCH_AFTER_NON_MATCH),//
         Arguments.of("MATCH p = shortestPath((a:A)-[:R*]->(b:B)) RETURN p", LegacyRoute.SHORTEST_PATH),//
-        Arguments.of("MATCH p = (a:A)-[:R]->(b) RETURN p", LegacyRoute.PATH_VARIABLE),//
+        Arguments.of("MATCH p = (a:A)-[:R]->(b) RETURN p", null),//
         Arguments.of("MATCH (a:A)-[r:KNOWS {since: 1}]->(b) RETURN b", null),//
         Arguments.of("MATCH (a:A)-[r:KNOWS WHERE r.since = b.x AND a.x > 1]->(b) RETURN b", null),//
         Arguments.of("MATCH (a:A)-[r:KNOWS]->(b)-[s:KNOWS WHERE s.since > r.since]->(c) RETURN c",
