@@ -1096,7 +1096,8 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
           commitEveryLevel();
         else {
           final TransactionContext batch = database.getTransaction();
-          if (pendingBatchCommands.isEmpty() && pendingUnreplayableTasks.isEmpty() && batch.hasChangedNothing())
+          if (pendingBatchCommands.isEmpty() && pendingUnreplayableTasks.isEmpty() && batch.hasChangedNothing()
+              && batch.getAfterCommitCallbackCount() == 0)
             // Nothing to commit and nobody to tell, only what the transaction may have cached to forget
             ((LocalDatabase) database.getEmbedded()).rollbackUncounted();
           else

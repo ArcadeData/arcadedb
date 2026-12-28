@@ -20,6 +20,7 @@ package com.arcadedb.database.async;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -172,6 +173,54 @@ class AsyncBatchPerUserTest extends TestHelper {
     assertThat(firstErrors).hasSize(BUFFERED);
     assertThat(secondErrors).isEmpty();
     assertThat(count()).isEqualTo(1);
+  }
+
+  /** The commit of a level opened by a BEGIN fails: the batch under it was told it failed, so none of it may be committed later. */
+  @Test
+  void aBatchWhoseInnerLevelCannotBeCommittedIsRolledBackAsAWhole() {
+    bind("first");
+    insert(BUFFERED);
+    database.async().command("sql", "BEGIN", collect(firstErrors));
+    ((DatabaseAsyncExecutorImpl) database.async()).scheduleTask(0, new DatabaseAsyncAbstractTask() {
+      @Override
+      public void execute(final DatabaseAsyncExecutorImpl.AsyncThread async, final DatabaseInternal database) {
+        database.getTransaction().addBeforeCommitCallbackIfAbsent("expected", () -> {
+          throw new IllegalStateException("expected");
+        });
+      }
+    }, true, 0);
+    bind("second");
+    database.async().command("sql", "INSERT INTO Doc SET n = 100", collect(secondErrors));
+    // each one commits a level the worker may still have open
+    for (int i = 0; i < 3; i++)
+      waitCompletion();
+
+    assertThat(firstErrors).hasSizeGreaterThanOrEqualTo(BUFFERED);
+    assertThat(secondErrors).isEmpty();
+    assertThat(count()).isEqualTo(1);
+  }
+
+  @Test
+  void whatATaskLeftForAfterTheCommitRunsWhenTheBatchChangedNothing() {
+    final AtomicInteger ran = new AtomicInteger();
+    bind("first");
+    ((DatabaseAsyncExecutorImpl) database.async()).scheduleTask(0, new DatabaseAsyncAbstractTask() {
+      @Override
+      public void execute(final DatabaseAsyncExecutorImpl.AsyncThread async, final DatabaseInternal database) {
+        database.getTransaction().addAfterCommitCallback(ran::incrementAndGet);
+      }
+
+      @Override
+      public boolean writesToSharedBatch() {
+        return false;
+      }
+    }, true, 0);
+    bind("second");
+    database.async().command("sql", "SELECT FROM Doc", collect(secondErrors));
+    waitCompletion();
+
+    assertThat(ran.get()).isEqualTo(1);
+    assertThat(secondErrors).isEmpty();
   }
 
   @Test
