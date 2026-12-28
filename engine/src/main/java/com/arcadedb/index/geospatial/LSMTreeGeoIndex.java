@@ -397,14 +397,8 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
   public void remove(final Object[] keys) {
     if (keys == null || keys.length == 0 || keys[0] == null)
       return;
-    final List<String> tokens;
-    try {
-      tokens = extractTokens(keys[0]);
-    } catch (final GeometryTooComplexException e) {
-      // no cells to compute and no record named whose entries could be looked for
-      return;
-    }
-    for (final String token : tokens)
+    // throws for a value over the limit: with no cells to compute and no record named, nothing can be removed
+    for (final String token : extractTokens(keys[0]))
       underlyingIndex.remove(new Object[] { token });
   }
 
@@ -416,9 +410,9 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
     try {
       tokens = extractTokens(keys[0]);
     } catch (final GeometryTooComplexException e) {
-      // a value indexed before the limit, or skipped by a build: its cells cannot be computed again. In a BY ITEM index
-      // the record has other items whose entries must stay, so its entries are left to REBUILD INDEX
-      if (!isByItem())
+      // a value indexed before the limit, or skipped by a build: its cells cannot be computed again. In a BY ITEM, BY KEY
+      // or BY VALUE index the record has other members whose entries must stay, so its entries are left to REBUILD INDEX
+      if (!indexesMembers())
         removeAllEntriesOf(rid);
       return;
     }
@@ -426,9 +420,10 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
       underlyingIndex.remove(new Object[] { token }, rid);
   }
 
-  private boolean isByItem() {
+  /** Whether a record is indexed under one key for each member of a collection ({@code BY ITEM}, {@code BY KEY}, {@code BY VALUE}). */
+  private boolean indexesMembers() {
     for (final String property : getPropertyNames())
-      if (property.endsWith(" by item"))
+      if (property.endsWith(" by item") || property.endsWith(" by key") || property.endsWith(" by value"))
         return true;
     return false;
   }

@@ -28,6 +28,7 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -240,6 +241,23 @@ class GeoGeometryComplexityLimitTest extends TestHelper {
     assertThat(ofThePoint).isPositive();
 
     database.transaction(() -> database.command("sql", "update Route set stops = ['POINT (1 1)']"));
+    assertThat(index.countEntries()).isEqualTo(ofThePoint);
+  }
+
+  @Test
+  void removingAMapValueOverTheLimitKeepsTheEntriesOfTheOtherValues() {
+    database.transaction(() -> {
+      database.command("sql", "create document type Area");
+      database.command("sql", "create property Area.marks map of string");
+      database.command("sql", "insert into Area set marks = ?", (Object) Map.of("a", line(900, true, 0), "b", "POINT (1 1)"));
+    });
+    database.command("sql", "create index on Area (marks by value) geospatial");
+    final LSMTreeGeoIndex index = (LSMTreeGeoIndex) database.getSchema().getType("Area").getAllIndexes(false).iterator().next()
+        .getIndexesOnBuckets()[0];
+    final long ofThePoint = index.countEntries();
+    assertThat(ofThePoint).isPositive();
+
+    database.transaction(() -> database.command("sql", "update Area set marks = ?", (Object) Map.of("b", "POINT (1 1)")));
     assertThat(index.countEntries()).isEqualTo(ofThePoint);
   }
 
