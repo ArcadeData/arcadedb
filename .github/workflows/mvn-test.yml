@@ -1599,14 +1599,22 @@ jobs:
             integration-tests-rest=integration-coverage-rest
 
       # GitHub hands no secrets to a pull request from a fork or from Dependabot, and without the token this step fails, which
-      # turned `CI Status` red on every one of them. Skipped there only: anywhere else a missing token still fails the job.
+      # turned `CI Status` red on every one of them. Skipped there only: anywhere else a missing token leaves the warning.
+      # A failed upload does not fail the job, as with Codecov below: the action downloads its script on every run, and an error
+      # page in its place turned commits red that had passed every test. The step after it leaves a warning on the run.
       - name: Codacy coverage reporter
+        id: codacy
         if: github.event_name != 'pull_request' || env.HAS_CODACY_TOKEN == 'true'
+        continue-on-error: true
         uses: codacy/codacy-coverage-reporter-action@89d6c85cfafaec52c72b6c5e8b2878d33104c699 # v1.3.0
         with:
           language: java
           project-token: ${{ secrets.CODACY_PROJECT_TOKEN }}
           coverage-reports: ${{ steps.coverage-files-generator.outputs.COVERAGE_FILES }}
+
+      - name: Report a failed Codacy upload
+        if: steps.codacy.outcome == 'failure'
+        run: echo "::warning title=Codacy::The coverage was not uploaded to Codacy. If this repeats on every run, check CODACY_PROJECT_TOKEN"
 
       - name: Upload coverage reports to Codecov
         uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
