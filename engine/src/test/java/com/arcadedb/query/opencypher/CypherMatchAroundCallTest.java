@@ -195,8 +195,36 @@ class CypherMatchAroundCallTest extends TestHelper {
       "MATCH (a:A)-[:R]->(b)-[:S]->(c) CALL db.labels() YIELD label RETURN *",
       "CALL { MATCH (a:A) RETURN a } MATCH (a)-[:R]->(b)-[:S]->(c) RETURN a, c" })
   void overAView(final String query) {
-    database.command("sql", "CREATE GRAPH ANALYTICAL VIEW v VERTEX TYPES (A, B) EDGE TYPES (R, S, T) PROPERTIES (id, v) UPDATE MODE OFF");
+    createView("A, B");
+    assertPlannedAlike(query);
+  }
+
+  private void createView(final String vertexTypes) {
+    database.command("sql",
+        "CREATE GRAPH ANALYTICAL VIEW v VERTEX TYPES (" + vertexTypes + ") EDGE TYPES (R, S, T) PROPERTIES (id, v) UPDATE MODE OFF");
     assertThat(GraphAnalyticalViewRegistry.get(database, "v").awaitReady(60, TimeUnit.SECONDS)).isTrue();
+  }
+
+  /** The WHERE of a SEARCH reads the names of the clauses before it, which the run before has to hand on. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "MATCH (a:A)-[:R]->(b)-[:S]->(c) MATCH (d:Doc) SEARCH d IN (VECTOR INDEX `Doc[vector]` FOR [0.0, 1.0] WHERE d.i = b.id LIMIT 3) RETURN a, d",
+      "MATCH (a:A)-[:R]->(b)-[:S]->(c) WITH * MATCH (d:Doc) SEARCH d IN (VECTOR INDEX `Doc[vector]` FOR [0.0, 1.0] WHERE d.i > b.v LIMIT 3) RETURN a, c, d",
+      // a relationship nothing else reads
+      "MATCH (a:A)-[r:R]->(b) MATCH (d:Doc) SEARCH d IN (VECTOR INDEX `Doc[vector]` FOR [0.0, 1.0] WHERE d.i = r.w LIMIT 3) RETURN a, d" })
+  void aSearchReadsTheRow(final String query) {
+    database.command("sql", "CREATE VERTEX TYPE Doc");
+    database.command("sql", "CREATE PROPERTY Doc.vector ARRAY_OF_FLOATS");
+    database.command("sql", "CREATE INDEX ON Doc (vector) LSM_VECTOR METADATA { \"dimensions\": 2, \"similarity\": \"EUCLIDEAN\" }");
+    database.transaction(() -> {
+      for (int i = 0; i < 20; i++)
+        database.newVertex("Doc").set("i", i, "vector", new float[] { i, 1f }).save();
+    });
+    try (final ResultSet rows = database.query("opencypher", query)) {
+      assertThat(rows.hasNext()).as(query).isTrue();
+    }
+    assertPlannedAlike(query);
+    createView("A, B, Doc");
     assertPlannedAlike(query);
   }
 

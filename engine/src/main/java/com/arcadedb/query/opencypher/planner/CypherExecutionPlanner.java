@@ -506,6 +506,7 @@ public class CypherExecutionPlanner {
         switch (type) {
         case FOREACH:
         case CALL:
+        case SUBQUERY:
           return LegacyRoute.CALL_OR_FOREACH;
         case MERGE:
           mergeCount++;

@@ -261,7 +261,7 @@ class CypherIndexSeekPlanningTest {
   /**
    * Regression tests for #11576: on the non-optimized path a node pattern that binds only the leading properties of a
    * composite index, {@code (n:T {a: $x})} on {@code T(a, b)}, never used the index and scanned the whole type: the step
-   * required every property of the index. A MATCH after a CALL and an OPTIONAL MATCH run there, as {@code UNWIND $rows AS row
+   * required every property of the index. A MATCH after a write runs there, as {@code UNWIND $rows AS row
    * MATCH ...} did before it looked the node up by the value of the row on the optimizer, by a seek of the same prefix (#15778).
    * The step now reads the range of the bound prefix, and its row filter checks the rest as before. A MERGE matches through a lookup
    * of its own, which required the whole key as well: it reads the prefix too, whole and against one committed state, since an entry

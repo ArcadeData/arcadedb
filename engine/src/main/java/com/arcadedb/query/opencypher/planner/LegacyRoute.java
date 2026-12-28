@@ -66,8 +66,8 @@ public enum LegacyRoute {
    */
   MATCH_AFTER_NON_MATCH,
   /**
-   * A CALL of a procedure, or a FOREACH. The statement is planned by its runs of MATCH clauses instead (#15593), as one with
-   * {@link #MATCH_AFTER_NON_MATCH} is.
+   * A CALL, of a procedure or of a subquery, or a FOREACH. The statement is planned by its runs of MATCH clauses instead (#15593), as
+   * one with {@link #MATCH_AFTER_NON_MATCH} is.
    */
   CALL_OR_FOREACH,
   /** More than one MERGE, or a MERGE together with a DELETE. */

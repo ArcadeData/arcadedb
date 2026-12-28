@@ -476,6 +476,8 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
         boolean complete = !SimpleCypherStatement.isWriteProcedureCall(call);
         for (final Expression argument : call.getArguments())
           complete &= add(names, argument);
+        if (call.getFilter() != null)
+          complete &= add(names, CypherReferencedVariables.of(call.getFilter()));
         yield complete && addWhere(names, call.getYieldWhere());
       }
       case SUBQUERY -> {

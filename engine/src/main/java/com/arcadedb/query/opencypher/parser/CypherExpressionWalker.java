@@ -385,6 +385,8 @@ public final class CypherExpressionWalker {
       if (callClause.getArguments() != null)
         for (final Expression argument : callClause.getArguments())
           walk(argument, before);
+      if (callClause.getFilter() != null)
+        walk(callClause.getFilter(), after);
       if (callClause.getYieldWhere() != null)
         walk(callClause.getYieldWhere().getConditionExpression(), after);
     }
