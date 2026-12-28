@@ -81,6 +81,10 @@ class HaNarrowedUserOnReplicaIT extends BaseRaftHATest {
     run(db, true, true, "sql", "CREATE DOCUMENT TYPE AllowedToo");
     run(db, true, true, "sqlscript", "CREATE DOCUMENT TYPE AllowedInScript; INSERT INTO AllowedInScript SET id = 1;");
 
+    // Each batch of this one is a transaction of its own
+    refused(db, false, "opencypher", "UNWIND [1] AS i CALL { WITH i CREATE (:Fresh {id: i}) } IN TRANSACTIONS");
+    run(db, true, false, "opencypher", "UNWIND [1] AS i CALL { WITH i CREATE (:InBatches {id: i}) } IN TRANSACTIONS");
+
     waitForAllServers();
     for (int i = 0; i < getServerCount(); i++) {
       final Database copy = getServerDatabase(i, getDatabaseName());
@@ -91,6 +95,7 @@ class HaNarrowedUserOnReplicaIT extends BaseRaftHATest {
       assertThat(schema.existsType("AllowedToo")).as("server %d", i).isTrue();
       assertThat(copy.countType("Known", true)).as("server %d", i).isEqualTo(4L);
       assertThat(copy.countType("Allowed", true)).as("server %d", i).isEqualTo(1L);
+      assertThat(copy.countType("InBatches", true)).as("server %d", i).isEqualTo(1L);
       assertThat(copy.countType("AllowedInScript", true)).as("server %d", i).isEqualTo(1L);
     }
   }

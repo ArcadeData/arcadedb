@@ -50,8 +50,55 @@ class ForwardingEligibilityTest {
   @Test
   void aMemberThatNeverLeftIsNotHeld() {
     assertThat(eligibility.refusal()).isNull();
-    // Nor is one that joined at runtime and has no user list from the log yet: it was never seen out of the cluster
-    detector.onConfiguration(SELF, WITH, WITHOUT, 10);
+    detector.onConfiguration(SELF, WITH, List.of(), 1);
+    detector.onConfiguration(SELF, WITH, List.of(), 7);
+    assertThat(eligibility.refusal()).isNull();
+  }
+
+  @Test
+  void aNodeAddedWhileNobodyLookedIsHeld() {
+    detector.onConfiguration(SELF, WITH, List.of(), 1);
+    detector.onSecurityDocumentInstalled(RuntimeJoinDetector.USERS, 5);
+    assertThat(eligibility.refusal()).isNull();
+
+    // Removed and added back between two looks
+    detector.onConfiguration(SELF, WITHOUT, List.of(), 10);
+    detector.onConfiguration(SELF, WITH, WITHOUT, 20);
+    assertThat(eligibility.refusal()).isEqualTo(ForwardingEligibility.USERS_AWAITED);
+    detector.onSecurityDocumentInstalled(RuntimeJoinDetector.USERS, 21);
+    assertThat(eligibility.refusal()).isNull();
+
+    detector.onConfiguration(SELF, WITH, WITHOUT, 30);
+    assertThat(eligibility.refusal()).isEqualTo(ForwardingEligibility.USERS_AWAITED);
+    clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(WAIT_MS));
+    assertThat(eligibility.refusal()).isNull();
+    assertThat(eligibility.refusal()).as("once per join").isNull();
+  }
+
+  @Test
+  void aLateLookAtTheMembershipDoesNotHoldANodeThatIsBack() {
+    // The node is added back and receives its user list right after the look that found it out of the configuration
+    final ForwardingEligibility late = new ForwardingEligibility(() -> {
+      if (detector.joinIndex() >= 0)
+        return false;
+      detector.onConfiguration(SELF, WITH, WITHOUT, 20);
+      detector.onSecurityDocumentInstalled(RuntimeJoinDetector.USERS, 22);
+      return true;
+    }, detector, maxWait::get, clock::get);
+
+    assertThat(late.refusal()).isEqualTo(ForwardingEligibility.NOT_A_MEMBER);
+    assertThat(late.refusal()).isNull();
+  }
+
+  @Test
+  void aUserListInstalledBeforeASnapshotInstallDoesNotCount() {
+    detector.onSecurityDocumentInstalled(RuntimeJoinDetector.USERS, 100);
+    removed.set(true);
+    assertThat(eligibility.refusal()).isEqualTo(ForwardingEligibility.NOT_A_MEMBER);
+    removed.set(false);
+    detector.onSnapshotInstalledFromLeader(50);
+    assertThat(eligibility.refusal()).isEqualTo(ForwardingEligibility.USERS_AWAITED);
+    detector.onSecurityDocumentsMatchedLeader(50);
     assertThat(eligibility.refusal()).isNull();
   }
 

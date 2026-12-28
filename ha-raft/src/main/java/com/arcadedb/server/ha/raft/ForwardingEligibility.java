@@ -35,14 +35,17 @@ import java.util.logging.Level;
  * after it. Until then the answer stays a refusal, for at most {@code arcadedb.ha.securityConvergenceReadinessTimeout} from the moment
  * the node was first seen back, the bound the readiness of such a node has: a node whose user list never arrives has to work again.
  * <p>
- * A member that never left costs one read of the configuration and one of a volatile field.
+ * A node added while running for the first time is held in the same way: until the list arrives it knows only the users of its own
+ * directory.
+ * <p>
+ * A member that never left costs one read of the configuration and a few of volatile fields.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
 final class ForwardingEligibility {
   static final String NOT_A_MEMBER = "this server is not a member of the Raft cluster's configuration any more (it left or was "
       + "removed). Send the request to a server of the cluster, or add this server back to it";
-  static final String USERS_AWAITED = "this server was added back to the cluster and has not received its user list yet. Retry "
+  static final String USERS_AWAITED = "this server was added to the cluster and has not received its user list yet. Retry "
       + "shortly, or send the request to another server of the cluster";
 
   private final BooleanSupplier     removed;
@@ -50,10 +53,12 @@ final class ForwardingEligibility {
   private final LongSupplier        maxWaitMs;
   private final LongSupplier        nanoClock;
 
-  /** Whether the node was seen out of the configuration and its user list was not confirmed since. Written under the monitor. */
+  /** Whether the node was out of the configuration, or added to it, and its user list is not confirmed yet. Written under the monitor. */
   private volatile boolean awaitingUsers;
-  /** {@link RuntimeJoinDetector#membershipBoundary()} when the node was seen out of the configuration. Guarded by the monitor. */
-  private          long    boundaryWhenRemoved;
+  /** The latest {@link RuntimeJoinDetector#joinIndex()} a user list was awaited for. Written under the monitor. */
+  private volatile long    lastJoin = -1L;
+  /** The user list counts only past a {@link RuntimeJoinDetector#membershipBoundary()} later than this. Guarded by the monitor. */
+  private          long    boundaryBefore;
   /** Whether the node was seen back in the configuration, and since when. Guarded by the monitor. */
   private          boolean seenBack;
   private          long    seenBackAt;
@@ -73,18 +78,36 @@ final class ForwardingEligibility {
 
   /** Why the node cannot name a user to another server, or {@code null} when it can. */
   String refusal() {
+    // Read before the membership: read after it, it could be the one of a configuration that added the node back in the meantime
+    final long boundary = detector.membershipBoundary();
     if (removed.getAsBoolean()) {
-      onRemoved();
+      onRemoved(boundary);
       return NOT_A_MEMBER;
     }
+    // Nobody may have looked while the node was out of the configuration: that it was added is known from the configuration itself
+    final long join = detector.joinIndex();
+    if (join > lastJoin)
+      onAdded(join);
     return awaitingUsers && !isUserListConfirmed() ? USERS_AWAITED : null;
   }
 
-  private synchronized void onRemoved() {
-    // The boundary is read once per removal: it moves when the node applies the configuration that adds it back
+  private synchronized void onRemoved(final long boundary) {
+    // Once per removal: the boundary moves when the node applies the configuration that adds it back
     if (awaitingUsers && !seenBack)
       return;
-    boundaryWhenRemoved = detector.membershipBoundary();
+    boundaryBefore = boundary;
+    seenBack = false;
+    awaitingUsers = true;
+  }
+
+  private synchronized void onAdded(final long join) {
+    if (join <= lastJoin)
+      return;
+    lastJoin = join;
+    // Seen out of the configuration first: the wait has started
+    if (awaitingUsers)
+      return;
+    boundaryBefore = join - 1;
     seenBack = false;
     awaitingUsers = true;
   }
@@ -93,7 +116,7 @@ final class ForwardingEligibility {
     if (!awaitingUsers)
       return true;
 
-    if (!detector.usersInstalledSinceBoundaryMovedPast(boundaryWhenRemoved)) {
+    if (!detector.usersInstalledSinceBoundaryMovedPast(boundaryBefore)) {
       final long now = nanoClock.getAsLong();
       if (!seenBack) {
         seenBack = true;
@@ -103,7 +126,7 @@ final class ForwardingEligibility {
       if (now - seenBackAt < TimeUnit.MILLISECONDS.toNanos(waitMs))
         return false;
       LogManager.instance().log(this, Level.WARNING,
-          "This server was added back to the cluster and did not receive its user list within %,d ms (%s): it forwards requests "
+          "This server was added to the cluster and did not receive its user list within %,d ms (%s): it forwards requests "
               + "again, with the users it knows", waitMs, GlobalConfiguration.HA_SECURITY_CONVERGENCE_READINESS_TIMEOUT.getKey());
     }
     awaitingUsers = false;

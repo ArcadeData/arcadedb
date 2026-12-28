@@ -2187,6 +2187,11 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         "sqlscript".equalsIgnoreCase(language), unpublishedBefore);
   }
 
+  private boolean isUserNarrowed() {
+    final SecurityDatabaseUser user = LocalSourceAccess.currentUser(proxied);
+    return user != null && user.isNarrowed();
+  }
+
   /** Whether the current transaction ends as one block of several statements, see {@link #runsInTheClientTransaction}. */
   private boolean isInAClientBlock() {
     final TransactionContext tx = proxied.getTransactionIfExists();
@@ -2298,7 +2303,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * refused at its commit, after the rest of its work, so it fails here, at once, with the retryable error the retry succeeds after:
    * the type exists now.
    * <p>
-   * Only inside a transaction the client opened: anywhere else a replica is refused a schema change, as before. The permission is
+   * Only inside a transaction the client opened, or one of a principal whose statements run here anyway (see
+   * {@link #runsHereForANarrowedUser}), such as each batch of a {@code CALL {} IN TRANSACTIONS}: anywhere else a replica is refused a
+   * schema change, as before. The permission is
    * checked here first, as the builder would on the node that creates the type; the leader checks it again for the user it is
    * forwarded as.
    *
@@ -2310,7 +2317,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       return false;
     final TransactionContext tx = proxied.getTransactionIfExists();
     final RaftHAServer raft = raftHAServer;
-    if (raft == null || tx == null || !tx.isActive() || !tx.isEndedAsOneBlock())
+    if (raft == null || tx == null || !tx.isActive() || !(tx.isEndedAsOneBlock() || isUserNarrowed()))
       return false;
 
     // Built only now that this node is going to send it; a description with no SQL form is left to the refusal that stands

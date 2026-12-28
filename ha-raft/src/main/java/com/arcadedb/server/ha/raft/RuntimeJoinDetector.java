@@ -181,16 +181,16 @@ public final class RuntimeJoinDetector {
   /** Whether the last configuration observed contained this node; {@code null} before the first one. */
   private          Boolean lastObservedMembership;
   private volatile boolean joinedAtRuntime;
-  /** The log index of the latest configuration that added this node; guarded by this instance's monitor. */
-  private          long    joinIndex          = NO_INDEX;
+  /** The log index of the latest configuration that added this node; written under this instance's monitor. */
+  private volatile long    joinIndex          = NO_INDEX;
   /** Per document, the highest log index it was installed at; guarded by this instance's monitor. */
   private final    long[]  lastInstalledIndex = { NO_INDEX, NO_INDEX, NO_INDEX };
   /**
    * The index of the latest leader-driven snapshot install on an UNARMED node in this process, {@link #NO_INDEX}
-   * before one (issue #8432). Persisted in {@link #holdMarker} while the hold is open (issue #8465); guarded by this
+   * before one (issue #8432). Persisted in {@link #holdMarker} while the hold is open (issue #8465); written under this
    * instance's monitor.
    */
-  private          long    snapshotInstallIndex = NO_INDEX;
+  private volatile long    snapshotInstallIndex = NO_INDEX;
   /**
    * Per document, the highest index it was installed or confirmed at SINCE {@link #snapshotInstallIndex}, recorded
    * separately from {@link #lastInstalledIndex} so the unarmed hold leaves what the armed gate reads untouched;
@@ -544,14 +544,17 @@ public final class RuntimeJoinDetector {
    * The index past which a security document has to be installed to be the one of the current membership: the latest configuration that
    * added this node or the latest snapshot install that may have skipped it, {@code -1} when neither is known.
    */
-  synchronized long membershipBoundary() {
-    return Math.max(joinIndex, snapshotInstallIndex == NO_INDEX ? NO_INDEX : snapshotInstallIndex - 1);
+  long membershipBoundary() {
+    final long installed = snapshotInstallIndex;
+    return Math.max(joinIndex, installed == NO_INDEX ? NO_INDEX : installed - 1);
   }
 
   /** Whether the membership moved past {@code previousBoundary} and the user list was installed, or matched the leader's, since then. */
   synchronized boolean usersInstalledSinceBoundaryMovedPast(final long previousBoundary) {
     final long boundary = membershipBoundary();
-    return boundary > previousBoundary && lastInstalledIndex[USERS] > boundary;
+    // The second condition counts the installs recorded after the snapshot install only, which lastInstalledIndex does not tell apart
+    return boundary > previousBoundary && lastInstalledIndex[USERS] > boundary
+        && (snapshotInstallIndex == NO_INDEX || installedSinceSnapshot[USERS] >= snapshotInstallIndex);
   }
 
   /**
@@ -674,7 +677,7 @@ public final class RuntimeJoinDetector {
    * to - {@code -1} when none did. Only ever moves forward. The readiness gate opens a fresh security-convergence
    * window when it does (issue #8414).
    */
-  synchronized long joinIndex() {
+  long joinIndex() {
     return joinIndex;
   }
 
