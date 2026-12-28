@@ -105,6 +105,7 @@ public class JavaClassTriggerExecutor implements TriggerExecutor {
   @Override
   public boolean executeBeforeRead(final Database database, final RID rid) {
     final int outerNesting = UserCodeNesting.enter(database, "Java trigger", triggerName);
+    // No record was read yet, so there is none to check the creator for: the class receives the RID alone
     try (final CreatorScope ignored = CreatorScope.openForTrigger(database, trigger.getCreator(), triggerName, true)) {
       return instance.executeBeforeRead(database, rid);
     } catch (final UserCodeNesting.UserCodeNestingException e) {

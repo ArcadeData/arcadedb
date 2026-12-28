@@ -3743,8 +3743,8 @@ public class LocalSchema implements Schema {
   public void createTrigger(final Trigger definition) {
     // A JAVASCRIPT or JAVA trigger is host code: the JS executor binds the real database object
     // into a GraalVM context (HostAccess.ALL minus reflection), so the script reaches the public API of the
-    // database as the creator of the trigger, and the JAVA executor loads and runs an arbitrary class. Creating one therefore requires security-admin (UPDATE_SECURITY), not
-    // merely UPDATE_SCHEMA - mirroring the DEFINE FUNCTION ... LANGUAGE js gate (GHSA-vwjc-v7x7-cm6g) and closing
+    // database as the creator of the trigger, and the JAVA executor loads and runs an arbitrary class.
+    // Creating one therefore requires security-admin (UPDATE_SECURITY), not merely UPDATE_SCHEMA - mirroring the DEFINE FUNCTION ... LANGUAGE js gate (GHSA-vwjc-v7x7-cm6g) and closing
     // the UPDATE_SCHEMA -> server-admin escalation (GHSA-38pf-6hp2-pxww). A declarative SQL trigger is not host
     // code and keeps the standard schema-level protection: its body runs with the permissions of its creator (see CreatorScope).
     // The trigger is a schema object too, so the schema permission is asked of the one that creates host code as well: the security
