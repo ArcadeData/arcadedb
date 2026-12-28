@@ -311,6 +311,12 @@ class StoredCodePermissionsServerTest extends BaseGraphServerTest {
     as(root, scriptTrigger("T", "AFTER CREATE ON TYPE Outer", "database.getSchema().getMaterializedView(\"Inner\").refresh()"));
     as(null, "INSERT INTO Log SET name = 'c'");
     database.getSchema().getMaterializedView("Outer").refresh();
+    assertThat(administrator.getAndSet(null)).isFalse();
+
+    // And with the code started by a write nobody is bound to, rather than by a refresh
+    as(root, scriptTrigger("W", "AFTER CREATE ON TYPE Source", "database.getSchema().getMaterializedView(\"Inner\").refresh()"));
+    as(null, "INSERT INTO Log SET name = 'd'");
+    as(null, "INSERT INTO Source SET name = 'd'");
     assertThat(administrator.get()).isFalse();
   }
 
