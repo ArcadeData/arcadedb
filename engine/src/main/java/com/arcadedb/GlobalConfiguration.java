@@ -1329,6 +1329,19 @@ public enum GlobalConfiguration {
         return Math.max(1_000_000L, Math.min(Integer.MAX_VALUE, maxHeap / 160));
       }),
 
+  QUERY_MAX_STATEMENT_LENGTH("arcadedb.queryMaxStatementLength", SCOPE.DATABASE, """
+      Maximum length in characters of a SQL or OpenCypher statement, or of a SQL script. A longer one is refused with a client \
+      error before it is parsed, whichever protocol it comes from: a parsed statement takes many times the memory of its text, so \
+      large amounts of data are better sent as parameters, in several statements or through a bulk import. Raise it only if a \
+      legitimate statement needs it. What the database holds already (the body of a function or a trigger, the query of a \
+      materialized view) and the commands of an import are not refused. When left at the default it scales with the JVM max \
+      heap: the bytes of the heap divided by 2048, about 1000000 characters with a 2 GB heap. 0 or a negative value disables it""",
+      Long.class, 1_000_000L, null, value -> {
+        final long maxHeap = Runtime.getRuntime().maxMemory();
+        // Heap is unbounded (no -Xmx): the limit of a 2 GB heap rather than none
+        return maxHeap == Long.MAX_VALUE ? 1_000_000L : Math.max(1L, maxHeap / 2048);
+      }),
+
   QUERY_INDEX_MAX_SELECTIVITY("arcadedb.queryIndexMaxSelectivity", SCOPE.DATABASE, """
       Share of a type's records above which an index search, in SQL or OpenCypher, is abandoned for a full scan of \
       the type, when the scan runs on one thread. \

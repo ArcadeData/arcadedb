@@ -21,6 +21,8 @@ package com.arcadedb.query.opencypher.query;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.ast.SimpleCypherStatement;
+import com.arcadedb.query.opencypher.ast.UnionStatement;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.utility.MostUsedCache;
 
@@ -99,7 +101,7 @@ public class CypherPlanCache {
     this.database = database;
     // Use MostUsedCache wrapped in synchronizedMap for thread-safety
     // MostUsedCache is better than LRU for plans since frequently-used queries should stay cached
-    this.plans = new MostUsedCache<>(size);
+    this.plans = new MostUsedCache<>(size, LiteralParameterizer.MAX_CACHED_TEXT_TOTAL, CypherPlanCache::textLengthOf);
     this.cache = Collections.synchronizedMap(plans);
   }
 
@@ -160,6 +162,26 @@ public class CypherPlanCache {
   public void putBody(final CypherStatement body, final Set<String> seedNames, final boolean seedsGlobal, final boolean withoutViews,
       final PhysicalPlan plan, final long planningEpoch) {
     putPlan(new Body(body, Set.copyOf(seedNames), seedsGlobal, withoutViews), plan, planningEpoch);
+  }
+
+  /** The characters of the text a plan is of, by its key. */
+  private static int textLengthOf(final Object key) {
+    return switch (key) {
+      case String query -> query.length();
+      case WithoutViews withoutViews -> withoutViews.query().length();
+      case Body body -> textLengthOf(body.body());
+      default -> 0;
+    };
+  }
+
+  private static int textLengthOf(final CypherStatement body) {
+    if (body instanceof SimpleCypherStatement simple)
+      return simple.getTextLength();
+    int length = 0;
+    if (body instanceof UnionStatement union)
+      for (final CypherStatement branch : union.getLeafQueries())
+        length += textLengthOf(branch);
+    return length;
   }
 
   private synchronized void putPlan(final Object key, final PhysicalPlan plan, final long planningEpoch) {

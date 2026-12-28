@@ -580,6 +580,7 @@ public final class OptionalMatchAntiJoinRewriter {
     }
     return new SimpleCypherStatement(statement.getOriginalQuery(), matches, statement.getWhereClause(),
         statement.getReturnClause(), statement.getOrderByClause(), statement.getSkip(), statement.getLimit(), null, null, null,
-        null, unwinds, withs, new ArrayList<>(), new ArrayList<>(), clauses, false, false, false, false);
+        null, unwinds, withs, new ArrayList<>(), new ArrayList<>(), clauses, false, false, false, false)
+        .withTextLength(statement.getTextLength());
   }
 }

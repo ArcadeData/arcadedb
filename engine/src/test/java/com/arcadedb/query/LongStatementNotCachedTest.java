@@ -26,13 +26,19 @@ import com.arcadedb.query.opencypher.query.CypherStatementCache;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.parser.ExecutionPlanCache;
 import com.arcadedb.query.sql.parser.StatementCache;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Predicate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * A statement whose text is longer than {@link LiteralParameterizer#MAX_CACHED_TEXT_LENGTH} characters is parsed and planned
- * for each execution: neither the statement caches nor the plan caches keep anything of it. Shorter texts are cached as before.
+ * for each execution: neither the statement caches nor the plan caches keep anything of it. Shorter texts are cached, as long as the
+ * texts one cache holds stay within {@link LiteralParameterizer#MAX_CACHED_TEXT_TOTAL} characters.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
@@ -146,6 +152,68 @@ class LongStatementNotCachedTest extends TestHelper {
     database.query("opencypher", text).close();
     assertThat(cypher().contains(text)).isTrue();
     assertThat(cypherPlans().contains(text)).isTrue();
+  }
+
+  /**
+   * The entries of one cache add up to a number of characters that depends on the heap, whatever their number. Each text is run
+   * twice, so its entry is one the cache protects.
+   */
+  @Test
+  void theTextsASqlCacheHoldsAreBoundedTogether() {
+    final List<String> texts = distinctTexts("SELECT a AS b%d FROM Article");
+    for (final String text : texts)
+      for (int i = 0; i < 2; i++)
+        try (final ResultSet rs = database.query("sql", text)) {
+          assertThat(rs.hasNext()).isTrue();
+        }
+
+    assertThat(heldBy(texts, sql()::contains)).isPositive().isLessThanOrEqualTo(LiteralParameterizer.MAX_CACHED_TEXT_TOTAL);
+    assertThat(heldBy(texts, sqlPlans()::contains)).isPositive().isLessThanOrEqualTo(LiteralParameterizer.MAX_CACHED_TEXT_TOTAL);
+    // the last text is the one the plan cache keeps
+    assertThat(sqlPlans().contains(texts.getLast())).isTrue();
+  }
+
+  @Test
+  void theTextsAnOpenCypherCacheHoldsAreBoundedTogether() {
+    final List<String> texts = distinctTexts("MATCH (n:Article) RETURN n.a AS b%d");
+    for (final String text : texts)
+      for (int i = 0; i < 2; i++)
+        try (final ResultSet rs = database.query("opencypher", text)) {
+          assertThat(rs.hasNext()).isTrue();
+        }
+
+    assertThat(heldBy(texts, cypher()::contains)).isPositive().isLessThanOrEqualTo(LiteralParameterizer.MAX_CACHED_TEXT_TOTAL);
+    assertThat(heldBy(texts, cypherPlans()::contains)).isPositive().isLessThanOrEqualTo(LiteralParameterizer.MAX_CACHED_TEXT_TOTAL);
+  }
+
+  /** The plan of a subquery body is cached by the body, and counts for the text of the body. */
+  @Test
+  void thePlansOfSubqueryBodiesCountForTheirText() {
+    final int bodyLength = 60_000;
+    final int bodies = (int) Math.min(250, LiteralParameterizer.MAX_CACHED_TEXT_TOTAL / bodyLength + 5);
+    Assumptions.assumeTrue(LiteralParameterizer.MAX_CACHED_TEXT_TOTAL / bodyLength < 240, "the heap holds every body");
+    for (int i = 0; i < bodies; i++)
+      try (final ResultSet rs = database.query("opencypher",
+          "MATCH (n:Article) RETURN COUNT { MATCH (m:Article) " + "/*" + "x".repeat(bodyLength) + "*/ RETURN m.a AS b" + i + " } AS c" + i)) {
+        assertThat(rs.next().<Long>getProperty("c" + i)).isEqualTo(1L);
+      }
+    // each statement leaves two plans, its own and the one of its body, of about the same length
+    assertThat((long) cypherPlans().size() * bodyLength).isLessThanOrEqualTo(LiteralParameterizer.MAX_CACHED_TEXT_TOTAL);
+  }
+
+  /** Texts of 60,000 characters, more than a cache may hold by their total. */
+  private static List<String> distinctTexts(final String statement) {
+    final int length = 60_000;
+    final int count = (int) (LiteralParameterizer.MAX_CACHED_TEXT_TOTAL / length) + 10;
+    Assumptions.assumeTrue(count < 280, "the heap holds as many texts as the number of entries allows");
+    final List<String> texts = new ArrayList<>(count);
+    for (int i = 0; i < count; i++)
+      texts.add(padded(statement.formatted(i), length));
+    return texts;
+  }
+
+  private static long heldBy(final List<String> texts, final Predicate<String> cache) {
+    return texts.stream().filter(cache).mapToLong(String::length).sum();
   }
 
   /** The statement padded with a trailing comment to exactly {@code length} characters. */

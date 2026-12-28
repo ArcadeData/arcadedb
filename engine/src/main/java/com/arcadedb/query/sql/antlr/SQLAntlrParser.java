@@ -21,6 +21,7 @@ package com.arcadedb.query.sql.antlr;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.sql.grammar.SQLLexer;
 import com.arcadedb.query.sql.grammar.SQLParser;
@@ -107,6 +108,7 @@ public record SQLAntlrParser(Database database) {
    * @throws CommandSQLParsingException if the SQL is invalid
    */
   public ParsedTree parseWithTree(final String sqlText, final CommonTokenStream lexed) throws CommandSQLParsingException {
+    StatementLengthLimit.checkSql(database, sqlText);
     try {
       final SQLErrorListener errorListener = new SQLErrorListener(sqlText);
 
@@ -189,6 +191,7 @@ public record SQLAntlrParser(Database database) {
    * @throws CommandSQLParsingException if any statement is invalid
    */
   public List<Statement> parseScript(final String sqlScript) throws CommandSQLParsingException {
+    StatementLengthLimit.checkSql(database, sqlScript);
     try {
       // Create lexer
       final CharStream input = CharStreams.fromString(sqlScript);
@@ -260,6 +263,7 @@ public record SQLAntlrParser(Database database) {
    * @throws CommandSQLParsingException if the expression is invalid
    */
   public Expression parseExpression(final String exprText) throws CommandSQLParsingException {
+    StatementLengthLimit.checkSql(database, exprText);
     try {
       // Create lexer
       final CharStream input = CharStreams.fromString(exprText);
@@ -315,6 +319,7 @@ public record SQLAntlrParser(Database database) {
    * @throws CommandSQLParsingException if the condition is invalid
    */
   public WhereClause parseCondition(final String conditionText) throws CommandSQLParsingException {
+    StatementLengthLimit.checkSql(database, conditionText);
     try {
       // Create lexer
       final CharStream input = CharStreams.fromString(conditionText);

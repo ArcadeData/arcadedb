@@ -24,6 +24,7 @@ import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.function.CypherBuiltinFunctions;
 import com.arcadedb.function.CypherFunctionRegistry;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
@@ -75,6 +76,11 @@ public class Cypher25AntlrParser {
 
   public Cypher25AntlrParser(final Database database) {
     this.database = database;
+  }
+
+  /** The database this parser belongs to, or null for a syntax-only parse. */
+  Database getDatabase() {
+    return database;
   }
 
   /**
@@ -149,6 +155,7 @@ public class Cypher25AntlrParser {
   public ParsedTree parseQueryWithTree(final String query) {
     if (query == null || query.trim().isEmpty())
       throw new CommandParsingException("Query cannot be empty");
+    StatementLengthLimit.checkCypher(database, query);
 
     // CYPHER_MAX_EXPRESSION_DEPTH is SCOPE.DATABASE, so it is read off this parser's database rather than off the
     // enum (issue #7922), and bound for the whole parse: the guard installed on the ANTLR parser below is only
@@ -286,6 +293,7 @@ public class Cypher25AntlrParser {
    * @throws CommandParsingException if the text is not that clause
    */
   public void checkShowCommandYield(final String tail) {
+    StatementLengthLimit.checkCypher(database, tail);
     final int maxExpressionDepth = ExpressionRewriter.maxExpressionDepth(database);
     final int maxClauses = maxClauses(database);
 
@@ -329,6 +337,7 @@ public class Cypher25AntlrParser {
    * @throws CommandParsingException if the text is not that command
    */
   public ShowDatabaseTarget parseShowDatabaseHead(final String head) {
+    StatementLengthLimit.checkCypher(database, head);
     final int maxExpressionDepth = ExpressionRewriter.maxExpressionDepth(database);
     final int maxClauses = maxClauses(database);
 

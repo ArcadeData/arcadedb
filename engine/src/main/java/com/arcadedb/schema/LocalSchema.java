@@ -104,6 +104,7 @@ import com.arcadedb.index.lsm.LSMTreeIndexMutable;
 import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.index.vector.LSMVectorIndexMutable;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.schema.trigger.*;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityManager;
@@ -6266,6 +6267,8 @@ public class LocalSchema implements Schema {
     boolean previousCopyTried = false;
     schemaReadFromPreviousCopy = false;
     unreadableSchema = null;
+    // What the schema holds was accepted when it was defined, whatever the maximum length of a statement is now
+    final long outerLength = StatementLengthLimit.allow(Long.MAX_VALUE);
     try {
       File file = new File(databasePath + File.separator + SCHEMA_FILE_NAME);
       final File prevFile = new File(databasePath + File.separator + SCHEMA_PREV_FILE_NAME);
@@ -6869,6 +6872,7 @@ public class LocalSchema implements Schema {
       if (!previousGenerationStays)
         shutdownTimeSeriesMaintenance();
     } finally {
+      StatementLengthLimit.restore(outerLength);
       readingFromFile = false;
       loadInRamCompleted = true;
 
