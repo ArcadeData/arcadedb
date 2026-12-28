@@ -34,6 +34,8 @@ The steps walk a named path from one of its ends. The optimizer can start anywhe
 6. **A named single node** has no hop, and today the logical plan learns path names only from hops. It gets a list of the named paths, which the checks for "this condition reads a path" use too.
 7. **The single variable-length hop** keeps its operator, and gains only point 4.
 
+8. **Added after the review of the branch:** a run of `MATCH` clauses ends where a path it assembles is read before the next clause, and the filter of a variable-length hop may read only its own relationship and the input row. See "Done in step 4b" in the design document.
+
 ## Main risks
 - **A path in the wrong order or direction**, when a hop is walked backwards or the plan starts in the middle. Loops, undirected hops and parallel relationships are where it would show.
 - **`WHERE` on the path tested too early**, before `BindPath`. Such a condition must stay above it in every kind of plan, joins included.

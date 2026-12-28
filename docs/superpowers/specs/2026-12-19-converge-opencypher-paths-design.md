@@ -200,6 +200,8 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
    - the hops of a path are not walked through a graph view, which holds no relationship. A chain of hops over a view beside a path is not fused either, as its rows would lose the path's relationships;
    - a path nothing reads is planned as if it had no name, in a statement that only reads. A single hop of variable length gains from it too: it finds the distinct ends without walking every path;
    - `BindPath` also makes the check of an `ACYCLIC` pattern of several parts, which the parser names for that purpose.
+   - a run of `MATCH` clauses ends before the next clause when the `WHERE` of a clause reads a path of the run, when its pattern is `ACYCLIC`, or when the pattern of the next clause reads a path. A path is whole only above every hop of its run, so the next clause would multiply the rows first, and could not seek by the path. The first version did, and took seconds where the steps took 50 ms;
+   - the `WHERE` of a variable-length hop that reads anything but its own relationship and the input row keeps the statement on the steps (`RELATIONSHIP_FILTER_READS_THE_PATTERN`). The walk may start from either end and tests it at every hop, when the other end, or a path, is not bound yet. This was wrong before for patterns with no name, which lost rows.
 
    Still on the steps, named or not: `shortestPath`, quantified paths, a path or relationship an earlier clause bound (`RELATIONSHIP_BOUND_BEFORE`), and whatever else `legacyRoute()` refuses for the pattern. `ExpandPathStep` and `ZeroLengthPathStep` answer those.
 6. Disconnected multi-hop patterns (line 211), repeated relationship variables (lines 243 and 259), multi-label conjunctions (line 339).
