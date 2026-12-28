@@ -2001,7 +2001,7 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
       final String databaseName, final ServerSecurityUser user, final String contentType,
       final CountingInputStream body, final boolean streaming) throws Exception {
 
-    // The leader loads as the user this node names, so this node has to know the users of the cluster
+    // Every forwarded batch names a user, whatever credential came with it, so there is no relayed one to let through here
     final String forwardRefusal = ha.getForwardRefusal();
     if (forwardRefusal != null)
       return new ExecutionResponse(503, new JSONObject()

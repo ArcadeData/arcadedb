@@ -603,11 +603,12 @@ public final class HealthMonitor {
       dropObservationsOfATickThatDidNotLook();
       return;
     }
+    // Whatever the lifecycle state, so a stretch out of the cluster is seen also when no request asks in the meantime
+    target.observeMembership();
+
     // Reconcile the inbound peer allowlist with current DNS every tick, regardless of Ratis lifecycle
     // state, so a returned peer's new pod IP is admitted proactively (issue #4696). The filter throttles
     // the actual re-resolution to its configured refresh interval.
-    target.observeMembership();
-
     target.refreshPeerAllowlist();
     // The outbound side of the same event (issue #15637): a channel this node built to a peer that has since been
     // recreated under a new address. Queued on the channel-recovery worker; this tick does not wait for it.
