@@ -45,6 +45,11 @@ public enum LegacyRoute {
   RELATIONSHIP_PROPERTIES_PARAMETER,
   /** The property map or the WHERE of a relationship reads a name another part of the pattern binds (#15593). */
   RELATIONSHIP_FILTER_READS_THE_PATTERN,
+  /**
+   * A filter that reads a named path and a pattern that shares no node with it: {@code MATCH p = (a)-->(b), (d:B {id: length(p)})}. A
+   * plan reads the path above the product of the two, where the steps look the other nodes up for each path (#15593).
+   */
+  FILTER_JOINS_ON_A_PATH,
   /** An inline node WHERE or dynamic labels. */
   NODE_WHERE_OR_DYNAMIC_LABELS,
   /** A label conjunction, (n:A:B). */

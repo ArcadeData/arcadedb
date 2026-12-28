@@ -187,7 +187,6 @@ class CypherPathVariablePlanTest extends TestHelper {
       "MATCH p = (a:A)-[:T]->(b)-[:T]->(c) WHERE size(relationships(p)) = 2 AND b.id = 3 RETURN p",
       "MATCH p = (a:A)-[:T]->(b)-[:T]->(c) WHERE nodes(p)[0].id = 1 OR c.id = 4 RETURN p",
       "MATCH p = (a:A)-[:T]->(b) WHERE any(r IN relationships(p) WHERE r.w = 82) RETURN p",
-      "MATCH p = (a:A)-[:T]->(b), (c:C) WHERE length(p) = c.id - 100 RETURN p, c.id",
       "MATCH p = (a:A)-[:T]->(b) WHERE p IS NULL RETURN p",
       "MATCH p = (a:A)-[:T]->(b)-[:T]->(c) WHERE a.id = 2 AND c.v = 1 RETURN p",
       "MATCH p = (a:A)-[:T]->(b) WHERE EXISTS { WITH p MATCH (x:A {id: length(p)}) RETURN x } RETURN p",
@@ -239,7 +238,10 @@ class CypherPathVariablePlanTest extends TestHelper {
       "MATCH p = (a:A)-[:T]->(b) WHERE length(p) = 1 MATCH (c:C) RETURN a.id, c.id",
       "MATCH p = (a:A)-[:T]->(b) MATCH (b)-[:R]->(c) WHERE nodes(p)[0].id < c.id RETURN p, c.id",
       "MATCH p = (a:A)-[:T]->(b) MATCH (b)-[:T]->(c) MATCH (d:B {id: length(p)}) WHERE c.id > 2 RETURN p, c.id, d.id",
-      "MATCH p = (a:A)-[:T]->(b), (d:B {id: length(p)}) RETURN p, d.id",
+      "MATCH p = (a:A)-[:T]->(b) MATCH (d:B) WHERE d.id = length(p) RETURN p, d.id",
+      "MATCH p = (a:A)-[:T]->(b) MATCH (b), (d:B) WHERE d.id > length(p) + 9 RETURN p, d.id",
+      "MATCH (x:B {id: 1}) WITH x MATCH p = (x)-[:S]->(c), (d:B) WHERE d.id = length(p) RETURN p, d.id",
+      "MATCH (x:A) OPTIONAL MATCH p = (x)-[:T]->(b), (d:B {id: length(p)}) RETURN x.id, p, d.id",
       "MATCH ACYCLIC (a:A)-[:T]->(b)-[:T]->(c) MATCH (c)-[:R]->(d) RETURN a.id, d.id",
       "MATCH (a:A) CALL (a) { MATCH p = (a)-[:T]->(b) WHERE length(p) = 1 MATCH (b)-[:R]->(c) RETURN p, c } RETURN p, c.id",
       // OPTIONAL MATCH
@@ -388,6 +390,36 @@ class CypherPathVariablePlanTest extends TestHelper {
     // nothing reads this one before the clauses are over: they are planned together, from the end the index finds
     assertThat(plan("MATCH p = (a:A)-[:T]->(b) MATCH (b)-[:R]->(c:B {id: 3}) RETURN p")).contains("NodeIndexSeek(c:B)")
         .doesNotContain("OPTIMIZED MATCH (physical operators");
+  }
+
+  /**
+   * A path joined to a pattern of its clause that shares no node with it is for the steps, which look the nodes of that pattern up by it:
+   * a plan reads the path only above the product of the two, every pair of them.
+   */
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+      "MATCH p = (a:A)-[:T]->(b), (d:B {id: length(p)}) RETURN p, d.id | 10",
+      "MATCH p = (a:A)-[:T]->(b), (d:B) WHERE d.id = length(p) RETURN p, d.id | 10",
+      "MATCH (d:B), p = (a:A)-[:T]->(b) WHERE a.id = 3 AND d.id = length(p) RETURN d.id | 2",
+      "MATCH p = (a:A)-[:T]->(b), (c:C) WHERE length(p) = c.id - 100 RETURN p, c.id | 10",
+      "MATCH p = (a:A), q = (d:B) WHERE length(p) = length(q) AND a.id = d.id RETURN p, q | 12",
+      "OPTIONAL MATCH p = (a:A)-[:T]->(b), (d:B) WHERE d.id = length(p) RETURN d.id | 10" })
+  void aPathFindsTheNodesItIsJoinedTo(final String query, final int rows) {
+    assertThat(plan(query)).doesNotContain("BindPath");
+    try (final ResultSet rs = database.query("opencypher", query)) {
+      assertThat(rs.stream().count()).isEqualTo(rows);
+    }
+  }
+
+  /** The same join written in the next clause: it starts from the rows that hold the path, unless a node joins it to them. */
+  @Test
+  void aPathFindsTheNodesOfTheNextClause() {
+    for (final String query : new String[] {
+        "MATCH p = (a:A)-[:T]->(b) MATCH (d:B) WHERE d.id = length(p) RETURN d.id",
+        "MATCH p = (a:A)-[:T]->(b) MATCH (b), (d:B) WHERE d.id = length(p) RETURN d.id" })
+      assertThat(plan(query)).as(query).contains("BindPath", "OPTIMIZED MATCH (physical operators, clause 1)");
+    assertThat(plan("MATCH p = (a:A)-[:T]->(b) MATCH (b)-[:R]->(d) WHERE d.id = length(p) RETURN d.id")).contains("BindPath")
+        .doesNotContain("clause 1");
   }
 
   private String plan(final String query) {
