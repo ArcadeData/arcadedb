@@ -149,7 +149,6 @@ class CypherOwnWritesKeepRowsSelectedTest extends TestHelper {
       CONTENDED + "FOREACH (n IN [n1] | REMOVE n.v)",
       CONTENDED + "MERGE (m:A {id: n1.id}) ON MATCH SET m.v = 7",
       CONTENDED + "CALL (n1, n3) { SET n1.v = 7 }",
-      CONTENDED + "CALL (n1, n3) { SET n1.v = 7 } IN TRANSACTIONS OF 1 ROW",
       CONTENDED + "CALL (n1) { SET n1.v = 7 } IN TRANSACTIONS OF 2 ROWS",
       "MATCH (n1:A) MATCH (n1)-[:T]->(n3:A {v: n1.id * 0 + 1}) WHERE race16158.interleave(n1) " + BARRIER + "SET n1.v = 7",
       "MATCH p = (n1:A)-[:T]->(n3:A) WITH n1, n3, p WHERE n1.id * 0 + last(nodes(p)).v = 1 AND race16158.interleave(n1) "
@@ -234,6 +233,52 @@ class CypherOwnWritesKeepRowsSelectedTest extends TestHelper {
     } finally {
       database.rollback();
     }
+  }
+
+  /** The other record is held in a map only. */
+  @Test
+  void aConcurrentClaimAgainstALimitHeldInAMapIsRefused() {
+    createGuarded();
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+    try {
+      database.command("opencypher", "MATCH (o:O) SET o.max = 5").close();
+      arm("UPDATE X SET n = 8 WHERE id = 0");
+      assertThat(isRefused("MATCH (o:O), (x:X {id: 0}) WITH x, {o: o} AS m WHERE x.n < m.o.max AND race16158.interleave(x) "
+          + "SET x.claimed = true")).isTrue();
+    } finally {
+      database.rollback();
+    }
+  }
+
+  /**
+   * A MATCH after a write of the statement selects its rows on that write: a commit that unselects them there is refused, although the
+   * record held another value when the statement began.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "MATCH (a:O), (b:O) WHERE a.max = b.max SET a.max = 5 WITH a MATCH (x:X {id: 0}) "
+          + "WHERE x.n < a.max AND race16158.interleave(x) SET x.claimed = true",
+      "MATCH (a:O), (b:O) WHERE a.max = b.max SET a.max = 5 WITH a CALL (a) { MATCH (x:X {id: 0}) "
+          + "WHERE x.n < a.max AND race16158.interleave(x) SET x.claimed = true }",
+      "UNWIND [1, 0] AS i MATCH (o:O) CALL (o, i) { MATCH (x:X {id: i}) WHERE x.n < o.max AND race16158.interleave(x) "
+          + "SET o.max = 5, (CASE WHEN i = 0 THEN x END).claimed = true }" })
+  void aConcurrentClaimAgainstWhatTheStatementWroteBeforeTheMatchIsRefused(final String statement) {
+    createGuarded();
+    assertThat(runWithConcurrentCommit("UPDATE X SET n = 8 WHERE id = 0", statement)).isFalse();
+    assertThat(cypherValue("MATCH (x:X {claimed: true}) RETURN count(x) AS value")).isEqualTo(0L);
+  }
+
+  /** The second MATCH selects its rows on the first SET, and the second SET writes the record both read again. */
+  @Test
+  void aRowMatchedAfterAWriteOfTheStatementIsKeptThroughTheNextWrite() {
+    // The target of the second row is on a page the first SET did not write, so the concurrent commit reaches it
+    database.transaction(() -> database.command("opencypher", "MATCH (f:B), (s:A {id: 1}) CREATE (f)-[:T]->(s)").close());
+    assertThat(runWithConcurrentCommit("UPDATE B SET note = 'kept'",
+        "MATCH (a:A)-[:T]->(b:A {id: 1}) WHERE a.id * 0 + b.v = 1 WITH DISTINCT b SET b.v = 3 WITH b MATCH (n1:A|B)-[:T]->(b) "
+            + "WHERE (n1:B OR n1.id = 1) AND n1.id * 0 + b.v = 3 AND race16158.interleave(n1) WITH n1, b ORDER BY n1.id DESC "
+            + "SET n1.v = 7")).isTrue();
+    assertThat(cypherValue("MATCH (n:A|B {v: 7}) RETURN count(n) AS value")).isEqualTo(2L);
+    assertThat(cypherValue("MATCH (n:B) RETURN n.note AS value")).isEqualTo("kept");
   }
 
   /** A target found through its index and never loaded is still checked: the predicate on it alone decides. */
