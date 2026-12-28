@@ -1155,6 +1155,9 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   }
 
   private Document createCollection(final Document document) {
+    // The schema permission is asked before the collection is looked up, as CREATE TYPE of SQL does
+    ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+
     // the options of the collection were refused before this ran: a capped, validated or collated one would be an ordinary one
     // (issue #11778)
     database.getSchema().buildDocumentType().withName((String) document.get("create")).withTotalBuckets(1).create();
