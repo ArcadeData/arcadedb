@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.sql.method.geo;
 
+import com.arcadedb.function.sql.geo.GeoUtils;
 import org.locationtech.spatial4j.shape.Shape;
 import org.locationtech.spatial4j.shape.SpatialRelation;
 
@@ -36,7 +37,7 @@ public class SQLMethodIntersectsWith extends AbstractSQLGeoRelationMethod {
 
   @Override
   protected boolean matches(final Shape value, final Shape shape) {
-    return value.relate(shape) != SpatialRelation.DISJOINT;
+    return GeoUtils.relate(value, shape) != SpatialRelation.DISJOINT;
   }
 
   @Override
