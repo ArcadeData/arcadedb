@@ -18,12 +18,14 @@
  */
 package com.arcadedb.query.opencypher.executor.operators;
 
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.EdgeIdentitySet;
 import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.graph.VirtualEdge;
 import com.arcadedb.query.opencypher.TargetLabels;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -31,7 +33,6 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
-import com.arcadedb.schema.Schema;
 
 import java.util.Locale;
 import java.util.NoSuchElementException;
@@ -82,7 +83,6 @@ public class BoundRelationship extends AbstractPhysicalOperator {
   @Override
   public ResultSet execute(final CommandContext context, final int nRecords) {
     final ResultSet input = child.execute(context, nRecords);
-    final Schema schema = context.getDatabase().getSchema();
 
     return new ResultSet() {
       private Result next   = null;
@@ -100,7 +100,8 @@ public class BoundRelationship extends AbstractPhysicalOperator {
       }
 
       private void match(final Result row) {
-        if (!(row.getProperty(relationshipVariable) instanceof Edge edge) || !isOfAType(edge))
+        // One made by a function is in no edge list
+        if (!(row.getProperty(relationshipVariable) instanceof Edge edge) || edge instanceof VirtualEdge || !isOfAType(edge))
           return;
         final EdgeIdentitySet used = RelationshipBindings.collectEdgeIdentities(row, sameClausePrecedingRelVars);
         if (used != null && used.contains(edge.getIdentity()))
@@ -150,9 +151,9 @@ public class BoundRelationship extends AbstractPhysicalOperator {
         return filter == null || filter.forRow(bound, null, context).test(edge, null) ? bound : null;
       }
 
-      /** Read off the bucket of the node, which is loaded only once every test on it has passed. */
+      /** Read off the bucket of the node, which may be in a linked database: it is loaded only once every test on it has passed. */
       private boolean carries(final RID node, final TargetLabels labels) {
-        return labels == null || labels.matches(schema.getTypeByBucketId(node.getBucketId()));
+        return labels == null || labels.matches(DatabaseLinks.typeOf(context.getDatabase(), node));
       }
 
       @Override

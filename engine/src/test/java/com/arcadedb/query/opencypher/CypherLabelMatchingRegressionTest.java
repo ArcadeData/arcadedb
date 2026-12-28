@@ -673,6 +673,13 @@ class CypherLabelMatchingRegressionTest {
       final String pattern = "MATCH (p1:Person|Bot)-[:KNOWS]->(p2:Person), (p1:Person)<-[:AUTHORED]-(c:Comment)-[:MENTIONS]->(p2)";
       assertThat(explainOf(pattern + " RETURN c")).contains("Cost-Based Query Optimizer");
       assertThat(rowCountOf(pattern + " RETURN c")).isEqualTo(1);
+
+      // A label that is none of the alternatives: a node needs one of them and the label
+      database.transaction(() -> database.command("opencypher", "CREATE (:Bot:Tester {name: 'both'}), (:Tester {name: 'neither'})"));
+      for (final String both : new String[] { "MATCH (n:Person|Bot), (n:Tester)", "MATCH (n:Tester) MATCH (n:Person|Bot)" }) {
+        assertThat(explainOf(both + " RETURN n")).contains("Cost-Based Query Optimizer");
+        assertThat(rowCountOf(both + " RETURN n")).as(both).isEqualTo(1);
+      }
     }
 
     // Regression: #6322

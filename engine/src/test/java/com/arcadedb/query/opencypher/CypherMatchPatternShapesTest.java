@@ -32,6 +32,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
@@ -362,13 +364,48 @@ class CypherMatchPatternShapesTest extends TestHelper {
       "UNWIND [1, 2, 3] AS x CALL (x) { CREATE (:A:B:D) } CALL (x) { MATCH (n:A:B) RETURN count(n) AS c } RETURN collect(c) AS l | [9, 9, 9]",
       "UNWIND [1, 2, 3] AS x CALL (x) { MATCH (n:A:D) RETURN count(n) AS c } CALL (x) { CREATE (:A:D) } RETURN collect(c) AS l | [0, 0, 0]",
       "CREATE (:A:D) WITH 1 AS x MATCH (n:A:D) RETURN count(n) AS l | 1",
-      "MATCH (a:A {id: 1}) CREATE (:A:D) WITH a MATCH (n:A:D) RETURN count(n) AS l | 1" })
+      "MATCH (a:A {id: 1}) CREATE (:A:D) WITH a MATCH (n:A:D) RETURN count(n) AS l | 1",
+      // each row reads what the ones before it wrote
+      "UNWIND [1, 2, 3] AS x CALL (x) { OPTIONAL MATCH (n:A:D) WITH count(n) AS c CREATE (:A:D) RETURN c } RETURN collect(c) AS l | [0, 1, 2]",
+      "UNWIND [1, 2, 3] AS x CALL (x) { OPTIONAL MATCH (n:A:B) WITH count(n) AS c CREATE (:A:B:D) RETURN c } RETURN collect(c) AS l | [6, 7, 8]" })
   void aTypeWithTheLabelsThatTheStatementCreates(final String query, final String expected) {
     database.transaction(() -> {
       try (final ResultSet rows = database.command("opencypher", query)) {
         assertThat(rows.next().<Object>getProperty("l").toString()).as(query).isEqualTo(expected);
       }
     });
+  }
+
+  /** The branches of a UNION are planned before the first one runs, which may create the types a later one reads. */
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+      "CREATE (:A:D {id: 60}) RETURN 0 AS id UNION ALL MATCH (n:A:D) RETURN n.id AS id | 0, 60",
+      "MATCH (n:A {id: 1}) SET n:D RETURN 0 AS id UNION ALL MATCH (n:A:D) RETURN n.id AS id | 0, 1",
+      "CREATE (:C:D {id: 60}) RETURN 0 AS id UNION ALL MATCH (x:C {id: 40}) MATCH (n:C) MATCH (n:B) WHERE n.id > 31 RETURN n.id AS id | 0, 60",
+      "MERGE (:A:C:D {id: 60}) RETURN 0 AS id UNION ALL MATCH (n:A:C) RETURN n.id AS id | 0, 30, 31, 60",
+      "CREATE (:A:D {id: 60}) RETURN 0 AS id UNION ALL RETURN 1 AS id UNION ALL UNWIND [60] AS x MATCH (n:A:D {id: x}) RETURN n.id AS id | 0, 1, 60",
+      "CREATE (:A:D {id: 60}) RETURN 0 AS id UNION ALL UNWIND [1] AS x CALL (x) { MATCH (n:A:D) RETURN n.id AS id } RETURN id | 0, 60",
+      "CREATE (:A:D {id: 60}) WITH 1 AS x CALL (x) { MATCH (n:A:D) RETURN n.id AS id } RETURN id | 60",
+      "UNWIND [1] AS x CALL (x) { CREATE (:A:D {id: 60}) RETURN 0 AS id UNION ALL MATCH (n:A:D) RETURN n.id AS id } RETURN id | 0, 60" })
+  void aTypeWithTheLabelsThatAnotherBranchCreates(final String query, final String expected) {
+    final List<String> ids = new ArrayList<>();
+    database.transaction(() -> {
+      try (final ResultSet rows = database.command("opencypher", query)) {
+        while (rows.hasNext())
+          ids.add(rows.next().getProperty("id").toString());
+      }
+    });
+    assertThat(ids).as(query).containsExactlyInAnyOrder(expected.split(", "));
+  }
+
+  /** A relationship made by a function is in no edge list, and matches no hop. */
+  @Test
+  void aRelationshipOfNoType() {
+    for (final String hop : new String[] { "(x)-[r]->(y)", "(x)-[r:R]->(y)", "(x)-[r]-(y)" }) {
+      final String query = "MATCH (a:A {id: 1}), (b:A {id: 2}) WITH apoc.create.vRelationship(a, 'R', {w: 5}, b) AS r MATCH " + hop + " RETURN x.id";
+      assertPlannedAlike(query);
+      assertThat(rowCount(query, Map.of())).as(query).isZero();
+    }
   }
 
   /** A hop walked through a view holds no relationship, which a later clause that names it needs. */

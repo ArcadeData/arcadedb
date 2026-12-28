@@ -639,8 +639,9 @@ public class CypherOptimizer {
 
   /**
    * Picks what each node with several labels at once, {@code (n:A:B)}, is found by (#15593): the types that carry all of them, or the
-   * labels of one group, the others being tested on the node. A type created later drops the cached plans. What an index answers a
-   * filter of the node by comes first, then what the fewest nodes carry: the types with all the labels, which have the indexes of each.
+   * labels of one group, the others being tested on the node, where the schema does not tell the types ({@link #typesAreKnown}). A
+   * type created later drops the cached plans. What an index answers a filter of the node by comes first, then what the fewest nodes
+   * carry: the types with all the labels, which have the indexes of each.
    *
    * @return false when no type carries the labels of a node the plan has to find: the pattern has no match
    */
@@ -648,8 +649,7 @@ public class CypherOptimizer {
     for (final Map.Entry<String, List<List<String>>> entry : logicalPlan.getNodesOfSeveralLabelGroups().entrySet()) {
       final String variable = entry.getKey();
       final List<List<String>> candidates = new ArrayList<>(entry.getValue().size() + 1);
-      // A node of the input row may be one of no type, made by a function: its labels are tested as they are written
-      if (segment == null || !segment.boundNames().contains(variable)) {
+      if (typesAreKnown(logicalPlan, variable)) {
         final List<String> types = statisticsProvider.getVertexRootTypesOfAll(entry.getValue());
         if (types.isEmpty())
           return false;
@@ -674,6 +674,16 @@ public class CypherOptimizer {
       logicalPlan.findNodeBy(variable, best);
     }
     return true;
+  }
+
+  /**
+   * Whether the schema, as it is now, tells the types a node of the pattern can have. Not for a node of the input row, which may be one
+   * of no type, made by a function; nor for one a relationship can reach in a linked database, which has types of its own; nor in a
+   * branch of a UNION next to one that writes, which may create a type after this plan is made.
+   */
+  private boolean typesAreKnown(final LogicalPlan logicalPlan, final String variable) {
+    return readsViews && (segment == null || !segment.boundNames().contains(variable))
+        && (logicalPlan.getRelationshipsForNode(variable).isEmpty() || !DatabaseLinks.hasLinks(database.getSchema()));
   }
 
   /**
@@ -1116,12 +1126,13 @@ public class CypherOptimizer {
   /**
    * Whether the walk of {@code index} could pass over many more nodes than {@code (n:A:B)} has (#15593). The index is one of {@code A}
    * or of {@code B}: where the few nodes that carry both come last in its order, the first of them is found after every other entry,
-   * and to sort those few is faster. An entry passed over costs about a third of a node that is read and sorted.
+   * and to sort those few is faster. An entry passed over costs about a third of a node that is read and sorted. So it could when the
+   * index holds nodes the user may not count, which the statement does not name.
    */
   private boolean holdsMostlyNodesWithoutAllTheLabels(final LogicalPlan logicalPlan, final String variable, final VertexType type,
       final TypeIndex index) {
     return logicalPlan.getNodesOfSeveralLabelGroups().containsKey(variable)
-        && database.countType(index.getTypeName(), true) > 3 * database.countType(type.getName(), true);
+        && statisticsProvider.indexedRecords(index, Long.MAX_VALUE) > 3 * database.countType(type.getName(), true);
   }
 
   /**

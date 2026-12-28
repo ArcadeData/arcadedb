@@ -515,12 +515,12 @@ public class StatisticsProvider {
     return sought.isEmpty() ? null : new MultiTypeCover(sought.size(), rowsPerValue, walked);
   }
 
-  /** The records of the type an index is declared on, or {@code readable} when this user may not count them all. */
-  private long indexedRecords(final TypeIndex index, final long readable) {
+  /** The records of the type an index is declared on, or {@code otherwise} when this user may not count them all. */
+  public long indexedRecords(final TypeIndex index, final long otherwise) {
     try {
       return database.countType(index.getTypeName(), true);
     } catch (final SecurityException e) {
-      return readable;
+      return otherwise;
     }
   }
 

@@ -92,7 +92,8 @@ class CypherPlanningObserverTest extends TestHelper {
   @Test
   void hearsTheOptimizerDecline() {
     rows("MATCH (a:A) OPTIONAL MATCH (b:B) WHERE b.x > rand() RETURN b");
-    assertThat(events).contains("segment 1:null:NON_DETERMINISTIC_PREDICATE_ON_A_FREE_PART");
+    assertThat(events).containsExactly("segment 0:null:null", "segment 1:null:NON_DETERMINISTIC_PREDICATE_ON_A_FREE_PART",
+        "routed:null:null:true");
   }
 
   /** A statement planned by its runs of MATCH clauses (#15769): the route of each run, then the plan of the runs, with no route. */
