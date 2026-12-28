@@ -28,6 +28,7 @@ import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.netty.shaded.io.netty.channel.Channel;
 import io.grpc.netty.shaded.io.netty.channel.ChannelHandlerContext;
 import io.grpc.netty.shaded.io.netty.channel.ChannelInboundHandlerAdapter;
+import io.grpc.netty.shaded.io.netty.channel.EventLoop;
 import io.grpc.netty.shaded.io.netty.channel.EventLoopGroup;
 import io.grpc.netty.shaded.io.netty.channel.ServerChannel;
 import io.grpc.netty.shaded.io.netty.channel.epoll.Epoll;
@@ -52,7 +53,10 @@ import java.util.concurrent.TimeUnit;
  * A connection is counted from the moment it is accepted, before TLS and HTTP/2, until {@link GrpcAuthInterceptor} authenticates
  * one of its calls. A health probe never authenticates, so its connection is closed like any other, but as gRPC closes one that
  * reached its age: the client is told, the calls it has open have {@link #CLOSE_GRACE_MS} to end, and it connects again at its
- * next call without seeing an error.
+ * next call without seeing an error. It is counted until it is closed.
+ * <p>
+ * When there are as many as there can be, the gate closes one to admit the next. That one gets no time: it is told as well, and
+ * closed at once, so that there are never more of them than the maximum.
  * <p>
  * gRPC offers nothing to refuse or close a connection with, so the connections are taken from the channel that accepts them. gRPC
  * wants the event loops together with that channel: they are of the kind and the number it would have used.
@@ -151,8 +155,9 @@ final class GrpcUnauthenticatedConnectionLimit extends ServerTransportFilter imp
 
   private final class Connection {
     private final    Channel                      channel;
-    // Set before the channel is handed to its event loop, so before any call
+    // Both set before the channel is handed to its event loop, so before any call
     private          PreAuthConnectionGate.Ticket ticket;
+    private          Endpoints                    endpoints;
     private volatile boolean                      authenticated;
 
     private Connection(final Channel channel) {
@@ -161,20 +166,16 @@ final class GrpcUnauthenticatedConnectionLimit extends ServerTransportFilter imp
 
     private boolean takeTicket() {
       final SocketAddress remote = channel.remoteAddress();
-      final PreAuthConnectionGate.Ticket taken = gate.accept(remote, this::expire);
+      final PreAuthConnectionGate.Ticket taken = gate.accept(remote, this::displace, this::expire);
       if (taken == null) {
         gate.logRefusal(GrpcUnauthenticatedConnectionLimit.this, remote);
         return false;
       }
       ticket = taken;
 
-      final Endpoints endpoints = new Endpoints(channel.localAddress(), remote);
+      endpoints = new Endpoints(channel.localAddress(), remote);
       pending.put(endpoints, this);
-      channel.closeFuture().addListener(future -> {
-        // Only this one: the same addresses may already be those of a new connection
-        pending.remove(endpoints, this);
-        taken.release();
-      });
+      channel.closeFuture().addListener(future -> forget());
       return true;
     }
 
@@ -187,22 +188,54 @@ final class GrpcUnauthenticatedConnectionLimit extends ServerTransportFilter imp
 
     /** Runs on the thread of the deadlines, so it only hands the work to the event loop of the connection. */
     private void expire() {
-      if (!channel.isRegistered()) {
-        // Still on its way to its event loop, where the registration now fails and gives the ticket back
+      onEventLoop(() -> {
+        if (authenticated)
+          return;
+        // gRPC sends GOAWAY and closes once the open calls ended
+        channel.close();
+        channel.eventLoop().schedule(this::closeNow, CLOSE_GRACE_MS, TimeUnit.MILLISECONDS);
+      });
+    }
+
+    /** Closes the connection because its ticket went to another one. Runs on the thread that accepts the connections. */
+    private void displace() {
+      onEventLoop(() -> {
+        if (authenticated)
+          return;
+        // The GOAWAY tells the client which of its calls were not looked at, and it repeats those on a new connection by itself
+        channel.close();
+        closeNow();
+      });
+    }
+
+    private void closeNow() {
+      // A call authenticated in the meantime runs to its end, and no other one starts
+      if (!authenticated && channel.isOpen())
+        channel.unsafe().close(channel.unsafe().voidPromise());
+    }
+
+    /** The connection may be accepted and not registered yet: its registration is ahead of {@code task} on the event loop. */
+    private void onEventLoop(final Runnable task) {
+      final EventLoop eventLoop;
+      try {
+        eventLoop = channel.eventLoop();
+      } catch (final IllegalStateException e) {
+        // Not handed to an event loop, so nothing else closes it or gives the ticket back
         channel.unsafe().closeForcibly();
+        forget();
         return;
       }
       try {
-        // gRPC sends GOAWAY and closes once the open calls ended
-        channel.close();
-        channel.eventLoop().schedule(() -> {
-          // A call authenticated in the meantime runs to its end, and no other one starts
-          if (!authenticated && channel.isOpen())
-            channel.unsafe().close(channel.unsafe().voidPromise());
-        }, CLOSE_GRACE_MS, TimeUnit.MILLISECONDS);
+        eventLoop.execute(task);
       } catch (final RejectedExecutionException e) {
         // The event loops are being stopped, which closes the connection
       }
+    }
+
+    private void forget() {
+      // Only this one: the same addresses may already be those of a new connection
+      pending.remove(endpoints, this);
+      ticket.release();
     }
   }
 }
