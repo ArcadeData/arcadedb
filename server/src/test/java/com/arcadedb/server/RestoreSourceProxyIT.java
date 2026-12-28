@@ -73,15 +73,15 @@ class RestoreSourceProxyIT extends BaseGraphServerTest {
   void aRefusedStartupRestoreKeepsTheExistingDatabase() {
     final ArcadeDBServer server = getServer(0);
     final String name = getDatabaseName();
-    final long vertices = server.getDatabase(name).countType(VERTEX1_TYPE_NAME, true);
+    final long vertices = server.getDatabaseForOperator(name).countType(VERTEX1_TYPE_NAME, true);
     assertThat(vertices).isPositive();
 
     assertThatThrownBy(() -> server.restoreDatabaseFromStartupCommand(name, URL,
-        new File(server.getDatabase(name).getDatabasePath()).getPath())).isInstanceOf(SecurityException.class)
+        new File(server.getDatabaseForOperator(name).getDatabasePath()).getPath())).isInstanceOf(SecurityException.class)
         .hasMessageContaining("proxy");
 
     assertThat(server.existsDatabase(name)).isTrue();
-    assertThat(server.getDatabase(name).countType(VERTEX1_TYPE_NAME, true)).isEqualTo(vertices);
+    assertThat(server.getDatabaseForOperator(name).countType(VERTEX1_TYPE_NAME, true)).isEqualTo(vertices);
   }
 
   @Test
