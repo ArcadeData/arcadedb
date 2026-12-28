@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.optimizer.plan;
 
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
+import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
@@ -75,6 +76,13 @@ public class LogicalPlan {
   // By identity: see isAPathOfItsOwn()
   private final Set<LogicalRelationship> pathsOfOneHop = Collections.newSetFromMap(new IdentityHashMap<>());
   private final List<WhereClause> whereFilters;
+  /** What the names a plan gives to the unnamed hops of its named paths start with. */
+  private static final String HOP_NAME = "  __hop";
+
+  /** The named paths a {@code BindPath} assembles when every hop of the pattern is done (#15593), in the order they are written. */
+  private final List<NamedPath> namedPaths = new ArrayList<>();
+  /** The conjuncts of the WHERE clauses that read one of {@link #namedPaths}: only the rows a {@code BindPath} made hold it. */
+  private final List<BooleanExpression> pathFilters = new ArrayList<>();
   /**
    * The inline property map of every node occurrence, paired with the plan variable it constrains,
    * in the order the patterns wrote them. Kept alongside the merged {@link #patternNodes} because a
@@ -83,13 +91,33 @@ public class LogicalPlan {
   private final List<Map.Entry<String, Map<String, Object>>> inlinePropertyOccurrences = new ArrayList<>();
   /** Variables whose merged label set combines a disjunction with a further label - see {@link #hasRepresentableLabelSets()}. */
   private final Set<String> mixedLabelDisjunctions = new HashSet<>();
+  /** The named paths of the patterns nothing reads: planned as patterns with no path (#15593). */
+  private final Set<String> unreadPaths;
   private final ReturnClause returnClause;
   private int anonNodeCounter = 0;
   /** Its rows hold the names of the segments before it, so no two segments of a statement may make up the same one. */
   private String anonNodePrefix = "  __anon";
+  private int pathHopCounter = 0;
+  /** The names the hops of the named paths bind their relationships and parts to: told apart per segment, as the anonymous nodes are. */
+  private String pathHopPrefix = HOP_NAME;
 
-  private LogicalPlan(final CypherStatement statement, final List<MatchClause> matchClauses, final boolean wholeStatement) {
+  /**
+   * A named path the plan assembles from what its hops bind (#15593): one made of a variable-length hop alone is bound by the hop.
+   *
+   * @param variable the name of the path
+   * @param nodes    the plan variables of its nodes, in the order they are written
+   * @param hops     its relationships, in the same order: a fixed one binds its relationship to {@link LogicalRelationship#getVariable()},
+   *                 a variable-length one the path it walked to {@link LogicalRelationship#getPathVariable()}
+   * @param acyclic  whether a path that visits a node twice is no match
+   * @param ownNames the names among those its hops bind that the plan made up: they are for the path alone, not for the row
+   */
+  public record NamedPath(String variable, List<String> nodes, List<LogicalRelationship> hops, boolean acyclic, List<String> ownNames) {
+  }
+
+  private LogicalPlan(final CypherStatement statement, final List<MatchClause> matchClauses, final boolean wholeStatement,
+      final Set<String> unreadPaths) {
     this.statement = statement;
+    this.unreadPaths = unreadPaths;
     this.matchClauses = matchClauses;
     this.wholeStatement = wholeStatement;
     this.nodes = new HashMap<>();
@@ -107,6 +135,7 @@ public class LogicalPlan {
    */
   LogicalPlan(final Map<String, LogicalNode> nodes) {
     this.statement = null;
+    this.unreadPaths = Set.of();
     this.matchClauses = null;
     this.wholeStatement = true;
     this.nodes = new HashMap<>(nodes);
@@ -134,7 +163,14 @@ public class LogicalPlan {
    * @return logical plan
    */
   public static LogicalPlan fromAST(final CypherStatement statement) {
-    return build(new LogicalPlan(statement, statement.getMatchClauses(), true));
+    return fromAST(statement, Set.of());
+  }
+
+  /**
+   * As {@link #fromAST(CypherStatement)}, without the named paths of {@code unreadPaths}.
+   */
+  public static LogicalPlan fromAST(final CypherStatement statement, final Set<String> unreadPaths) {
+    return build(new LogicalPlan(statement, statement.getMatchClauses(), true, unreadPaths));
   }
 
   /**
@@ -145,10 +181,13 @@ public class LogicalPlan {
    * @param matches   the clauses
    * @param firstClause the position of the first of them in the statement, which tells the made-up names of its anonymous nodes from
    *                    those of the other segments
+   * @param unreadPaths the named paths nothing reads, which the plan leaves out
    */
-  public static LogicalPlan fromMatches(final CypherStatement statement, final List<MatchClause> matches, final int firstClause) {
-    final LogicalPlan plan = new LogicalPlan(statement, matches, false);
+  public static LogicalPlan fromMatches(final CypherStatement statement, final List<MatchClause> matches, final int firstClause,
+      final Set<String> unreadPaths) {
+    final LogicalPlan plan = new LogicalPlan(statement, matches, false, unreadPaths);
     plan.anonNodePrefix = "  __anon" + firstClause + "_";
+    plan.pathHopPrefix = HOP_NAME + firstClause + "_";
     return build(plan);
   }
 
@@ -156,6 +195,7 @@ public class LogicalPlan {
     plan.extractPatterns();
     plan.extractFilters();
     plan.lowerInlinePropertiesToFilters();
+    plan.setPathFiltersApart();
     return plan;
   }
 
@@ -218,11 +258,31 @@ public class LogicalPlan {
         inlinePropertyOccurrences.add(Map.entry(nodeVars[i], np.getProperties()));
     }
 
+    // Each hop of a path the plan assembles binds what the path is made of, under a name the plan makes up when it has none
+    final String path = pathPattern.hasPathVariable() && !unreadPaths.contains(pathPattern.getPathVariable()) ?
+        pathPattern.getPathVariable() : null;
+    final boolean assembled = path != null && isAssembled(pathPattern);
+    final List<LogicalRelationship> hops = assembled ? new ArrayList<>(relPatterns.size()) : null;
+    final List<String> ownNames = assembled ? new ArrayList<>(relPatterns.size()) : null;
+
     // Extract relationships using the resolved (never-null) variable names.
     for (int i = 0; i < relPatterns.size(); i++) {
       final RelationshipPattern relPattern = relPatterns.get(i);
+      String variable = relPattern.getVariable();
+      String pathVariable = path;
+      if (assembled) {
+        pathVariable = null;
+        if (relPattern.isVariableLength() || variable == null || variable.isEmpty()) {
+          final String ownName = pathHopPrefix + pathHopCounter++;
+          ownNames.add(ownName);
+          if (relPattern.isVariableLength())
+            pathVariable = ownName;
+          else
+            variable = ownName;
+        }
+      }
       final LogicalRelationship logicalRel = new LogicalRelationship(
-          relPattern.getVariable(),
+          variable,
           nodeVars[i],
           nodeVars[i + 1],
           relPattern.getTypes(),
@@ -233,12 +293,17 @@ public class LogicalPlan {
           pathPattern.getEffectivePathMode(),
           clauseIndex,
           relPattern,
-          pathPattern.getPathVariable()
+          pathVariable
       );
       relationships.add(logicalRel);
+      if (assembled)
+        hops.add(logicalRel);
       if (relPatterns.size() == 1 && namesOnlyNewNodes)
         pathsOfOneHop.add(logicalRel);
     }
+    if (assembled)
+      namedPaths.add(new NamedPath(path, List.of(nodeVars), List.copyOf(hops),
+          pathPattern.needsAcyclicPathCheck(), List.copyOf(ownNames)));
   }
 
   /**
@@ -402,6 +467,34 @@ public class LogicalPlan {
   }
 
   /**
+   * Takes the conjuncts that read a named path out of the WHERE filters: no scan, hop or join can decide one. A conjunct whose reads
+   * cannot all be listed counts as reading it.
+   */
+  private void setPathFiltersApart() {
+    if (namedPaths.isEmpty())
+      return;
+    final Set<String> names = new HashSet<>();
+    for (final NamedPath path : namedPaths)
+      names.add(path.variable());
+
+    for (int i = 0; i < whereFilters.size(); i++) {
+      final BooleanExpression condition = whereFilters.get(i).getConditionExpression();
+      if (condition == null || !CypherReferencedVariables.freeOf(condition).referencesAny(names))
+        continue;
+      BooleanExpression rest = null;
+      for (final BooleanExpression conjunct : WhereClause.conjuncts(condition))
+        if (CypherReferencedVariables.freeOf(conjunct).referencesAny(names))
+          pathFilters.add(conjunct);
+        else
+          rest = rest == null ? conjunct : new LogicalExpression(LogicalExpression.Operator.AND, rest, conjunct);
+      if (rest != null)
+        whereFilters.set(i, new WhereClause(rest));
+      else
+        whereFilters.remove(i--);
+    }
+  }
+
+  /**
    * Returns true if the physical plan binds this variable: every named node is bound, and an
    * anonymous one only when a relationship expands into it.
    */
@@ -473,8 +566,42 @@ public class LogicalPlan {
     return pathsOfOneHop.contains(relationship);
   }
 
+  /** Whether the path of a named pattern is assembled when its hops are done: a single hop of variable length binds it itself. */
+  public static boolean isAssembled(final PathPattern pattern) {
+    return pattern.getRelationshipCount() != 1 || !pattern.getRelationship(0).isVariableLength();
+  }
+
+  /** The named paths the plan assembles above its hops, in the order they are written. */
+  public List<NamedPath> getNamedPaths() {
+    return namedPaths;
+  }
+
+  /** Whether the plan binds a named path, assembled above its hops or walked by one. */
+  public boolean bindsAPath() {
+    if (!namedPaths.isEmpty())
+      return true;
+    for (final LogicalRelationship relationship : relationships)
+      if (relationship.getPathVariable() != null)
+        return true;
+    return false;
+  }
+
+  /** Whether the relationship is a hop of one of {@link #getNamedPaths()}, which needs what it binds. */
+  public boolean isHopOfANamedPath(final LogicalRelationship relationship) {
+    for (final NamedPath path : namedPaths)
+      for (final LogicalRelationship hop : path.hops())
+        if (hop == relationship)
+          return true;
+    return false;
+  }
+
+  /** The conjuncts of the WHERE clauses that read one of {@link #getNamedPaths()}, which {@link #getWhereFilters()} leaves out. */
+  public List<BooleanExpression> getPathFilters() {
+    return pathFilters;
+  }
+
   /**
-   * Returns all WHERE filters in the logical plan.
+   * Returns all WHERE filters in the logical plan, but the conjuncts of {@link #getPathFilters()}.
    */
   public List<WhereClause> getWhereFilters() {
     return whereFilters;

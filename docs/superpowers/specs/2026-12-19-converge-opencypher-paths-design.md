@@ -190,8 +190,21 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
    - the names the planner makes up for anonymous nodes and relationships hold the position of the run in the statement. They used to start again at 0 in each run, so a variable-length hop to an anonymous node took the node of an earlier clause for its own and lost rows. This was wrong before for `MATCH (a)-[:R]->() WITH * MATCH (a)-[:R*1..2]->()`;
    - a filter above a product of two sides is tested on each pair before a row is made of it, as the steps did.
 
-   Still on the steps, with or without `OPTIONAL`: path variables, `RELATIONSHIP_BOUND_BEFORE`, `RANGE_FROM_THE_INPUT_ROW`, `MATCH_AFTER_WRITE`, and whatever else `legacyRoute()` refuses for the pattern. `OptionalMatchStep` answers those.
-5. Path variables (line 287). Deletes `ExpandPathStep` and `ZeroLengthPathStep`.
+   Still on the steps, with or without `OPTIONAL`: path variables (until step 4b), `RELATIONSHIP_BOUND_BEFORE`, `RANGE_FROM_THE_INPUT_ROW`, `MATCH_AFTER_WRITE`, and whatever else `legacyRoute()` refuses for the pattern. `OptionalMatchStep` answers those.
+5. Path variables (line 287). Deletes `ExpandPathStep` and `ZeroLengthPathStep` once the shapes below leave the steps too.
+
+   **Done in step 4b:** the optimizer plans a named path of any number of hops, fixed, of variable length or none. The route `PATH_VARIABLE` is gone. What it needed:
+   - the hops run in the order the plan picks, from either end or from the middle. Each binds its relationship, or the part it walked, and the operator `BindPath` puts the path together above them in the order the query wrote;
+   - a hop with no name binds what the path is made of under a name no query can write, which `BindPath` takes off the row;
+   - the conjuncts of the `WHERE` that read a path are taken out of the filters of the logical plan and tested above `BindPath`, so that no scan, hop or join tries one;
+   - the hops of a path are not walked through a graph view, which holds no relationship. A chain of hops over a view beside a path is not fused either, as its rows would lose the path's relationships;
+   - a path nothing reads is planned as if it had no name, in a statement that only reads. A single hop of variable length gains from it too: it finds the distinct ends without walking every path;
+   - `BindPath` also makes the check of an `ACYCLIC` pattern of several parts, which the parser names for that purpose.
+   - a run of `MATCH` clauses ends before the next clause when the `WHERE` of a clause reads a path of the run, when its pattern is `ACYCLIC`, or when the pattern of the next clause reads a path. A path is whole only above every hop of its run, so the next clause would multiply the rows first, and could not seek by the path. The first version did, and took seconds where the steps took 50 ms;
+   - the `WHERE` of a variable-length hop that reads anything but its own relationship and the input row keeps the statement on the steps (`RELATIONSHIP_FILTER_READS_THE_PATTERN`). The walk may start from either end and tests it at every hop, when the other end, or a path, is not bound yet. This was wrong before for patterns with no name, which lost rows.
+   - a filter that joins a path to a pattern of its clause that shares no node with it keeps the run on the steps (`FILTER_JOINS_ON_A_PATH`), as in `MATCH p = (a)-->(b), (d:B {id: length(p)})`. A plan tests it on every pair of the two, 100 times slower than the steps, which look `d` up for each path. When the next clause makes such a join, the run ends before it, and that clause looks its nodes up by the path.
+
+   Still on the steps, named or not: `shortestPath`, quantified paths, a path or relationship an earlier clause bound (`RELATIONSHIP_BOUND_BEFORE`), and whatever else `legacyRoute()` refuses for the pattern. `ExpandPathStep` and `ZeroLengthPathStep` answer those.
 6. Disconnected multi-hop patterns (line 211), repeated relationship variables (lines 243 and 259), multi-label conjunctions (line 339).
 
 **Tier 3: the rare and the large.**

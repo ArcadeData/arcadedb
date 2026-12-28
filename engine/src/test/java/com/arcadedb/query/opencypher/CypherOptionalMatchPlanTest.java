@@ -236,8 +236,8 @@ class CypherOptionalMatchPlanTest extends TestHelper {
   /** One clause the optimizer has no plan for keeps the whole statement on the steps. */
   @Test
   void aShapeTheOptimizerRefusesKeepsTheStatementOnTheSteps() {
-    assertThat(explain("MATCH (a:A) OPTIONAL MATCH p = (a)-[:R]->(b) RETURN p")).doesNotContain("OPTIMIZED");
-    assertThat(explain("MATCH p = (a:A)-[:R]->(b) OPTIONAL MATCH (b)-[:S]->(c) RETURN p, c")).doesNotContain("OPTIMIZED");
+    assertThat(explain("MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b:$('B')) RETURN b")).doesNotContain("OPTIMIZED");
+    assertThat(explain("MATCH (a:$('A'))-[:R]->(b) OPTIONAL MATCH (b)-[:S]->(c) RETURN a, c")).doesNotContain("OPTIMIZED");
     assertThat(explain("CREATE (n:N {k: 1}) WITH n OPTIONAL MATCH (n)-[:R]->(b) RETURN n.k, b")).doesNotContain("OPTIMIZED");
     assertThat(explain("MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b) FOREACH (x IN CASE WHEN b IS NULL THEN [1] ELSE [] END | SET a.x = 1)"))
         .doesNotContain("OPTIMIZED");

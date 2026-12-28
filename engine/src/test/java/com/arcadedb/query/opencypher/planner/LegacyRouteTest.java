@@ -56,11 +56,22 @@ class LegacyRouteTest extends TestHelper {
         Arguments.of("MATCH (a:A)-[r:R]->(b:B) MATCH (b)<-[r:R]-(a) RETURN a", LegacyRoute.REPEATED_RELATIONSHIP_VARIABLE),//
         Arguments.of("MATCH (a:A) OPTIONAL MATCH (a)-->(b) RETURN b", LegacyRoute.MATCH_AFTER_NON_MATCH),//
         Arguments.of("MATCH p = shortestPath((a:A)-[:R*]->(b:B)) RETURN p", LegacyRoute.SHORTEST_PATH),//
-        Arguments.of("MATCH p = (a:A)-[:R]->(b) RETURN p", LegacyRoute.PATH_VARIABLE),//
+        Arguments.of("MATCH p = (a:A)-[:R]->(b) RETURN p", null),//
         Arguments.of("MATCH (a:A)-[r:KNOWS {since: 1}]->(b) RETURN b", null),//
         Arguments.of("MATCH (a:A)-[r:KNOWS WHERE r.since = b.x AND a.x > 1]->(b) RETURN b", null),//
         Arguments.of("MATCH (a:A)-[r:KNOWS]->(b)-[s:KNOWS WHERE s.since > r.since]->(c) RETURN c",
             LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN),//
+        // a hop of variable length may be walked from either end: its filter reads its own relationships alone
+        Arguments.of("MATCH (a:A)-[r:KNOWS*1..2 WHERE r.since > 1]->(b) RETURN b", null),//
+        Arguments.of("MATCH (a:A)-[r:KNOWS*1..2 WHERE r.since > a.x]->(b) RETURN b", LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN),//
+        Arguments.of("MATCH p = (a:A), (a)-[r:KNOWS*1..2 WHERE r.since > length(p)]->(b) RETURN b",
+            LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN),//
+        // a path joined to a pattern that shares no node with it: the steps look the nodes of that one up by it
+        Arguments.of("MATCH p = (a:A)-[:R]->(b), (d:B {x: length(p)}) RETURN d", LegacyRoute.FILTER_JOINS_ON_A_PATH),//
+        Arguments.of("MATCH (d:B), p = (a:A)-[:R]->(b) WHERE a.x = 1 AND d.x > length(p) RETURN d", LegacyRoute.FILTER_JOINS_ON_A_PATH),//
+        Arguments.of("MATCH p = (a:A), q = (d:B) WHERE length(p) = length(q) RETURN d", LegacyRoute.FILTER_JOINS_ON_A_PATH),//
+        Arguments.of("MATCH p = (a:A)-[:R]->(b), (d:B) WHERE length(p) = 1 AND d.x = 3 RETURN d", null),//
+        Arguments.of("MATCH p = (a:A)-[:R]->(b), (b)-[:KNOWS]->(d) WHERE d.x = length(p) RETURN d", null),//
         Arguments.of("MATCH (a:A) MATCH (b:B)-[r:KNOWS {since: a.x}]->(a) RETURN b", null),//
         Arguments.of("MATCH (a:A)-[:R]->(c) MATCH (b:B)-[r:KNOWS {since: a.x}]->(c) RETURN b",
             LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN),//

@@ -44,7 +44,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * What a hop with a filter on its relationship reads (#15593) is read as the user of the statement, and through the link when the
+ * What a hop with a filter on its relationship reads, and what a named path is made of (#15593), is read as the user of the statement, and through the link when the
  * relationship ends in a linked database.
  * <p>
  * The fixture: {@code a1 -R{w: 1}-> a2}, {@code a1 -R{w: 3}-> b3}, {@code a1 -S{w: 1}-> a2} with an index on {@code S.w}, and
@@ -149,6 +149,36 @@ class CypherRelationshipFilterReadersTest {
     assertOnTheOptimizer("MATCH (a:A)-[:C]->(m)-[r:H {w: 1}]->(b) RETURN b.id", 2);
     assertOnTheOptimizer("MATCH (a:A)-[:C {w: 1}]->(m)-[r:H WHERE r.w = m.id]->(b) RETURN b.id", 2);
     assertOnTheOptimizer("MATCH (a:A)-[:C]->(m)-[r:H {w: 5}]->(b) RETURN b.id");
+  }
+
+  /** A named path hands out its relationships and its nodes, so it reads them as the user of the statement. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "MATCH p = (a:A)-[:R]->(b:A) RETURN relationships(p)[0].w",
+      "MATCH p = (a:A)-[:R]->(b:A) RETURN length(p)",
+      "MATCH p = (a:A {id: 1})-[:R]->(b:A)<-[:S]-(c) RETURN length(p)",
+      "MATCH (a:A {id: 2}) OPTIONAL MATCH p = (a)<-[:R]-(b) RETURN length(p)" })
+  void aPathOverARelationshipTypeTheUserMayNotReadFailsTheStatement(final String query) {
+    assertRefusedWithout("R", query);
+  }
+
+  @Test
+  void aPathToANodeTheUserMayNotReadFailsTheStatement() {
+    final String query = "MATCH p = (a:A)-[:R {w: 3}]->(b) RETURN nodes(p)[1].id";
+    assertThat(values(query)).containsExactly(3);
+    assertRefusedWithout("B", query);
+  }
+
+  @Test
+  void aPathRunsIntoAndInsideALinkedDatabase() {
+    final String query = "MATCH p = (a:A)-[:C]->(m)-[:H]->(b) RETURN [n IN nodes(p) | n.id]";
+    assertThatThrownBy(() -> values(query)).hasStackTraceContaining("not allowed to access database 'products'");
+
+    DatabaseContext.INSTANCE.getContext(database.getDatabasePath()).setCurrentUser(null);
+    assertOnTheOptimizer(query, List.of(1, 1, 2));
+    assertOnTheOptimizer("MATCH p = (a:A)-[:C]->(b) RETURN [n IN nodes(p) | n.id]", List.of(1, 1), List.of(1, 2));
+    assertOnTheOptimizer("MATCH p = (a:A)-[:C]->(m)-[:H*0..1]->(b) RETURN length(p)", 1L, 1L, 2L);
+    assertOnTheOptimizer("MATCH p = (a:A)-[:C]->(m)-[:H]->(b) RETURN [r IN relationships(p) | r.w]", List.of(1, 1));
   }
 
   private void assertOnTheOptimizer(final String query, final Object... expected) {
