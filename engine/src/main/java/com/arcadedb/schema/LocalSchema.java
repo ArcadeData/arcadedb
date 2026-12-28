@@ -73,6 +73,7 @@ import com.arcadedb.exception.ValidationException;
 import com.arcadedb.function.FunctionDefinition;
 import com.arcadedb.function.FunctionLibraryDefinition;
 import com.arcadedb.function.FunctionLibraryFactory;
+import com.arcadedb.function.FunctionMemberWithCreator;
 import com.arcadedb.function.polyglot.PolyglotFunctionDefinition;
 import com.arcadedb.function.polyglot.PolyglotFunctionLibraryDefinition;
 import com.arcadedb.graph.EdgeSegment;
@@ -7293,7 +7294,18 @@ public class LocalSchema implements Schema {
             }
           }
 
+          if (source == SchemaMemberSource.IMPORTED_FILE) {
+            // The library of the file takes the place of the one installed under its name, with all its functions
+            final FunctionLibraryDefinition<?> installed = libraryTarget.get(libraryName);
+            if (installed != null && installed.getLanguage() != null)
+              checkMayRemoveFunctionLibrary(installed);
+          }
+
           final FunctionLibraryDefinition library = FunctionLibraryFactory.createLibrary(database, libraryName, language);
+          // As for the members above: whoever imports a file creates what is in it, the name in the file is of a user of another server
+          final String importer = replaceExisting ? null : CreatorScope.current(database);
+          setFunctionCreator(library,
+              replaceExisting ? libraryJSON.getString(FunctionMemberWithCreator.CREATOR, null) : importer);
 
           final JSONObject funcsJSON = libraryJSON.getJSONObject("functions");
           for (final String funcName : funcsJSON.keySet()) {
@@ -7309,8 +7321,10 @@ public class LocalSchema implements Schema {
 
             final JSONObject funcJSON = funcsJSON.getJSONObject(funcName);
             final String[] params = funcJSON.getJSONArray("parameters").toListOfStrings().toArray(new String[0]);
-            library.registerFunction(FunctionLibraryFactory.createFunction(database, language, funcName,
-                funcJSON.getString("code"), params));
+            final FunctionDefinition function = FunctionLibraryFactory.createFunction(database, language, funcName,
+                funcJSON.getString("code"), params);
+            setFunctionCreator(function, replaceExisting ? funcJSON.getString(FunctionMemberWithCreator.CREATOR, null) : importer);
+            library.registerFunction(function);
           }
 
           libraryTarget.put(libraryName, library);
@@ -7958,9 +7972,14 @@ public class LocalSchema implements Schema {
       FunctionLibraryFactory.checkNotBuiltInName(library.getName(), function.getName());
 
     recordFileChanges(() -> {
-      if (functionLibraries.putIfAbsent(library.getName(), library) != null)
+      if (functionLibraries.containsKey(library.getName()))
         throw new AlreadyExistsException(AlreadyExistsException.Kind.FUNCTION_LIBRARY,
             "Function library '" + library.getName() + "' already registered");
+      final String creator = CreatorScope.current(database);
+      setFunctionCreator(library, creator);
+      for (final FunctionDefinition function : typedLibrary.getFunctions())
+        setFunctionCreator(function, creator);
+      functionLibraries.put(library.getName(), library);
       return null;
     });
     return this;
@@ -7972,6 +7991,9 @@ public class LocalSchema implements Schema {
    * removal was neither saved, so the library came back on reopen, nor replicated, so under HA the followers kept it.
    * A library backed by native Java code is never in the schema file, so its removal stays in memory only and costs no
    * schema save.
+   * <p>
+   * Removing a library written to the schema file removes its functions, so it is for the user who created it and all of them, or for
+   * one who may update the security.
    */
   @Override
   public Schema unregisterFunctionLibrary(final String name) {
@@ -7987,7 +8009,10 @@ public class LocalSchema implements Schema {
 
     // remove(name, library): only the library whose language was checked above, never one swapped in since
     recordFileChanges(() -> {
-      functionLibraries.remove(name, library);
+      if (functionLibraries.get(name) == library) {
+        checkMayRemoveFunctionLibrary(library);
+        functionLibraries.remove(name, library);
+      }
       return null;
     });
     return this;
@@ -8024,6 +8049,7 @@ public class LocalSchema implements Schema {
     // as CREATE TRIGGER refuses its own (issue #12904): accepted, the function failed every call
     FunctionLibraryFactory.checkBodyParses(database, libraryName, function);
     recordFileChanges(() -> {
+      final String creator = CreatorScope.current(database);
       final FunctionLibraryDefinition existing = functionLibraries.get(libraryName);
       if (existing != null) {
         if (newLibrary != null)
@@ -8034,10 +8060,15 @@ public class LocalSchema implements Schema {
         final String functionLanguage = FunctionLibraryFactory.languageOf(function);
         if (functionLanguage != null)
           FunctionLibraryFactory.checkLibraryLanguage(existing, functionLanguage);
+        // One already there is refused by the library, and keeps its creator
+        if (!existing.hasFunction(function.getName()))
+          setFunctionCreator(function, creator);
         existing.registerFunction(function);
       } else {
         if (newLibrary == null)
           throw new UnknownFunctionException(libraryName, "Function library '" + libraryName + "' not defined");
+        setFunctionCreator(newLibrary, creator);
+        setFunctionCreator(function, creator);
         newLibrary.registerFunction(function);
         functionLibraries.put(libraryName, newLibrary);
       }
@@ -8047,16 +8078,68 @@ public class LocalSchema implements Schema {
 
   /**
    * Removes a user-defined function from its library: the schema change behind {@code DELETE FUNCTION}. Runs inside a
-   * schema recording session for the reason {@link #defineFunction} does (issue #8404).
+   * schema recording session for the reason {@link #defineFunction} does (issue #8404). It is for the user who created the function, or
+   * for one who may update the security. A function is replaced by deleting it and defining it again.
    *
+   * @throws SecurityException        if the function has another creator, or none recorded, and the user may not update the security
    * @throws UnknownFunctionException if the library is not defined
    */
   public void deleteFunction(final String libraryName, final String functionName) {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     recordFileChanges(() -> {
-      getFunctionLibrary(libraryName).unregisterFunction(functionName);
+      final FunctionLibraryDefinition<?> library = getFunctionLibrary(libraryName);
+      if (library.getLanguage() != null && library.hasFunction(functionName))
+        checkIsCreatorOrMayUpdateSecurity(library.getFunction(functionName), "function '" + libraryName + "." + functionName + "'");
+      library.unregisterFunction(functionName);
       return null;
     });
+  }
+
+  private void checkMayRemoveFunctionLibrary(final FunctionLibraryDefinition<?> library) {
+    checkIsCreatorOrMayUpdateSecurity(library, "function library '" + library.getName() + "'");
+    for (final FunctionDefinition function : library.getFunctions())
+      checkIsCreatorOrMayUpdateSecurity(function, "function '" + library.getName() + "." + function.getName() + "'");
+  }
+
+  /** @param member the function or the library to replace or remove */
+  private void checkIsCreatorOrMayUpdateSecurity(final Object member, final String what) {
+    final String creator = member instanceof final FunctionMemberWithCreator withCreator ? withCreator.getCreator() : null;
+    final String caller = CreatorScope.current(database);
+    if (CreatorScope.isRecorded(creator) && creator.equals(caller))
+      return;
+    try {
+      database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY);
+    } catch (final SecurityException e) {
+      throw new SecurityException("User '" + caller + "' is not allowed to replace or remove the " + what
+          + ": it was not created by this user, so the permission to update the security is needed", e);
+    }
+  }
+
+  private static void setFunctionCreator(final Object member, final String creator) {
+    if (member instanceof final FunctionMemberWithCreator withCreator)
+      withCreator.setCreator(creator);
+  }
+
+  /**
+   * Takes the creators of the function libraries and of their functions out of {@code schema}, a schema document that comes from another
+   * server: a creator is recorded by name, and the name is of a user of that server.
+   *
+   * @return the names of the libraries that had one
+   */
+  public static Set<String> removeFunctionCreators(final JSONObject schema) {
+    final Set<String> changed = new TreeSet<>();
+    if (schema.get("functions", null) instanceof final JSONObject libraries)
+      for (final String libraryName : libraries.keySet())
+        if (libraries.get(libraryName, null) instanceof final JSONObject library) {
+          if (library.remove(FunctionMemberWithCreator.CREATOR) != null)
+            changed.add(libraryName);
+          if (library.get("functions", null) instanceof final JSONObject functions)
+            for (final String functionName : functions.keySet())
+              if (functions.get(functionName, null) instanceof final JSONObject function
+                  && function.remove(FunctionMemberWithCreator.CREATOR) != null)
+                changed.add(libraryName);
+        }
+    return changed;
   }
 
   @Override
