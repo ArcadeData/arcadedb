@@ -130,9 +130,10 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
    */
   private boolean delete(final DatabaseInternal database, final Edge edge) {
     try {
-      database.transaction(edge::delete, false);
       // A LISTENER CAN REFUSE THE DELETE, WHICH THROWS NOTHING
-      return edge.getIdentity().getPosition() < 0 || !database.existsRecord(edge.getIdentity());
+      final boolean[] deleted = new boolean[1];
+      database.transaction(() -> deleted[0] = database.deleteRecordReportingVeto(edge), false);
+      return deleted[0];
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.WARNING, "Error on deleting the edge %s, whose destination %s was deleted", e,
           edge.getIdentity(), edge.getIn());
@@ -219,7 +220,8 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
       if (!(database.getRecordFactory().newImmutableRecord(database, database.getSchema().getTypeByBucketId(source.getBucketId()), source,
           content, null) instanceof VertexInternal vertex))
         return;
-      outgoing = database.getGraphEngine().getEdgeHeadChunk(vertex, Vertex.DIRECTION.OUT);
+      // THE STRICT READER: A LIST THAT CANNOT BE READ RIGHT NOW IS A CONFLICT TO RETRY, NOT A LIST WITHOUT THESE EDGES
+      outgoing = database.getGraphEngine().getEdgeHeadChunkForWrite(vertex, Vertex.DIRECTION.OUT);
     } catch (final RecordNotFoundException e) {
       return;
     }

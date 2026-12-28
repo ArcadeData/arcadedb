@@ -696,6 +696,31 @@ class AsyncNewEdgeTest extends TestHelper {
   // Regression: #15856
   @Test
   @Timeout(120)
+  void aLightweightEdgeWhoseSourceListCannotBeReadIsReported() throws Exception {
+    createCrossSlotSchema();
+    database.command("sql", "CREATE EDGE TYPE L LIGHTWEIGHT").close();
+    final RID a = newVertexInSlot(0);
+    final RID b = newVertexInSlot(1);
+    final AtomicInteger errors = new AtomicInteger();
+    async.onError((ErrorCallback) e -> errors.incrementAndGet());
+
+    final CountDownLatch release = hold(1);
+    async.newEdge(a.asVertex(), "L", b, true, null);
+    while (a.asVertex().countEdges(Vertex.DIRECTION.OUT, "L") < 1)
+      Thread.sleep(20);
+    final RID head = ((VertexInternal) a.asVertex()).getOutEdgesHeadChunk();
+    database.transaction(() -> database.getSchema().getBucketById(head.getBucketId()).deleteRecord(head));
+    release.countDown();
+    async.waitCompletion();
+
+    assertThat(errors.get()).as("not taken for an edge deleted meanwhile").isEqualTo(1);
+    database.command("sql", "CHECK DATABASE FIX").close();
+    assertCheckDatabaseClean();
+  }
+
+  // Regression: #15856
+  @Test
+  @Timeout(120)
   void incomingEdgesLeaveTheirTurnToTheQueue() throws Exception {
     createCrossSlotSchema();
     async.setCommitEvery(1);
