@@ -126,6 +126,7 @@ import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.logging.Level;
+import java.util.regex.Pattern;
 
 import static com.arcadedb.engine.ComponentFile.MODE.READ_ONLY;
 import static com.arcadedb.engine.ComponentFile.MODE.READ_WRITE;
@@ -3157,6 +3158,8 @@ public class ArcadeDBServer {
   // How far a cause chain is followed: an open failure is a handful of causes deep, and a chain that loops must not hang the boot
   private static final int MAX_CAUSE_DEPTH = 32;
 
+  private static final Pattern COMMAND_NAME = Pattern.compile("[a-z]+");
+
   /**
    * Whether {@code failure} comes from a JSON file of the database that cannot be parsed: its configuration.json (an unparseable
    * schema.json does not fail the open: the schema load reports it and goes on). The only open failure the
@@ -3427,7 +3430,7 @@ public class ArcadeDBServer {
               // the name only, and only when it reads as one: the parameters, and a fragment of a URL that was split on a ',',
               // stay out of the log
               LogManager.instance().log(this, Level.SEVERE, "Unsupported command '%s' in the startup commands of database '%s'",
-                  null, commandType.matches("[a-z]+") ? commandType : "?", dbName);
+                  null, COMMAND_NAME.matcher(commandType).matches() ? commandType : "?", dbName);
             }
           }
         } else {

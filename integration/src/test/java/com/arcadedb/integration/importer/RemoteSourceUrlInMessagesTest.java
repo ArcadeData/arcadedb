@@ -33,6 +33,7 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -57,6 +58,12 @@ class RemoteSourceUrlInMessagesTest {
     origin = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
     origin.createContext("/empty", exchange -> {
       exchange.sendResponseHeaders(200, -1);
+      exchange.close();
+    });
+    origin.createContext("/truncated", exchange -> {
+      final byte[] body = "not a finished archive".getBytes(StandardCharsets.UTF_8);
+      exchange.sendResponseHeaders(200, body.length);
+      exchange.getResponseBody().write(body);
       exchange.close();
     });
     origin.start();
@@ -84,6 +91,13 @@ class RemoteSourceUrlInMessagesTest {
   void restoreOfAMissingArchive() {
     assertMasked(catchThrowable(
         () -> new Restore(url("/missing.zip"), DATABASE_PATH).setAllowLocalUrls(true).restoreDatabase()), "/missing.zip");
+  }
+
+  @Test
+  void restoreOfAnUnfinishedArchive() {
+    assertMasked(catchThrowable(
+            () -> new Restore(url("/truncated.zip"), DATABASE_PATH).setAllowLocalUrls(true).restoreDatabase()),
+        "/truncated.zip");
   }
 
   private String url(final String path) {
