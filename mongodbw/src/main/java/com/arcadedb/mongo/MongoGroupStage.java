@@ -22,14 +22,18 @@ import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import de.bwaldvogel.mongo.backend.Constants;
 import de.bwaldvogel.mongo.backend.Missing;
 import de.bwaldvogel.mongo.backend.aggregation.accumulator.Accumulator;
+import de.bwaldvogel.mongo.backend.aggregation.accumulator.AddToSetAccumulator;
 import de.bwaldvogel.mongo.backend.aggregation.accumulator.PushAccumulator;
 import de.bwaldvogel.mongo.bson.Document;
 import de.bwaldvogel.mongo.exception.MongoServerError;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -44,8 +48,8 @@ import java.util.stream.Stream;
  * the fields of a document they computed a second time.
  * <p>
  * The documents are read one at a time and not held: what is kept is one set of accumulators per key, and the values a {@code $push}
- * gathers. Both are counted against the heap limits, as the groups of a SQL {@code GROUP BY} are. The values of an {@code $addToSet} are
- * not: the library's accumulator does not tell a value it keeps from one it already has.
+ * gathers, and the distinct ones an {@code $addToSet} keeps. They are counted against the heap limits, as the groups of a SQL
+ * {@code GROUP BY} are.
  *
  * @author robfrank (ro.franchini@gmail.com)
  */
@@ -53,6 +57,8 @@ final class MongoGroupStage {
   /** The estimated bytes of the entry of a group, and of each of its accumulators, beside the values they hold. */
   private static final int GROUP_BYTES       = 64;
   private static final int ACCUMULATOR_BYTES = 48;
+  /** The estimated bytes of a value in the sets of an {@code $addToSet}, beside the value. */
+  private static final int SET_ENTRY_BYTES   = 64;
 
   private final MongoExpression                   keyExpression;
   private final UnaryOperator<Object>             groupOf;
@@ -116,9 +122,12 @@ final class MongoGroupStage {
    *
    * @param heap what the groups are counted against; the caller releases it
    */
-  Stream<Document> apply(final Stream<Document> stream, final OperationHeapLimit heap) {
+  Stream<Document> apply(final Stream<Document> stream, final OperationHeapLimit heap, final MongoPipelineLimits limits) {
     final Map<Object, Accumulator[]> groups = new TreeMap<>(MongoQueryMatcher::compareValues);
+    // the values each $addToSet has kept: the library's accumulator does not tell a value it keeps from one it already has
+    final Map<Accumulator, Set<Object>> sets = new IdentityHashMap<>();
     stream.forEachOrdered(document -> {
+      limits.nextDocument();
       final Object value = keyExpression.evaluate(document);
       final Object key = groupOf.apply(value instanceof Missing ? null : value);
       Accumulator[] group = groups.get(key);
@@ -132,6 +141,11 @@ final class MongoGroupStage {
         final Object operand = operands[i].evaluate(document);
         if (accumulator instanceof PushAccumulator && !(operand instanceof Missing))
           heap.chargeElement(operand, MongoResultHeap.overheadOf(operand));
+        else if (accumulator instanceof AddToSetAccumulator && !Missing.isNullOrMissing(operand)) {
+          if (!sets.computeIfAbsent(accumulator, ignored -> new HashSet<>()).add(operand))
+            continue;
+          heap.chargeElement(operand, SET_ENTRY_BYTES + MongoResultHeap.overheadOf(operand));
+        }
         accumulator.aggregate(operand);
       }
     });
