@@ -95,6 +95,7 @@ import com.arcadedb.schema.Type;
 import com.arcadedb.schema.TypeFullTextIndexBuilder;
 import com.arcadedb.schema.TypeIndexBuilder;
 import com.arcadedb.schema.TypeLSMVectorIndexBuilder;
+import com.arcadedb.schema.TypeModifier;
 import com.arcadedb.security.LocalSourceAccess;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityManager;
@@ -1168,8 +1169,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
    * from its own JSON; a refusal (or any failure, an Error included) puts the previous declaration back before rethrowing. The
    * check scans the whole type, as CREATE PROPERTY does.
    * <p>
-   * The attributes no type restricts (MANDATORY, NOTNULL, READONLY, HIDDEN, EXTERNAL, COMPRESSION, custom values) are carried
-   * over as they are. The ones expressed in the old type's terms - OF, REGEXP, MIN, MAX and DEFAULT - are carried over
+   * The attributes no type restricts (MANDATORY, NOTNULL, READONLY, HIDDEN, EXTERNAL, COMPRESSION, ordinary custom values) are carried
+   * over as they are. The ones expressed in the old type's terms - the type modifier, OF, REGEXP, MIN, MAX and DEFAULT - are carried over
    * only when the new type reads them the same way, and otherwise the statement is refused naming them (#9645): copied blindly
    * they left a property no value could be written through, and the scan of the stored records cannot notice it on a type that
    * holds none.
@@ -1234,6 +1235,15 @@ public class OpenCypherQueryEngine implements QueryEngine {
       final Type newType, final boolean replacesOfType) {
     final Type oldType = existing.getType();
     final List<String> notCarried = new ArrayList<>(4);
+
+    // Refuse before dropping the property. Restoring a dropped modifier would need all peers to answer again.
+    final Object modifier = existing.getCustomValue(TypeModifier.CUSTOM_KEY);
+    if (modifier != null) {
+      if (TypeModifier.parse(oldType, modifier) == null)
+        notCarried.add(TypeModifier.CUSTOM_KEY + " (remove the invalid declaration on " + oldType + " first)");
+      else if (TypeModifier.parse(newType, modifier) == null)
+        notCarried.add(TypeModifier.CUSTOM_KEY + " (not applicable to " + newType + ")");
+    }
 
     // the element type of a LIST is the value type of a MAP and nothing else: no other type has elements to constrain
     if (!replacesOfType && existing.getOfType() != null && !(hasElementType(oldType) && hasElementType(newType)))

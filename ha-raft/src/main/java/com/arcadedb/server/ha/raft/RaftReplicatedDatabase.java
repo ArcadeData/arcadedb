@@ -83,6 +83,7 @@ import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.exception.ValueOutOfRangeException;
 import com.arcadedb.function.sql.misc.SQLFunctionEnsureLabelTypes;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphBatch;
@@ -1128,7 +1129,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
             tx.concludeCommitWithoutPublishing();
           // THIS ARM RUNS ONLY ON THE THREAD OF AN OPEN recordFileChanges FRAME, WHICH WRITES THE FILE ON ITS WAY OUT (#8635)
           saveSchemaAtTransactionEnd();
-        } catch (final ArcadeDBException e) {
+        } catch (final ArcadeDBException | ValueOutOfRangeException e) {
           // Issue #8149: the same answer as the ordinary arm below. Without it a refused DDL commit left its
           // transaction ACTIVE - the pop in the finally removes nothing from a single-level stack - with the read
           // lock released on the way out and nothing guaranteeing the caller rolls it back.
@@ -1245,7 +1246,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           saveSchemaAtTransactionEnd();
         popEndedTransaction(current, tx);
         return null;
-      } catch (final ArcadeDBException e) {
+      } catch (final ArcadeDBException | ValueOutOfRangeException e) {
         rollbackRefusedCommit(tx, e);
         popEndedTransaction(current, tx);
         throw e;
@@ -5818,6 +5819,30 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         + "no setting that overrides this refusal: ").append(operation).append(
         " while a peer is gone for good, remove it from the Raft configuration first.");
     throw new ClusterCapabilityNotReadyException(message.toString(), capability, missing);
+  }
+
+  /**
+   * Declaring a type modifier ({@code arcadedb_typeModifier}) is refused while a peer has not advertised
+   * {@link PeerCapabilities#TYPE_MODIFIER}. The limit is applied by the node that executes the write, the leader (a follower forwards its
+   * writes), before the page bytes are serialized, and the Raft entry carries those bytes: so in a cluster whose nodes all know the
+   * custom value every node holds the same limited values, whichever one leads. A peer that does not know it applies nothing, so the
+   * records it wrote as leader would break the declaration; the custom value itself replicates as an ordinary schema change and an
+   * older peer keeps it as an unknown string. Asked of {@code peersMissingCapabilityNow}, as {@link #checkFileRenamesCanBePublished}.
+   */
+  @Override
+  public void checkTypeModifierCanBeDeclared() {
+    final RaftHAServer raft = raftHAServer;
+    if (raft == null)
+      return;
+
+    final List<String> missing = raft.peersMissingCapabilityNow(PeerCapabilities.TYPE_MODIFIER);
+    if (missing.isEmpty())
+      return;
+
+    throw new ClusterCapabilityNotReadyException("Refusing to declare a type modifier on database '" + getName() + "': peer(s) " + missing
+        + " have not advertised the '" + PeerCapabilities.TYPE_MODIFIER + "' capability, so a record written through one of them as leader "
+        + "would not be limited. Finish the rolling upgrade - or restore contact with those peers - and reissue the request. Nothing was changed.",
+        PeerCapabilities.TYPE_MODIFIER, missing);
   }
 
   /**

@@ -77,6 +77,7 @@ import com.arcadedb.schema.TypeColumnarIndexBuilder;
 import com.arcadedb.schema.TypeFullTextIndexBuilder;
 import com.arcadedb.schema.TypeLSMSparseVectorIndexBuilder;
 import com.arcadedb.schema.TypeLSMVectorIndexBuilder;
+import com.arcadedb.schema.TypeModifier;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
@@ -124,6 +125,9 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
 
   private ConsoleLogger          logger;
   private CompressedRID2RIDIndex ridIndex;
+
+  // Rows written before ALTER PROPERTY can exceed the current length or have more fractional digits.
+  private final List<DeferredModifier> deferredModifiers = new ArrayList<>();
 
   // Issue #6460: LINK / LIST-of-LINK / MAP-of-LINK property values are remapped through ridIndex as soon as they are
   // loaded (loadProperties() below). A value that cannot be resolved yet - it references a record appearing LATER in
@@ -253,6 +257,9 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
   private record DeferredDefault(String type, String property, Object value) {
   }
 
+  private record DeferredModifier(String type, String property, Object value) {
+  }
+
   @Override
   public void load(SourceSchema sourceSchema,
       EntityType entityType,
@@ -310,6 +317,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       commitEvery = settings.options.containsKey("commitEvery") ? Math.max(1, settings.commitEvery) : DEFAULT_COMMIT_EVERY;
       importedSchema = null;
       deferredDefaults.clear();
+      deferredModifiers.clear();
 
       // A transaction already active although the import owns it is the importer's own ambient one, not the caller's: adopted
       // as the loop's, as it always was, rather than nested under (a TIMESERIES type's creation nests transactions of its own,
@@ -362,6 +370,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       // After every record, as the members below: a default is a rule for the records written from now on, not a value of the
       // records the export holds (issue #14642)
       restoreDeferredDefaults(database, context);
+      restoreDeferredModifiers(database);
 
       // LAST, after every record has landed and every forward link has been reconciled - see the field comment on
       // importedSchema for why these five members cannot be restored alongside the types (issue #7886).
@@ -378,10 +387,12 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       // caller's - is left alone
       ImporterTransactions.rollbackOwnTransaction(database, txOpen, ownTx);
       restoreDeferredDefaultsAfterFailure(database, context, e);
+      restoreDeferredModifiersAfterFailure(database, e);
       throw e;
     } catch (final ClassNotFoundException e) {
       ImporterTransactions.rollbackOwnTransaction(database, txOpen, ownTx);
       restoreDeferredDefaultsAfterFailure(database, context, e);
+      restoreDeferredModifiersAfterFailure(database, e);
       throw new RuntimeException(e);
     }
     context.lastLapOn = System.currentTimeMillis();
@@ -763,6 +774,26 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       final String typeType = types.getJSONObject(typeName).getString("type");
       if (!isTypeKind(typeType))
         throw new IllegalStateException("Unexpected value: " + typeType);
+      // Check limits before creating even the first type. An invalid export must be retryable after correction.
+      final JSONObject properties = types.getJSONObject(typeName).getJSONObject("properties");
+      for (final String propertyName : properties.keySet()) {
+        final JSONObject property = properties.getJSONObject(propertyName);
+        final JSONObject custom = property.getJSONObject("custom", null);
+        final Object modifier = custom != null ? custom.get(TypeModifier.CUSTOM_KEY, null) : null;
+        if (modifier == null)
+          continue;
+        if ("t".equals(typeType)) {
+          // A legacy key had no effect on a time series sample. Like a custom role, it cannot be set on the new column.
+          custom.remove(TypeModifier.CUSTOM_KEY);
+          context.warnings.incrementAndGet();
+          LogManager.instance().log(this, Level.WARNING, "Ignored the inactive type modifier of TIMESERIES property '%s.%s'",
+              typeName, propertyName);
+          continue;
+        }
+        if (TypeModifier.parse(Type.getTypeByName(property.getString("type")), modifier) == null)
+          throw new SchemaException("Invalid type modifier on " + typeName + "." + propertyName);
+        database.getWrappedDatabaseInstance().checkTypeModifierCanBeDeclared();
+      }
       // The buckets of a TIMESERIES type are its engine's own, never the names of the export
       if (!"t".equals(typeType) && types.getJSONObject(typeName).has("buckets"))
         checkExportedBucketsAreFree(databaseSchema, typeName, types.getJSONObject(typeName).getJSONArray("buckets"));
@@ -869,7 +900,12 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
                 // record without the property is not valid, and the default lets the import take it as it did before
                 final boolean deferDefault = property.has("default") && !property.getBoolean("mandatory", false);
                 final Object deferredDefault = deferDefault ? property.remove("default") : null;
+                // Import records exactly as written. Declarations and cluster support were checked before the first change.
+                final JSONObject custom = property.getJSONObject("custom", null);
+                final Object modifier = custom != null ? custom.remove(TypeModifier.CUSTOM_KEY) : null;
                 docType.createProperty(propertyName, property);
+                if (modifier != null)
+                  deferredModifiers.add(new DeferredModifier(typeName, propertyName, modifier));
                 // Collected once the property exists, so the list names only properties this import created
                 if (deferDefault)
                   deferredDefaults.add(new DeferredDefault(typeName, propertyName, deferredDefault));
@@ -1026,6 +1062,25 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     // final report: the types this import created, not every type of the target database (issue #11197)
     for (final String typeName : types.keySet())
       logger.logLine(2, " - Created type %s: %s", typeName, databaseSchema.getType(typeName).toJSON());
+  }
+
+  // A refusal cannot be just a warning: it would let new writes bypass the exported limit.
+  private void restoreDeferredModifiers(final DatabaseInternal database) {
+    final Schema schema = database.getSchema();
+    for (final DeferredModifier deferred : deferredModifiers)
+      schema.getType(deferred.type()).getProperty(deferred.property()).setCustomValue(TypeModifier.CUSTOM_KEY, deferred.value());
+    deferredModifiers.clear();
+  }
+
+  private void restoreDeferredModifiersAfterFailure(final DatabaseInternal database, final Exception cause) {
+    for (final DeferredModifier deferred : deferredModifiers)
+      try {
+        database.getSchema().getType(deferred.type()).getProperty(deferred.property())
+            .setCustomValue(TypeModifier.CUSTOM_KEY, deferred.value());
+      } catch (final RuntimeException failure) {
+        cause.addSuppressed(failure);
+      }
+    deferredModifiers.clear();
   }
 
   /**
