@@ -190,6 +190,8 @@ class MatchSegmentTest extends TestHelper {
             List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a", "b"), null))),//
         Arguments.of("MATCH (a:A) CALL path.subgraphNodes(a, {}) YIELD * MATCH (a)-[:R]->(node) RETURN node",
             List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a", "node"), null))),//
+        Arguments.of("MATCH (a:A) CALL (a) { RETURN 1 AS x } IN TRANSACTIONS ON ERROR CONTINUE REPORT STATUS AS b MATCH (a)-[:R]->(b) RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a", "b"), null))),//
         // of a function they are not, whatever comes after it
         Arguments.of("MATCH (a:A) CALL abs(1) YIELD * MATCH (a)-[:R]->(b) RETURN b",
             List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.UNKNOWN_COLUMNS_OF_A_CALL))),//
@@ -337,6 +339,14 @@ class MatchSegmentTest extends TestHelper {
   void aClauseWhoseReadsAreUnknownReadsEverything() {
     assertThat(segment("MATCH (a:A) WITH a, 1 AS k MATCH (a)-[r:R]->(b) CALL (*) { RETURN 1 AS one } RETURN b, one", 1).readLater())
         .containsExactlyInAnyOrder("a", "k", "r", "b");
+  }
+
+  /** A function the WHERE of a SEARCH calls may write, as one of any other WHERE. */
+  @Test
+  void aFunctionInTheWhereOfASearchMayWrite() {
+    final String search = "MATCH (d:Doc) SEARCH d IN (VECTOR INDEX `Doc[vector]` FOR [0.0, 1.0] WHERE %s LIMIT 3) RETURN d";
+    assertThat(parse(search.formatted("lib.unknown(d.i) = 1")).hasUnconfirmedFunctionCall()).isTrue();
+    assertThat(parse(search.formatted("abs(d.i) = 1")).hasUnconfirmedFunctionCall()).isFalse();
   }
 
   @Test
