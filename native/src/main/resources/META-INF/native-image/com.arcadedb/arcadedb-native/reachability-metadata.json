@@ -1907,6 +1907,9 @@
       "type": "io.grpc.internal.SerializingExecutor"
     },
     {
+      "type": "com.arcadedb.server.grpc.GrpcUnauthenticatedConnectionLimit$Acceptor"
+    },
+    {
       "type": "io.grpc.netty.shaded.io.grpc.netty.NettyServer$1"
     },
     {

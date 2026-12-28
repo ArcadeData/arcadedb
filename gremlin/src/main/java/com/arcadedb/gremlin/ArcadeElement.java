@@ -249,7 +249,7 @@ public abstract class ArcadeElement<T extends Document> implements Element, Iden
         if (!allowNullPropertyValues && null == propertyValue)
           mutableElement.remove(propertyName);
         else
-          mutableElement.set(propertyName, graph.storedValue(propertyValue));
+          mutableElement.set(propertyName, graph.storedValue(ArcadeProperty.storedForm(propertyValue)));
       }
     }
 
@@ -276,7 +276,7 @@ public abstract class ArcadeElement<T extends Document> implements Element, Iden
         if (!allowNullPropertyValues && null == propertyValue)
           properties.remove(propertyName);
         else
-          properties.put(propertyName, propertyValue);
+          properties.put(propertyName, ArcadeProperty.storedForm(propertyValue));
       }
     }
 

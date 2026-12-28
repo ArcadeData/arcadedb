@@ -259,6 +259,11 @@ public class TransactionManager {
   private final Map<Long, MutablePage>      recoveryPendingRepairs = new HashMap<>();
   /** The bytes {@link #recoveryPendingRepairs} holds. Touched by the replay thread only. */
   private long                              recoveryPendingRepairBytes;
+  /**
+   * Whether the running crash recovery wrote a page of the schema dictionary, which is then read again from its pages once, when
+   * the replay is over: nothing the replay does resolves a name. Touched by the replay thread only.
+   */
+  private boolean                           recoveryDictionaryChanged;
   /** The pages the last crash recovery wrote to the data files (#12225). Touched by the replay thread only, read by tests. */
   private long                              recoveryPageWrites;
   /**
@@ -1423,6 +1428,7 @@ public class TransactionManager {
         recoveryChainGaps.clear();
         recoveryPendingRepairs.clear();
         recoveryPendingRepairBytes = 0;
+        recoveryDictionaryChanged = false;
         recoveryChainProbes = 0;
         recoveryPageWrites = 0;
 
@@ -1518,6 +1524,9 @@ public class TransactionManager {
         // #12225: A REPLAY THAT STOPPED BEFORE THE ENTRY ENDING A REPAIRED CHAIN STILL WRITES THE REPAIRS, BEFORE THE FSYNC BELOW
         // AND BEFORE ITS WAL IS DROPPED OR MOVED ASIDE, EXACTLY AS WHEN EACH REPAIR WROTE THE PAGE ITSELF
         writePendingRecoveryRepairs();
+
+        if (!reloadRecoveredDictionary())
+          walGapDetected = true;
 
         reportRecoveryReopens(recoveryFiles);
 
@@ -1786,6 +1795,34 @@ public class TransactionManager {
     }
     recoveryPendingRepairs.clear();
     recoveryPendingRepairBytes = 0;
+  }
+
+  /**
+   * Reads the schema dictionary again from the pages the replay wrote, once for the whole replay, whether it applied every
+   * transaction or stopped before the end. After {@link #writePendingRecoveryRepairs}, which writes the last of those pages.
+   *
+   * @return false when the pages do not decode, the same verdict as an entry the replay could not apply (issue #11280)
+   */
+  private boolean reloadRecoveredDictionary() {
+    if (!recoveryDictionaryChanged)
+      return true;
+    try {
+      reloadDictionary();
+      return true;
+    } catch (final SerializationException | IllegalArgumentException | IndexOutOfBoundsException e) {
+      LogManager.instance().log(this, Level.SEVERE,
+          "Recovery aborted for database '%s': the pages of the schema dictionary cannot be read after the replay of the WAL. WAL files have been preserved with the '.corrupt' extension for manual inspection: a standalone node can only recover them by hand or from a backup, an HA node re-installs the database from its leader.",
+          e, database);
+      return false;
+    }
+  }
+
+  private void reloadDictionary() {
+    try {
+      database.getSchema().getDictionary().reload();
+    } catch (final IOException e) {
+      throw new SchemaException("Unable to update dictionary after transaction commit", e);
+    }
   }
 
   /**
@@ -2429,11 +2466,10 @@ public class TransactionManager {
             repaired.setContentSize(page.getContentSize());
             repaired.updateMetadata();
 
-            if (file.getFileId() == dictionaryId) {
-              // THE DICTIONARY IS RELOADED FROM ITS PAGES RIGHT AFTER THIS ENTRY, SO ITS REPAIR REACHES THE FILE NOW
-              writeRecoveredPage(file, repaired);
+            if (file.getFileId() == dictionaryId)
               involveDictionary = true;
-            } else if (pendingRepair == null) {
+
+            if (pendingRepair == null) {
               // #12225: KEPT FOR THE NEXT ENTRY OF THE PAGE, WHICH WRITES IT. WRITING IT HERE TOO COST ONE PHYSICAL PAGE WRITE PER
               // OLDER ENTRY: 160,000 FOR A TIMESERIES SHARD PAGE AFTER AS MANY ONE-ROW COMMITS
               if (recoveryPendingRepairBytes + repaired.getPhysicalSize() > recoveryPendingRepairsMaxBytes)
@@ -2610,11 +2646,11 @@ public class TransactionManager {
         applied.listener.entryApplied(applied.pages, recovery);
 
     if (involveDictionary) {
-      try {
-        database.getSchema().getDictionary().reload();
-      } catch (final IOException e) {
-        throw new SchemaException("Unable to update dictionary after transaction commit", e);
-      }
+      if (recovery)
+        // ONCE, WHEN THE REPLAY IS OVER: see reloadRecoveredDictionary()
+        recoveryDictionaryChanged = true;
+      else
+        reloadDictionary();
     }
 
     // A REPLICATED OR RECOVERED TRANSACTION CHANGES THE FILES WITHOUT GOING THROUGH ANY RECORD PATH (#8400)

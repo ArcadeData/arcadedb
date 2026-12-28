@@ -38,7 +38,6 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.IPAddressBlocklist;
 import com.arcadedb.utility.SafeHttpFetcher;
 
-import java.io.BufferedReader;
 import java.io.FileInputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
@@ -63,7 +62,8 @@ import java.util.zip.ZipInputStream;
  * With WITH HEADERS: each row is a Map&lt;String, Object&gt; (access via row.name or row['name'])
  */
 public class LoadCSVStep extends AbstractExecutionStep {
-  private static final char BYTE_ORDER_MARK = '﻿';
+  // Characters of source text after which a batch is handed on, however few rows it holds
+  private static final int BATCH_TEXT_LENGTH = 4 * 1024 * 1024;
 
   private final LoadCSVClause loadCSVClause;
   private final ExpressionEvaluator evaluator;
@@ -84,7 +84,7 @@ public class LoadCSVStep extends AbstractExecutionStep {
       private final List<Result> buffer = new ArrayList<>();
       private int bufferIndex = 0;
       private boolean finished = false;
-      private BufferedReader currentReader = null;
+      private CsvLineReader currentReader = null;
       private String[] headers = null;
       private Result currentInputRow = null;
       private String currentUrl = null;
@@ -141,7 +141,8 @@ public class LoadCSVStep extends AbstractExecutionStep {
           }
         }
 
-        while (buffer.size() < n) {
+        long batchTextLength = 0;
+        while (buffer.size() < n && batchTextLength < BATCH_TEXT_LENGTH) {
           // Try to read next CSV line from current reader
           if (currentReader != null) {
             final long begin = context.isProfiling() ? System.nanoTime() : 0;
@@ -165,6 +166,8 @@ public class LoadCSVStep extends AbstractExecutionStep {
                 final ResultInternal result = createOutputRow(currentInputRow, rowValue);
                 LoadCSVRowContext.stamp(result, currentUrl, currentLineNumber);
                 buffer.add(result);
+                // A row with headers holds one entry per header, however short its record is
+                batchTextLength += line.length() + (headers != null ? headers.length : 0);
                 continue;
               }
               // End of file — close reader and move to next input row
@@ -354,7 +357,7 @@ public class LoadCSVStep extends AbstractExecutionStep {
     // THE DATABASE'S OWN CONFIGURATION, NOT THE GlobalConfiguration ENUM: BOTH TIMEOUTS ARE SCOPE.SERVER AND A
     // ContextConfiguration NEVER WRITES THROUGH TO THE ENUM, SO A SERVER-CONFIGURED VALUE IS INVISIBLE TO A FETCH
     // THAT READS THE ENUM ALONE (PR #7755 REVIEW) - THE SAME OVERLAY THE BLOCK-LIST ABOVE IS READ FROM
-    return SafeHttpFetcher.openBody(url, address -> !blocklist.isEmpty() && blocklist.isBlocked(address), "LOAD CSV",
+    return SafeHttpFetcher.openBody(url, blocklist.isEmpty() ? null : blocklist::isBlocked, "LOAD CSV",
         context.getDatabase().getConfiguration(), WorkGuard.forCommandDeadline(context));
   }
 
@@ -380,11 +383,11 @@ public class LoadCSVStep extends AbstractExecutionStep {
   }
 
   /**
-   * Opens a BufferedReader for the given URL string, with security checks and compression support.
+   * Opens a line reader for the given URL string, with security checks and compression support.
    * Supports file:/// URLs, http(s):// URLs, and bare file paths.
    * Transparently decompresses .gz and .zip files.
    */
-  static BufferedReader openReader(final String url, final CommandContext context) throws IOException {
+  static CsvLineReader openReader(final String url, final CommandContext context) throws IOException {
     return decompressingReader(url, openRawInputStream(url, context));
   }
 
@@ -396,10 +399,10 @@ public class LoadCSVStep extends AbstractExecutionStep {
    * Owns {@code raw} from here on: on every throw it closes what it has built, so a malformed archive costs no
    * file descriptor (issue #7122).
    */
-  static BufferedReader decompressingReader(final String url, final InputStream raw) throws IOException {
+  static CsvLineReader decompressingReader(final String url, final InputStream raw) throws IOException {
     // The decompressing wrappers read (and can reject) the archive header in their own constructor, and the
     // empty-ZIP check below reads the first entry, so this block throws on a malformed archive with the outer
-    // stream already open. Nothing further up closes it - the caller only closes the BufferedReader it never
+    // stream already open. Nothing further up closes it - the caller only closes the reader it never
     // received - so each such LOAD CSV leaked one file descriptor / socket (issue #7122).
     InputStream is = raw;
     try {
@@ -415,12 +418,10 @@ public class LoadCSVStep extends AbstractExecutionStep {
           throw new IOException("ZIP file is empty: " + url);
       }
 
-      final BufferedReader reader = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
+      final CsvLineReader reader = new CsvLineReader(new InputStreamReader(is, StandardCharsets.UTF_8));
       // A byte order mark (Excel, Notepad) is not data: left in, it becomes part of the first header, and it hides the
       // quote that opens the first field (issue #14186)
-      reader.mark(1);
-      if (reader.read() != BYTE_ORDER_MARK)
-        reader.reset();
+      reader.skipByteOrderMark();
       return reader;
     } catch (final IOException | RuntimeException e) {
       // Closes the outermost stream built so far, which closes the ones it wraps.
@@ -438,23 +439,29 @@ public class LoadCSVStep extends AbstractExecutionStep {
    * following lines then belong to it, up to the one that closes the field. A source that ends inside a quoted field is
    * refused: what follows the quote is not the text of one field (issue #14186). A blank line between two records is no
    * record and is skipped; one inside a quoted field belongs to the field. Every line is scanned once, and the guard is
-   * checked after each further line (the caller checks it before the first one).
+   * checked after each further line (the caller checks it before the first one). No more of a record than its longest
+   * accepted length is ever read into memory.
    *
-   * @param maxLength    longest record in characters that may span lines, zero or less for no limit
+   * @param maxLength    longest record in characters, on one line or spanning several, zero or less for no limit
    * @param url          the source, named in the error of a record longer than that or never closed
    * @param recordNumber 1-based number of the record being read, named in the same errors
    *
    * @return the record, {@code null} at the end of the source
    */
-  static String readCSVLine(final BufferedReader reader, final String delimiter, final int maxLength, final WorkGuard guard,
+  static String readCSVLine(final CsvLineReader reader, final String delimiter, final int maxLength, final WorkGuard guard,
       final String url, final int recordNumber) throws IOException {
-    String firstLine = reader.readLine();
+    final int limit = maxLength > 0 ? maxLength : Integer.MAX_VALUE;
+    String firstLine = reader.readLine(limit);
     while (firstLine != null && firstLine.isEmpty()) {
       guard.check();
-      firstLine = reader.readLine();
+      firstLine = reader.readLine(limit);
     }
     if (firstLine == null)
       return null;
+    if (firstLine.length() > limit)
+      throw new ExternalResourceException(
+          "Error reading CSV file: " + url + ": record " + recordNumber + " is longer than " + maxLength + " characters. Raise '"
+              + GlobalConfiguration.OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH.getKey() + "' to read it");
 
     if (!isQuotedFieldOpen(firstLine, delimiter, false))
       return firstLine;
@@ -462,9 +469,10 @@ public class LoadCSVStep extends AbstractExecutionStep {
     final StringBuilder record = new StringBuilder(firstLine);
     boolean closed = false;
     String line;
-    while ((line = reader.readLine()) != null) {
+    // What is left of the limit for the next line, after the line break that joins it to the record
+    while ((line = reader.readLine(Math.max(0, limit - record.length() - 1))) != null) {
       guard.check();
-      if (maxLength > 0 && (long) record.length() + 1 + line.length() > maxLength)
+      if ((long) record.length() + 1 + line.length() > limit)
         throw new ExternalResourceException(
             "Error reading CSV file: " + url + ": record " + recordNumber + " spans lines and is longer than " + maxLength
                 + " characters. Check for a quoted field that is not closed, or raise '"

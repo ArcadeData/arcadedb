@@ -63,6 +63,14 @@ public interface QueryEngine {
     }
 
     /**
+     * Whether what the statement returns only acknowledges what it did (the records of an INSERT with no RETURN clause, the count
+     * of an UPDATE or a DELETE), rather than being data the caller asked for. False unless the language says otherwise.
+     */
+    default boolean returnsAcknowledgementOnly() {
+      return false;
+    }
+
+    /**
      * Returns the set of operation types this query performs.
      * Provides semantic, parser-based classification of query operations
      * for fine-grained permission checking.

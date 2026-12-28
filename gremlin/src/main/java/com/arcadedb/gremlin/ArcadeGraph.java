@@ -289,11 +289,21 @@ public class ArcadeGraph implements Graph, Closeable {
 
   /**
    * Resolves the traversal source, going through the TinkerPop driver when the remote cluster topology is known and
-   * falling back to the embedded implementation otherwise. Always called under the lock held by {@link #traversal()}.
+   * falling back to the embedded implementation otherwise. A {@link RemoteDatabase} opened by https always uses the
+   * embedded implementation, which works over the database's own https connection: there the writes of a traversal are
+   * part of the graph's transaction and {@code tx().commit()} makes them durable. Always called under the lock held by
+   * {@link #traversal()}.
    */
   private GraphTraversalSource buildTraversal() {
     if (!(database instanceof RemoteDatabase remoteDatabase))
       return Graph.super.traversal();
+
+    // THE DRIVER'S CONNECTION IS NOT AN https ONE: A DATABASE OPENED BY https SENDS EVERYTHING THROUGH ITS OWN CONNECTION
+    if (remoteDatabase.isHttps()) {
+      LogManager.instance().log(this, Level.INFO,
+          "Database '%s' is opened by https: traversals use the HTTP API and not the Gremlin Server", null, database.getName());
+      return Graph.super.traversal();
+    }
 
     // OUTSIDE THE try: A MISCONFIGURED PORT IS THE CALLER'S ERROR, NOT "GREMLIN NOT AVAILABLE ON THE SERVER"
     final int gremlinPort = resolveRemoteGremlinPort(remoteDatabase);
