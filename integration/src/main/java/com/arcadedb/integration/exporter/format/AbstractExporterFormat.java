@@ -258,10 +258,13 @@ public abstract class AbstractExporterFormat {
     }
   }
 
-  /** {@code compressionThreads}, with -1 resolved to {@link ParallelDeflater#autoThreads} of this machine. */
+  /**
+   * {@code compressionThreads}, with -1 resolved to {@link ParallelDeflater#autoThreads} of this machine and a configured
+   * count reduced by {@link ParallelDeflater#boundThreads}.
+   */
   protected final int resolveCompressionThreads() {
     return settings.compressionThreads >= 0 ?
-        settings.compressionThreads :
+        ParallelDeflater.boundThreads(settings.compressionThreads) :
         ParallelDeflater.autoThreads(Runtime.getRuntime().availableProcessors());
   }
 
