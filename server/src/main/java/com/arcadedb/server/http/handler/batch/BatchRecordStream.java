@@ -59,5 +59,6 @@ public interface BatchRecordStream extends AutoCloseable {
   void close() throws IOException;
   /** The records read before the current one are written: what was reserved for them can be given back. */
   default void releaseEarlierRecords() {
+    // Nothing is reserved by default
   }
 }
