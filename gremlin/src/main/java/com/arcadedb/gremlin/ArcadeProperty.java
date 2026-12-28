@@ -129,7 +129,30 @@ public class ArcadeProperty<T> implements Property<T> {
    * @throws IllegalArgumentException when the {@link BulkSet}s stand for more than {@link #MAX_BULK_ELEMENTS} elements
    */
   public static Object storedForm(final Object value) {
-    return chargeBulkElements(value, MAX_BULK_ELEMENTS) == MAX_BULK_ELEMENTS ? value : expandBulkSets(value);
+    if (!holdsBulkSet(value))
+      return value;
+    chargeBulkElements(value, MAX_BULK_ELEMENTS);
+    return expandBulkSets(value);
+  }
+
+  /** Whether there is a {@link BulkSet} in {@code value}, at any depth. It stops at the first one, without reading it. */
+  private static boolean holdsBulkSet(final Object value) {
+    if (value instanceof BulkSet)
+      return true;
+    if (value instanceof Collection<?> collection) {
+      for (final Object item : collection)
+        if (holdsBulkSet(item))
+          return true;
+    } else if (value instanceof Map<?, ?> map) {
+      for (final Map.Entry<?, ?> entry : map.entrySet())
+        if (holdsBulkSet(entry.getKey()) || holdsBulkSet(entry.getValue()))
+          return true;
+    } else if (value instanceof Object[] array) {
+      for (final Object item : array)
+        if (holdsBulkSet(item))
+          return true;
+    }
+    return false;
   }
 
   /**
@@ -182,6 +205,8 @@ public class ArcadeProperty<T> implements Property<T> {
    * after {@link #chargeBulkElements}, which bounds what is built here.
    */
   public static Object expandBulkSets(final Object value) {
+    if (!holdsBulkSet(value))
+      return value;
     if (value instanceof BulkSet<?> bulk) {
       final List<Object> list = new ArrayList<>(bulk.uniqueSize());
       for (final Map.Entry<?, Long> entry : bulk.asBulk().entrySet()) {
@@ -193,34 +218,20 @@ public class ArcadeProperty<T> implements Property<T> {
     }
     if (value instanceof Collection<?> collection) {
       final List<Object> list = new ArrayList<>(collection.size());
-      boolean changed = false;
-      for (final Object item : collection) {
-        final Object expanded = expandBulkSets(item);
-        changed |= expanded != item;
-        list.add(expanded);
-      }
-      return changed ? list : value;
+      for (final Object item : collection)
+        list.add(expandBulkSets(item));
+      return list;
     }
     if (value instanceof Map<?, ?> map) {
       final Map<Object, Object> copy = new LinkedHashMap<>();
-      boolean changed = false;
-      for (final Map.Entry<?, ?> entry : map.entrySet()) {
-        final Object key = expandBulkSets(entry.getKey());
-        final Object item = expandBulkSets(entry.getValue());
-        changed |= key != entry.getKey() || item != entry.getValue();
-        copy.put(key, item);
-      }
-      return changed ? copy : value;
+      for (final Map.Entry<?, ?> entry : map.entrySet())
+        copy.put(expandBulkSets(entry.getKey()), expandBulkSets(entry.getValue()));
+      return copy;
     }
-    if (value instanceof Object[] array) {
-      final Object[] copy = new Object[array.length];
-      boolean changed = false;
-      for (int i = 0; i < array.length; i++) {
-        copy[i] = expandBulkSets(array[i]);
-        changed |= copy[i] != array[i];
-      }
-      return changed ? copy : value;
-    }
-    return value;
+    final Object[] array = (Object[]) value;
+    final Object[] copy = new Object[array.length];
+    for (int i = 0; i < array.length; i++)
+      copy[i] = expandBulkSets(array[i]);
+    return copy;
   }
 }

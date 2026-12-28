@@ -103,6 +103,14 @@ class GremlinBulkSetPropertyValueTest {
   }
 
   @Test
+  void anEmptyOneIsAnEmptyListAndAValueWithoutAnyIsKeptAsItIs() {
+    assertThat(ArcadeProperty.storedForm(new BulkSet<>())).isNotInstanceOf(BulkSet.class).isEqualTo(List.of());
+
+    final List<Object> plain = List.of("a", Map.of("k", List.of(1)));
+    assertThat(ArcadeProperty.storedForm(plain)).isSameAs(plain);
+  }
+
+  @Test
   void isRefusedByEverySetterAboveTheLimit() {
     graph.tx().open();
     final Vertex a = graph.addVertex("P");
