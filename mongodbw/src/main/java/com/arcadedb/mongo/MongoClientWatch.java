@@ -47,11 +47,11 @@ final class MongoClientWatch implements BooleanSupplier {
   /** How often the socket is read: a command shorter than this never touches it. */
   private static final long INTERVAL_NANOS = 100_000_000L;
 
-  private final Channel channel;
-  private final SocketChannel            socket;
-  private       long                     nextRead = System.nanoTime() + INTERVAL_NANOS;
-  private       boolean                  gone;
-  private       boolean                  stopped;
+  private final Channel       channel;
+  private final SocketChannel socket;
+  private       long          nextRead = System.nanoTime() + INTERVAL_NANOS;
+  private       boolean       gone;
+  private       boolean       stopped;
 
   private MongoClientWatch(final Channel channel, final SocketChannel socket) {
     this.channel = channel;

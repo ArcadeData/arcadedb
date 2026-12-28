@@ -76,6 +76,7 @@ import java.util.function.BooleanSupplier;
 final class MongoPipelineLimits {
   private static final String PREFIX = "arcadedb-";
 
+  private final OperationHeapLimit         limit;
   private final BasicCommandContext        context = new BasicCommandContext();
   private final AbstractCollection<Object> textCheck = new Check() {
     @Override
@@ -98,8 +99,6 @@ final class MongoPipelineLimits {
       return true;
     }
   };
-
-  private final OperationHeapLimit        limit;
   private final AbstractCollection<Object> rangeCheck = new Check() {
     @Override
     public boolean contains(final Object operands) {
@@ -115,18 +114,18 @@ final class MongoPipelineLimits {
       return true;
     }
   };
-  /** The elements the ranges have built for the document being evaluated. */
-  private       long                      elements;
-  private       int                       rewritten;
+  /** The elements the ranges have built for the document being evaluated, and the ones the concatenations added. */
+  private       long                             elements;
+  private       int                              rewritten;
   /** The elements the {@code $concatArrays} of the document have added, part of {@link #elements}. */
-  private       long                      joinedElements;
+  private       long                             joinedElements;
   /** The characters the {@code $concat} of the document have added. */
-  private       long                      joinedText;
+  private       long                             joinedText;
   /** What the concatenations of the document built and no other one has taken over, with its size. */
   private       IdentityHashMap<Object, Integer> joined;
   /** Null when nothing stops the evaluation and nothing is charged: a change stream, which lives as long as its cursor. */
-  private       WorkGuard                 guard;
-  private       BooleanSupplier           clientGone;
+  private       WorkGuard                        guard;
+  private       BooleanSupplier                  clientGone;
 
   /** An object the rewritten expressions hand a value to: a collection with no elements, so that nothing else reads it. */
   private abstract static class Check extends AbstractCollection<Object> {
