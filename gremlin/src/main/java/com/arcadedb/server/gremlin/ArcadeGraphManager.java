@@ -590,10 +590,13 @@ public class ArcadeGraphManager implements GraphManager {
     releaseAdmission();
     final long timeout = timeoutToEnforce(msg);
     final boolean bytecode = msg.getArgs().get(Tokens.ARGS_GREMLIN) instanceof Bytecode;
-    // A REQUEST THAT ALREADY WAITED LONGER THAN THAT TAKES NO ADMISSION SLOT
-    if (timeout > 0 && GremlinEvaluationDeadline.isExpired(timeout)) {
+    if (timeout > 0) {
+      // ARMED BEFORE THE ADMISSION, SO THE WAIT FOR A SLOT ENDS WITH IT TOO. A REQUEST THAT ALREADY WAITED LONGER THAN THE
+      // TIMEOUT TAKES NO SLOT
+      final boolean expired = GremlinEvaluationDeadline.isExpired(timeout);
       GremlinEvaluationDeadline.arm(timeout, bytecode);
-      return;
+      if (expired)
+        return;
     }
     ADMISSION.set(QueryAdmissionGate.getInstance().admit());
     // Once admitted, listed by "list queries" / SHOW TRANSACTIONS and stopped by a terminate (issue #9689): the traversal's
@@ -610,9 +613,6 @@ public class ArcadeGraphManager implements GraphManager {
       runningQuery.setStatement("gremlin", () -> String.valueOf(msg.getArgs().get(Tokens.ARGS_GREMLIN)));
       RUNNING.set(runningQuery);
     }
-    // ARMED AFTER THE ADMISSION, WHOSE WAIT HAS A TIMEOUT OF ITS OWN AND COUNTS AGAINST THIS ONE
-    if (timeout > 0)
-      GremlinEvaluationDeadline.arm(timeout, bytecode);
   }
 
   /**

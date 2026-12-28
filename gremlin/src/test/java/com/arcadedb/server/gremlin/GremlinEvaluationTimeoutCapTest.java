@@ -19,7 +19,9 @@
 package com.arcadedb.server.gremlin;
 
 import com.arcadedb.ContextConfiguration;
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.gremlin.io.ArcadeIoRegistry;
+import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
@@ -39,6 +41,7 @@ import org.apache.tinkerpop.gremlin.util.message.ResponseStatusCode;
 import org.apache.tinkerpop.gremlin.util.ser.GraphBinaryMessageSerializerV1;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
@@ -56,6 +59,7 @@ import static org.awaitility.Awaitility.await;
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
+@Tag("slow")
 class GremlinEvaluationTimeoutCapTest extends AbstractGremlinServerIT {
   private static final long   SERVER_TIMEOUT_MS = 3_000L;
   private static final long   ROOT_TIMEOUT_MS   = 6_000L;
@@ -175,6 +179,26 @@ class GremlinEvaluationTimeoutCapTest extends AbstractGremlinServerIT {
     } finally {
       cluster.close();
       rootCluster.close();
+    }
+  }
+
+  @Test
+  void theWaitForAnAdmissionSlotEndsAtTheServerTimeout() throws Exception {
+    final Cluster cluster = createCluster(USER, USER_PASSWORD);
+    try {
+      final Client client = cluster.connect();
+      GlobalConfiguration.QUERY_MAX_CONCURRENT.setValue(1);
+      GlobalConfiguration.QUERY_QUEUE_TIMEOUT.setValue(LONG_TIMEOUT_MS);
+      // THE TEST HOLDS THE ONLY SLOT, SO THE REQUEST CAN ONLY WAIT FOR IT
+      try (final QueryAdmissionGate.Ticket ignored = QueryAdmissionGate.getInstance().admit()) {
+        final CompletableFuture<?> request = client.submitAsync("g.V().count()", options().timeout(0L).create())
+            .thenCompose(ResultSet::all);
+        assertThatThrownBy(() -> request.get(WAIT_SECONDS, TimeUnit.SECONDS)).isNotInstanceOf(TimeoutException.class);
+      }
+    } finally {
+      GlobalConfiguration.QUERY_MAX_CONCURRENT.reset();
+      GlobalConfiguration.QUERY_QUEUE_TIMEOUT.reset();
+      cluster.close();
     }
   }
 
