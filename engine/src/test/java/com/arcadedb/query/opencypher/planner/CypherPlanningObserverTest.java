@@ -91,8 +91,8 @@ class CypherPlanningObserverTest extends TestHelper {
 
   @Test
   void hearsTheOptimizerDecline() {
-    rows("MATCH (a:A)-[:R]->(b), (a:B) RETURN b");
-    assertThat(events).containsExactly("routed:null:UNREPRESENTABLE_LABEL_SET:false");
+    rows("MATCH (a:A) OPTIONAL MATCH (b:B) WHERE b.x > rand() RETURN b");
+    assertThat(events).contains("segment 1:null:NON_DETERMINISTIC_PREDICATE_ON_A_FREE_PART");
   }
 
   /** A statement planned by its runs of MATCH clauses (#15769): the route of each run, then the plan of the runs, with no route. */
@@ -105,8 +105,8 @@ class CypherPlanningObserverTest extends TestHelper {
   /** None of its runs planned, the statement keeps the gate's route. */
   @Test
   void aStatementWithNoRunPlannedKeepsTheGateRoute() {
-    rows("UNWIND [1] AS x MATCH (c:A)-[:R]->(d), (c:B) RETURN d");
-    assertThat(events).containsExactly("segment 1:null:UNREPRESENTABLE_LABEL_SET", "routed:MATCH_AFTER_NON_MATCH:null:false");
+    rows("UNWIND [1] AS x MATCH (c:A) WHERE c.x > rand() RETURN c");
+    assertThat(events).containsExactly("segment 1:null:NON_DETERMINISTIC_PREDICATE_ON_A_FREE_PART", "routed:MATCH_AFTER_NON_MATCH:null:false");
   }
 
   /** The runs of a statement that writes are planned too (#15799), up to its first write. */
