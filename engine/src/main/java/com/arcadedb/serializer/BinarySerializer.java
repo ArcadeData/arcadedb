@@ -1627,7 +1627,7 @@ public class BinarySerializer {
       byte type = storageTypeOf(validTypes[i]);
 
       // WRITE PROPERTY ID FROM THE DICTIONARY
-      header.putUnsignedNumber(dictionary.getIdByName(propertyName, true));
+      header.putUnsignedNumber(dictionary.getIdByNameForRecord(propertyName));
 
       final int startContentPosition = content.position();
 
