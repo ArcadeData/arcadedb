@@ -203,6 +203,10 @@ public class MCPStdioServer {
       if (batch.isEmpty())
         return jsonRpcError(null, -32600, "Invalid Request: empty batch");
 
+      final MCPResponse refusal = dispatcher.refuseBatch(batch, user);
+      if (refusal != null)
+        return refusal.json().toString();
+
       final JSONArray responses = dispatcher.dispatchBatch(batch, user, STDIO_CLIENT, heap);
       // A batch containing only notifications and/or responses produces no output.
       return responses.isEmpty() ? null : responses.toString();
