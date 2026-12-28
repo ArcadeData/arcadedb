@@ -633,7 +633,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     } catch (final IOException err) {
       LogManager.instance().log(this, Level.SEVERE, "Error on reading the request body: %s", err, err.getMessage());
       e.setStatusCode(StatusCodes.INTERNAL_SERVER_ERROR);
-      e.getResponseSender().send("Invalid Request");
+      WriteBoundedOutputStream.send(e, "Invalid Request", streamingWriteTimeout());
       return null;
     }
   }
@@ -832,7 +832,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
       if (!isOriginAccepted(exchange)) {
         exchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/json");
         new ExecutionResponse(403,
-            error2json(RequestOriginPolicy.REFUSAL, RequestOriginPolicy.REFUSAL_DETAIL, null, null, null)).send(exchange);
+            error2json(RequestOriginPolicy.REFUSAL, RequestOriginPolicy.REFUSAL_DETAIL, null, null, null)).send(exchange, streamingWriteTimeout());
         return;
       }
       // A retry that was told about another server process: the entry of the write it repeats died with that process, and running it
@@ -841,7 +841,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
       if (replayInstance != null && !replayInstance.equals(IdempotencyCache.PROCESS_ID)) {
         new ExecutionResponse(412, error2json("The server restarted since the request was first sent",
             "The write may already have been applied and its answer is no longer available: it is not run again", null, null, null))
-            .send(exchange);
+            .send(exchange, streamingWriteTimeout());
         return;
       }
       // The query-tag header is part of every request's envelope, so it is refused here, before any route runs and before
@@ -1231,7 +1231,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
         response = execute(exchange, user, payload);
 
       if (response != null)
-        response.send(exchange);
+        response.send(exchange, streamingWriteTimeout());
       settleReservation(exchange, idempotencyKey, idempotencyReservation, response, user);
       idempotencyReservation = null;
       settleReservation(exchange, clientKey, clientKeyReservation, response, user);
@@ -2416,7 +2416,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   private void sendReplayUnavailable(final HttpServerExchange exchange) {
     new ExecutionResponse(412, error2json("The answer to the request is no longer available",
         "The earlier attempt may have been applied and its answer was not kept: the request is not run again", null, null, null))
-        .send(exchange);
+        .send(exchange, streamingWriteTimeout());
   }
 
   /**
@@ -2507,15 +2507,15 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // is a stream of its terminal event, in the encoding the retry asked for (issue #8331)
     if (cached.eventStream != null && isEventStreamRequested(exchange)) {
       setEventStreamHeaders(exchange);
-      exchange.getResponseSender().send(cached.eventStream);
+      WriteBoundedOutputStream.send(exchange, cached.eventStream, streamingWriteTimeout());
       return true;
     }
     // Replay a binary body faithfully; falling back to the string body would send an empty response for a
     // cached binary export/backup and silently lose data.
     if (cached.binary != null)
-      exchange.getResponseSender().send(ByteBuffer.wrap(cached.binary));
+      WriteBoundedOutputStream.send(exchange, cached.binary, streamingWriteTimeout());
     else
-      exchange.getResponseSender().send(cached.body != null ? cached.body : "");
+      WriteBoundedOutputStream.send(exchange, cached.body != null ? cached.body : "", streamingWriteTimeout());
     return true;
   }
 
@@ -3441,7 +3441,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final String body = buildErrorBody(isVerbose(exchange, e), errorMessage, e, exceptionArgs, correlationId);
 
     if (afterResponse == null) {
-      exchange.getResponseSender().send(body);
+      WriteBoundedOutputStream.send(exchange, body, streamingWriteTimeout());
       return;
     }
 
@@ -3450,7 +3450,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
     if (!exchange.isResponseStarted())
       exchange.setResponseContentLength(bytes.length);
-    exchange.getResponseSender().send(ByteBuffer.wrap(bytes), afterResponse);
+    WriteBoundedOutputStream.send(exchange, bytes, streamingWriteTimeout(), afterResponse);
   }
 
   /**

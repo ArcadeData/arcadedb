@@ -2505,8 +2505,8 @@ public enum GlobalConfiguration {
 
   SERVER_HTTP_STREAMING_WRITE_TIMEOUT("arcadedb.server.httpStreamingWriteTimeout", SCOPE.SERVER,
       """
-      Budget in milliseconds a single blocking write of a STREAMED HTTP response may make no progress for: \
-      the newline-delimited answer of the bulk-load /api/v1/batch endpoint, the newline-delimited query \
+      Budget in milliseconds a single blocking write of an HTTP response may make no progress for. It covers \
+      the STREAMED responses: the newline-delimited answer of the bulk-load /api/v1/batch endpoint, the newline-delimited query \
       encoding of /query and /command (Accept: application/x-ndjson), the Server-Sent Events of the AI chat and \
       of the long-running server commands, a follower's relay of any of them, and the download of a backup \
       archive. Their size grows with the size of a load, a result set, a conversation or a database, so a \
@@ -2521,7 +2521,10 @@ public enum GlobalConfiguration {
       server-side pause BETWEEN two writes never trips it, and a large response sent to a slow but reading \
       client restarts it with every chunk. It applies on HTTP/2 too, where only the stream of the response is \
       ended and progress also depends on the client granting window, so a client that reads very slowly can be cut. \
-      Set to 0, or to any negative value, to leave streamed writes unbounded (WARNING: restores the indefinite \
+      The same budget covers the write of a BUFFERED response to a request that sent a body (the answer of \
+      /query and /command, an error, a replayed answer, a Prometheus remote read): a client that reads nothing of \
+      it for this long has its connection (on HTTP/2, the stream) closed. \
+      Set to 0, or to any negative value, to leave these writes unbounded (WARNING: restores the indefinite \
       block). Default is 1 minute""",
       Integer.class, 60_000), // 1 MINUTE DEFAULT
 
