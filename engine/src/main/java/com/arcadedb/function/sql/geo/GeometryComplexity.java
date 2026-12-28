@@ -100,13 +100,14 @@ final class GeometryComplexity {
       checkPair(jtsA.getGeom(), jtsB.getGeom());
       return;
     }
-    final List<Geometry> first = new ArrayList<>();
-    final List<Geometry> second = new ArrayList<>();
-    collect(a, first);
-    collect(b, second);
-    for (final Geometry geometryA : first)
-      for (final Geometry geometryB : second)
-        checkPair(geometryA, geometryB);
+    // the members of a collection are counted together, in one search rather than one for each pair of members
+    checkPair(asGeometry(a), asGeometry(b));
+  }
+
+  private static Geometry asGeometry(final Shape shape) {
+    final List<Geometry> geometries = new ArrayList<>();
+    collect(shape, geometries);
+    return GeoUtils.SPATIAL_CONTEXT.getGeometryFactory().createGeometryCollection(geometries.toArray(new Geometry[0]));
   }
 
   /** Counts the vertices of the one geometry that lie inside a segment of the other. Plain crossings are not kept by JTS. */

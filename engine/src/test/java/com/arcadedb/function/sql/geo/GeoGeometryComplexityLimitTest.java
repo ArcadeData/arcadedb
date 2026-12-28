@@ -104,7 +104,8 @@ class GeoGeometryComplexityLimitTest extends TestHelper {
   }
 
   private void assertRefused(final String expression, final Object... params) {
-    assertThatThrownBy(() -> evaluate(expression, params)).as(expression).hasStackTraceContaining(TOO_COMPLEX).satisfies(GeoGeometryComplexityLimitTest::isClientError);
+    assertThatThrownBy(() -> evaluate(expression, params)).as(expression).hasStackTraceContaining(TOO_COMPLEX)
+        .satisfies(GeoGeometryComplexityLimitTest::isClientError);
   }
 
   @Test
@@ -194,7 +195,8 @@ class GeoGeometryComplexityLimitTest extends TestHelper {
     database.command("sql", "create index on Track (coords) geospatial");
 
     assertThatThrownBy(() -> {
-      try (final ResultSet result = database.query("sql", "select from Track where coords.intersectsWith('POINT (1 1)') = true")) {
+      try (final ResultSet result = database.query("sql",
+          "select from Track where coords.intersectsWith('POINT (1 1)') = true")) {
         result.stream().count();
       }
     }).hasStackTraceContaining(TOO_COMPLEX).satisfies(GeoGeometryComplexityLimitTest::isClientError);
@@ -209,10 +211,36 @@ class GeoGeometryComplexityLimitTest extends TestHelper {
       index.putReplay(new Object[] { "s0" }, new RID[] { rid });
       index.putReplay(new Object[] { "s1" }, new RID[] { rid });
     });
-    assertThat(index.countEntries()).isEqualTo(2);
+    // a second record sharing a cell, whose entry stays
+    database.transaction(() -> {
+      database.command("sql", "insert into Track set coords = 'POINT (1 1)'");
+    });
+    final long ofBoth = index.countEntries();
+    assertThat(ofBoth).isGreaterThan(2);
+    database.transaction(() -> {
+      final RID other = database.query("sql", "select @rid as r from Track where coords = 'POINT (1 1)'").next().getProperty("r");
+      index.putReplay(new Object[] { "s0" }, new RID[] { other });
+    });
 
-    database.transaction(() -> database.command("sql", "delete from Track"));
-    assertThat(index.countEntries()).isZero();
+    database.transaction(() -> database.command("sql", "delete from Track where coords <> 'POINT (1 1)'"));
+    assertThat(index.countEntries()).isEqualTo(ofBoth - 1);
+  }
+
+  @Test
+  void removingAnItemOverTheLimitKeepsTheEntriesOfTheOtherItems() {
+    database.transaction(() -> {
+      database.command("sql", "create document type Route");
+      database.command("sql", "create property Route.stops list of string");
+      database.command("sql", "insert into Route set stops = ?", List.of(line(900, true, 0), "POINT (1 1)"));
+    });
+    database.command("sql", "create index on Route (stops by item) geospatial");
+    final LSMTreeGeoIndex index = (LSMTreeGeoIndex) database.getSchema().getType("Route").getAllIndexes(false).iterator().next()
+        .getIndexesOnBuckets()[0];
+    final long ofThePoint = index.countEntries();
+    assertThat(ofThePoint).isPositive();
+
+    database.transaction(() -> database.command("sql", "update Route set stops = ['POINT (1 1)']"));
+    assertThat(index.countEntries()).isEqualTo(ofThePoint);
   }
 
   @Test
