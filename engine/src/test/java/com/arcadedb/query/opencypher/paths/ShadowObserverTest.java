@@ -86,9 +86,9 @@ class ShadowObserverTest extends TestHelper {
 
   @Test
   void countsRoutes() {
-    query("OPTIONAL MATCH (n) RETURN n");
+    query("MATCH p = (n)-[:R]->() RETURN p");
     query("MATCH (a:A)-[:R]->(b:B) RETURN a");
-    assertThat(shadow.count("ROUTE:OPTIONAL_MATCH")).isEqualTo(1);
+    assertThat(shadow.count("ROUTE:PATH_VARIABLE")).isEqualTo(1);
     assertThat(shadow.count("OPTIMIZER")).isEqualTo(1);
   }
 
@@ -96,10 +96,10 @@ class ShadowObserverTest extends TestHelper {
   void aRouteIsCountedOncePerStatementWhateverItsExecutions() {
     // The optimizer's plans are cached and the legacy route's are not: per execution, the census would rank the legacy routes high
     for (int i = 0; i < 3; i++) {
-      query("OPTIONAL MATCH (n) RETURN n");
+      query("MATCH p = (n)-[:R]->() RETURN p");
       query("MATCH (a:A)-[:R]->(b:B) RETURN a");
     }
-    assertThat(shadow.count("ROUTE:OPTIONAL_MATCH")).isEqualTo(1);
+    assertThat(shadow.count("ROUTE:PATH_VARIABLE")).isEqualTo(1);
     assertThat(shadow.count("OPTIMIZER")).isEqualTo(1);
   }
 
@@ -654,8 +654,8 @@ class ShadowObserverTest extends TestHelper {
   /** A statement whose own MATCH stays on the steps while its body is planned is compared for the body (#15593). */
   @Test
   void aStatementWithOnlyItsBodyPlannedIsCompared() {
-    query("OPTIONAL MATCH (a:A) RETURN a.id, COLLECT { MATCH (a)-[:R]->(b) RETURN b.id } AS l");
-    assertThat(shadow.count("ROUTE:OPTIONAL_MATCH")).isEqualTo(1);
+    query("MATCH p = (a:A)-[:R]->() RETURN a.id, COLLECT { MATCH (a)-[:R]->(b) RETURN b.id } AS l");
+    assertThat(shadow.count("ROUTE:PATH_VARIABLE")).isEqualTo(1);
     assertThat(shadow.count("BODIES:AGREE")).isEqualTo(1);
   }
 
@@ -664,7 +664,7 @@ class ShadowObserverTest extends TestHelper {
   void aStatementThatWritesWithOnlyItsBodyPlannedIsCompared() {
     query("UNWIND [1, 2] AS k CALL (k) { MATCH (a:A {id: k}) SET a.x = k }");
     assertThat(shadow.count("WRITE_BODIES:AGREE")).isEqualTo(1);
-    query("UNWIND [1, 2] AS k CALL (k) { OPTIONAL MATCH (a:A {id: k}) SET a.x = k }");
+    query("UNWIND [1, 2] AS k CALL (k) { MATCH p = (a:A {id: k}) SET a.x = k }");
     assertThat(shadow.count("WRITE_BODIES:AGREE")).isEqualTo(1);
     assertThat(shadow.count("WRITE_BODIES:NOT_OPTIMIZED")).isZero();
   }

@@ -48,7 +48,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class MatchNodeStepRowSeekContractTest extends TestHelper {
   private static final int          CHUNKS      = 20;
   private static final int          PLAIN       = 120;
-  private static final String       OPTIONAL    = " OPTIONAL MATCH (n)-[:LINKS]->(zz)";
+  private static final String       OPTIONAL    = " OPTIONAL MATCH z = (n)-[:LINKS]->(zz)";
   private static final Pattern      MATCH_ROWS  = Pattern.compile("MATCH NODE \\(n[^\\n]*?(\\d[\\d,]*) rows");
 
   private final List<String>        chunkRids   = new ArrayList<>();
@@ -267,7 +267,7 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
       assertThat(seqs(query.replace(" RETURN", OPTIONAL + " RETURN"), params)).as(query + " + optional").containsExactlyElementsOf(expected);
       // looked up by the value of the row on the optimizer (#15778)
       assertThat(plan(query, params)).as(query).contains("IndexNestedLoopJoin(n:Chunk) [index=Chunk[external_id], external_id=eid]");
-      // the steps, which still answer it after an OPTIONAL MATCH, seek it per row too
+      // the steps, which still answer it beside a path variable, seek it per row too
       assertThat(plan(withOptional(query), params)).as(query + " + optional").contains("[index: Chunk[external_id]]");
     }
   }
@@ -376,7 +376,7 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
     // would visit 120 records for each of the 14 keys
     assertThat(plan(query, params)).contains("ValueHashJoin [on=k = n.key]");
     assertThat(recordsRead(query, params)).isLessThan(2 * PLAIN);
-    // the steps, which still answer it after an OPTIONAL MATCH: the first row scans the type, the second builds the hash, and the
+    // the steps, which still answer it beside a path variable: the first row scans the type, the second builds the hash, and the
     // others visit their own match only
     assertThat(candidates(plan(withOptional(query), params))).isLessThan(2 * PLAIN);
   }
@@ -439,7 +439,7 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
     assertThat(seqs(query, params)).containsExactlyInAnyOrderElementsOf(expected);
     // looked up by the value of the row on the optimizer, the prefix of the index once per row (#15778)
     assertThat(plan(query, params)).contains("IndexNestedLoopJoin(n:Comp) [index=Comp[tenant,ext], tenant=t]");
-    // the steps, which still answer it after an OPTIONAL MATCH, read the prefix per row
+    // the steps, which still answer it beside a path variable, read the prefix per row
     assertThat(plan(withOptional(query), params)).contains("[index: Comp[tenant, ext], prefix: tenant]");
 
     final String whole = "UNWIND $ts AS t MATCH (n:Comp {tenant: t, ext: 'x4'}) RETURN t, n.n AS seq";
@@ -562,7 +562,7 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
     return Integer.parseInt(matcher.group(1).replace(",", ""));
   }
 
-  /** The statement with an OPTIONAL MATCH in front of its RETURN, which runs it through the clause-by-clause executor. */
+  /** The statement with an OPTIONAL MATCH of a path variable in front of its RETURN, which runs it through the clause-by-clause executor. */
   private static String withOptional(final String query) {
     return query.replaceFirst(" RETURN ", OPTIONAL + " RETURN ");
   }

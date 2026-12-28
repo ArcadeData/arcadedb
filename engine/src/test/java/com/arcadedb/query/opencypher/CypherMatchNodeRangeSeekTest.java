@@ -148,7 +148,7 @@ class CypherMatchNodeRangeSeekTest {
     for (final String statement : new String[] {
         "WITH $lo AS lo MATCH (n:P) WHERE n.id > lo RETURN n.id AS id",
         "UNWIND [1, 2, 3] AS x MATCH (n:P) WHERE n.id <= x RETURN n.id AS id",
-        "MATCH (a:P {id: 5}) OPTIONAL MATCH (n:P) WHERE n.id > $lo RETURN n.id AS id",
+        "MATCH (a:P {id: 5}) OPTIONAL MATCH z = (n:P) WHERE n.id > $lo RETURN n.id AS id",
         "WITH $lo AS lo MATCH (n:P) WHERE n.id >= lo AND n.id < lo + 3 RETURN n.id AS id",
         "WITH $lo AS lo MATCH (n:P) WHERE lo < n.id RETURN n.id AS id" })
       assertThat(profile(statement, parameters)).as(statement).contains("MATCH NODE (n:P) [index: P[id], range");
@@ -158,6 +158,8 @@ class CypherMatchNodeRangeSeekTest {
     // a bound every input row shares is read once by the optimizer's range scan, then joined onto the rows (#15778)
     assertThat(profile("UNWIND [1, 2, 3] AS x MATCH (n:P) WHERE n.id > $lo RETURN n.id AS id", parameters))
         .contains("NodeIndexRangeScan(n:P) [index=P[id], id > $lo");
+    assertThat(profile("MATCH (a:P {id: 5}) OPTIONAL MATCH (n:P) WHERE n.id > $lo RETURN n.id AS id", parameters))
+        .contains("OPTIMIZED OPTIONAL MATCH").contains("NodeIndexRangeScan(n:P) [index=P[id], id > $lo");
     assertThat(profile("WITH 1 AS one MATCH (n:P) WHERE n.city STARTS WITH $p RETURN n.id AS id", parameters))
         .contains("NodeIndexRangeScan(n:P) [index=P[city]");
 

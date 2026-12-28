@@ -85,6 +85,22 @@ class PostTimeSeriesWriteHandlerIT extends BaseGraphServerTest {
     });
   }
 
+  /** Issue #16151: the backslashes of a Windows path were removed from the stored value behind a 204. */
+  @Test
+  void theBackslashesOfAPathAreStored() throws Exception {
+    testEachServer(serverIndex -> {
+      command(serverIndex, "CREATE TIMESERIES TYPE disk16151 TIMESTAMP ts TAGS (path STRING) FIELDS (note STRING, free LONG)");
+
+      assertThat(postLineProtocol(serverIndex, "disk16151,path=C:\\Users\\foo note=\"D:\\Temp\",free=1i 1000\n", "ms")).isEqualTo(204);
+
+      final JSONArray records = executeCommand(serverIndex, "sql", "SELECT FROM disk16151").getJSONObject("result")
+          .getJSONArray("records");
+      assertThat(records.length()).isEqualTo(1);
+      assertThat(records.getJSONObject(0).getString("path")).isEqualTo("C:\\Users\\foo");
+      assertThat(records.getJSONObject(0).getString("note")).isEqualTo("D:\\Temp");
+    });
+  }
+
   @Test
   void emptyBody() throws Exception {
     testEachServer(serverIndex -> {

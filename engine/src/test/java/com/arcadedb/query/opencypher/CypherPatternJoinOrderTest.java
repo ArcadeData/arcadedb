@@ -199,14 +199,14 @@ class CypherPatternJoinOrderTest {
       final String before = "MATCH (a0:L {id: 1}) WITH a0 ";
       final List<String> rows = new ArrayList<>();
       database.transaction(() -> {
-        final ResultSet rs = database.query("opencypher", before + "MATCH " + patterns + " OPTIONAL MATCH (a0)-[:LIKES]->(l) RETURN z.id AS z ORDER BY z");
+        final ResultSet rs = database.query("opencypher", before + "MATCH " + patterns + " OPTIONAL MATCH liked = (a0)-[:LIKES]->(l) RETURN z.id AS z ORDER BY z");
         while (rs.hasNext()) {
           final Object z = rs.next().getProperty("z");
           rows.add(String.valueOf(z));
         }
       });
       assertThat(rows).hasSize(PAIRS - 1).first().isEqualTo(String.valueOf(PAIRS + 2));
-      assertThat(profileTotalRows(before, patterns, " OPTIONAL MATCH (a0)-[:LIKES]->(l) RETURN count(*) AS c")).isLessThan((long) PAIRS * PAIRS);
+      assertThat(profileTotalRows(before, patterns, " OPTIONAL MATCH liked = (a0)-[:LIKES]->(l) RETURN count(*) AS c")).isLessThan((long) PAIRS * PAIRS);
     }
 
     /**
@@ -222,7 +222,7 @@ class CypherPatternJoinOrderTest {
       database.getSchema().getType("L").getEvents().registerListener(listener);
       try {
         database.transaction(() -> {
-          final ResultSet rs = database.query("opencypher", before + "MATCH " + patterns + " OPTIONAL MATCH (x)-[:LIKES]->(z) RETURN count(*) AS c");
+          final ResultSet rs = database.query("opencypher", before + "MATCH " + patterns + " OPTIONAL MATCH liked = (x)-[:LIKES]->(z) RETURN count(*) AS c");
           while (rs.hasNext())
             rs.next();
         });
@@ -240,7 +240,7 @@ class CypherPatternJoinOrderTest {
       final List<String> rows = new ArrayList<>();
       database.transaction(() -> {
         final ResultSet rs = database.query("opencypher",
-            before + "MATCH " + patterns + " OPTIONAL MATCH (x)-[:LIKES]->(z) RETURN x.id AS x, y.id AS y ORDER BY x, y");
+            before + "MATCH " + patterns + " OPTIONAL MATCH liked = (x)-[:LIKES]->(z) RETURN x.id AS x, y.id AS y ORDER BY x, y");
         while (rs.hasNext()) {
           final Result row = rs.next();
           final Object x = row.getProperty("x");
@@ -255,7 +255,7 @@ class CypherPatternJoinOrderTest {
       final List<String> rows = new ArrayList<>();
       database.transaction(() -> {
         final ResultSet rs = database.query("opencypher",
-            "MATCH " + patterns + " OPTIONAL MATCH (x)-[:LIKES]->(z) RETURN x.id AS x, p.id AS p ORDER BY x, p");
+            "MATCH " + patterns + " OPTIONAL MATCH liked = (x)-[:LIKES]->(z) RETURN x.id AS x, p.id AS p ORDER BY x, p");
         while (rs.hasNext()) {
           final Result row = rs.next();
           final Object x = row.getProperty("x");
@@ -272,7 +272,7 @@ class CypherPatternJoinOrderTest {
     }
 
     private long profileTotalRows(final String before, final String patterns) {
-      return profileTotalRows(before, patterns, " OPTIONAL MATCH (x)-[:LIKES]->(z) RETURN count(*) AS c");
+      return profileTotalRows(before, patterns, " OPTIONAL MATCH liked = (x)-[:LIKES]->(z) RETURN count(*) AS c");
     }
 
     private long profileTotalRows(final String before, final String patterns, final String tail) {
@@ -305,7 +305,7 @@ class CypherPatternJoinOrderTest {
     private static final int PERSONS     = 40;
     private static final int PER_PERSON  = 8;
     private static final int MESSAGES    = PERSONS * PER_PERSON;
-    private static final String OPTIONAL = " OPTIONAL MATCH (p)-[:LIKES]->(l)";
+    private static final String OPTIONAL = " OPTIONAL MATCH liked = (p)-[:LIKES]->(l)";
     // Between the two plans, not a budget: walked from its first node a pattern processes a row per person and message
     // (PERSONS * MESSAGES = 12,800) at least, and walked back from the bound end a few rows per message (under 1,000)
     private static final long WRITTEN_WALK_TRIPWIRE = (long) PERSONS * MESSAGES / 4;

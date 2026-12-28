@@ -2360,7 +2360,7 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    */
   public IndexCursor searchMoreLikeThis(final Set<RID> sourceRids, final MoreLikeThisConfig config, final WorkGuard guard) {
     // A bucket the caller may not read answers nothing: its matches are not the caller's, and its size is not either
-    return searchMoreLikeThis(isBucketReadable() ? List.of(this) : List.of(), sourceRids, config, guard);
+    return searchMoreLikeThis(isBucketReadable() ? List.of(this) : List.of(), sourceRids, config, guard, null);
   }
 
   /**
@@ -2369,9 +2369,11 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * per bucket made minDocFreq, maxDocFreqPercent, the TF-IDF ranking and maxQueryTerms depend on how the records are spread over
    * the buckets, as the BM25 statistics did before #5267 and the fuzzy expansions before #12478. The caller hands only the buckets
    * the user may read, so both counts are those of the documents the user may read.
+   *
+   * @param check told the terms selected, to hold a record read after the search to them (issue #16121), or null
    */
   static IndexCursor searchMoreLikeThis(final List<LSMTreeFullTextIndex> bucketIndexes, final Set<RID> sourceRids,
-      final MoreLikeThisConfig config, final WorkGuard guard) {
+      final MoreLikeThisConfig config, final WorkGuard guard, final MoreLikeThisRecordCheck check) {
     // Once on entry and once per term and bucket looked up, then every 1024 postings: a walk can be shorter than the interval
     guard.check();
     if (sourceRids == null)
@@ -2423,6 +2425,8 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
     final List<String> topTerms = new MoreLikeThisQueryBuilder(config).selectTopTerms(termFreqs, docFreqs, totalDocs);
     if (topTerms.isEmpty())
       return new TempIndexCursor(Collections.emptyList());
+    if (check != null)
+      check.add(bucketIndexes, topTerms);
 
     // Step 5: Execute OR query in every bucket and accumulate scores
     final Map<RID, Integer> scoreMap = new HashMap<>();

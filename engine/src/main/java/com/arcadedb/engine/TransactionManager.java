@@ -130,9 +130,12 @@ public class TransactionManager {
   private final AtomicLong                   vertexPageAppliesStarted = new AtomicLong();
   // Sequence of the bucket indexes bound to their type, and the number each of them took (#10588): what a transaction that began
   // before an index existed asks at its commit to know which indexes it owes entries to. Moved too by the registration of the
-  // listeners of a materialized view (#15582), which ask the same question of the transactions open across it
+  // listeners of a materialized view (#15582) and by a change of the partitioning of a type (#16118), which ask the same question of the
+  // transactions open across them
   private final AtomicLong                   indexRegistrationSequence = new AtomicLong();
   private final Map<String, Long>            indexRegisteredAt   = new ConcurrentHashMap<>();
+  // The number the last change of the partitioning of a type took from the sequence above (#16118)
+  private volatile long                      lastPartitioningChange;
   private final AtomicLong                   logFileCounter      = new AtomicLong();
   private final LockManager<Integer, Object> fileIdsLockManager  = new LockManager<>();
   private final AtomicLong                   statsPagesWritten   = new AtomicLong();
@@ -495,6 +498,25 @@ public class TransactionManager {
    */
   public long materializedViewListenersRegistered() {
     return indexRegistrationSequence.incrementAndGet();
+  }
+
+  /**
+   * Called when a type starts to map its records to its buckets in another way, under the schema's write lock (issue #16118). A
+   * transaction that created a record before this call placed it by the previous mapping, and checks at its commit that the record is
+   * where the new one looks for it (see {@code TransactionContext#refuseRecordsMisplacedByAPartitioningChange}). Shares the sequence
+   * of the index registrations for the reason {@link #materializedViewListenersRegistered} gives.
+   *
+   * @return the sequence the change took
+   */
+  public long partitioningChanged() {
+    final long sequence = indexRegistrationSequence.incrementAndGet();
+    lastPartitioningChange = sequence;
+    return sequence;
+  }
+
+  /** The sequence of the last {@link #partitioningChanged()} of any type, 0 when there was none since the database was opened. */
+  public long getLastPartitioningChange() {
+    return lastPartitioningChange;
   }
 
   /** Called when an index is renamed (a type rename, a vector index compaction): the registration goes with it. */

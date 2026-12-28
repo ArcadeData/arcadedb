@@ -153,7 +153,7 @@ final class IndexBuildCallerChanges {
    * The engine reads it to index it and hands it to nobody, so neither a permission is asked nor a listener is told: who commits may
    * not read what the body of a trigger wrote.
    */
-  private static Document readDocument(final DatabaseInternal database, final TransactionContext tx, final RID rid) {
+  static Document readDocument(final DatabaseInternal database, final TransactionContext tx, final RID rid) {
     if (tx != null) {
       final Record written = tx.getWrittenRecord(rid);
       if (written instanceof Document document)

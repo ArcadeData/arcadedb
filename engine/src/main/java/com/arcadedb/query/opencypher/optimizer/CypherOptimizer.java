@@ -249,7 +249,7 @@ public class CypherOptimizer {
   public static CypherOptimizer forSegment(final DatabaseInternal database, final CypherStatement statement,
       final MatchSegment segment, final Map<String, Object> parameters, final boolean readsViews) {
     final List<MatchClause> matches = statement.getMatchClauses();
-    final boolean whole = !segment.readsInputRows() && matches != null && segment.matches().size() == matches.size();
+    final boolean whole = !segment.readsInputRows() && !segment.isOptional() && matches != null && segment.matches().size() == matches.size();
     return new CypherOptimizer(database, statement, parameters, whole ? null : segment, readsViews);
   }
 
@@ -266,12 +266,15 @@ public class CypherOptimizer {
       plan.setEstimatedForItsUser(statisticsProvider.isEstimatedForItsUser());
     if (plan != null && !statement.isReadOnly())
       readRangesFirstWhereWritten(plan.getRootOperator(), CypherEagernessAnalyzer.ofPropertyWrites(statement.getClausesInOrder()));
-    if (plan != null && segment != null && segment.seeded())
+    if (plan != null && segment != null && (segment.seeded() || segment.isOptional() && segment.readsInputRows()))
       keepJoinTables(plan.getRootOperator());
     return plan;
   }
 
-  /** The plan of a subquery body runs again for every row of the enclosing statement: its hash joins keep their tables (#15593). */
+  /**
+   * The plan of a subquery body runs again for every row of the enclosing statement, and the one of an OPTIONAL MATCH for every part of
+   * its input rows: its hash joins keep their tables (#15593).
+   */
   private static void keepJoinTables(final PhysicalOperator operator) {
     if (operator == null)
       return;
@@ -1461,7 +1464,7 @@ public class CypherOptimizer {
    */
   private LogicalPlan buildLogicalPlan() {
     // Extract nodes, relationships, filters, and returns from AST
-    return segment == null ? LogicalPlan.fromAST(statement) : LogicalPlan.fromMatches(statement, segment.matches());
+    return segment == null ? LogicalPlan.fromAST(statement) : LogicalPlan.fromMatches(statement, segment.matches(), segment.firstClause());
   }
 
   /**
@@ -1538,14 +1541,19 @@ public class CypherOptimizer {
         && !returnClause.hasAggregations() && !returnClause.isDistinct();
   }
 
+  /** A name for an anonymous relationship that no query can write and no other segment of the statement makes up. */
+  private String anonymousEdge(final Object id) {
+    return segment == null ? "  anon_e_" + id : "  anon_e_" + segment.firstClause() + "_" + id;
+  }
+
   /**
    * The name a plan that starts from a relationship binds it to: its own, or for an anonymous one a name no query can write, when a
    * later hop of its clause must not use the relationship again, and null when none could (#15593).
    */
-  private static String seededVariable(final LogicalRelationship rel, final Set<LogicalRelationship> needsEdgeTracking) {
+  private String seededVariable(final LogicalRelationship rel, final Set<LogicalRelationship> needsEdgeTracking) {
     if (rel.getVariable() != null && !rel.getVariable().isEmpty())
       return rel.getVariable();
-    return needsEdgeTracking.contains(rel) ? "  anon_e_seed" : null;
+    return needsEdgeTracking.contains(rel) ? anonymousEdge("seed") : null;
   }
 
   /** The property map of a hop whose plan starts from the relationship, which that start tests itself; null for none (#15593). */
@@ -2094,7 +2102,7 @@ public class CypherOptimizer {
           if (segment == null && rowOrderIsInvisible(statement))
             seekOrWalk = createSeekOrWalkOperator(logicalPlan, rel, currentOp, farSeek, farKeys, boundVariables,
                 sameClausePreceding, needsEdgeTracking.contains(rel), edgeIsMaterialized, gavTracked.get(rel),
-                anonymousTracked ? "  anon_e_" + (syntheticEdgeCounter[0]++) : null);
+                anonymousTracked ? anonymousEdge(syntheticEdgeCounter[0]++) : null);
         } else if (farSeek != null) {
           final PhysicalOperator seek = createAnchorOperator(farSeek);
           currentOp = new CartesianProduct(currentOp, seek, currentOp.getEstimatedCost() + seek.getEstimatedCost(),
@@ -2113,7 +2121,7 @@ public class CypherOptimizer {
         if ((rel.getVariable() == null || rel.getVariable().isEmpty())
             && needsEdgeTracking.contains(rel)
             && currentOp instanceof VarLengthExpand expand) {
-          final String synVar = "  anon_e_" + (syntheticEdgeCounter[0]++);
+          final String synVar = anonymousEdge(syntheticEdgeCounter[0]++);
           expand.setEdgeTrackingVar(synVar);
           relVarsPerClause
               .computeIfAbsent(rel.getClauseIndex(), k -> new HashSet<>())
@@ -2130,7 +2138,7 @@ public class CypherOptimizer {
         // Must run before anything wraps currentOp.
         if ((rel.getVariable() == null || rel.getVariable().isEmpty())
             && needsEdgeTracking.contains(rel)) {
-          final String synVar = "  anon_e_" + (syntheticEdgeCounter[0]++);
+          final String synVar = anonymousEdge(syntheticEdgeCounter[0]++);
           if (currentOp instanceof ExpandInto expandInto)
             expandInto.setEdgeTrackingVar(synVar);
           else if (currentOp instanceof GAVExpandInto gavExpandInto)
@@ -2147,7 +2155,7 @@ public class CypherOptimizer {
         // Must run before addTargetLabelFilter wraps currentOp.
         if ((rel.getVariable() == null || rel.getVariable().isEmpty())
             && needsEdgeTracking.contains(rel)) {
-          final String synVar = "  anon_e_" + (syntheticEdgeCounter[0]++);
+          final String synVar = anonymousEdge(syntheticEdgeCounter[0]++);
           if (currentOp instanceof ExpandAll expand)
             expand.setEdgeTrackingVar(synVar);
           else if (currentOp instanceof GAVExpandAll gavExpand)
@@ -2269,7 +2277,7 @@ public class CypherOptimizer {
         direction, reverseResultPath, relationship.getPathMode());
     // The hop's ends as written, whichever of them the plan starts from: the rule is the same in both directions. It holds for a
     // statement that is one MATCH and its RETURN, which the body of a subquery may be too: its row binds the ends or nothing (#15593)
-    final boolean distinctEndpoints = (segment == null || segment.seeded()) && VariableLengthDistinctEndpoints.applies(statement, null, relationship.getPattern(),
+    final boolean distinctEndpoints = (segment == null || segment.seeded() && !segment.isOptional()) && VariableLengthDistinctEndpoints.applies(statement, null, relationship.getPattern(),
         relationship.getSourceVariable(), relationship.getTargetVariable(), relationship.getPathVariable());
 
     // A reachability search the view can answer alone walks its adjacency instead of the edge lists (issue #10548)

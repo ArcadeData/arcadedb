@@ -478,7 +478,7 @@ class DecimalDoubleBoundTest extends TestHelper {
     createHashTypes();
     final Object[] parameters = { "p", 0.3d, "q", 0.5d, "l", List.of(0.3d, 0.5d), "mixed", List.of(new BigDecimal("0.5"), 0.3d), "f", 0.1f, "one", 1 };
     SoftAssertions.assertSoftly(softly -> {
-      // the optimizer, then the steps, which an OPTIONAL MATCH and a CALL subquery in front keep
+      // the optimizer, also for an OPTIONAL MATCH, then the steps, which a CALL subquery in front keeps
       for (final String prefix : new String[] { "", "OPTIONAL ", "CALL { RETURN 1 AS one } " })
         for (final String pattern : new String[] { "(n:%s {m: 0.3})", "(n:%s {m: $p})", "(n:%s) WHERE n.m = 0.3", "(n:%s) WHERE n.m = $p",
             "(n:%s) WHERE $p = n.m", "(n:%s) WHERE n.m IN [0.3]", "(n:%s) WHERE n.m IN [0.3, 0.5]", "(n:%s) WHERE n.m IN $l",
@@ -531,7 +531,12 @@ class DecimalDoubleBoundTest extends TestHelper {
     // the plan is cached: what one execution read is not what the next one does
     assertThat(cypherProfile(query, "p", new BigDecimal("0.3"))).doesNotContain("NodeByLabelScan");
 
-    final String steps = "OPTIONAL MATCH (n:HU {m: $p}) RETURN n.id AS id";
+    final String optional = "OPTIONAL MATCH (n:HU {m: $p}) RETURN n.id AS id";
+    assertThat(cypherProfile(optional, "p", new BigDecimal("0.3"))).contains("NodeIndexSeek(n:HU)").doesNotContain("NodeByLabelScan");
+    assertThat(cypherProfile(optional, "p", 0.3d)).contains(scanned);
+
+    // the steps, which a path variable keeps
+    final String steps = "OPTIONAL MATCH z = (n:HU {m: $p}) RETURN n.id AS id";
     assertThat(cypherProfile(steps, "p", new BigDecimal("0.3"))).contains("HU[m]");
     assertThat(cypherProfile(steps, "p", 0.3d)).doesNotContain("HU[m]");
   }
