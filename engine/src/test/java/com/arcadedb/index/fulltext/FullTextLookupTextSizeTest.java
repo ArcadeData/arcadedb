@@ -90,6 +90,34 @@ class FullTextLookupTextSizeTest extends TestHelper {
   }
 
   @Test
+  void everyConditionCountsWhenAnEarlierOneMatchesNothing() {
+    database.transaction(() -> {
+      for (final String type : new String[] { "MultiBM25", "MultiCLASSIC" }) {
+        final String query = "SELECT id FROM " + type + " WHERE title CONTAINSTEXT 'absent' AND body CONTAINSTEXT :body";
+        assertThat(ids(query, Map.of("body", "hello"))).as(type).isEmpty();
+        assertThatThrownBy(() -> ids(query, Map.of("body", "hello ".repeat(MAX + 1)))).as(type)
+            .isInstanceOf(FullTextQueryParseException.class).hasMessageContaining(REASON);
+      }
+    });
+  }
+
+  @Test
+  void wordsOfAPropertyValueCountWhateverItsAnalyzerMakesOfThem() {
+    database.transaction(() -> {
+      database.command("sql", "CREATE DOCUMENT TYPE Whole");
+      database.command("sql", "CREATE PROPERTY Whole.title STRING");
+      database.command("sql", "CREATE PROPERTY Whole.body STRING");
+      database.command("sql", "CREATE INDEX ON Whole (title, body) FULL_TEXT METADATA "
+          + "{\"title_analyzer\": \"org.apache.lucene.analysis.core.KeywordAnalyzer\"}");
+
+      final String query = "SELECT FROM Whole WHERE title CONTAINSTEXT :text";
+      assertThat(ids(query, Map.of("text", "\t" + "hello \n".repeat(MAX)))).isEmpty();
+      assertThatThrownBy(() -> ids(query, Map.of("text", "hello ".repeat(MAX + 1))))
+          .isInstanceOf(FullTextQueryParseException.class).hasMessageContaining(REASON);
+    });
+  }
+
+  @Test
   void searchIndexAcceptsALongPhraseAndRefusesAnOversizedText() {
     database.transaction(() -> {
       final String query = "SELECT id FROM SingleBM25 WHERE SEARCH_INDEX('SingleBM25[body]', :text) = true";

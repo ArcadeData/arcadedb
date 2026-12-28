@@ -516,23 +516,26 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * A word the key repeats is looked up once and counts as many times, so it adds to the score of a match what it always did.
    */
   public IndexCursor get(final Object[] keys, final int limit, final WorkGuard guard) {
-    return get(keys, limit, guard, new LookupBudget());
-  }
-
-  private IndexCursor get(final Object[] keys, final int limit, final WorkGuard guard, final LookupBudget budget) {
     guard.check();
     final List<Object[]> perProperty = splitPositionalKey(getPropertyNames(), keys);
-    if (perProperty != null)
-      return rankedCursor(intersectPerProperty(perProperty, key -> get(key, -1, guard, budget), guard), keys, limit, guard);
+    if (perProperty != null) {
+      // The size of all the texts together is checked before the first is looked up: the intersection stops at the first empty
+      // answer, and whether a lookup is refused must not depend on the records
+      final LookupBudget budget = new LookupBudget();
+      for (final Object[] key : perProperty)
+        getSimpleQueryTokenBoosts(key, budget);
+      return rankedCursor(intersectPerProperty(perProperty, key -> get(key, -1, guard), guard), keys, limit, guard);
+    }
 
     if (underlyingIndex.isStoreTermFrequency())
-      return getBM25(keys, limit, guard, budget);
+      return getBM25(keys, limit, guard);
 
     final HashMap<RID, AtomicInteger> scoreMap = new HashMap<>();
 
     // Parse query text to handle field-specific terms (field:term), keeping each stored key once with the number of times the
     // query asks for it
     final Map<String, int[]> lookups = new LinkedHashMap<>();
+    final LookupBudget budget = new LookupBudget();
     for (final QueryTerm term : queryTerms(keys, budget)) {
       // Analyze the term value, with the property's own analyzer when the term is qualified to one that has it (issue #12163)
       final List<String> keywords = analyzeQueryTerm(term, budget);
@@ -731,8 +734,8 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * token's posting list twice (count df, then accumulate) - {@code 2*T} posting scans for a {@code T}-term query. The SQL
    * {@code SEARCH_INDEX} path is single-pass; prefer it for large or many-term queries.
    */
-  private IndexCursor getBM25(final Object[] keys, final int limit, final WorkGuard guard, final LookupBudget budget) {
-    final Map<String, Float> tokenBoosts = getSimpleQueryTokenBoosts(keys, budget);
+  private IndexCursor getBM25(final Object[] keys, final int limit, final WorkGuard guard) {
+    final Map<String, Float> tokenBoosts = getSimpleQueryTokenBoosts(keys);
 
     // The no-candidate path streams each token's postings twice (df + accumulate). Log at FINE for a multi-term query so an
     // operator debugging a slow direct get() can see it doing 2*T scans and switch to SEARCH_INDEX. FINE keeps normal runs quiet.
@@ -1397,9 +1400,25 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
 
   /** The terms of a direct-lookup key: a positional {@link PropertyValue} whole, a query text as {@link #parseQueryTerms} parses it. */
   private List<QueryTerm> queryTerms(final Object[] keys, final LookupBudget budget) {
-    if (keys.length == 1 && keys[0] instanceof final PropertyValue propertyValue)
+    if (keys.length == 1 && keys[0] instanceof final PropertyValue propertyValue) {
+      // Analyzed whole, but its words count as those of any text
+      chargeWords(propertyValue.value(), budget);
       return List.of(new QueryTerm(propertyValue.property(), propertyValue.value()));
+    }
     return parseQueryTerms(keys.length > 0 && keys[0] != null ? keys[0].toString() : "", budget);
+  }
+
+  /** Counts the words of {@code text}, separated as {@link #parseQueryTerms} separates them, without splitting it. */
+  private static void chargeWords(final String text, final LookupBudget budget) {
+    boolean inWord = false;
+    for (int i = 0, length = text.length(); i < length; i++) {
+      final char c = text.charAt(i);
+      // the characters of the \s of a regular expression
+      final boolean space = c == ' ' || c >= '\t' && c <= '\r';
+      if (!space && !inWord && --budget.words < 0)
+        throw tooLongQueryText();
+      inWord = !space;
+    }
   }
 
   /**
