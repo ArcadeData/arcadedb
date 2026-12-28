@@ -1112,8 +1112,8 @@ class CypherDeletedEntityRegressionTest {
     @Test
     void anOptionalMatchOfAnIndexedPropertySkipsAVertexDeletedAfterTheIndexAnswered() {
       populate("p");
-      // an OPTIONAL MATCH is not planned by the cost-based optimizer: its MATCH NODE step reads the index itself
-      final String query = "OPTIONAL MATCH (n:L {p: 7}) RETURN n.id AS id";
+      // a path variable is not planned by the cost-based optimizer: its MATCH NODE step reads the index itself
+      final String query = "OPTIONAL MATCH z = (n:L {p: 7}) RETURN n.id AS id";
 
       assertThat(plan(query)).contains("MATCH NODE (n:L)").contains("[index: L[p]]");
       assertSkipsTheDeleted(readDeletingMidway(query));

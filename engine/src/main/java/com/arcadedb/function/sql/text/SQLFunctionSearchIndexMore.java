@@ -23,19 +23,14 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.InvalidArgumentException;
-import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.index.Index;
-import com.arcadedb.index.IndexCursor;
-import com.arcadedb.index.IndexCursorEntry;
-import com.arcadedb.index.TempIndexCursor;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.FullTextSearch;
 import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
 import com.arcadedb.index.fulltext.MoreLikeThisConfig;
 import com.arcadedb.query.sql.executor.CommandContext;
-import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.function.sql.FunctionOptions;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
 import com.arcadedb.schema.MultiTypeIndexes;
@@ -123,12 +118,9 @@ public class SQLFunctionSearchIndexMore extends SQLFunctionAbstract {
     final String cacheKey = "search_index_more:" + indexName + ":" + sourceRids + ":" + config.hashCode();
 
     // Try to get cached results
-    @SuppressWarnings("unchecked")
-    Map<RID, float[]> allResults = (Map<RID, float[]>) iContext.getCachedValue(cacheKey);
+    MoreLikeThisFunctionSearch search = (MoreLikeThisFunctionSearch) iContext.getCachedValue(cacheKey);
 
-    if (allResults == null) {
-      allResults = new HashMap<>();
-
+    if (search == null) {
       final Database database = iContext.getDatabase();
       final Schema schema = database.getSchema();
       // The name of a full-text index over several labels (issue #11137) designates the per-type indexes it spans. An index name is
@@ -166,70 +158,11 @@ public class SQLFunctionSearchIndexMore extends SQLFunctionAbstract {
         typeIndexes.add(typeIndex);
       }
 
-      // Validate source RIDs exist
-      for (final RID rid : sourceRids) {
-        if (!database.existsRecord(rid))
-          throw new RecordNotFoundException("Record " + rid + " not found", rid);
-      }
-
-      // Execute MLT search on each type index, its terms selected once from the statistics of all its buckets (#14748), stopping
-      // when the statement is terminated or past its deadline (#9894)
-      final WorkGuard guard = WorkGuard.forCommandDeadline(iContext);
-      float maxScore = 0f;
-
-      for (final TypeIndex typeIndex : typeIndexes) {
-        try (final IndexCursor cursor = FullTextSearch.searchMoreLikeThis(typeIndex, sourceRids, config, guard)) {
-          while (cursor.hasNext()) {
-            final Identifiable match = cursor.next();
-            final float score = (float) cursor.getScore();
-
-            allResults.compute(match.getIdentity(), (k, v) -> {
-              if (v == null) return new float[] { score, 0f };
-              v[0] += score;
-              return v;
-            });
-
-            if (score > maxScore)
-              maxScore = score;
-          }
-        }
-      }
-
-      // Normalize scores to 0.0-1.0 for $similarity
-      if (maxScore > 0f) {
-        for (final float[] scoreAndSim : allResults.values()) {
-          scoreAndSim[1] = scoreAndSim[0] / maxScore;
-        }
-      }
-
-      iContext.setCachedValue(cacheKey, allResults);
+      search = new MoreLikeThisFunctionSearch(typeIndexes, sourceRids, config, iContext);
+      iContext.setCachedValue(cacheKey, search);
     }
 
-    // Check if current record matches
-    if (iCurrentRecord != null) {
-      final RID rid = iCurrentRecord.getIdentity();
-      final boolean matches = allResults.containsKey(rid);
-
-      if (matches) {
-        final float[] scoreAndSim = allResults.get(rid);
-        iContext.setVariable("$score", scoreAndSim[0]);
-        iContext.setVariable("$similarity", scoreAndSim[1]);
-      } else {
-        iContext.setVariable("$score", 0f);
-        iContext.setVariable("$similarity", 0f);
-      }
-
-      return matches;
-    }
-
-    // Return cursor with all results
-    final List<IndexCursorEntry> entries = new ArrayList<>();
-    for (final Map.Entry<RID, float[]> entry : allResults.entrySet()) {
-      entries.add(new IndexCursorEntry(new Object[] {}, entry.getKey(), (int) entry.getValue()[0]));
-    }
-    entries.sort((a, b) -> Integer.compare(b.score, a.score));
-
-    return new TempIndexCursor(entries);
+    return search.evaluate(iCurrentRecord, iContext);
   }
 
   private Set<RID> parseSourceRIDs(final Object sourceRIDsParam) {

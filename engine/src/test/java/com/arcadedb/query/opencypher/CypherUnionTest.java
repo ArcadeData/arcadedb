@@ -23,6 +23,8 @@ import com.arcadedb.database.BaseRecord;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.ImmutableDocument;
+import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -925,6 +927,274 @@ class CypherUnionTest {
         return elements.toString();
       }
       return String.valueOf(value);
+    }
+  }
+
+  /**
+   * Issue #16124: a row of an earlier branch answers the nodes and relationships that branch wrote as it returned them, whatever a
+   * later branch writes to them. The row used to hold the working copy of the transaction, which the later write changed.
+   */
+  @Nested
+  class Issue16124RowsHoldingWhatTheirBranchWrote {
+    private static final String STEPS    = "CALL { RETURN 1 AS one } ";
+    private static final String SET_NODE = "MATCH (d:A) SET d.v = -1 RETURN 1 AS i";
+    private static final String SET_EDGE = "MATCH ()-[r:R]->() SET r.w = -1 RETURN 1 AS i";
+    private static final String NODE     = "{id=5, v=1}";
+
+    private Database database;
+
+    @BeforeEach
+    void setUp() {
+      final DatabaseFactory factory = new DatabaseFactory("./target/databases/testissue16124");
+      if (factory.exists())
+        factory.open().drop();
+      database = factory.create();
+      database.command("sql", "CREATE VERTEX TYPE A").close();
+      database.command("sql", "CREATE EDGE TYPE R").close();
+      database.transaction(() -> {
+        database.command("opencypher", "UNWIND range(4, 6) AS k CREATE (:A {id: k, v: k * 10})").close();
+        database.command("opencypher", "MATCH (a:A), (b:A) WHERE b.id = a.id + 1 CREATE (a)-[:R {w: a.id}]->(b)").close();
+      });
+    }
+
+    @AfterEach
+    void tearDown() {
+      if (database != null) {
+        database.drop();
+        database = null;
+      }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "MATCH (n:A {id: 5}) SET n.v = 1 RETURN n AS i",
+        "MATCH (n:A {id: 5}) SET n = {id: 5, v: 1} RETURN n AS i",
+        "MATCH (a:A)-[:R]->(n) WHERE n.id = 5 SET n.v = 1 RETURN n AS i",
+        "MERGE (n:A {id: 5}) ON MATCH SET n.v = 1 RETURN n AS i",
+        "MERGE (n:A {id: 5, v: 1}) RETURN n AS i",
+        "CREATE (n:A {id: 5, v: 1}) RETURN n AS i",
+        "CREATE (n:A {id: 5}) SET n.v = 1 RETURN n AS i",
+        "MATCH (n:A {id: 5}) FOREACH (x IN [1] | SET n.v = x) RETURN n AS i",
+        "MATCH (n:A {id: 5}) SET n.v = 1 RETURN collect(n) AS i",
+        "MATCH (n:A {id: 5}) SET n.v = 1 RETURN {node: n} AS i",
+        "MATCH (n:A {id: 5}) SET n.v = 1 RETURN {x: [1, 2], nested: [[n], {node: n}]} AS i",
+        "MATCH (n:A {id: 5}) SET n.v = 1 WITH collect(n) AS ns UNWIND range(1, 250) AS x RETURN {x: x, ns: ns} AS i",
+        "MATCH p = (n:A {id: 5})-[:R]->() SET n.v = 1 RETURN p AS i",
+        "MATCH p = (n:A {id: 5})-[:R]->() SET n.v = 1 RETURN [p] AS i",
+        "MATCH (n:A {id: 5}) SET n.v = 1 RETURN n AS i UNION ALL RETURN 2 AS i",
+        "{ MATCH (n:A {id: 5}) SET n.v = 1 RETURN n AS i UNION ALL RETURN 2 AS i }" })
+    void answersTheNodeItWrote(final String branch) {
+      for (final String write : List.of(SET_NODE, "MATCH (d:A) REMOVE d.v RETURN 1 AS i", "MATCH (d:A) SET d = {id: 0} RETURN 1 AS i",
+          "MATCH (d:A {id: 5}) DETACH DELETE d RETURN 1 AS i", "MERGE (d:A {id: 5}) ON MATCH SET d.v = -1 RETURN 1 AS i"))
+        assertAnswers(branch, write, NODE);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "MATCH (:A {id: 5})-[r:R]->() SET r.w = 1 RETURN r AS i",
+        "MATCH (:A {id: 5})-[r:R]->() SET r.w = 1 RETURN {rels: [r]} AS i",
+        "MATCH p = (:A {id: 5})-[r:R]->() SET r.w = 1 RETURN p AS i",
+        "MATCH (a:A {id: 5}), (b:A {id: 6}) CREATE (a)-[r:R {w: 1}]->(b) RETURN r AS i" })
+    void answersTheRelationshipItWrote(final String branch) {
+      for (final String write : List.of(SET_EDGE, "MATCH ()-[r:R]->() REMOVE r.w RETURN 1 AS i", "MATCH ()-[r:R]->() DELETE r RETURN 1 AS i"))
+        assertAnswers(branch, write, "{w=1}");
+    }
+
+    @Test
+    void answersTheNodeAPropertyWasRemovedFrom() {
+      assertAnswers("MATCH (n:A {id: 5}) REMOVE n.v RETURN n AS i", SET_NODE, "{id=5}");
+    }
+
+    /** A UNION tells the rows apart by node, as before: the two branches answer one row, the one the first branch returned. */
+    @Test
+    void theSameNodeOfTwoWritingBranchesIsOneRowOfAUnion() {
+      final String union = "MATCH (n:A {id: 5}) SET n.v = 1 RETURN n AS i UNION MATCH (n:A {id: 5}) SET n.v = 2 RETURN n AS i";
+      for (final String statement : List.of(union, "PROFILE " + union, "CALL { " + union + " } RETURN i")) {
+        final List<Object> read = new ArrayList<>();
+        rollingBack(statement, read);
+        assertThat(read).as(statement).containsExactly(NODE);
+      }
+    }
+
+    /** Three branches write the node: each row answers what its own branch returned. */
+    @Test
+    void everyBranchAnswersItsOwnWrite() {
+      final String union = "MATCH (n:A {id: 5}) SET n.v = 1 RETURN n AS i UNION ALL MATCH (n:A {id: 5}) SET n.v = 2 RETURN n AS i"
+          + " UNION ALL MATCH (n:A {id: 5}) SET n.v = 3 RETURN n AS i";
+      for (final String statement : List.of(union, "PROFILE " + union, "CALL { " + union + " } RETURN i")) {
+        final List<Object> read = new ArrayList<>();
+        rollingBack(statement, read);
+        assertThat(read).as(statement).containsExactly(NODE, "{id=5, v=2}", "{id=5, v=3}");
+      }
+    }
+
+    @Test
+    void theRowsStayAsReturnedOnceCommittedAndTheLastWriteIsStored() {
+      final List<Object> kept = new ArrayList<>();
+      database.transaction(() -> kept.addAll(values("MATCH (n:A {id: 5}) SET n.v = 1 RETURN n AS i UNION ALL " + SET_NODE)));
+      assertThat(render(kept.getFirst())).isEqualTo(NODE);
+      assertThat(render(values("MATCH (n:A {id: 5}) RETURN n AS i"))).contains("{id=5, v=-1}");
+    }
+
+    /** The clauses after a CALL still see the same node: they write to it and walk from it as the transaction left it. */
+    @Test
+    void theClausesAfterTheCallReadAndWriteTheSameNode() {
+      final String call = "CALL { MATCH (n:A {id: 5}) SET n.v = 1 RETURN n UNION ALL MATCH (d:A {id: 5}) SET d.v = -1 "
+          + "CREATE (d)-[:R {w: 9}]->(:A {id: 9}) RETURN null AS n } WITH n WHERE n IS NOT NULL ";
+      database.transaction(() -> {
+        assertThat(values(call + "MATCH (n)-[r:R {w: 9}]->(m) RETURN m.id AS i")).containsExactly(9);
+        assertThat(values(call + "MATCH (m:A {id: 5}) RETURN m = n AS i")).containsExactly(true);
+      });
+      database.transaction(() -> assertThat(render(values(call + "SET n.x = 7 RETURN n AS i"))).contains("{id=5, v=-1, x=7}"));
+      assertThat(render(values("MATCH (n:A {id: 5}) RETURN n AS i"))).contains("{id=5, v=-1, x=7}");
+      database.transaction(() -> values(call + "DETACH DELETE n RETURN 1 AS i"));
+      assertThat(values("MATCH (n:A {id: 5}) RETURN n AS i")).isEmpty();
+    }
+
+    /** What the branch itself writes after a row belongs to it: the row answers the node as the branch left it, in a batch of rows or not. */
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "UNWIND range(1, 250) AS x CALL merge.node(['A'], {id: 5}, {}, {v: x}) YIELD node RETURN node AS i",
+        "UNWIND range(1, 250) AS x MATCH (n:A {id: 5}) SET n.v = x RETURN n AS i",
+        "UNWIND range(1, 250) AS x MERGE (n:A {id: 5}) ON MATCH SET n.v = x RETURN n AS i",
+        "UNWIND range(1, 250) AS x MATCH (n:A {id: 5}) FOREACH (y IN [x] | SET n.v = y) RETURN n AS i",
+        "UNWIND range(1, 250) AS x CALL (x) { MATCH (n:A {id: 5}) SET n.v = x RETURN n } RETURN n AS i",
+        "MATCH (n:A {id: 5}) UNWIND range(1, 250) AS x CALL (n, x) { SET n.v = x } RETURN n AS i",
+        "MATCH (n:A {id: 5}) UNWIND range(1, 250) AS x CALL (x) { MATCH (m:A {id: 5}) SET m.v = x } RETURN n AS i" })
+    void aRowAnswersWhatALaterRowOfItsOwnBranchWrote(final String branch) {
+      final String union = branch + " UNION ALL " + SET_NODE;
+      for (final String statement : List.of(union, "CALL { " + union + " } RETURN i", "UNWIND [1] AS k CALL (k) { " + union + " } RETURN i")) {
+        final List<Object> read = new ArrayList<>();
+        rollingBack(statement, read);
+        assertThat(read).as(statement).hasSize(253).startsWith("{id=5, v=250}").containsOnly("{id=5, v=250}", "1");
+      }
+    }
+
+    /** The body of a CALL runs once per outer row: what a later run writes is read by the clauses after it, as without the UNION (#16085). */
+    @Test
+    void theRowsOfAnEarlierRunReadWhatALaterRunWrote() {
+      final String body = "MATCH (n:A {id: 5}) SET n.v = k RETURN n AS i";
+      for (final String statement : List.of("UNWIND [1, 2] AS k CALL (k) { " + body + " } RETURN i",
+          "UNWIND [1, 2] AS k CALL (k) { " + body + " UNION ALL MATCH (d:A {id: 99}) SET d.v = -1 RETURN d AS i } RETURN i")) {
+        final List<Object> read = new ArrayList<>();
+        rollingBack(statement, read);
+        assertThat(read).as(statement).containsExactly("{id=5, v=2}", "{id=5, v=2}");
+      }
+    }
+
+    /** A record of a row can be written and deleted in a later transaction, as any record a statement answered. */
+    @Test
+    void aRecordOfARowIsWritableAfterTheCommit() {
+      final List<Object> kept = new ArrayList<>();
+      final String edges = "MATCH (:A {id: 5})-[r:R]->() SET r.w = 1 RETURN r AS i UNION ALL " + SET_EDGE;
+      database.transaction(() -> {
+        kept.add(values("MATCH (n:A {id: 5}) SET n.v = 1 RETURN n AS i UNION ALL " + SET_NODE).getFirst());
+        kept.add(values(edges).getFirst());
+      });
+      database.transaction(() -> kept.forEach(record -> ((Document) record).modify().set("x", 7).save()));
+      assertThat(render(values("MATCH (n:A {id: 5}) RETURN n AS i"))).contains("{id=5, v=-1, x=7}");
+      assertThat(render(values("MATCH (:A {id: 5})-[r:R]->() RETURN r AS i"))).contains("{w=-1, x=7}");
+
+      database.transaction(() -> {
+        kept.clear();
+        kept.add(values(edges).getFirst());
+        kept.add(values("CREATE (n:A {id: 50}) RETURN n AS i UNION ALL " + SET_NODE).getFirst());
+      });
+      database.transaction(() -> kept.forEach(record -> ((Document) record).delete()));
+      assertThat(values("MATCH (:A {id: 5})-[r:R]->() RETURN r AS i")).isEmpty();
+      assertThat(values("MATCH (n:A {id: 50}) RETURN n AS i")).isEmpty();
+    }
+
+    /** The value of an EXTERNAL property is stored in a record of its own, which a later branch rewrites or deletes. */
+    @Test
+    void answersTheExternalValueOfItsBranch() {
+      database.command("sql", "CREATE PROPERTY A.big STRING (EXTERNAL true)").close();
+      database.transaction(() -> database.command("opencypher", "MATCH (n:A {id: 5}) SET n.big = 'old'").close());
+      final String expected = "{big=new, id=5, v=50}";
+      for (final String write : List.of("MATCH (d:A {id: 5}) SET d.big = 'later' RETURN 1 AS i",
+          "MATCH (d:A {id: 5}) DETACH DELETE d RETURN 1 AS i")) {
+        assertAnswers("MATCH (n:A {id: 5}) SET n.big = 'new' RETURN n AS i", write, expected);
+        assertAnswers("MATCH (:A {id: 4})-[:R]->(n) RETURN n AS i", write, "{big=old, id=5, v=50}");
+        assertAnswers("CREATE (n:A {id: 5, v: 50, big: 'new'}) RETURN n AS i", write, expected);
+      }
+      final List<Object> kept = new ArrayList<>();
+      database.transaction(() -> {
+        kept.addAll(values("CREATE (n:A {id: 7, big: 'new'}) RETURN n AS i UNION ALL MATCH (d:A {id: 7}) SET d.big = 'later' RETURN 1 AS i"));
+        kept.addAll(values("MATCH (:A {id: 4})-[:R]->(n) RETURN n AS i UNION ALL MATCH (d:A {id: 5}) SET d.big = 'later' RETURN 1 AS i"));
+      });
+      assertThat(render(kept.getFirst())).isEqualTo("{big=new, id=7}");
+      assertThat(render(kept.get(2))).isEqualTo("{big=old, id=5, v=50}");
+    }
+
+    /** The values keep the type the node answers them with outside a UNION. */
+    @Test
+    void theValuesKeepTheirTypes() {
+      final String branch = "CREATE (n:A {id: 60, d: date('2026-12-27'), t: datetime('2026-12-27T10:11:12.123456789+02:00'), "
+          + "l: localdatetime('2026-12-27T10:11:12.123456789'), h: time('10:11:12.5+01:00'), p: duration('P1M2DT3S'), f: 1.5, b: true, "
+          + "s: 'x', a: [1, 2.5, 'y'], g: point({x: 1, y: 2})}) RETURN n AS i";
+      database.begin();
+      try {
+        final Document alone = (Document) values(branch).getFirst();
+        final Document held = (Document) values(branch + " UNION ALL MATCH (d:A {id: 4}) SET d.v = -1 RETURN 1 AS i").getFirst();
+        assertThat(held).isInstanceOf(ImmutableDocument.class);
+        for (final String name : alone.getPropertyNames()) {
+          assertThat(held.get(name)).as(name).isEqualTo(alone.get(name));
+          assertThat(held.get(name).getClass()).as(name).isEqualTo(alone.get(name).getClass());
+        }
+      } finally {
+        database.rollback();
+      }
+    }
+
+    /** Only the rows a later write can change are copied, and a node consecutive rows hold is copied once. */
+    @Test
+    void copiesOnlyWhatALaterBranchCanWrite() {
+      database.transaction(() -> {
+        final List<Object> last = values("MATCH (d:A {id: 4}) SET d.v = 0 RETURN 1 AS i UNION ALL MATCH (n:A {id: 5}) SET n.v = 1 RETURN n AS i");
+        assertThat(last.get(1)).isInstanceOf(MutableDocument.class);
+        final List<Object> rows = values("MATCH (n:A {id: 5}) SET n.v = 1 WITH n UNWIND [1, 2] AS x RETURN n AS i UNION ALL " + SET_NODE);
+        assertThat(rows.getFirst()).isInstanceOf(ImmutableDocument.class).isSameAs(rows.get(1));
+      });
+    }
+
+    private void assertAnswers(final String branch, final String write, final String expected) {
+      for (final String union : List.of(" UNION ALL ", " UNION ")) {
+        if (union.equals(" UNION ") && branch.contains("UNION ALL") && !branch.startsWith("{"))
+          continue;
+        for (final String start : branch.startsWith("{") ? List.of("") : List.of("", STEPS)) {
+          final String statement = start + branch + union + write;
+          for (final String run : List.of(statement, "PROFILE " + statement, "CALL { " + statement + " } RETURN i",
+              "UNWIND [1] AS k CALL (k) { " + statement + " } RETURN i")) {
+            final List<Object> read = new ArrayList<>();
+            assertThatCode(() -> rollingBack(run, read)).as(run).doesNotThrowAnyException();
+            assertThat(render(read)).as(run).contains(expected);
+          }
+        }
+      }
+    }
+
+    /** Runs the statement to its end and only then reads what its rows hold, in the same transaction. */
+    private void rollingBack(final String statement, final List<Object> read) {
+      database.begin();
+      try {
+        for (final Object value : values(statement))
+          read.add(render(value));
+      } finally {
+        database.rollback();
+      }
+    }
+
+    private List<Object> values(final String statement) {
+      try (final ResultSet rs = database.command("opencypher", statement)) {
+        final List<Object> values = new ArrayList<>();
+        while (rs.hasNext())
+          values.add(rs.next().getProperty("i"));
+        return values;
+      }
+    }
+
+    private static String render(final Object value) {
+      return Issue16027RowsOfAnEarlierBranch.render(value);
     }
   }
 }

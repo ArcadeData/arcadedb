@@ -42,6 +42,12 @@ import java.util.NoSuchElementException;
  * {@link #execute} takes them from there.
  */
 public class InputRows extends AbstractPhysicalOperator {
+  /**
+   * The name an input row of an {@code OPTIONAL MATCH} holds its place in the input under, so that the rows made of it tell which one
+   * they are a match of (#15593). It starts with blanks, as every name the planner makes up does, and never leaves the clause.
+   */
+  public static final String ROW_NUMBER = "  __input_row";
+
   private static final String KEY_PREFIX = "cypher.inputRows.";
   /**
    * The rows a segment whose pattern holds no node of the input is costed for (#15778): nothing before it has an estimate to hand on,

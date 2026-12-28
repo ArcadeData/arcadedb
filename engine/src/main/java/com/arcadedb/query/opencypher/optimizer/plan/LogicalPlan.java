@@ -85,6 +85,8 @@ public class LogicalPlan {
   private final Set<String> mixedLabelDisjunctions = new HashSet<>();
   private final ReturnClause returnClause;
   private int anonNodeCounter = 0;
+  /** Its rows hold the names of the segments before it, so no two segments of a statement may make up the same one. */
+  private String anonNodePrefix = "  __anon";
 
   private LogicalPlan(final CypherStatement statement, final List<MatchClause> matchClauses, final boolean wholeStatement) {
     this.statement = statement;
@@ -141,9 +143,13 @@ public class LogicalPlan {
    *
    * @param statement the statement the clauses are part of
    * @param matches   the clauses
+   * @param firstClause the position of the first of them in the statement, which tells the made-up names of its anonymous nodes from
+   *                    those of the other segments
    */
-  public static LogicalPlan fromMatches(final CypherStatement statement, final List<MatchClause> matches) {
-    return build(new LogicalPlan(statement, matches, false));
+  public static LogicalPlan fromMatches(final CypherStatement statement, final List<MatchClause> matches, final int firstClause) {
+    final LogicalPlan plan = new LogicalPlan(statement, matches, false);
+    plan.anonNodePrefix = "  __anon" + firstClause + "_";
+    return build(plan);
   }
 
   private static LogicalPlan build(final LogicalPlan plan) {
@@ -197,7 +203,7 @@ public class LogicalPlan {
     for (int i = 0; i < nodePatterns.size(); i++) {
       final NodePattern np = nodePatterns.get(i);
       final String variable = np.getVariable();
-      nodeVars[i] = variable != null ? variable : "  __anon" + anonNodeCounter++;
+      nodeVars[i] = variable != null ? variable : anonNodePrefix + anonNodeCounter++;
 
       namesOnlyNewNodes &= !patternNodes.containsKey(nodeVars[i]);
       final LogicalNode merged = mergeOccurrence(patternNodes.get(nodeVars[i]), nodeVars[i], np);

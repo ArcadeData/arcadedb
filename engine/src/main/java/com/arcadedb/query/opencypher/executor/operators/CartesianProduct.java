@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.executor.operators;
 
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
+import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
@@ -240,6 +241,11 @@ public class CartesianProduct extends AbstractPhysicalOperator {
 
   @Override
   public ResultSet execute(final CommandContext context, final int nRecords) {
+    return execute(context, nRecords, null);
+  }
+
+  /** The pairs {@code condition} holds for, all of them when it is null: the filter above the product, tested without a row per pair. */
+  ResultSet execute(final CommandContext context, final int nRecords, final BooleanExpression condition) {
     // A cartesian product emits |right| rows per left row without touching a source, so guarding the scans
     // below it bounds nothing here: the check has to be on the row this operator itself produces (issue #6266).
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
@@ -255,6 +261,8 @@ public class CartesianProduct extends AbstractPhysicalOperator {
       private boolean finished = false;
       private boolean initialized = false;
       private Result pendingRight;
+      /** The current left row with the right row under test, for the condition. Handed out when it holds. */
+      private ResultInternal pair;
       /** Whether the buffer passed its budget: the right side is then streamed, and executed again for each left row. */
       private boolean overflowed = false;
       /** Whether the right side is streamed to the first left row, unbuffered: the planner knows the left side holds one row. */
@@ -279,6 +287,11 @@ public class CartesianProduct extends AbstractPhysicalOperator {
 
         final Result rightResult = pendingRight;
         pendingRight = null;
+        if (condition != null) {
+          final ResultInternal row = pair;
+          pair = null;
+          return row;
+        }
 
         // Merge left and right properties into one result: the two sides bind disjoint variables, so none is overwritten
         final ResultInternal merged = ResultInternal.copyBindings(currentLeft, 2);
@@ -293,7 +306,7 @@ public class CartesianProduct extends AbstractPhysicalOperator {
           Result candidate;
           while ((candidate = nextRight()) != null) {
             guard.check();
-            if (pairFilter == null || pairFilter.test(currentLeft, candidate)) {
+            if ((pairFilter == null || pairFilter.test(currentLeft, candidate)) && (condition == null || holds(candidate))) {
               pendingRight = candidate;
               return true;
             }
@@ -304,6 +317,7 @@ public class CartesianProduct extends AbstractPhysicalOperator {
             break;
           if (leftResults != null && leftResults.hasNext()) {
             currentLeft = leftResults.next();
+            pair = null;
             rightIndex = 0;
             if (streamingFirstLeftRow) {
               // A second left row the planner did not expect: the right side is executed again, and buffered from here on
@@ -320,6 +334,14 @@ public class CartesianProduct extends AbstractPhysicalOperator {
         // for a close() the consumer may never call. Same for the heap of the right rows (issue #8591).
         finish();
         return false;
+      }
+
+      /** The two sides bind disjoint names and every right row the same ones, so a pair that fails leaves its row to the next one. */
+      private boolean holds(final Result candidate) {
+        if (pair == null)
+          pair = ResultInternal.copyBindings(currentLeft, 2);
+        ResultInternal.addBindings(candidate, pair);
+        return Boolean.TRUE.equals(condition.evaluateTernary(pair, context));
       }
 
       /**

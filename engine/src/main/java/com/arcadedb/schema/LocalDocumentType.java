@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.ExistingRecordsCheck;
+import com.arcadedb.database.IndexMaintenanceReads;
 import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.MutableDocument;
@@ -42,6 +43,7 @@ import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.PageManager;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.Edge;
@@ -66,6 +68,7 @@ import java.util.function.Predicate;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -251,6 +254,13 @@ public class LocalDocumentType implements DocumentType {
   // threads pass the guard and call {@code schema.saveConfiguration()} twice. CAS guarantees
   // exactly one transition fires the save.
   private final AtomicBoolean                       needsRepartition                  = new AtomicBoolean(false);
+  // The sequence TransactionManager#partitioningChanged gave the last change of the way this type maps its records to its buckets
+  // (issue #16118), 0 when there was none since the type was loaded. Written under the schema's write lock
+  private volatile long                             partitioningChangeSequence;
+  // The repartitions running on this type, which lower needsRepartition when they end (issue #16118)
+  private final AtomicInteger                       repartitionsRunning               = new AtomicInteger();
+  // The commits in progress that were let through with a misplaced record because needsRepartition is raised (issue #16118)
+  private final AtomicInteger                       misplacedCommits                  = new AtomicInteger();
   // Throttle for the per-type query-time WARNING emitted when a query plan touches a type whose
   // {@code needsRepartition} is {@code true}. Same shape as the saturation throttles on
   // {@link com.arcadedb.query.QueryEngineManager} and
@@ -258,6 +268,8 @@ public class LocalDocumentType implements DocumentType {
   // 60-second window per type, initialised to 0L (not {@code Long.MIN_VALUE}) so the
   // {@code now - last} subtraction does not overflow on the first call.
   private static final long                         REPARTITION_WARN_INTERVAL_MS      = 60_000L;
+  /** How long a repartition waits for the commits it has to scan after, see {@link #beginRepartition()}. */
+  private static final long                         MISPLACED_COMMITS_TIMEOUT_MS      = 60_000L;
   private final AtomicLong                          lastRepartitionWarnMs             = new AtomicLong(0L);
   // Whether this type or a super type declares a property of a type that converts a stored String when read (issue
   // #8572), stamped with the schema's types serial it was computed at and answered only under it (issue #9997)
@@ -2883,6 +2895,107 @@ public class LocalDocumentType implements DocumentType {
   }
 
   /**
+   * Called where the mapping of the records to the buckets changes, under the schema's write lock. The transactions still open that
+   * created records of this type cannot be seen from here: each of them compares this at its commit (issue #16118).
+   */
+  private void partitioningChanged() {
+    partitioningChangeSequence = ((DatabaseInternal) schema.getDatabase()).getTransactionManager().partitioningChanged();
+  }
+
+  /** The sequence of the last change of the partitioning of this type, see {@code TransactionManager#partitioningChanged()}. */
+  public long getPartitioningChangeSequence() {
+    return partitioningChangeSequence;
+  }
+
+  /**
+   * Whether the record {@code rid}, created by the transaction of the calling thread, is where the partitioning of this type puts it
+   * now: always for a type that is not partitioned.
+   *
+   * @param queued the update of the record the commit is going to write, null when there is none: the record is then read from the pages
+   *               of the transaction, as the commit leaves it, and not from an object that can hold values never saved. No permission is
+   *               asked, because the record is given to nobody: who creates a record may not read it
+   */
+  public boolean isInItsBucket(final RID rid, final Document queued) {
+    if (!(bucketSelectionStrategy instanceof PartitionedBucketSelectionStrategy))
+      return true;
+    if (!bucketIds.contains(rid.getBucketId()))
+      return false;
+
+    final boolean[] inItsBucket = new boolean[1];
+    final DatabaseInternal database = (DatabaseInternal) schema.getDatabase();
+    IndexMaintenanceReads.runWithoutPermissions(database, () -> {
+      final Document record = queued != null ? queued : IndexBuildCallerChanges.readDocument(database, null, rid);
+      // The bucket can have moved here from another type, whose record this strategy knows nothing of
+      inItsBucket[0] = record == null || equals(record.getType()) && getBucketIdByRecord(record, false).getFileId() == rid.getBucketId();
+    });
+    return inItsBucket[0];
+  }
+
+  /**
+   * Asked by a commit that has a misplaced record, under the database read lock: it can go on while {@code needsRepartition} is raised,
+   * because no lookup is pruned, but not while a repartition runs, which lowers the flag at its end and can have passed the bucket
+   * already (issue #16118). One that is let through calls {@link #misplacedCommitEnded()} when its transaction ends.
+   */
+  public boolean admitMisplacedCommit() {
+    if (!needsRepartition.get() || repartitionsRunning.get() > 0)
+      return false;
+    misplacedCommits.incrementAndGet();
+    return true;
+  }
+
+  public void misplacedCommitEnded() {
+    misplacedCommits.decrementAndGet();
+  }
+
+  /**
+   * Starts a repartition of the records of this type. From here to {@link #endRepartition} no transaction commits a misplaced record,
+   * and the commits {@link #admitMisplacedCommit() let through} before are over when this returns: the scan that follows finds their
+   * records (issue #16118). To call outside a transaction.
+   *
+   * @return what {@link #completeRepartition} takes
+   */
+  public long beginRepartition() {
+    // Under the write lock, so a commit is either let through before, and counted, or finds the repartition running
+    final long sequence = ((DatabaseInternal) schema.getDatabase()).executeInWriteLock(() -> {
+      repartitionsRunning.incrementAndGet();
+      return partitioningChangeSequence;
+    });
+    try {
+      // Not under the lock: the commit of an HA leader goes on without it, and takes it again to end
+      final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(MISPLACED_COMMITS_TIMEOUT_MS);
+      while (misplacedCommits.get() > 0) {
+        if (System.nanoTime() - deadline >= 0)
+          throw new NeedRetryException("Cannot repartition type '" + name + "': " + misplacedCommits.get()
+              + " transaction(s) that wrote to it are still being committed. Please retry");
+        Thread.sleep(1);
+      }
+      return sequence;
+    } catch (final InterruptedException e) {
+      repartitionsRunning.decrementAndGet();
+      Thread.currentThread().interrupt();
+      throw new SchemaException("Interrupted while starting the repartition of type '" + name + "'", e);
+    } catch (final RuntimeException | Error e) {
+      repartitionsRunning.decrementAndGet();
+      throw e;
+    }
+  }
+
+  /**
+   * Lowers {@code needsRepartition} once the repartition moved every record it found to its bucket, unless the partitioning changed
+   * again since {@link #beginRepartition()} returned {@code sequence}: the records moved before that change are misplaced again.
+   */
+  public void completeRepartition(final long sequence) {
+    if (needsRepartition.get())
+      schema.<Boolean>recordFileChanges(
+          () -> partitioningChangeSequence == sequence && needsRepartition.compareAndSet(true, false));
+  }
+
+  /** Ends what {@link #beginRepartition()} started, whatever its outcome. */
+  public void endRepartition() {
+    repartitionsRunning.decrementAndGet();
+  }
+
+  /**
    * Throttled because the planner calls this on every prunable query against a stale type;
    * without throttling a single workload can produce thousands of duplicate WARNING lines/sec.
    */
@@ -2967,13 +3080,15 @@ public class LocalDocumentType implements DocumentType {
     // LocalSchema right after this call, and {@code hasAnyRecord()} would walk every bucket
     // and call {@code count()} (per-bucket I/O) producing a value that's about to be
     // overwritten anyway.
-    if (!schema.isReadingFromFile()
-        && selectionStrategy instanceof PartitionedBucketSelectionStrategy newPartitioned
-        && partitionShapeChanged(previous, newPartitioned)
-        && hasAnyRecord())
-      // The typed setter, so the flag moves the same way at every site that mutates it. Nested in the enclosing
-      // recording session, which saves it with the strategy.
-      setNeedsRepartition(true);
+    if (selectionStrategy instanceof PartitionedBucketSelectionStrategy newPartitioned
+        && partitionShapeChanged(previous, newPartitioned)) {
+      // Also on a load: a schema read again replaces the types under the transactions still open
+      partitioningChanged();
+      if (!schema.isReadingFromFile() && hasAnyRecord())
+        // The typed setter, so the flag moves the same way at every site that mutates it. Nested in the enclosing
+        // recording session, which saves it with the strategy.
+        setNeedsRepartition(true);
+    }
 
     return this;
   }
@@ -3841,9 +3956,8 @@ public class LocalDocumentType implements DocumentType {
     // there's nothing to repartition - flagging would prompt a no-op rebuild).
     // What a refused attach puts back, below: the detach that undoes it flags the type as an attach does
     final boolean needsRepartitionBefore = needsRepartition.get();
-    final boolean partitionedAndPopulated = bucketSelectionStrategy instanceof PartitionedBucketSelectionStrategy
-        && !buckets.isEmpty()
-        && hasAnyRecord();
+    final boolean partitioned = bucketSelectionStrategy instanceof PartitionedBucketSelectionStrategy && !buckets.isEmpty();
+    final boolean partitionedAndPopulated = partitioned && hasAnyRecord();
 
     buckets = CollectionUtils.addToUnmodifiableList(buckets, bucket);
     cachedPolymorphicBuckets = CollectionUtils.addToUnmodifiableList(cachedPolymorphicBuckets, bucket);
@@ -3864,6 +3978,8 @@ public class LocalDocumentType implements DocumentType {
 
     bucketSelectionStrategy.setType(this);
 
+    if (partitioned)
+      partitioningChanged();
     if (partitionedAndPopulated)
       // Use the typed setter so the schema-save-on-transition contract fires consistently with
       // every other site that mutates this flag (see setNeedsRepartition Javadoc).
@@ -4195,8 +4311,11 @@ public class LocalDocumentType implements DocumentType {
     // also invalidates the modulus. Skip on an empty type so a no-op rebuild isn't requested
     // and a needless schema save isn't triggered. Use the typed setter so the
     // schema-save-on-transition contract fires consistently (see setNeedsRepartition Javadoc).
-    if (bucketSelectionStrategy instanceof PartitionedBucketSelectionStrategy && hasAnyRecord())
-      setNeedsRepartition(true);
+    if (bucketSelectionStrategy instanceof PartitionedBucketSelectionStrategy) {
+      partitioningChanged();
+      if (hasAnyRecord())
+        setNeedsRepartition(true);
+    }
 
     buckets = CollectionUtils.removeFromUnmodifiableList(buckets, bucket);
     cachedPolymorphicBuckets = CollectionUtils.removeFromUnmodifiableList(cachedPolymorphicBuckets, bucket);

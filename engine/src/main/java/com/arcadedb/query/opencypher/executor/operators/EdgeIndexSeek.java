@@ -29,8 +29,8 @@ import com.arcadedb.schema.Schema;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * The anchor of a cost-based plan that starts from a relationship instead of a node (issue #11481): it seeks the index of the

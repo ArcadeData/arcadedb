@@ -336,6 +336,21 @@ class CypherMatchRelationshipFilterTest extends TestHelper {
     BothPaths.assertBothPathsAgree(database, query, PARAMETERS);
   }
 
+  /** An undirected hop meets a self-loop in both lists of its node. Tested in each, a random filter would keep three in four. */
+  @ParameterizedTest
+  @ValueSource(strings = { "rand() < 0.5", "rand() < 0.5 AND b.loop" })
+  void anUndirectedHopTestsASelfLoopOnce(final String filter) {
+    database.transaction(() -> {
+      for (int i = 0; i < 4000; i++) {
+        final MutableVertex vertex = database.newVertex("B").set("loop", true).save();
+        vertex.newEdge("L", vertex).save();
+      }
+    });
+    final String query = "MATCH (a:B)-[r:L WHERE " + filter + "]-(b) RETURN count(*) AS n";
+    assertThat(explain(query)).contains("ExpandAll");
+    assertThat(Integer.parseInt(rows(query).getFirst())).isBetween(1700, 2300);
+  }
+
   /** A name another hop binds may not be bound yet where the plan tests the filter: the steps keep the shape. */
   @Test
   void aFilterThatReadsAnotherHopKeepsTheSteps() {

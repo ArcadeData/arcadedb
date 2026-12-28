@@ -332,7 +332,7 @@ class CypherMatchPlanningRegressionTest {
 
       final String plan = profile(query);
       assertThat(plan).as(plan).doesNotContain("MATCH NODE (friend").contains("OPTIONAL MATCH");
-      assertThat(optionalSection(plan)).as(plan).contains("MATCH NODE (forum");
+      assertThat(optionalSection(plan)).as(plan).contains("InputRows(forum)");
 
       final List<String> rows = rows(query, "id", "postCount");
       assertThat(rows).isEqualTo(expectedPostCounts());
