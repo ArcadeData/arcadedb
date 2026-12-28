@@ -20,8 +20,11 @@ package com.arcadedb.function.sql.geo;
 
 import org.locationtech.jts.algorithm.LineIntersector;
 import org.locationtech.jts.algorithm.RobustLineIntersector;
+import org.locationtech.jts.geom.Coordinate;
+import org.locationtech.jts.geom.CoordinateArrays;
 import org.locationtech.jts.geom.Geometry;
 import org.locationtech.jts.geom.Polygonal;
+import org.locationtech.jts.noding.BasicSegmentString;
 import org.locationtech.jts.noding.MCIndexNoder;
 import org.locationtech.jts.noding.MCIndexSegmentSetMutualIntersector;
 import org.locationtech.jts.noding.SegmentIntersector;
@@ -47,13 +50,6 @@ final class GeometryComplexity {
   static final int MIN_LIMIT        = 100_000;
   static final int LIMIT_PER_VERTEX = 10;
 
-  /** A geometry over the limit. It is an {@link IllegalArgumentException} like any other value that is not a usable geometry. */
-  static final class TooComplexException extends IllegalArgumentException {
-    TooComplexException(final String message) {
-      super(message);
-    }
-  }
-
   private GeometryComplexity() {
   }
 
@@ -78,7 +74,7 @@ final class GeometryComplexity {
     final long limit = limit(vertices);
     if (pairs(vertices) <= limit)
       return;
-    checkSegments(SegmentStringUtil.extractBasicSegmentStrings(geometry), limit);
+    checkSegments(segmentStrings(geometry), limit);
   }
 
   private static void check(final List<Geometry> geometries) {
@@ -125,21 +121,31 @@ final class GeometryComplexity {
     final Counter counter = new Counter(limit, false);
     new MCIndexSegmentSetMutualIntersector(segmentStrings(a)).process(segmentStrings(b), counter);
     if (counter.isDone())
-      throw new TooComplexException(
+      throw new GeometryTooComplexException(
           "Geometries too complex to compare: the vertices of one lie inside the segments of the other more than " + limit
               + " times");
   }
 
-  private static void checkSegments(final List<?> segments, final long limit) {
+  private static void checkSegments(final List<SegmentString> segments, final long limit) {
     final Counter counter = new Counter(limit, true);
     new MCIndexNoder(counter).computeNodes(segments);
     if (counter.isDone())
-      throw new TooComplexException("Geometry too complex: its segments intersect each other more than " + limit + " times");
+      throw new GeometryTooComplexException("Geometry too complex: its segments intersect each other more than " + limit + " times");
   }
 
-  @SuppressWarnings("unchecked")
+  /**
+   * The lines and rings of a geometry, a point repeated in a row taken once: it adds no node, and the search below would
+   * otherwise compare every one of its empty segments with all the others.
+   */
   private static List<SegmentString> segmentStrings(final Geometry geometry) {
-    return (List<SegmentString>) SegmentStringUtil.extractBasicSegmentStrings(geometry);
+    final List<?> extracted = SegmentStringUtil.extractBasicSegmentStrings(geometry);
+    final List<SegmentString> segments = new ArrayList<>(extracted.size());
+    for (final Object item : extracted) {
+      final Coordinate[] coordinates = CoordinateArrays.removeRepeatedPoints(((SegmentString) item).getCoordinates());
+      if (coordinates.length > 1)
+        segments.add(new BasicSegmentString(coordinates, null));
+    }
+    return segments;
   }
 
   private static boolean mayHoldSegments(final Shape shape) {

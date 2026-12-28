@@ -19,6 +19,9 @@
 package com.arcadedb.function.sql.geo;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.RID;
+import com.arcadedb.exception.ErrorCategory;
+import com.arcadedb.index.geospatial.LSMTreeGeoIndex;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
@@ -90,6 +93,10 @@ class GeoGeometryComplexityLimitTest extends TestHelper {
     return wkt.append("40 0))").toString();
   }
 
+  private static void isClientError(final Throwable error) {
+    assertThat(ErrorCategory.of(error)).isEqualTo(ErrorCategory.VALIDATION);
+  }
+
   private Object evaluate(final String expression, final Object... params) {
     try (final ResultSet result = database.query("sql", "select " + expression + " as v", params)) {
       return result.next().getProperty("v");
@@ -97,7 +104,7 @@ class GeoGeometryComplexityLimitTest extends TestHelper {
   }
 
   private void assertRefused(final String expression, final Object... params) {
-    assertThatThrownBy(() -> evaluate(expression, params)).as(expression).hasStackTraceContaining(TOO_COMPLEX);
+    assertThatThrownBy(() -> evaluate(expression, params)).as(expression).hasStackTraceContaining(TOO_COMPLEX).satisfies(GeoGeometryComplexityLimitTest::isClientError);
   }
 
   @Test
@@ -150,21 +157,21 @@ class GeoGeometryComplexityLimitTest extends TestHelper {
     final String dense = line(900, true, 0);
 
     assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "insert into Track set coords = ?", dense)))
-        .hasStackTraceContaining(TOO_COMPLEX);
+        .hasStackTraceContaining(TOO_COMPLEX).satisfies(GeoGeometryComplexityLimitTest::isClientError);
     for (final String where : new String[] { "geo.intersects(coords, ?) = true", "coords.intersectsWith(?) = true",
         "coords.isWithin(?) = true" }) {
       assertThatThrownBy(() -> {
         try (final ResultSet result = database.query("sql", "select from Track where " + where, dense)) {
           result.stream().count();
         }
-      }).as(where).hasStackTraceContaining(TOO_COMPLEX);
+      }).as(where).hasStackTraceContaining(TOO_COMPLEX).satisfies(GeoGeometryComplexityLimitTest::isClientError);
     }
     assertThatThrownBy(() -> {
       try (final ResultSet result = database.query("sql", "select from Track where coords.intersectsWith(?) = true",
           toAndFro(600))) {
         result.stream().count();
       }
-    }).hasStackTraceContaining(TOO_COMPLEX);
+    }).hasStackTraceContaining(TOO_COMPLEX).satisfies(GeoGeometryComplexityLimitTest::isClientError);
 
     try (final ResultSet result = database.query("sql", "select count() as c from Track")) {
       assertThat(result.next().<Long>getProperty("c")).isEqualTo(1L);
@@ -173,6 +180,39 @@ class GeoGeometryComplexityLimitTest extends TestHelper {
         toAndFro(4))) {
       assertThat(result.stream().count()).isEqualTo(1L);
     }
+  }
+
+  @Test
+  void storedValuesOverTheLimitAreReportedAndCanBeDeleted() {
+    final String dense = line(900, true, 0);
+    database.transaction(() -> {
+      database.command("sql", "create document type Track");
+      database.command("sql", "create property Track.coords string");
+      database.command("sql", "insert into Track set coords = ?", dense);
+    });
+    // the build skips the record
+    database.command("sql", "create index on Track (coords) geospatial");
+
+    assertThatThrownBy(() -> {
+      try (final ResultSet result = database.query("sql", "select from Track where coords.intersectsWith('POINT (1 1)') = true")) {
+        result.stream().count();
+      }
+    }).hasStackTraceContaining(TOO_COMPLEX).satisfies(GeoGeometryComplexityLimitTest::isClientError);
+
+    final LSMTreeGeoIndex index = (LSMTreeGeoIndex) database.getSchema().getType("Track").getAllIndexes(false).iterator().next()
+        .getIndexesOnBuckets()[0];
+    assertThatThrownBy(() -> index.get(new Object[] { dense })).isInstanceOf(GeometryTooComplexException.class);
+
+    // entries as an index written before the limit holds them
+    database.transaction(() -> {
+      final RID rid = database.iterateType("Track", false).next().getIdentity();
+      index.putReplay(new Object[] { "s0" }, new RID[] { rid });
+      index.putReplay(new Object[] { "s1" }, new RID[] { rid });
+    });
+    assertThat(index.countEntries()).isEqualTo(2);
+
+    database.transaction(() -> database.command("sql", "delete from Track"));
+    assertThat(index.countEntries()).isZero();
   }
 
   @Test
@@ -193,5 +233,10 @@ class GeoGeometryComplexityLimitTest extends TestHelper {
     for (int i = 0; i < 2_000; i++)
       still.append(", 10 10");
     assertThat(evaluate("geo.intersects(?, 'POINT (10 10)')", still.append(", 20 20)").toString())).isEqualTo(true);
+    // standing still on a stretch passed by
+    final StringBuilder onTheWay = new StringBuilder("LINESTRING (0 0, 20 20");
+    for (int i = 0; i < 2_000; i++)
+      onTheWay.append(", 10 10");
+    assertThat(evaluate("geo.intersects(?, 'POINT (10 10)')", onTheWay.append(")").toString())).isEqualTo(true);
   }
 }

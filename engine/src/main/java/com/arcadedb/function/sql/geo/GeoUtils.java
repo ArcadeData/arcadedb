@@ -63,7 +63,7 @@ public class GeoUtils {
   /** Mean Earth radius of the haversine formula {@code geo.distance()} answers with, in kilometres. */
   public static final double EARTH_RADIUS_KM = 6371.0;
 
-  // Spatial4j's readers are thread-safe
+  // Spatial4j's readers are thread-safe. Declared after FACTORY and SPATIAL_CONTEXT, which it is built from
   private static final BoundedWKTReader SHAPE_READER = new BoundedWKTReader(SPATIAL_CONTEXT, FACTORY);
 
   // WKTReader/WKTWriter are not thread-safe; use ThreadLocal to avoid per-call allocation
@@ -165,7 +165,7 @@ public class GeoUtils {
       shape = SHAPE_READER.parse(wkt);
     } catch (final Exception e) {
       // raised inside a BUFFER, which Spatial4j reports as the cause of its own exception
-      if (e.getCause() instanceof GeometryComplexity.TooComplexException tooComplex)
+      if (e.getCause() instanceof GeometryTooComplexException tooComplex)
         throw tooComplex;
       final Shape wrapped = splitAtAntimeridian(wkt);
       if (wrapped != null)
@@ -221,7 +221,7 @@ public class GeoUtils {
       // the union of a list takes geometries of every dimension, Geometry.union refuses a collection
       final Geometry result = parts.isEmpty() ? null : UnaryUnionOp.union(parts);
       return result == null ? null : SPATIAL_CONTEXT.getShapeFactory().makeShapeFromGeometry(result);
-    } catch (final GeometryComplexity.TooComplexException e) {
+    } catch (final GeometryTooComplexException e) {
       throw e;
     } catch (final RuntimeException e) {
       // an invalid shape (a self-intersecting polygon) fails in the overlay: not a geometry, like any other unreadable one
@@ -443,7 +443,7 @@ public class GeoUtils {
   private static Shape parseShapeOrNull(final String wkt) {
     try {
       return parseGeometry(wkt);
-    } catch (final GeometryComplexity.TooComplexException e) {
+    } catch (final GeometryTooComplexException e) {
       throw e;
     } catch (final IllegalArgumentException e) {
       return null;
