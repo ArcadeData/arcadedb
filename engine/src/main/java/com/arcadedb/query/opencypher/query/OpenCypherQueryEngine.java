@@ -1928,6 +1928,9 @@ public class OpenCypherQueryEngine implements QueryEngine {
   private void checkUserManagement() {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY);
 
+    // Before the check on the user: stored code never runs as the server administrator, whoever calls it
+    checkNotInUserCode();
+
     final SecurityDatabaseUser user = LocalSourceAccess.currentUser(database);
     if (user != null && !user.isServerAdministrator())
       throw new SecurityException("User '" + user.getName() + "' is not allowed to manage users: it takes the server administrator");
@@ -1935,8 +1938,6 @@ public class OpenCypherQueryEngine implements QueryEngine {
     // A callback of an asynchronous operation runs on a worker with no user bound, whoever submitted it
     if (user == null && Thread.currentThread() instanceof DatabaseAsyncExecutorImpl.AsyncThread)
       throw new SecurityException("Users cannot be managed from an asynchronous operation that has no user");
-
-    checkNotInUserCode();
   }
 
   /** A function or a trigger runs as whoever calls or fires it, who did not ask for a change of the users. */
