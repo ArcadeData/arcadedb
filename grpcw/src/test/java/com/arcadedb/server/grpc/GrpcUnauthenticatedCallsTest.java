@@ -18,9 +18,11 @@
  */
 package com.arcadedb.server.grpc;
 
+import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.server.grpc.GrpcUnauthenticatedCallLimit.Limits;
 import com.arcadedb.server.grpc.GrpcUnauthenticatedCallLimit.Slots;
+import com.arcadedb.server.network.PreAuthConnectionGate;
 import com.google.protobuf.MessageLite;
 import io.grpc.CallOptions;
 import io.grpc.ClientCall;
@@ -33,6 +35,8 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.health.v1.HealthCheckRequest;
 import io.grpc.health.v1.HealthGrpc;
+import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
+import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.reflection.v1alpha.ServerReflectionGrpc;
 import io.grpc.reflection.v1alpha.ServerReflectionRequest;
@@ -41,6 +45,7 @@ import org.assertj.core.api.ThrowableAssert;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -50,26 +55,37 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.Socket;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyStore;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
+import static org.assertj.core.api.Assertions.fail;
+import static org.assertj.core.api.Assumptions.assumeThat;
 
 /**
- * The limits of {@link GrpcUnauthenticatedCallLimit} on a real server: the slots of each group of calls, the time a request has to
- * arrive, its size, and the calls of one connection.
+ * The limits of {@link GrpcUnauthenticatedCallLimit} and {@link GrpcUnauthenticatedConnectionLimit} on a real server: the slots of
+ * each group of calls, the time a request has to arrive, its size, the calls of one connection, and the connections without a known
+ * user.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class GrpcUnauthenticatedCallsTest extends BaseGrpcServerTest {
   private static final String PING       = ArcadeDbAdminServiceGrpc.getPingMethod().getFullMethodName();
+  private static final String QUERY      = ArcadeDbServiceGrpc.getExecuteQueryMethod().getFullMethodName();
   private static final String CHECK      = HealthGrpc.getCheckMethod().getFullMethodName();
   private static final String WATCH      = HealthGrpc.getWatchMethod().getFullMethodName();
   private static final String REFLECTION = ServerReflectionGrpc.getServerReflectionInfoMethod().getFullMethodName();
+  private static final InetAddress LOOPBACK = InetAddress.getLoopbackAddress();
   private static final byte[] EMPTY      = new byte[0];
   private static final long   LONG       = 600_000L;
   private static final long   SHORT      = 1_500L;
@@ -232,24 +248,8 @@ public class GrpcUnauthenticatedCallsTest extends BaseGrpcServerTest {
     try (final Socket socket = new Socket(InetAddress.getLoopbackAddress(), plugin.getPort())) {
       socket.setSoTimeout(30_000);
       final DataOutputStream out = new DataOutputStream(socket.getOutputStream());
-      out.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
-      writeFrame(out, 4, 0, 0, EMPTY);
-      // the window the server gives applies once its settings, the first frame it sends, are acknowledged
-      final DataInputStream in = new DataInputStream(socket.getInputStream());
-      assertThat(readFrame(in)[0]).as("the settings of the server").isEqualTo(4);
-      writeFrame(out, 4, 1, 0, EMPTY);
-
-      final ByteArrayOutputStream headers = new ByteArrayOutputStream();
-      for (final String[] header : new String[][] { { ":method", "POST" }, { ":scheme", "http" }, { ":path", "/" + PING },
-          { ":authority", "localhost" }, { "content-type", "application/grpc" }, { "te", "trailers" } }) {
-        // a literal header without indexing, not compressed
-        headers.write(0);
-        for (final String text : header) {
-          headers.write(text.length());
-          headers.writeBytes(text.getBytes(StandardCharsets.US_ASCII));
-        }
-      }
-      writeFrame(out, 1, 0x4, 1, headers.toByteArray());
+      final DataInputStream in = openHttp2(out, socket);
+      writeFrame(out, 1, 0x4, 1, headersOf(PING));
 
       final ByteArrayOutputStream start = new ByteArrayOutputStream();
       final DataOutputStream message = new DataOutputStream(start);
@@ -304,6 +304,251 @@ public class GrpcUnauthenticatedCallsTest extends BaseGrpcServerTest {
     probe(channel);
   }
 
+  @Test
+  void onlySoManyConnectionsWithoutAKnownUser() {
+    limitConnectionsWithoutUser(2, LONG);
+    startPlugin(LONG);
+    final ManagedChannel first = connect();
+    final ManagedChannel second = connect();
+    // a call that is refused, and one to a method that does not exist
+    assertThat(hold(first, QUERY, 1).getFirst().status().getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+    assertThat(hold(second, "no.such.Service/Method", 1).getFirst().status().getCode()).isEqualTo(Status.Code.UNIMPLEMENTED);
+    awaitConnectionsWithoutUser(2);
+
+    // each way to authenticate makes room for one
+    ping(first, DEFAULT_PASSWORD_FOR_TESTS);
+    awaitConnectionsWithoutUser(1);
+    probe(connect());
+    awaitConnectionsWithoutUser(2);
+    query(second);
+    awaitConnectionsWithoutUser(1);
+    ping(second, DEFAULT_PASSWORD_FOR_TESTS);
+    awaitConnectionsWithoutUser(1);
+    assertThat(gate().getDisplaced()).isZero();
+    assertThat(gate().getRefused()).isZero();
+  }
+
+  @Test
+  void theOldestConnectionWithoutAKnownUserIsClosedToAdmitOneMore() throws Exception {
+    limitConnectionsWithoutUser(2, LONG);
+    startPlugin(LONG);
+    // the connections of a known user are older than any other, and stay
+    final ManagedChannel known = connect();
+    ping(known, DEFAULT_PASSWORD_FOR_TESTS);
+    final HeldCall ofKnown = openWatches(known, 1).getFirst();
+
+    // a call the client never ends does not hold its connection open
+    final HeldCall oldest = openWatches(connect(), 1).getFirst();
+    final HeldCall second = openWatches(connect(), 1).getFirst();
+    awaitConnectionsWithoutUser(2);
+
+    final ManagedChannel newcomer = connect();
+    probe(newcomer);
+    assertThat(oldest.status().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    assertThat(second.closed).isNotDone();
+    assertThat(gate().getPending()).isEqualTo(2);
+    assertThat(gate().getDisplaced()).isEqualTo(1);
+    assertThat(gate().getRefused()).isZero();
+
+    // the user of the new connection becomes known, and then nobody is closed for the next one
+    query(newcomer);
+    awaitConnectionsWithoutUser(1);
+    probe(connect());
+    assertThat(second.closed).isNotDone();
+    assertThat(ofKnown.closed).isNotDone();
+    assertThat(gate().getDisplaced()).isEqualTo(1);
+  }
+
+  /** A client that holds one connection keeps it when another one holds more. */
+  @Test
+  void theConnectionsWithoutAKnownUserAreCountedByAddress() throws IOException {
+    limitConnectionsWithoutUser(3, LONG);
+    startPlugin(LONG);
+    final InetAddress otherAddress = InetAddress.getByName("::1");
+    try (final Socket single = connectTo(otherAddress)) {
+      assumeThat(single).as("the server is reached at a second address of the host").isNotNull();
+      awaitConnectionsWithoutUser(1);
+      try (final Socket first = connectTo(LOOPBACK)) {
+        awaitConnectionsWithoutUser(2);
+        try (final Socket second = connectTo(LOOPBACK)) {
+          awaitConnectionsWithoutUser(3);
+          try (final Socket third = connectTo(LOOPBACK)) {
+            awaitEnd(new DataInputStream(first.getInputStream()));
+            assertThat(gate().getDisplaced()).isEqualTo(1);
+            assertOpen(single);
+            assertOpen(second);
+            assertOpen(third);
+          }
+        }
+      }
+    }
+    awaitConnectionsWithoutUser(0);
+  }
+
+  /** Many at once, so that some are closed for another one before their event loop knows them. */
+  @Test
+  void everySlotGoesBackAfterManyConnectionsAtOnce() throws IOException {
+    limitConnectionsWithoutUser(8, LONG);
+    startPlugin(LONG);
+    final int count = 200;
+    final List<Socket> sockets = new ArrayList<>(count);
+    try {
+      for (int i = 0; i < count; i++)
+        sockets.add(connectTo(LOOPBACK));
+      // each of the others was closed for a later one, or refused while those were still closing
+      Awaitility.await().atMost(30, TimeUnit.SECONDS)
+          .untilAsserted(() -> assertThat(gate().getDisplaced() + gate().getRefused()).isEqualTo(count - 8));
+      assertThat(gate().getPending()).isEqualTo(8);
+      assertThat(gate().getDisplaced()).isPositive();
+    } finally {
+      for (final Socket socket : sockets)
+        socket.close();
+    }
+    awaitConnectionsWithoutUser(0);
+    // one that did not give its place back would have the address refused by now
+    for (int i = 0; i < 20; i++)
+      probe(connect());
+    assertThat(gate().getPending()).isEqualTo(8);
+  }
+
+  /** A connection that sends nothing, or null when the server cannot be reached at {@code address}. */
+  private Socket connectTo(final InetAddress address) throws IOException {
+    try {
+      final Socket socket = new Socket(address, plugin.getPort());
+      socket.setSoTimeout(30_000);
+      return socket;
+    } catch (final SocketException e) {
+      if (address == LOOPBACK)
+        throw e;
+      return null;
+    }
+  }
+
+  /** The server sends its settings when a connection starts, so what is read there is not the end of it. */
+  private static void assertOpen(final Socket socket) throws IOException {
+    socket.setSoTimeout(200);
+    try {
+      int read;
+      do
+        read = socket.getInputStream().read();
+      while (read != -1);
+      fail("closed by the server");
+    } catch (final SocketTimeoutException e) {
+      // still open
+    }
+  }
+
+  private PreAuthConnectionGate gate() {
+    return plugin.getUnauthenticatedConnectionLimit().gate();
+  }
+
+  @Test
+  void aClosedConnectionMakesRoom() {
+    limitConnectionsWithoutUser(1, LONG);
+    startPlugin(LONG);
+    final ManagedChannel channel = connect();
+    probe(channel);
+    awaitConnectionsWithoutUser(1);
+    channel.shutdownNow();
+    awaitConnectionsWithoutUser(0);
+    probe(connect());
+  }
+
+  @Test
+  void aConnectionWithoutAKnownUserIsClosedInTime() throws IOException {
+    limitConnectionsWithoutUser(10, SHORT);
+    startPlugin(LONG);
+    try (final Socket silent = new Socket(InetAddress.getLoopbackAddress(), plugin.getPort());
+        final Socket busy = new Socket(InetAddress.getLoopbackAddress(), plugin.getPort())) {
+      silent.setSoTimeout(30_000);
+      busy.setSoTimeout(30_000);
+      final DataOutputStream out = new DataOutputStream(busy.getOutputStream());
+      final DataInputStream in = openHttp2(out, busy);
+      // never ended by the client, and it ignores that the server asks it to go
+      writeFrame(out, 1, 0x4, 1, headersOf(QUERY));
+      writeFrame(out, 1, 0x4, 3, headersOf("no.such.Service/Method"));
+      writeFrame(out, 1, 0x4, 5, headersOf(PING));
+      out.flush();
+      awaitConnectionsWithoutUser(2);
+
+      awaitEnd(new DataInputStream(silent.getInputStream()));
+      awaitEnd(in);
+    }
+    awaitConnectionsWithoutUser(0);
+    assertThat(gate().getExpired()).isEqualTo(2);
+  }
+
+  @Test
+  void theConnectionOfAKnownUserStaysOpen() throws Exception {
+    limitConnectionsWithoutUser(10, SHORT);
+    startPlugin(LONG);
+    final ManagedChannel admin = connect();
+    ping(admin, DEFAULT_PASSWORD_FOR_TESTS);
+    final ManagedChannel data = connect();
+    query(data);
+    final HeldCall ofAdmin = openWatches(admin, 1).getFirst();
+    final HeldCall ofData = openWatches(data, 1).getFirst();
+
+    // a connection opened after them is closed first
+    final HeldCall ofNobody = openWatches(connect(), 1).getFirst();
+    assertThat(ofNobody.status().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    assertThat(ofAdmin.closed).isNotDone();
+    assertThat(ofData.closed).isNotDone();
+  }
+
+  /** The connection a call belongs to is found with TLS too. */
+  @Test
+  void theUserOfATlsConnectionIsKnown(@TempDir final Path directory) throws Exception {
+    final Path certificate = directory.resolve("server.pem");
+    final Path key = directory.resolve("server.key");
+    writeCertificate(directory.resolve("server.p12"), certificate, key);
+    final ContextConfiguration configuration = getServer(0).getConfiguration();
+    configuration.setValue(GlobalConfiguration.GRPC_TLS_ENABLED, true);
+    configuration.setValue(GlobalConfiguration.GRPC_TLS_CERT, certificate.toString());
+    configuration.setValue(GlobalConfiguration.GRPC_TLS_KEY, key.toString());
+    limitConnectionsWithoutUser(10, LONG);
+    startPlugin(LONG);
+
+    final ManagedChannel channel = NettyChannelBuilder.forAddress("localhost", plugin.getPort())
+        .sslContext(GrpcSslContexts.forClient().trustManager(certificate.toFile()).build()).build();
+    channels.add(channel);
+    probe(channel);
+    awaitConnectionsWithoutUser(1);
+    ping(channel, DEFAULT_PASSWORD_FOR_TESTS);
+    awaitConnectionsWithoutUser(0);
+  }
+
+  /** A self-signed certificate for localhost and its key, both as PEM. */
+  private static void writeCertificate(final Path store, final Path certificate, final Path key) throws Exception {
+    final Process keytool = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "keytool").toString(), "-genkeypair",
+        "-alias", "s", "-keyalg", "RSA", "-keysize", "2048", "-dname", "CN=localhost", "-ext", "san=dns:localhost", "-validity", "2",
+        "-storetype", "PKCS12", "-keystore", store.toString(), "-storepass", "changeit").redirectErrorStream(true)
+        .redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+    assertThat(keytool.waitFor(60, TimeUnit.SECONDS)).isTrue();
+    assertThat(keytool.exitValue()).isZero();
+
+    final KeyStore keyStore = KeyStore.getInstance(store.toFile(), "changeit".toCharArray());
+    writePem(certificate, "CERTIFICATE", keyStore.getCertificate("s").getEncoded());
+    writePem(key, "PRIVATE KEY", keyStore.getKey("s", "changeit".toCharArray()).getEncoded());
+  }
+
+  private static void writePem(final Path file, final String type, final byte[] content) throws IOException {
+    Files.writeString(file,
+        "-----BEGIN " + type + "-----\n" + Base64.getMimeEncoder().encodeToString(content) + "\n-----END " + type + "-----\n");
+  }
+
+  /** The client connects again by itself, and no probe fails. */
+  @Test
+  void probesAreAnsweredWhenTheirConnectionIsClosed() {
+    limitConnectionsWithoutUser(10, SHORT);
+    startPlugin(LONG);
+    final ManagedChannel channel = connect();
+    Awaitility.await().atMost(60, TimeUnit.SECONDS).pollInterval(20, TimeUnit.MILLISECONDS).until(() -> {
+      probe(channel);
+      return gate().getExpired() >= 2;
+    });
+  }
+
   /** The xDS server is limited through the builder of its transport, which must stay the one the standard server uses. */
   @Test
   void theConnectionLimitsApplyToTheXdsServer() {
@@ -320,6 +565,51 @@ public class GrpcUnauthenticatedCallsTest extends BaseGrpcServerTest {
       assertThat(watch.message.get(30, TimeUnit.SECONDS)).isNotNull();
     }
     return watches;
+  }
+
+  private void limitConnectionsWithoutUser(final int connections, final long timeoutMs) {
+    getServer(0).getConfiguration().setValue(GlobalConfiguration.NETWORK_MAX_PREAUTH_CONNECTIONS, connections);
+    getServer(0).getConfiguration().setValue(GlobalConfiguration.NETWORK_PREAUTH_TIMEOUT, timeoutMs);
+  }
+
+  private void awaitConnectionsWithoutUser(final int connections) {
+    Awaitility.await().atMost(30, TimeUnit.SECONDS).pollInterval(10, TimeUnit.MILLISECONDS)
+        .untilAsserted(() -> assertThat(gate().getPending()).isEqualTo(connections));
+  }
+
+  /** Reads until the server closes the connection. A read that waits longer than the timeout of the socket fails. */
+  private static void awaitEnd(final DataInputStream in) throws IOException {
+    try {
+      while (in.read() != -1)
+        ;
+    } catch (final SocketException e) {
+      // closed with something of the client still unread
+    }
+  }
+
+  /** Opens an HTTP/2 connection and answers what the server sends on it. */
+  private static DataInputStream openHttp2(final DataOutputStream out, final Socket socket) throws IOException {
+    out.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+    writeFrame(out, 4, 0, 0, EMPTY);
+    // the window the server gives applies once its settings, the first frame it sends, are acknowledged
+    final DataInputStream in = new DataInputStream(socket.getInputStream());
+    assertThat(readFrame(in)[0]).as("the settings of the server").isEqualTo(4);
+    writeFrame(out, 4, 1, 0, EMPTY);
+    return in;
+  }
+
+  private static byte[] headersOf(final String method) {
+    final ByteArrayOutputStream headers = new ByteArrayOutputStream();
+    for (final String[] header : new String[][] { { ":method", "POST" }, { ":scheme", "http" }, { ":path", "/" + method },
+        { ":authority", "localhost" }, { "content-type", "application/grpc" }, { "te", "trailers" } }) {
+      // a literal header without indexing, not compressed
+      headers.write(0);
+      for (final String text : header) {
+        headers.write(text.length());
+        headers.writeBytes(text.getBytes(StandardCharsets.US_ASCII));
+      }
+    }
+    return headers.toByteArray();
   }
 
   /** Reads an HTTP/2 frame and answers its type and its flags. */

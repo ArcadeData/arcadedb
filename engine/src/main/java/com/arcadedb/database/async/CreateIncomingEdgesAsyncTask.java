@@ -60,7 +60,8 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
 
   /**
    * @param rootEpoch the one of the task that created the edge, for what its callback schedules
-   * @param submitter the user of that task, null when none was bound
+   * @param submitter who asked for the edge, null when no user was bound: its wiring and its callback are the work of that user. Kept by
+   *                  edge, as a group can hold those of several users
    */
   record IncomingEdge(Edge edge, NewEdgeCallback callback, long rootEpoch, SecurityDatabaseUser submitter) {
   }
@@ -88,8 +89,12 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
     async.flushBatchBeforeTask();
 
     final boolean[] skipped = new boolean[edges.size()];
-    if (connect(database, 0, edges.size(), skipped, true) != null)
-      connectOneByOne(async, database, skipped);
+    // NO USER BOUND, WHOEVER THE WORKER HAS: ONLY THE WRITE TO THE DESTINATION AND THE CALLBACK ARE THE SUBMITTER'S, THE REST IS THE ENGINE'S.
+    // A USER MAY BE ALLOWED TO CREATE AN EDGE AND NOT TO READ IT
+    CallerUser.runAs(database, null, () -> {
+      if (connect(database, 0, edges.size(), skipped, true) != null)
+        connectOneByOne(async, database, skipped);
+    });
 
     // AFTER ALL OF THEM ARE WIRED: WHAT A CALLBACK WRITES STAYS IN THE OPEN BATCH, WHICH THE WIRING MUST NOT RUN INSIDE
     for (int i = 0; i < skipped.length; ++i)
@@ -135,15 +140,13 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
 
   /**
    * Deletes an edge whose destination was deleted before the edge was in its list, as the delete of the vertex takes its edges with it and
-   * could not find this one, or whose submitter may not write the destination. With no user bound: it is the engine that takes the edge
-   * back, and who may only create edges must not leave one half wired.
+   * could not find this one, or whose submitter may not write the destination.
    */
   private boolean delete(final DatabaseInternal database, final Edge edge) {
     try {
       // A LISTENER CAN REFUSE THE DELETE, WHICH THROWS NOTHING
       final boolean[] deleted = new boolean[1];
-      CallerUser.runAs(database, null,
-          () -> database.transaction(() -> deleted[0] = database.deleteRecordReportingVeto(edge), false));
+      database.transaction(() -> deleted[0] = database.deleteRecordReportingVeto(edge), false);
       return deleted[0];
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.WARNING, "Error on deleting the edge %s, which could not be added to its destination %s", e,
@@ -164,12 +167,13 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
     for (int retry = 0; ; ++retry) {
       try {
         database.begin();
-        // ASKED BY THE ENGINE: THE USER MAY BE ALLOWED TO CREATE THE EDGES AND NOT TO READ THEM
-        CallerUser.runAs(database, null, () -> findDeleted(database, from, to, skipped));
+        findDeleted(database, from, to, skipped);
         for (int i = from; i < to; ++i)
           if (!skipped[i]) {
-            final Edge edge = edges.get(i).edge;
-            database.getGraphEngine().connectIncomingEdge(edge.getIn(), edge.getOut(), edge.getIdentity());
+            final IncomingEdge incoming = edges.get(i);
+            final Edge edge = incoming.edge;
+            CallerUser.runAs(database, incoming.submitter,
+                () -> database.getGraphEngine().connectIncomingEdge(edge.getIn(), edge.getOut(), edge.getIdentity()));
           }
         database.commit();
         return null;
@@ -265,7 +269,8 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
     if (!database.isTransactionActive())
       database.begin();
     try {
-      async.runAsDescendantOf(incoming.rootEpoch, () -> incoming.callback.call(incoming.edge, false, false));
+      async.runAsDescendantOf(incoming.rootEpoch,
+          () -> CallerUser.runAs(database, incoming.submitter, () -> incoming.callback.call(incoming.edge, false, false)));
     } catch (final Throwable e) {
       // AN ERROR TOO: THE EDGES AFTER THIS ONE ARE STILL TO BE REPORTED
       async.onError(e);

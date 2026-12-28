@@ -131,8 +131,7 @@ class GrpcAuthInterceptor implements ServerInterceptor {
     this.security = security;
     this.authSessionManager = authSessionManager;
     this.clusterResolver = clusterResolver;
-    // Check if security is enabled by checking if it's not null and has users configured
-    this.securityEnabled = security != null && security.getUsers() != null && !security.getUsers().isEmpty();
+    this.securityEnabled = isSecurityEnabled(security);
     // Registered up front, so a dashboard or an alert sees a zero rather than a meter that does not exist yet
     this.adminCredentialReadFaults = faultCounter(meterRegistry, STAGE_ADMIN_CREDENTIAL_READ);
     this.authenticateFaults = faultCounter(meterRegistry, STAGE_AUTHENTICATE);
@@ -144,6 +143,11 @@ class GrpcAuthInterceptor implements ServerInterceptor {
         .description("gRPC requests refused because the server could not evaluate the credential (a server fault, not a bad credential)")
         .tag("stage", stage)
         .register(meterRegistry);
+  }
+
+  /** Whether calls have to be authenticated: there is a security, and it has users configured. */
+  static boolean isSecurityEnabled(final ServerSecurity security) {
+    return security != null && security.getUsers() != null && !security.getUsers().isEmpty();
   }
 
   /** Whether the method belongs to the health service or to the reflection service, which ask for no credentials. */
@@ -239,6 +243,7 @@ class GrpcAuthInterceptor implements ServerInterceptor {
                 failure == AUTHENTICATE_FAULT ? AUTHENTICATE_FAULT : AUTHENTICATION_REQUIRED), new Metadata());
             return;
           }
+          GrpcUnauthenticatedConnectionLimit.authenticated(call);
           super.onMessage(message);
         }
 
@@ -278,6 +283,7 @@ class GrpcAuthInterceptor implements ServerInterceptor {
           return new ServerCall.Listener<ReqT>() {
           };
         }
+        GrpcUnauthenticatedConnectionLimit.authenticated(call);
         // Add user to context from session, with the user the token stands for now (see AUTHENTICATED_USER_KEY)
         final String sessionUser = session.getUser().getName();
         final Context context = Context.current().withValue(USER_CONTEXT_KEY, sessionUser)
@@ -303,6 +309,7 @@ class GrpcAuthInterceptor implements ServerInterceptor {
             return new ServerCall.Listener<ReqT>() {
             };
           }
+          GrpcUnauthenticatedConnectionLimit.authenticated(call);
           // Add user to context
           final Context context = Context.current().withValue(USER_CONTEXT_KEY, username)
               .withValue(AUTHENTICATED_USER_KEY, authenticated[0]);

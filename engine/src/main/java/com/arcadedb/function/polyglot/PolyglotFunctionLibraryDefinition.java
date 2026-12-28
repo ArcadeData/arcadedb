@@ -21,6 +21,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.function.FunctionLibraryDefinition;
+import com.arcadedb.function.FunctionMemberWithCreator;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.polyglot.GraalPolyglotEngine;
 import com.arcadedb.query.polyglot.PolyglotEngineManager;
@@ -34,7 +35,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.locks.ReentrantLock;
 
-public abstract class PolyglotFunctionLibraryDefinition<T extends PolyglotFunctionDefinition> implements FunctionLibraryDefinition<T> {
+public abstract class PolyglotFunctionLibraryDefinition<T extends PolyglotFunctionDefinition> extends FunctionMemberWithCreator
+    implements FunctionLibraryDefinition<T> {
   protected final Database                 database;
   protected final String                   libraryName;
   protected final String                   language;
@@ -170,12 +172,15 @@ public abstract class PolyglotFunctionLibraryDefinition<T extends PolyglotFuncti
   public JSONObject toJSON() {
     final JSONObject json = new JSONObject();
     json.put("language", language);
+    writeCreator(json);
 
     final JSONObject functionsJSON = new JSONObject();
     for (final T f : new TreeMap<>(functions).values()) {
       final JSONObject fJSON = new JSONObject();
       fJSON.put("code", f.getImplementation());
       fJSON.put("parameters", new JSONArray(f.getParameters()));
+      if (f instanceof FunctionMemberWithCreator member)
+        member.writeCreator(fJSON);
       functionsJSON.put(f.getName(), fJSON);
     }
     json.put("functions", functionsJSON);

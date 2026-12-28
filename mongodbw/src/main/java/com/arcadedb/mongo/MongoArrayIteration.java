@@ -388,6 +388,15 @@ final class MongoArrayIteration {
     return new Document("$range", Arrays.asList(0, new Document("$size", array)));
   }
 
+  /**
+   * Whether the operands of a {@code $range} are the ones {@link #indexes} writes: the indexes of an array that is already held, not
+   * a range of the request.
+   */
+  static boolean isIndexes(final List<?> operands) {
+    return operands.size() == 2 && operands.get(1) instanceof Document size && size.get("$size") instanceof String array
+        && array.startsWith("$$" + PREFIX);
+  }
+
   private static Document elementAt(final String array, final String index) {
     return new Document("$arrayElemAt", Arrays.asList(array, index));
   }

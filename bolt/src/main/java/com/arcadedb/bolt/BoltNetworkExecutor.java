@@ -2646,7 +2646,7 @@ public class BoltNetworkExecutor extends Thread {
    */
   /** Whether the connection has not authenticated yet: what it sends is under the control of a peer that proved nothing. */
   private boolean isPreAuthentication() {
-    return preAuthTicket != null && !preAuthTicket.isReleased();
+    return preAuthTicket != null && preAuthTicket.isPreAuthentication();
   }
 
   /**

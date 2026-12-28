@@ -24,9 +24,12 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.security.ServerSecurityUser;
 import org.apache.tinkerpop.gremlin.groovy.engine.GremlinExecutor;
+import org.apache.tinkerpop.gremlin.jsr223.GremlinScriptChecker;
 import org.apache.tinkerpop.gremlin.jsr223.GremlinScriptEngine;
 import org.apache.tinkerpop.gremlin.jsr223.GremlinScriptEngineManager;
+import org.apache.tinkerpop.gremlin.process.traversal.Bytecode;
 import org.apache.tinkerpop.gremlin.process.traversal.TraversalSource;
 import org.apache.tinkerpop.gremlin.server.GraphManager;
 import org.apache.tinkerpop.gremlin.server.Settings;
@@ -81,8 +84,10 @@ public class ArcadeGraphManager implements GraphManager {
   private final Map<String, TraversalSource> traversalSources = new ConcurrentHashMap<>();
   // Targets the 'g' alias has already been announced for, see announceAliasMappingLevel().
   private final Set<String>                  announcedAliasTargets = ConcurrentHashMap.newKeySet();
+  private final Settings                     settings;
 
   public ArcadeGraphManager(final Settings settings) {
+    this.settings = settings;
     // Settings can define pre-configured graphs, but we primarily use dynamic registration
     if (settings.graphs != null) {
       settings.graphs.forEach((name, path) ->
@@ -577,10 +582,22 @@ public class ArcadeGraphManager implements GraphManager {
    * every other protocol. Called by Gremlin Server on the thread that then evaluates the request, inside the error handling
    * that answers the client: a refused request is answered with the refusal, nothing of it having run. A slot left by a
    * request whose end was not reported is given back first, so it cannot be mistaken for the slot of an enclosing query.
+   * A request that asks for a longer evaluation than the server's {@code evaluationTimeout} is held to the server value
+   * ({@link GremlinEvaluationDeadline}).
    */
   @Override
   public void beforeQueryStart(final RequestMessage msg) {
     releaseAdmission();
+    final long timeout = timeoutToEnforce(msg);
+    final boolean bytecode = msg.getArgs().get(Tokens.ARGS_GREMLIN) instanceof Bytecode;
+    if (timeout > 0) {
+      // ARMED BEFORE THE ADMISSION, SO THE WAIT FOR A SLOT ENDS WITH IT TOO. A REQUEST THAT ALREADY WAITED LONGER THAN THE
+      // TIMEOUT TAKES NO SLOT
+      final boolean expired = GremlinEvaluationDeadline.isExpired(timeout);
+      GremlinEvaluationDeadline.arm(timeout, bytecode);
+      if (expired)
+        return;
+    }
     ADMISSION.set(QueryAdmissionGate.getInstance().admit());
     // Once admitted, listed by "list queries" / SHOW TRANSACTIONS and stopped by a terminate (issue #9689): the traversal's
     // scans and its adjacency steps check the entry. The script or bytecode is described only if somebody lists it
@@ -596,6 +613,26 @@ public class ArcadeGraphManager implements GraphManager {
       runningQuery.setStatement("gremlin", () -> String.valueOf(msg.getArgs().get(Tokens.ARGS_GREMLIN)));
       RUNNING.set(runningQuery);
     }
+  }
+
+  /**
+   * The server's {@code evaluationTimeout} when this request has to be held to it here, or 0 when it does not: the server sets
+   * no timeout, the user is the server administrator, or the request asks for no more than the server value, which TinkerPop's
+   * own timer then applies. The requested value is read the way TinkerPop reads it: a timeout in the text of a script wins over
+   * the request argument.
+   */
+  private long timeoutToEnforce(final RequestMessage msg) {
+    final long serverTimeout = settings.getEvaluationTimeout();
+    if (serverTimeout <= 0)
+      return 0;
+    final String user = USER.get();
+    if (user != null && ServerSecurityUser.isServerAdministrator(user))
+      return 0;
+
+    long requested = msg.getArgs().get(Tokens.ARGS_EVAL_TIMEOUT) instanceof Number argument ? argument.longValue() : serverTimeout;
+    if (msg.getArgs().get(Tokens.ARGS_GREMLIN) instanceof String script)
+      requested = GremlinScriptChecker.parse(script).getTimeout().orElse(requested);
+    return requested <= 0 || requested > serverTimeout ? serverTimeout : 0;
   }
 
   /** The graph a request addresses: the target of its traversal-source alias, when it names one. */
@@ -630,6 +667,8 @@ public class ArcadeGraphManager implements GraphManager {
    * task that evaluated a request ends, so a slot cannot outlive its request whatever path the evaluation took.
    */
   static void releaseAdmission() {
+    // The deadline of the request ends with it, so it cannot reach the next request of the thread
+    GremlinEvaluationDeadline.disarm();
     try {
       final QueryAdmissionGate.Ticket admission = ADMISSION.get();
       if (admission != null) {

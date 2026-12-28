@@ -186,7 +186,7 @@ final class FullTextTopKSearch {
     // Pass two: every bucket against the one heap
     final FullTextIndexMetadata metadata = first.getFullTextMetadata();
     final Scorer scorer = new Scorer(guard, ridFilter, idf, boosts, required, context.avgDocLength(), metadata.getBm25K1(),
-        metadata.getBm25B());
+        context.b());
     try {
       if (ridFilter == null || !ridFilter.hasRecordPredicate())
         return scorer.walk(bucketIndexes, postings, limit, false).toMap();

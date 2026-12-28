@@ -21,6 +21,7 @@ package com.arcadedb.server.security;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.async.AsyncResultsetCallback;
 import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import com.arcadedb.database.async.DatabaseAsyncTask;
@@ -35,10 +36,13 @@ import com.arcadedb.server.BaseGraphServerTest;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -71,12 +75,16 @@ class AsyncSubmitterServerTest extends BaseGraphServerTest {
     database.command("sql", "CREATE DOCUMENT TYPE Denied").close();
     database.command("sql", "CREATE VERTEX TYPE Node").close();
     database.command("sql", "CREATE VERTEX TYPE DeniedNode").close();
+    database.command("sql", "CREATE VERTEX TYPE InsertOnlyNode").close();
+    database.command("sql", "CREATE VERTEX TYPE UpdateOnlyNode").close();
     database.command("sql", "CREATE EDGE TYPE Link").close();
     database.command("sql", "CREATE EDGE TYPE WriteOnlyLink").close();
     ServerSecurityTestAccess.databaseGroups(security, getDatabaseName()).put(GROUP,
         new JSONObject().put("access", new JSONArray()).put("types",
             new JSONObject().put("*", access("createRecord", "readRecord", "updateRecord", "deleteRecord")).put("Denied", access())
-                .put("DeniedNode", access("readRecord")).put("WriteOnlyLink", access("createRecord"))));
+                .put("DeniedNode", access("readRecord"))
+                .put("InsertOnlyNode", access("createRecord", "readRecord")).put("UpdateOnlyNode", access("readRecord", "updateRecord"))
+                .put("WriteOnlyLink", access("createRecord"))));
     security.saveGroups();
     security.updateSchema(database);
     security.createUser(new JSONObject().put("name", USER).put("password", security.encodePassword(PASSWORD))
@@ -164,6 +172,60 @@ class AsyncSubmitterServerTest extends BaseGraphServerTest {
     assertThat(nodes[0].getIdentity().asVertex().countEdges(Vertex.DIRECTION.OUT, "Link")).isZero();
     for (final MutableVertex to : denied)
       assertThat(to.getIdentity().asVertex().countEdges(Vertex.DIRECTION.IN, "Link")).isZero();
+  }
+
+  /** On either side, on one worker or on two, and also when the vertex already has edges: its list is then written by the commit only. */
+  @ParameterizedTest
+  @ValueSource(strings = { "Node", "DeniedNode", "InsertOnlyNode", "UpdateOnlyNode" })
+  void anAsynchronousEdgeIsRefusedWhenASynchronousOneIs(final String type) {
+    final AtomicReference<Throwable> error = new AtomicReference<>();
+    database.async().onError((ErrorCallback) error::set);
+    // one worker writes both sides, then almost always two
+    for (final int workers : new int[] { 1, 17 }) {
+      database.async().setParallelLevel(workers);
+      for (final boolean limitedIsSource : new boolean[] { false, true })
+        for (final boolean withEdges : new boolean[] { false, true }) {
+          final MutableVertex[] other = newNodes("Node");
+          final MutableVertex[] limited = newNodes(type);
+          final MutableVertex[] limitedForSync = newNodes(type);
+          if (withEdges)
+            database.transaction(() -> {
+              for (final MutableVertex[] vertices : List.of(limited, limitedForSync))
+                for (final MutableVertex vertex : vertices) {
+                  vertex.getIdentity().asVertex().newEdge("Link", other[1].getIdentity());
+                  other[1].getIdentity().asVertex().newEdge("Link", vertex.getIdentity());
+                }
+            });
+
+          for (int i = 0; i < limited.length; i++) {
+            final RID to = limitedIsSource ? other[0].getIdentity() : limited[i].getIdentity();
+            final RID from = limitedIsSource ? limited[i].getIdentity() : other[0].getIdentity();
+            final RID syncTo = limitedIsSource ? other[0].getIdentity() : limitedForSync[i].getIdentity();
+            final RID syncFrom = limitedIsSource ? limitedForSync[i].getIdentity() : other[0].getIdentity();
+            final long before = database.countType("Link", true);
+            final String as = "limited is %s, with edges %s, %s -> %s, %d workers".formatted(limitedIsSource ? "source" : "destination",
+                withEdges, from, to, workers);
+
+            bind(true);
+            boolean allowed = true;
+            try {
+              database.transaction(() -> syncFrom.asVertex().newEdge("Link", syncTo));
+            } catch (final RuntimeException e) {
+              allowed = false;
+            }
+            error.set(null);
+            database.async().newEdge(from.asVertex(), "Link", to, false, null);
+            database.async().waitCompletion();
+            bind(false);
+
+            assertThat(error.get() == null).as(as).isEqualTo(allowed);
+            assertThat(database.countType("Link", true) - before).as(as).isEqualTo(allowed ? 2 : 0);
+          }
+        }
+    }
+    try (final ResultSet rs = database.command("sql", "CHECK DATABASE")) {
+      assertThat(rs.next().<Long>getProperty("totalErrors")).isZero();
+    }
   }
 
   /** Whether the edge is still there is asked by the engine, not by the submitter. */

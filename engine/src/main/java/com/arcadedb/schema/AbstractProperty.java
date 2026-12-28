@@ -34,6 +34,9 @@ import com.arcadedb.query.sql.executor.SqlAstInspector;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.parser.Expression;
 import com.arcadedb.query.sql.parser.FunctionCall;
+import com.arcadedb.query.sql.parser.MethodCall;
+import com.arcadedb.query.sql.parser.Modifier;
+import com.arcadedb.query.sql.parser.Statement;
 import com.arcadedb.query.sql.parser.SuffixIdentifier;
 import com.arcadedb.serializer.json.JSONObject;
 
@@ -75,6 +78,8 @@ public abstract class AbstractProperty implements Property {
   protected volatile     Regexp              regexp          = null;
   protected volatile     String              ofType          = null;
   protected final static Object              DEFAULT_NOT_SET = "<DEFAULT_NOT_SET>";
+  /** The JSON key of {@link DefaultValue#creator}, optional: a version that does not know it ignores it. */
+  static final           String              DEFAULT_CREATOR = "defaultCreator";
   // Issue #6134. volatile, and one field rather than two: a reader on the record-create hot path must never observe a
   // new default value paired with the expression compiled for the previous one (or with none at all, which would write
   // the expression's own source text into the record). Publishing the pair as one immutable value makes that
@@ -124,9 +129,27 @@ public abstract class AbstractProperty implements Property {
    * @param expression the compiled expression, or {@code null} when there is nothing to evaluate - the default is
    *                   unset, is not a String, or is a pre-#6134 default already persisted in {@code schema.json} that
    *                   does not compile (see {@link #compileDefaultValue})
+   * @param runsAsCreator whether the expression holds a query, a call or a read of another record, which are run with the
+   *                   permissions of {@code creator} (see {@link CreatorScope}). Decided once here, so any other default is
+   *                   evaluated with no lookup at all
+   * @param creator    the user who defined such a default, or {@code null} when none is recorded: it then runs as whoever
+   *                   creates the record
    */
-  protected record DefaultValue(Object value, Expression expression) {
+  protected record DefaultValue(Object value, Expression expression, boolean runsAsCreator, String creator) {
     static final DefaultValue NOT_SET = new DefaultValue(DEFAULT_NOT_SET, null);
+
+    DefaultValue(final Object value, final Expression expression) {
+      this(value, expression, false, null);
+    }
+  }
+
+  /**
+   * Whether evaluating {@code expression} runs a query, a function or a method, or goes through a modifier, which can read another
+   * record ({@code (#1:0).name}). An expression whose tree cannot be walked counts as one.
+   */
+  static boolean runsCode(final Expression expression) {
+    return expression != null && !expression.isLiteral() && !SqlAstInspector.allNodesMatch(expression,
+        node -> !(node instanceof Statement || node instanceof FunctionCall || node instanceof MethodCall || node instanceof Modifier));
   }
 
   public AbstractProperty(final DocumentType owner, final String name, final Type type, final int id) {
@@ -194,10 +217,16 @@ public abstract class AbstractProperty implements Property {
       return current.value() == DEFAULT_NOT_SET ? null : current.value();
 
     final Database database = owner.getSchema().getEmbedded().getDatabase();
-    try {
+    // The scope covers the conversion too, which can read the records the expression answered
+    try (final CreatorScope ignored = current.runsAsCreator() ? CreatorScope.openForDefault(database, current.creator()) : null) {
       // A record attribute has no record to be read from here and must fail, not answer the null it answers a planner
       final Object result = current.expression().execute((Record) null, new DefaultValueContext().setDatabase(database));
       return Type.convert(database, result, type.javaDefaultType);
+    } catch (final SecurityException e) {
+      // Stays a refusal of a permission for the caller, and says which default it is about
+      throw new SecurityException(
+          "Error on evaluating the default value `" + current.value() + "` defined on property '" + owner.getName() + "." + name
+              + "': " + e.getMessage(), e);
     } catch (Exception e) {
       // Reported, not swallowed: the expression was accepted at DDL time because it parses, so a failure here is a real
       // error - `DEFAULT @rid` resolves only against a current record, and a default is always evaluated against none.
@@ -526,9 +555,12 @@ public abstract class AbstractProperty implements Property {
     if (ofType != null)
       json.put("of", ofType);
 
-    final Object defValue = defaultValue.value();
-    if (defValue != DEFAULT_NOT_SET)
-      json.put("default", defValue);
+    final DefaultValue currentDefault = defaultValue;
+    if (currentDefault.value() != DEFAULT_NOT_SET) {
+      json.put("default", currentDefault.value());
+      if (currentDefault.creator() != null)
+        json.put(DEFAULT_CREATOR, currentDefault.creator());
+    }
 
     if (readonly)
       json.put("readonly", readonly);

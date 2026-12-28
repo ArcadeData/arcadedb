@@ -215,6 +215,28 @@ class CrossDatabaseLinkBatchTest {
     }
   }
 
+  /** Asked by the caller, everything that is buffered is written while the batch stays open, and the later edges extend the same lists. */
+  @Test
+  void flushAllWritesTheLinkedEdgesToo() {
+    try (final GraphBatch batch = orders.batch().build()) {
+      final RID[] order = batch.createVertices("Order", 2);
+      batch.newEdge(order[0], "Follows", order[1]);
+      batch.newEdge(order[0], "Contains", linked(0));
+      batch.flushAll();
+      assertThat(batch.getBufferedEdgeCount()).isZero();
+      assertThat(orders.countType("Follows", false)).isEqualTo(1);
+      assertThat(orders.countType("Contains", false)).isEqualTo(1);
+      batch.newEdge(order[0], "Follows", order[1]);
+      batch.newEdge(order[0], "Contains", linked(1));
+      batch.close();
+      orders.transaction(() -> {
+        assertThat(order[0].asVertex().countEdges(Vertex.DIRECTION.OUT, "Follows")).isEqualTo(2);
+        assertThat(order[1].asVertex().countEdges(Vertex.DIRECTION.IN, "Follows")).isEqualTo(2);
+        assertThat(order[0].asVertex().countEdges(Vertex.DIRECTION.OUT, "Contains")).isEqualTo(2);
+      });
+    }
+  }
+
   @Test
   void anAbandonedLoadWritesNoLinkedEdge() {
     final GraphBatch batch = orders.batch().build();

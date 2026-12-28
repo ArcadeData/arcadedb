@@ -20,6 +20,7 @@ package com.arcadedb.gremlin.io.graphson;
 
 import com.arcadedb.database.RID;
 import com.arcadedb.gremlin.ArcadeGraph;
+import com.arcadedb.gremlin.ArcadeProperty;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.schema.Type;
@@ -171,8 +172,12 @@ public class ArcadeGraphSONValuesModule extends TinkerPopJacksonModule {
   /**
    * A single typed GraphSON 3 value ({@code {"@type": ..., "@value": ...}}) read through the {@code gx} types and this module, or
    * {@code fallback} when no deserializer reads it.
+   *
+   * @param bulkBudget in its first entry, the elements the BulkSets of the property being read can still stand for: what this
+   *                   value takes is subtracted from it, see {@link ArcadeProperty#chargeBulkElements}
    */
-  public static Object readTypedValue(final String typeName, final String typedJson, final Object fallback) {
+  public static Object readTypedValue(final String typeName, final String typedJson, final Object fallback,
+      final long[] bulkBudget) {
     final Object decoded;
     try {
       decoded = TypedValueMapperHolder.MAPPER.readValue(typedJson, Object.class);
@@ -183,7 +188,9 @@ public class ArcadeGraphSONValuesModule extends TinkerPopJacksonModule {
           e.getClass().getSimpleName());
       return fallback;
     }
-    return storable(decoded, fallback);
+    // BEFORE storable(), WHICH COPIES EVERY COLLECTION ELEMENT BY ELEMENT
+    bulkBudget[0] = ArcadeProperty.chargeBulkElements(decoded, bulkBudget[0]);
+    return storable(ArcadeProperty.expandBulkSets(decoded), fallback);
   }
 
   /**
