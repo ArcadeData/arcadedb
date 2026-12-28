@@ -35,6 +35,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -217,6 +218,7 @@ class UnevenValuesHeapEstimateTest extends TestHelper {
   @Test
   void aJsonTextIsRefusedBeforeItIsWritten() {
     final ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+    assertThat(threads.isThreadAllocatedMemoryEnabled()).isTrue();
     final Map<String, Object> parameters = Map.of("text", "\u0001".repeat(10_000_000));
     // the first run loads the classes
     assertRefused("opencypher", "RETURN convert.toJson($text) AS n", parameters);
@@ -289,6 +291,65 @@ class UnevenValuesHeapEstimateTest extends TestHelper {
     } finally {
       QueryHeapBudget.release(reserved);
     }
+  }
+
+  /** The lists take 3MB: counted twice they are far from the budget, but not from what is left of it for the text that follows. */
+  @Test
+  void aSmallerListHeldBesideTheOneThatHoldsItLeavesItsRoomToTheNextValue() {
+    final List<Object> child = new ArrayList<>(Collections.nCopies(100_000, 1L));
+    final List<Object> parent = new ArrayList<>(Collections.nCopies(300, child));
+    final long reserved = 25 * 1024L * 1024L;
+    assertThat(QueryHeapBudget.tryReserve(reserved, QueryHeapBudget.getLimitBytes())).isTrue();
+    try (final ResultSet rs = database.query("opencypher",
+        "UNWIND [1, 2] AS i WITH [$parent, $child, text.lpad('', 1500000, 'a') + toString(i)] AS l RETURN size(l) AS n",
+        Map.of("parent", parent, "child", child))) {
+      assertThat(rs.next().<Number>getProperty("n").intValue()).isEqualTo(3);
+    } finally {
+      QueryHeapBudget.release(reserved);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "UNWIND [1] AS i RETURN size([$p, [$p, i]]) AS n", "UNWIND [1] AS i RETURN size([$p, {a: [$p, i], b: $p}]) AS n",
+      "UNWIND [1] AS i RETURN size(keys({a: $p, b: {c: [$p, i]}})) AS n",
+      "UNWIND [1] AS i RETURN size([$p, [$p, text.lpad('', 1000000, 'a') + toString(i)]]) AS n" })
+  void aValueALiteralAndTheOneInsideItBothHoldIsCountedOnce(final String query) {
+    final long reserved = QueryHeapBudget.getReservedBytes();
+    try (final ResultSet rs = database.query("opencypher", query, Map.of("p", List.of("x".repeat(20 * LARGE))))) {
+      assertThat(rs.next().<Number>getProperty("n").intValue()).isEqualTo(2);
+    }
+    assertThat(QueryHeapBudget.getReservedBytes()).isEqualTo(reserved);
+  }
+
+  @Test
+  void theValuesOfALiteralInsideAnotherOneAddUpWithTheOnesAround() {
+    // 20MB and then 15 of the literal inside, one more each time
+    final StringBuilder query = new StringBuilder("UNWIND [1] AS i RETURN size([$p, [$p");
+    for (int i = 0; i < 15; i++)
+      query.append(", ").append(TEXT_1M).append(" + '").append(i).append('\'');
+    assertRefused("opencypher", query + "]]) AS n", Map.of("p", List.of("x".repeat(20 * LARGE))));
+  }
+
+  @Test
+  void aLargeListCarriedByEveryRowIsWalkedOnce() {
+    final AtomicInteger walks = new AtomicInteger();
+    // about 9MB of a budget of 32
+    final List<Object> carried = new ArrayList<>(Collections.nCopies(300_000, 1L)) {
+      @Override
+      public Object get(final int index) {
+        if (index == 0)
+          walks.incrementAndGet();
+        return super.get(index);
+      }
+    };
+    final BasicCommandContext context = new BasicCommandContext();
+    for (int i = 0; i < 100; i++) {
+      final List<Object> literal = List.of(i, carried);
+      final ExpressionHeapLimit limit = ExpressionHeapLimit.addToLiteral(null, context, "list literal", 2, literal, carried);
+      limit.completeLiteral(literal);
+      limit.release();
+    }
+    assertThat(walks.get()).isEqualTo(1);
   }
 
   @Test

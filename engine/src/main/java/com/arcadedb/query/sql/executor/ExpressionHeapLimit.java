@@ -70,8 +70,6 @@ public final class ExpressionHeapLimit {
   private static final int  MAX_LIGHT_ELEMENTS = 16;
   private static final int  MAX_LIGHT_LENGTH   = 1024;
   private static final int  MAX_LIGHT_NESTED   = 64;
-  // A literal that takes this fraction of the budget is counted without the sizes measured before
-  private static final int  EXACT_FRACTION     = 4;
   // Deeper than this a value is estimated rather than walked
   private static final int  MAX_DEPTH    = 512;
 
@@ -92,8 +90,13 @@ public final class ExpressionHeapLimit {
   private       int                  slotBytes;
   // The weight of the literal when its values were counted from the first one last
   private       long                 countedWeight;
-  // Whether the values were counted without the sizes the query measured
-  private       boolean              exact;
+  // The list, map or document being built, by which thread, and the tracker of the query
+  private       Object               literal;
+  private       Thread               owner;
+  private       QueryHeapTracker     tracker;
+  // What the literals around this one hold too, as the last recount found
+  private       long                 sharedWithOuter;
+  private       boolean              charging;
   // The depth from which every container is remembered in the walk running now
   private       int    sharedDepth = SHARED_DEPTH;
 
@@ -235,7 +238,7 @@ public final class ExpressionHeapLimit {
       final int values, final Object literal, final Object value) {
     if (limit != null) {
       limit.addValue(value);
-      limit.chargeLiteral(literal);
+      limit.chargeLiteral();
       return limit;
     }
     if (values <= MAX_LIGHT_VALUES && isLight(value) || context == null || !QueryHeapBudget.isEnabled())
@@ -244,10 +247,19 @@ public final class ExpressionHeapLimit {
     if (tracker == null)
       return null;
     final ExpressionHeapLimit first = new ExpressionHeapLimit(context, operation);
+    first.literal = literal;
+    first.owner = Thread.currentThread();
+    first.tracker = tracker;
     first.measuredSizes = tracker.measuredSizes();
     // The small values before this one count from now on
-    first.addValues(literal, first.measuredSizes);
-    first.chargeLiteral(literal);
+    first.addValues(first.measuredSizes);
+    tracker.literalStarted(first);
+    try {
+      first.chargeLiteral();
+    } catch (final RuntimeException e) {
+      first.release();
+      throw e;
+    }
     return first;
   }
 
@@ -256,23 +268,23 @@ public final class ExpressionHeapLimit {
     ++literalValues;
   }
 
-  /** Counts the values {@code literal} holds now, and nothing else. */
-  private void addValues(final Object literal, final MeasuredSizes sizes) {
+  /** Counts the values the literal holds now, and nothing else. */
+  private void addValues(final MeasuredSizes sizes) {
     literalParts = new HeapEstimator.Shared(sizes, true);
     literalValues = 0;
-    exact = sizes == null;
-    if (literal instanceof List<?> list) {
-      slotBytes = HeapEstimator.REFERENCE_BYTES;
-      weight = LIST_BYTES;
-      for (final Object value : list)
-        addValue(value);
-    } else {
-      slotBytes = HeapEstimator.HASH_ENTRY_BYTES;
-      weight = HeapEstimator.MAP_BYTES;
-      for (final Object value : (literal instanceof Document document ? document.propertiesAsMap() : (Map<?, ?>) literal).values())
-        addValue(value);
-    }
+    sharedWithOuter = 0L;
+    final boolean list = literal instanceof List<?>;
+    slotBytes = list ? HeapEstimator.REFERENCE_BYTES : HeapEstimator.HASH_ENTRY_BYTES;
+    weight = list ? LIST_BYTES : HeapEstimator.MAP_BYTES;
+    for (final Object value : valuesOfLiteral())
+      addValue(value);
     countedWeight = weight;
+  }
+
+  private Collection<?> valuesOfLiteral() {
+    if (literal instanceof List<?> list)
+      return list;
+    return (literal instanceof Document document ? document.propertiesAsMap() : (Map<?, ?>) literal).values();
   }
 
   private static int sizeOfLiteral(final Object literal) {
@@ -281,26 +293,64 @@ public final class ExpressionHeapLimit {
     return literal instanceof Document document ? document.getPropertyNames().size() : ((Map<?, ?>) literal).size();
   }
 
-  private void chargeLiteral(final Object literal) {
+  private void chargeLiteral() {
     if (weight - countedWeight >= Math.max(SMALL_BYTES, countedWeight / 16) && literalValues > sizeOfLiteral(literal))
       // Values took the place of others under the same key: the ones that went are not held anymore. Counted again only when enough was
       // added since the last time, so that a literal of many such keys is not walked for each of them
-      addValues(literal, exact ? null : measuredSizes);
-    if (!exact && weight >= QueryHeapBudget.getLimitBytes() / EXACT_FRACTION)
-      // The rest of the budget may be what the next values need to be built: worth a walk, which counts once what a list whose size was
-      // known and another value both hold
-      addValues(literal, null);
+      addValues(measuredSizes);
+    charging = true;
     try {
-      charge(weight);
+      charge(weight - sharedWithOuter);
     } catch (final HeapLimitExceededException | QueryHeapBudgetExceededException e) {
-      // What was added up may be more than the literal holds: a value that took the place of another under the same key, or a part of a
-      // list whose size was known when another value holds that part too. It is refused for what it holds only
-      final long added = weight;
-      addValues(literal, null);
-      if (weight >= added)
-        throw e;
-      charge(weight);
+      charging = false;
+      tracker.recountLiterals();
+      charge(weight - sharedWithOuter);
+    } finally {
+      charging = false;
     }
+  }
+
+  /**
+   * Counts again what the literals a thread is building hold, now that the budget has no room for more, and gives back what was charged
+   * for more than that: a value that took the place of another under the same key, a part of a list whose size was known that another
+   * value holds too, or a value a literal and the one around it both hold.
+   *
+   * @param literals the literals in the order they were started, each inside the one before it when they belong to the same thread
+   *
+   * @return whether something was given back
+   */
+  static boolean recount(final List<ExpressionHeapLimit> literals) {
+    final Thread thread = Thread.currentThread();
+    for (final ExpressionHeapLimit literal : literals)
+      if (literal.owner == thread && literal.charging)
+        // It is being charged right now, and asks for this itself when it is refused
+        return false;
+
+    boolean released = false;
+    HeapEstimator.Shared outer = null;
+    for (final ExpressionHeapLimit literal : literals) {
+      if (literal.owner != thread)
+        continue;
+      literal.addValues(null);
+      if (outer == null)
+        outer = new HeapEstimator.Shared(null, true);
+      final long beside = literal.weighBeside(outer);
+      literal.sharedWithOuter = Math.max(0L, literal.weight - beside);
+      final long charged = literal.limit == null ? 0L : literal.limit.getChargedBytes();
+      if (charged > beside) {
+        literal.limit.release(charged - beside);
+        released = true;
+      }
+    }
+    return released;
+  }
+
+  /** What the literal takes beside what {@code outer} counted already, which counts it from now on. */
+  private long weighBeside(final HeapEstimator.Shared outer) {
+    long bytes = literal instanceof List<?> ? LIST_BYTES : HeapEstimator.MAP_BYTES;
+    for (final Object value : valuesOfLiteral())
+      bytes = saturated(bytes + slotBytes + outer.add(value));
+    return bytes;
   }
 
   /** The list the elements were added to is complete: its size is known, for a literal or a sort that holds it. */
@@ -410,6 +460,8 @@ public final class ExpressionHeapLimit {
 
   /** Gives back everything charged: the value was handed to whatever evaluated the expression. */
   public void release() {
+    if (tracker != null)
+      tracker.literalEnded(this);
     if (limit != null)
       limit.release();
   }
