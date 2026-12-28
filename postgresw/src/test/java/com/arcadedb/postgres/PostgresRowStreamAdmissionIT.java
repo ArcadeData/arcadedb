@@ -154,6 +154,46 @@ class PostgresRowStreamAdmissionIT extends PostgresWireProtocolTestBase {
       }
   }
 
+  /** The first row is short enough to share its batch with the second one, which is close to the longest write a channel accepts. */
+  @Test
+  void aBatchLongerThanOneWriteOfTheChannelArrivesWhole() throws Exception {
+    final int limit = (Integer) GlobalConfiguration.HA_REPLICATION_CHUNK_MAXSIZE.getDefValue();
+    final Database database = getServerDatabase(0, getDatabaseName());
+    database.getSchema().createDocumentType("RowStreamLarge").createProperty("text", Type.STRING);
+    database.transaction(() -> {
+      database.newDocument("RowStreamLarge").set("text", "a".repeat(50_000)).save();
+      database.newDocument("RowStreamLarge").set("text", "b".repeat(limit - 10_000)).save();
+    });
+    for (final boolean copy : new boolean[] { true, false })
+      try (final WireClient client = new WireClient()) {
+        if (copy)
+          client.simpleQuery("COPY RowStreamLarge TO STDOUT");
+        else
+          client.extendedQuery("SELECT text FROM RowStreamLarge", 0);
+        final Answer answer = client.readAnswer();
+        assertThat(answer.error).as("copy=%s", copy).isNull();
+        assertThat(copy ? answer.copyData : answer.dataRows).isEqualTo(2);
+        assertThat(answer.rowBytes).isGreaterThan(50_000L + limit - 10_000);
+      }
+  }
+
+  @Test
+  void theRowsReadBeforeAFetchFailsAreSentAheadOfItsError() throws Exception {
+    final Database database = getServerDatabase(0, getDatabaseName());
+    database.getSchema().createDocumentType("RowStreamFailing").createProperty("id", Type.INTEGER);
+    database.transaction(() -> {
+      for (int i = 0; i < 1_000; i++)
+        database.newDocument("RowStreamFailing").set("id", i).save();
+    });
+    try (final WireClient client = new WireClient()) {
+      client.extendedQuery("SELECT id FROM RowStreamFailing WHERE id < 999 OR (id / 0) = 1", 0);
+      final Answer answer = client.readAnswer();
+      assertThat(answer.error).isNotNull();
+      // The engine reads some rows ahead, so not all of the 999
+      assertThat(answer.dataRows).isBetween(1, 999);
+    }
+  }
+
   @Test
   void aStatementThatFindsNoSlotForItsNextRowsFailsAndTheConnectionStaysUsable() throws Exception {
     for (final boolean copy : new boolean[] { true, false })
@@ -256,6 +296,7 @@ class PostgresRowStreamAdmissionIT extends PostgresWireProtocolTestBase {
   private static final class Answer {
     private int     copyData;
     private int     dataRows;
+    private long    rowBytes;
     private boolean suspended;
     private String  tag;
     private String  error;
@@ -364,8 +405,14 @@ class PostgresRowStreamAdmissionIT extends PostgresWireProtocolTestBase {
         final byte[] body = new byte[in.readInt() - 4];
         in.readFully(body);
         switch (type) {
-        case 'd' -> answer.copyData++;
-        case 'D' -> answer.dataRows++;
+        case 'd' -> {
+          answer.copyData++;
+          answer.rowBytes += body.length;
+        }
+        case 'D' -> {
+          answer.dataRows++;
+          answer.rowBytes += body.length;
+        }
         case 's' -> answer.suspended = true;
         case 'C' -> answer.tag = new String(body, 0, body.length - 1, StandardCharsets.UTF_8);
         case 'E' -> answer.error = sqlState(body);

@@ -3731,6 +3731,8 @@ public class PostgresNetworkExecutor extends Thread {
    * hold it all in memory. The rows a live cursor sends are batched up to the same size.
    */
   private static final int    COPY_FLUSH_THRESHOLD  = 64 * 1024;
+  /** The most bytes of a batch of rows handed to the channel at once. */
+  private static final int    MAX_BATCH_WRITE       = 1024 * 1024;
   /** The buffer the text rows of a COPY are encoded in, which a longer row replaces with a larger one. */
   private static final int    COPY_ENCODE_BUFFER    = 4 * 1024;
 
@@ -3772,16 +3774,19 @@ public class PostgresNetworkExecutor extends Thread {
    * takes to read. A slot is taken again, in the queue like any other statement's, before the next batch is produced; a statement
    * that finds none fails with the error of a statement the gate does not start.
    * <p>
-   * A termination (issue #9689) is checked before each write. One that arrives during a write ends the connection when that write
-   * is not over within {@link GlobalConfiguration#NETWORK_SOCKET_TIMEOUT}: nothing else interrupts it. A client that is reading
-   * gets the error of a cancelled statement and keeps its connection.
+   * A termination (issue #9689) is checked before and after each write. One that arrives during a write ends the connection when
+   * the write makes no progress for {@link GlobalConfiguration#NETWORK_SOCKET_TIMEOUT}: nothing else interrupts it. A client that is
+   * reading gets the error of a cancelled statement and keeps its connection.
    */
   private final class RowStream implements AutoCloseable {
     private final RunningQuery              statement;
     private final String                    what;
     private final RunningQuery.Registration termination;
     private       QueryAdmissionGate.Ticket admission;
-    /** Moves by one when a write starts and when it ends: odd while one is in progress. Written by the connection's thread only. */
+    /**
+     * Odd while a write is in progress, and different after each part of it. Written by the connection's thread only, and with the
+     * monitor of this object when a write ends, so a write cannot end between the check that finds it stuck and the disconnection.
+     */
     private volatile long                   writeMark;
 
     /** @param admission the slot the statement was started with; its owner may close it as well */
@@ -3802,13 +3807,23 @@ public class PostgresNetworkExecutor extends Thread {
       admission.close();
 
       if (out.position() > 0) {
-        final long mark = writeMark;
+        long mark = writeMark + 1;
         // Before the check: a termination that comes after it finds the write in progress
-        writeMark = mark + 1;
+        writeMark = mark;
         try {
           statement.checkNotTerminated(what);
           out.flip();
-          channel.writeBuffer(out.getByteBuffer());
+          // In parts: the channel limits the length of one write, which a batch with a large row in it may exceed
+          final ByteBuffer bytes = out.getByteBuffer();
+          final int length = bytes.limit();
+          if (length <= MAX_BATCH_WRITE)
+            channel.writeBuffer(bytes);
+          else
+            for (int offset = 0; offset < length; offset += MAX_BATCH_WRITE) {
+              channel.writeBuffer(bytes.slice(offset, Math.min(MAX_BATCH_WRITE, length - offset)));
+              mark += 2;
+              writeMark = mark;
+            }
           if (flush)
             flushReplies();
           else
@@ -3819,8 +3834,12 @@ public class PostgresNetworkExecutor extends Thread {
           statement.checkNotTerminated(what);
           throw e;
         } finally {
-          writeMark = mark + 2;
+          synchronized (this) {
+            writeMark = mark + 1;
+          }
         }
+        // One that arrived during the last write is not answered as a statement that completed
+        statement.checkNotTerminated(what);
       }
 
       if (producesMore)
@@ -3847,19 +3866,29 @@ public class PostgresNetworkExecutor extends Thread {
 
       final int configured = server.getConfiguration().getValueAsInteger(GlobalConfiguration.NETWORK_SOCKET_TIMEOUT);
       final int timeout = configured > 0 ? configured : (Integer) GlobalConfiguration.NETWORK_SOCKET_TIMEOUT.getDefValue();
-      // One thread for each statement terminated in the middle of a write, for as long as the timeout
+      // One thread for each statement terminated in the middle of a write, for as long as that write lasts at most: the next one
+      // does not start
       final Thread watch = new Thread(() -> {
         try {
-          Thread.sleep(timeout);
+          long seen = mark;
+          while (true) {
+            Thread.sleep(timeout);
+            synchronized (this) {
+              final long now = writeMark;
+              if ((now & 1) == 0)
+                return;
+              if (now == seen) {
+                disconnect();
+                break;
+              }
+              seen = now;
+            }
+          }
+          LogManager.instance().log(PostgresNetworkExecutor.this, Level.WARNING,
+              "PSQL: connection %d closed: statement %s was terminated and its last write made no progress for %d ms", processId,
+              statement.getId(), timeout);
         } catch (final InterruptedException e) {
           Thread.currentThread().interrupt();
-          return;
-        }
-        if (writeMark == mark) {
-          LogManager.instance().log(PostgresNetworkExecutor.this, Level.WARNING,
-              "PSQL: closing connection %d: statement %s was terminated and its last write did not complete within %d ms", processId,
-              statement.getId(), timeout);
-          disconnect();
         }
       }, Constants.PRODUCT + "-postgres-terminate/" + processId);
       watch.setDaemon(true);
@@ -7136,36 +7165,38 @@ public class PostgresNetworkExecutor extends Thread {
         final PostgresRowHeap rowHeap = new PostgresRowHeap(heap)) {
       runningStatement = statement;
       Binary bufferValues = new Binary();
-      // Asked with the slot still held, as it may read on
-      more = cursor.hasNext();
-      while (more && (limit <= 0 || sent < limit)) {
-        // The engine checks a termination where it does work, and a cursor past a blocking step (an ORDER BY sorts on the
-        // first fetch) only hands out rows it already holds: checked here too, so a cancel or a termination - one that
-        // came while the client was between two fetches included - stops the rows as well as the work
-        statement.checkNotTerminated("the fetch");
-        final Result row = cursor.next();
-        if (row != null) {
-          appendDataRow(row, portal.columns, portal.resultFormats, batch, bufferValues, rowHeap);
-          bufferValues = reusableBuffer(bufferValues);
-          ++sent;
-        }
+      try {
+        // Asked with the slot still held, as it may read on
         more = cursor.hasNext();
-        // The last batch is written below
-        if (batch.position() >= COPY_FLUSH_THRESHOLD && more && (limit <= 0 || sent < limit)) {
-          stream.write(batch, false, true);
-          batch = reusableBuffer(batch);
+        while (more && (limit <= 0 || sent < limit)) {
+          // The engine checks a termination where it does work, and a cursor past a blocking step (an ORDER BY sorts on the
+          // first fetch) only hands out rows it already holds: checked here too, so a cancel or a termination - one that
+          // came while the client was between two fetches included - stops the rows as well as the work
+          statement.checkNotTerminated("the fetch");
+          final Result row = cursor.next();
+          if (row != null) {
+            appendDataRow(row, portal.columns, portal.resultFormats, batch, bufferValues, rowHeap);
+            bufferValues = reusableBuffer(bufferValues);
+            ++sent;
+          }
+          more = cursor.hasNext();
+          // The last batch is written below
+          if (batch.position() >= COPY_FLUSH_THRESHOLD && more && (limit <= 0 || sent < limit)) {
+            stream.write(batch, false, true);
+            batch = reusableBuffer(batch);
+          }
+          rowHeap.endRow();
         }
-        rowHeap.endRow();
+      } catch (final RuntimeException e) {
+        // The rows read before the failure stand, and the ErrorResponse follows them
+        if (!statement.isTerminated())
+          stream.write(batch, false, false);
+        throw e;
       }
       stream.write(batch, false, false);
     } catch (final RuntimeException | IOException e) {
-      // The rows read before the failure stand, the ErrorResponse follows them, and the portal has nothing more to give
+      // The portal has nothing more to give
       closePortalCursor(portal);
-      if (e instanceof RuntimeException && !statement.isTerminated() && batch.position() > 0) {
-        batch.flip();
-        channel.writeBuffer(batch.getByteBuffer());
-        unflushedReplies = true;
-      }
       throw e;
     } finally {
       runningStatement = previous;
