@@ -183,6 +183,8 @@ public final class RuntimeJoinDetector {
   private volatile boolean joinedAtRuntime;
   /** The log index of the latest configuration that added this node; written under this instance's monitor. */
   private volatile long    joinIndex          = NO_INDEX;
+  /** The log index of the latest applied configuration without this node; written under this instance's monitor. */
+  private volatile long    leaveIndex         = NO_INDEX;
   /** Per document, the highest log index it was installed at; guarded by this instance's monitor. */
   private final    long[]  lastInstalledIndex = { NO_INDEX, NO_INDEX, NO_INDEX };
   /**
@@ -293,6 +295,8 @@ public final class RuntimeJoinDetector {
     synchronized (this) {
       final boolean addedSinceLastObservation = member && Boolean.FALSE.equals(lastObservedMembership);
       lastObservedMembership = member;
+      if (!member && index > leaveIndex)
+        leaveIndex = index;
       final boolean added = addedByThisEntry || addedSinceLastObservation;
       armedNow = added && !joinedAtRuntime;
       // A re-add of a node that is already armed: the installs it holds from before this index belong to its
@@ -538,6 +542,14 @@ public final class RuntimeJoinDetector {
    */
   synchronized long lastSnapshotInstallIndex() {
     return snapshotInstallIndex;
+  }
+
+  /**
+   * The log index of the latest configuration applied in this process that added this node or that did not hold it, or of the join
+   * restored from an earlier run; {@code -1} when there is none, as on a member that never left.
+   */
+  long membershipChangeIndex() {
+    return Math.max(joinIndex, leaveIndex);
   }
 
   /**

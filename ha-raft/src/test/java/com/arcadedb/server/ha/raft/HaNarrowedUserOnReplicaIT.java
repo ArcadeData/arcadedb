@@ -83,6 +83,7 @@ class HaNarrowedUserOnReplicaIT extends BaseRaftHATest {
 
     // Each batch of this one is a transaction of its own
     refused(db, false, "opencypher", "UNWIND [1] AS i CALL { WITH i CREATE (:Fresh {id: i}) } IN TRANSACTIONS");
+    run(db, false, false, "opencypher", "UNWIND [5] AS i CALL { WITH i CREATE (:Known {id: i}) } IN TRANSACTIONS");
     run(db, true, false, "opencypher", "UNWIND [1] AS i CALL { WITH i CREATE (:InBatches {id: i}) } IN TRANSACTIONS");
 
     waitForAllServers();
@@ -93,7 +94,7 @@ class HaNarrowedUserOnReplicaIT extends BaseRaftHATest {
       assertThat(schema.existsType("Second")).as("server %d", i).isFalse();
       assertThat(schema.existsIndex("Known[id]")).as("server %d", i).isTrue();
       assertThat(schema.existsType("AllowedToo")).as("server %d", i).isTrue();
-      assertThat(copy.countType("Known", true)).as("server %d", i).isEqualTo(4L);
+      assertThat(copy.countType("Known", true)).as("server %d", i).isEqualTo(5L);
       assertThat(copy.countType("Allowed", true)).as("server %d", i).isEqualTo(1L);
       assertThat(copy.countType("InBatches", true)).as("server %d", i).isEqualTo(1L);
       assertThat(copy.countType("AllowedInScript", true)).as("server %d", i).isEqualTo(1L);

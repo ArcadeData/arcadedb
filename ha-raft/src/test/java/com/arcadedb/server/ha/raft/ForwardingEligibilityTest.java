@@ -76,6 +76,34 @@ class ForwardingEligibilityTest {
   }
 
   @Test
+  void aNodeInForceAgainBeforeTheConfigurationIsAppliedIsHeld() {
+    detector.onSecurityDocumentInstalled(RuntimeJoinDetector.USERS, 5);
+    // Nobody looked while it was out, and the configuration that adds it back is not applied yet
+    detector.onConfiguration(SELF, WITHOUT, List.of(), 10);
+    assertThat(eligibility.refusal()).isEqualTo(ForwardingEligibility.USERS_AWAITED);
+    detector.onSecurityDocumentInstalled(RuntimeJoinDetector.USERS, 12);
+    assertThat(eligibility.refusal()).isEqualTo(ForwardingEligibility.USERS_AWAITED);
+    detector.onConfiguration(SELF, WITH, WITHOUT, 20);
+    assertThat(eligibility.refusal()).isEqualTo(ForwardingEligibility.USERS_AWAITED);
+    detector.onSecurityDocumentInstalled(RuntimeJoinDetector.USERS, 21);
+    assertThat(eligibility.refusal()).isNull();
+  }
+
+  @Test
+  void anotherJoinStartsTheWaitOver() {
+    detector.onConfiguration(SELF, WITH, WITHOUT, 20);
+    assertThat(eligibility.refusal()).isEqualTo(ForwardingEligibility.USERS_AWAITED);
+    clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(WAIT_MS) - 1);
+    detector.onConfiguration(SELF, WITHOUT, List.of(), 25);
+    detector.onConfiguration(SELF, WITH, WITHOUT, 30);
+    assertThat(eligibility.refusal()).isEqualTo(ForwardingEligibility.USERS_AWAITED);
+    clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(WAIT_MS) - 1);
+    assertThat(eligibility.refusal()).isEqualTo(ForwardingEligibility.USERS_AWAITED);
+    clock.incrementAndGet();
+    assertThat(eligibility.refusal()).isNull();
+  }
+
+  @Test
   void aLateLookAtTheMembershipDoesNotHoldANodeThatIsBack() {
     // The node is added back and receives its user list right after the look that found it out of the configuration
     final ForwardingEligibility late = new ForwardingEligibility(() -> {

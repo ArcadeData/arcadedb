@@ -55,8 +55,8 @@ final class ForwardingEligibility {
 
   /** Whether the node was out of the configuration, or added to it, and its user list is not confirmed yet. Written under the monitor. */
   private volatile boolean awaitingUsers;
-  /** The latest {@link RuntimeJoinDetector#joinIndex()} a user list was awaited for. Written under the monitor. */
-  private volatile long    lastJoin = -1L;
+  /** The latest {@link RuntimeJoinDetector#membershipChangeIndex()} a user list was awaited for. Written under the monitor. */
+  private volatile long    lastChange = -1L;
   /** The user list counts only past a {@link RuntimeJoinDetector#membershipBoundary()} later than this. Guarded by the monitor. */
   private          long    boundaryBefore;
   /** Whether the node was seen back in the configuration, and since when. Guarded by the monitor. */
@@ -84,10 +84,11 @@ final class ForwardingEligibility {
       onRemoved(boundary);
       return NOT_A_MEMBER;
     }
-    // Nobody may have looked while the node was out of the configuration: that it was added is known from the configuration itself
-    final long join = detector.joinIndex();
-    if (join > lastJoin)
-      onAdded(join);
+    // Nobody may have looked while the node was out of the configuration: the configurations it applied tell that it was. The one that
+    // took it out counts too, since the one that adds it back is in force before it is applied
+    final long change = detector.membershipChangeIndex();
+    if (change > lastChange)
+      onMembershipChanged(change);
     return awaitingUsers && !isUserListConfirmed() ? USERS_AWAITED : null;
   }
 
@@ -100,16 +101,15 @@ final class ForwardingEligibility {
     awaitingUsers = true;
   }
 
-  private synchronized void onAdded(final long join) {
-    if (join <= lastJoin)
+  private synchronized void onMembershipChanged(final long change) {
+    if (change <= lastChange)
       return;
-    lastJoin = join;
-    // Seen out of the configuration first: the wait has started
-    if (awaitingUsers)
-      return;
-    boundaryBefore = join - 1;
+    // A wait in course starts over: only the user list of the membership that follows this change counts, and it has the whole time
+    boundaryBefore = awaitingUsers ? Math.max(boundaryBefore, change - 1) : change - 1;
     seenBack = false;
     awaitingUsers = true;
+    // Last: a caller that sees it does not come here, and has to find the wait
+    lastChange = change;
   }
 
   private synchronized boolean isUserListConfirmed() {

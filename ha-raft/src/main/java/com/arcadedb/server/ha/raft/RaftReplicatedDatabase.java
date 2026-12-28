@@ -2268,7 +2268,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * Whether a statement of a principal that holds less than the user of its name ({@link SecurityDatabaseUser#isNarrowed()}) runs here.
    * The leader is told the name only, so every such statement runs on this replica, under the principal, whether or not a transaction
    * is open. The exceptions are the ones a replica cannot run, a schema change and the management of the server: these are still
-   * forwarded, once the principal has been checked here for what the leader would check the user for.
+   * forwarded, once the principal has been checked here for the right to change the schema or to administer the server. What a script
+   * does besides is checked by the leader for the user: a principal that holds that right and is narrowed otherwise would need more.
    */
   private boolean runsHereForANarrowedUser(final SecurityDatabaseUser user, final QueryEngine.AnalyzedQuery analyzed) {
     final Set<OperationType> operations = analyzed.getOperationTypes();
