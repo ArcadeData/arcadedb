@@ -38,8 +38,10 @@ import java.util.List;
  * view that lacked rows because of them would not be the result of its query. The body of a trigger is a part of the statement that
  * fires it, so the time limit of who fires it still bounds it.
  * <p>
- * Nothing is bound without a security manager (embedded use), nor for a view or a trigger with no creator recorded (see
- * {@link #isRecorded}): it then runs as whoever the thread runs as, outside any other scope.
+ * Nothing is bound without a security manager (embedded use). With no creator recorded (see {@link #isRecorded}) a view or a trigger
+ * runs as whoever the thread runs as, outside any other scope. A refresh with nobody there (the scheduler) runs as {@link NoCreator},
+ * and so does a trigger with no creator it fires. That user may do what a refresh does and no more: a thread with no user passes every
+ * permission check, and a refresh runs what users of the database wrote.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -59,8 +61,8 @@ public final class CreatorScope implements AutoCloseable {
    *
    * @throws SecurityException when the creator does not exist any more
    */
-  static CreatorScope open(final Database database, final String creator, final String what) {
-    return open(database, creator, "refresh", what, null, false);
+  static CreatorScope open(final Database database, final String creator, final String backingTypeName, final String what) {
+    return open(database, creator, "refresh", what, null, backingTypeName);
   }
 
   /**
@@ -70,18 +72,27 @@ public final class CreatorScope implements AutoCloseable {
    * @throws SecurityException when the creator does not exist any more
    */
   public static CreatorScope openForTrigger(final Database database, final String creator, final String triggerName) {
-    return open(database, creator, "run", "trigger", triggerName, true);
+    return open(database, creator, "run", "trigger", triggerName, null);
   }
 
+  /** @param backingTypeName the type a refresh writes, null for the body of a trigger */
   private static CreatorScope open(final Database database, final String creator, final String action, final String what, final String name,
-      final boolean trigger) {
+      final String backingTypeName) {
+    final boolean trigger = backingTypeName == null;
     if (!isRecorded(creator)) {
       // Run by the refresh of a view or by the body of a trigger, whose creator is bound: this one has nothing to do with that user
       final DatabaseContext.DatabaseContextTL outer = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
-      if (outer == null || !(outer.getCurrentUser() instanceof Creator other))
+      final SecurityDatabaseUser bound = outer != null ? outer.getCurrentUser() : null;
+      final SecurityDatabaseUser caller = callerOf(bound);
+      if (!trigger && isNobody(caller) && database instanceof final DatabaseInternal internal && internal.getSecurity() != null) {
+        final DatabaseContext.DatabaseContextTL context = outer != null ? outer : DatabaseContext.INSTANCE.init(internal);
+        context.setCurrentUser(new NoCreator(database, backingTypeName));
+        return new CreatorScope(database, context, bound);
+      }
+      if (caller == bound)
         return new CreatorScope(database, null, null);
-      outer.setCurrentUser(other.caller());
-      return new CreatorScope(database, outer, other);
+      outer.setCurrentUser(caller);
+      return new CreatorScope(database, outer, bound);
     }
 
     final DatabaseInternal internal = (DatabaseInternal) database;
@@ -100,9 +111,21 @@ public final class CreatorScope implements AutoCloseable {
 
     final SecurityDatabaseUser previous = context.getCurrentUser();
     final CreatorScope scope = new CreatorScope(database, context, previous);
-    context.setCurrentUser(new Creator(user, previous instanceof Creator other ? other.caller() : previous, trigger,
+    // What the refresh fires and has no creator runs as the caller: with nobody there, it has the permissions of a refresh with none
+    final SecurityDatabaseUser caller = callerOf(previous);
+    context.setCurrentUser(new Creator(user, !trigger && isNobody(caller) ? new NoCreator(database, backingTypeName) : caller, trigger,
         trigger && previous != null ? previous.getReadTimeout() : -1L));
     return scope;
+  }
+
+  /** The user the thread ran as before any creator was bound: {@link NoCreator} inside a refresh made with no user. */
+  private static SecurityDatabaseUser callerOf(final SecurityDatabaseUser bound) {
+    return bound instanceof final Creator creator ? creator.caller() : bound;
+  }
+
+  /** Whether no user started what the thread does: none is bound, or it is inside a refresh made with none. */
+  private static boolean isNobody(final SecurityDatabaseUser caller) {
+    return caller == null || caller instanceof NoCreator;
   }
 
   /**
@@ -178,7 +201,48 @@ public final class CreatorScope implements AutoCloseable {
   }
 
   /**
-   * The creator, without the limits of its profile, and the user the thread ran as before any scope, null when none.
+   * Who refreshes a view with no creator recorded when no user is bound to the thread, and who runs a trigger with no creator recorded
+   * that any refresh made with no user fires: reads the records of the database, as the query
+   * of the view may need any of them, writes the rows of that view and nothing else, and has no permission on the database itself.
+   */
+  private record NoCreator(Database database, String backingTypeName) implements SecurityDatabaseUser {
+    @Override
+    public boolean requestAccessOnDatabase(final DATABASE_ACCESS access) {
+      return false;
+    }
+
+    @Override
+    public boolean requestAccessOnFile(final int fileId, final ACCESS access) {
+      if (access == ACCESS.READ_RECORD)
+        return true;
+      final DocumentType type = database.getSchema().getTypeByBucketId(fileId);
+      return type != null && backingTypeName.equals(type.getName());
+    }
+
+    @Override
+    public boolean requestAccessOnType(final String typeName, final ACCESS access) {
+      return access == ACCESS.READ_RECORD || backingTypeName.equals(typeName);
+    }
+
+    @Override
+    public String getName() {
+      return "refresh of " + backingTypeName;
+    }
+
+    @Override
+    public long getResultSetLimit() {
+      return -1L;
+    }
+
+    @Override
+    public long getReadTimeout() {
+      return -1L;
+    }
+  }
+
+  /**
+   * The creator, without the limits of its profile, and the user the thread ran as before any scope: null when none, {@link NoCreator}
+   * inside a refresh made with none.
    *
    * @param trigger     whether it is the creator of a trigger, not of a view
    * @param readTimeout the limit on the time of a query that applies in the scope, negative for none
