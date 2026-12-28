@@ -28,11 +28,14 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
+import java.net.Proxy;
+import java.net.ProxySelector;
 import java.net.URI;
 import java.net.URL;
 import java.net.URLConnection;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.Callable;
@@ -61,23 +64,14 @@ import java.util.function.Predicate;
  * hop, and by refusing any non-HTTP(S) scheme anywhere in the chain (so a redirect to {@code file://}, {@code jar://},
  * {@code ftp://} cannot smuggle a local read out of a remote fetch).
  * <p>
- * <b>DNS rebinding.</b> The connection is deliberately established by hostname rather than to a literal IP: connecting
- * to an address would mean setting the {@code Host} header, which the JDK silently drops as a restricted header, and
- * for HTTPS would additionally require reproducing SNI and certificate-hostname verification by hand - far more likely
- * to weaken TLS than to strengthen it. The connection therefore resolves the name again, independently of the
- * validation, which is the classic rebinding (TOCTOU) window.
+ * <b>Address used by the connection.</b> With an address check, the connection of each hop is made by
+ * {@link DirectHttpConnection} to one of the addresses {@link #validateHost} returned for that hop. The request keeps the
+ * host name of the URL: it is the {@code Host} header and, for https, the server name sent and the name the certificate is
+ * checked against. This is the same for the server and for an embedded engine.
  * <p>
- * That window is closed by constraining resolution instead of the connection: the addresses validated here are pinned
- * for the duration of the connect through {@link PinnedDnsResolution}, so the lookup the connection performs internally
- * returns only what was already checked. Because the substitution happens below the socket layer, the request is still
- * made by hostname and TLS is completely untouched. Pinning requires the server's
- * {@code java.net.spi.InetAddressResolverProvider} to be installed; it is a JVM-global, single-slot decision, so it
- * ships with the server distribution and is never imposed on an application that embeds {@code arcadedb-engine}.
- * <p>
- * Where the provider is absent (embedded use), the fallback is the JVM positive DNS cache: the
- * {@link InetAddress#getAllByName} performed here populates it and the immediately following connect reuses the
- * validated answer for {@code networkaddress.cache.ttl} seconds (30 by default). Embedders that fetch untrusted URLs
- * should keep that property at its default or higher; setting it to {@code 0} re-opens the rebinding window.
+ * Such a connection is always direct: when the {@link ProxySelector} of the JVM selects a proxy for the URL, the fetch is
+ * refused. A caller whose address check is turned off passes a null predicate: the fetch is then made by the client of the
+ * JDK, through a proxy if one is configured.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -104,12 +98,13 @@ public class SafeHttpFetcher {
    * @param url     the caller-supplied URL to fetch
    * @param blocked predicate returning true for an address this fetch must not reach. Supply the caller's own policy
    *                (a parsed {@link IPAddressBlocklist}, or an {@link InetAddress}-flag check) so each feature keeps
-   *                its own configuration surface. A predicate that never blocks disables the address check but NOT the
-   *                scheme and redirect handling.
+   *                its own configuration surface. Null disables the address check but NOT the scheme and redirect
+   *                handling, and lets the fetch use the proxy configured for the JVM.
    * @param context short human-readable label for the calling feature, used to prefix error messages
    *                (e.g. {@code "LOAD CSV"}, {@code "IMPORT DATABASE"})
    *
-   * @throws SecurityException if the scheme is not http(s) or an address is blocked, on any hop
+   * @throws SecurityException if the scheme is not http(s), an address is blocked or, with an address check, the JVM selects a
+   *                           proxy, on any hop
    * @throws IOException       if the host cannot be resolved, the redirect limit is exceeded, or the server answers 4xx/5xx
    */
   public static HttpURLConnection open(final String url, final Predicate<InetAddress> blocked, final String context)
@@ -182,17 +177,25 @@ public class SafeHttpFetcher {
       if (!protocol.equals("http") && !protocol.equals("https"))
         throw new SecurityException(context + ": blocked disallowed URL scheme '" + protocol + "' in the redirect chain");
 
-      final InetAddress[] validated = validateHost(netUrl.getHost(), blocked, context);
+      if (netUrl.getHost() == null || netUrl.getHost().isEmpty())
+        throw new SecurityException(context + ": blocked remote URL with no host");
+
+      final InetAddress[] validated;
+      if (blocked != null) {
+        requireDirectConnection(netUrl.toString(), context);
+        validated = validateHost(netUrl.getHost(), blocked, context);
+      } else
+        validated = null;
 
       final HttpURLConnection connection;
       final int status;
 
-      // Pin the hostname to the addresses just validated for the duration of the connect, so the resolution the
-      // connection performs internally cannot return a different answer than the one that was checked. This is a no-op
-      // unless the server has installed the resolver provider; see PinnedDnsResolution.
+      // The connection resolves nothing when the addresses were checked. The binding covers any other lookup of the name made
+      // on this thread while connecting; it does nothing with no addresses, or without the resolver provider of the server.
       PinnedDnsResolution.bind(netUrl.getHost(), validated);
       try {
-        final URLConnection rawConnection = netUrl.openConnection();
+        final URLConnection rawConnection =
+            validated != null ? new DirectHttpConnection(netUrl, validated) : netUrl.openConnection();
         if (!(rawConnection instanceof final HttpURLConnection httpConnection))
           throw new SecurityException(context + ": blocked non-HTTP connection for URL: " + current);
         connection = httpConnection;
@@ -215,6 +218,9 @@ public class SafeHttpFetcher {
         } catch (final SocketTimeoutException e) {
           connection.disconnect();
           throw describedTimeout(e, context, current, readTimeoutMs, connectTimeoutMs);
+        } catch (final UnknownHostException e) {
+          // Only without an address check: validateHost() reports it otherwise
+          throw new IOException(context + ": could not resolve host '" + e.getMessage() + "'", e);
         }
       } finally {
         PinnedDnsResolution.clear();
@@ -495,12 +501,38 @@ public class SafeHttpFetcher {
   }
 
   /**
+   * Refuses a URL the JVM is configured to fetch through a proxy. As in the JDK client, the first proxy selected is the one
+   * that counts, and no selector or no answer means a direct connection.
+   * <p>
+   * {@link #open} calls it on every hop. It is public for a caller that has to know before it changes something for the fetch.
+   *
+   * @throws SecurityException if the JVM selects a proxy for the URL
+   */
+  public static void requireDirectConnection(final String url, final String context) throws IOException {
+    final ProxySelector selector = ProxySelector.getDefault();
+    if (selector == null)
+      return;
+
+    final List<Proxy> proxies;
+    try {
+      proxies = selector.select(URI.create(url));
+    } catch (final IllegalArgumentException e) {
+      throw new IOException(context + ": could not select a proxy for the URL", e);
+    }
+
+    if (proxies != null && !proxies.isEmpty() && proxies.getFirst().type() != Proxy.Type.DIRECT)
+      throw new SecurityException(context + ": the JVM is configured to reach host '" + new URL(url).getHost()
+          + "' through a proxy, which is not supported while the address check of this feature is enabled. Exclude the host"
+          + " from the proxy, or disable the address check");
+  }
+
+  /**
    * Resolves the host to all of its IP addresses and refuses the request if any of them is blocked. Validating every
    * resolved address rather than just the first closes the multi-record DNS bypass, where a name resolves to both a
    * public address and an internal one and the connection may pick either.
    *
-   * @return the resolved addresses, all of which passed the check, so the caller can pin the connection to exactly
-   * these rather than letting it resolve the name again
+   * @return the resolved addresses, never empty, all of which passed the check, so the caller can connect to one of them
+   * rather than letting the connection resolve the name again
    */
   public static InetAddress[] validateHost(final String rawHost, final Predicate<InetAddress> blocked, final String context)
       throws IOException {

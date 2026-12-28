@@ -236,7 +236,9 @@ const PURPOSE_WORDS = new RegExp(
     "ghsa-", "cve-\\d", "cwe-\\d", "vulnerab", "exploit", "attack", "malicious", "embargo", "injection", "traversal", "ssrf", "csrf",
     "xss", "bypass", "escalat", "remote code", "arbitrary (code|file|command)", "denial.of.service", "proof.of.concept",
     "security (fix|issue|bug|flaw|hole|patch)", "advisory", "forg(e|ed|es|ing)\\b", "permission gap", "privilege", "unauthori[sz]ed",
-    "spoof", "hijack", "weakness",
+    "spoof", "hijack", "weakness", "rebinding", "toctou", "(information|data|existence|side.channel) leak", "leaks? (information|data)",
+    "untrusted", "crafted", "hostile", "exhaust", "out.?of.?memory", "\\boom\\b", "(may|can) ?not (read|see|access)",
+    "could (make|let|allow)", "security architecture",
   ].join("|"),
   "i",
 );

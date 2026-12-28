@@ -196,6 +196,9 @@ public class MCPDispatcher {
    */
   private static final MCPResponse NO_RESPONSE = new MCPResponse(202, null);
 
+  /** The most elements one JSON-RPC batch may hold. */
+  public static final int MAX_BATCH_ELEMENTS = 100;
+
   /** What holds the heap of an answer, as the refusal names it. */
   public static final String HEAP_OPERATION = "MCP answer";
 
@@ -253,17 +256,12 @@ public class MCPDispatcher {
     // Echo the JSON-RPC id on every error response when the request carries one, per JSON-RPC 2.0.
     final Object id = request != null ? request.opt("id") : null;
 
-    if (user == null)
-      return error(id, -32600, "Authentication required", 401);
-
-    if (!config.isEnabled())
-      return error(id, -32600, "MCP server is disabled", 503);
-
-    if (request == null)
+    if (request == null && user != null && config.isEnabled())
       return error(id, -32700, "Parse error: empty request body", 200);
 
-    if (!config.isUserAllowed(user.getName()))
-      return error(id, -32600, "User not authorized for MCP access", 403);
+    final MCPResponse refusal = refuseCaller(id, user);
+    if (refusal != null)
+      return refusal;
 
     // Anything that reaches this point expects a response, so it must be a well-formed request: MCP requires
     // a string or integer id, explicitly excluding null. The id is echoed as null because an invalid one
@@ -331,6 +329,35 @@ public class MCPDispatcher {
           ProtocolContext.set(enclosingProtocol);
       }
     }
+  }
+
+  /** The refusal of a caller this endpoint does not serve, {@code null} for one it does. */
+  private MCPResponse refuseCaller(final Object id, final ServerSecurityUser user) {
+    if (user == null)
+      return error(id, -32600, "Authentication required", 401);
+
+    if (!config.isEnabled())
+      return error(id, -32600, "MCP server is disabled", 503);
+
+    if (!config.isUserAllowed(user.getName()))
+      return error(id, -32600, "User not authorized for MCP access", 403);
+
+    return null;
+  }
+
+  /**
+   * The one answer of a batch that is refused as a whole, {@code null} for a batch to dispatch: a transport asks before
+   * {@link #dispatchBatch} and sends it in place of the array of answers. Decided before any element is looked at.
+   */
+  public MCPResponse refuseBatch(final JSONArray batch, final ServerSecurityUser user) {
+    final MCPResponse refusal = refuseCaller(null, user);
+    if (refusal != null)
+      return refusal;
+
+    if (batch.length() > MAX_BATCH_ELEMENTS)
+      return error(null, -32600, "Invalid Request: batch too large, at most " + MAX_BATCH_ELEMENTS + " elements", 200);
+
+    return null;
   }
 
   private JSONObject initialize(final EffectiveToolProfile profile) {
@@ -1073,13 +1100,18 @@ public class MCPDispatcher {
   /**
    * Routes a JSON-RPC batch, which MCP 2025-03-26 requires every receiver to support. Each element is
    * dispatched independently and only the elements that are requests contribute a response, so a batch made
-   * only of notifications and/or responses yields an empty array and the transport answers with no body.
+   * only of notifications and/or responses yields an empty array and the transport answers with no body. A batch
+   * {@link #refuseBatch} refuses yields that one error and none of its elements is dispatched.
    *
    * @param heap what the answers are charged to, all of them together: the caller closes it when they are gone
    */
   public JSONArray dispatchBatch(final JSONArray batch, final ServerSecurityUser user, final RunningQuery.Client client,
       final ResponseHeap heap) {
     final JSONArray responses = new JSONArray();
+    final MCPResponse refusal = refuseBatch(batch, user);
+    if (refusal != null)
+      return responses.put(refusal.json());
+
     for (int i = 0; i < batch.length(); i++) {
       final Object element = batch.get(i);
       if (element instanceof JSONObject request) {

@@ -600,9 +600,9 @@ public class PaginatedComponentFile extends ComponentFile {
     try {
       final CRC32 crc = new CRC32();
 
-      final ByteBuffer buffer = ByteBuffer.allocate(getPageSize());
-
       final long totalPages = channelSize() / pageSize;
+      // An empty file needs no page buffer
+      final ByteBuffer buffer = ByteBuffer.allocate(totalPages > 0 ? getPageSize() : 0);
       for (int i = 0; i < totalPages; i++) {
         final long pos = pageSize * (long) i;
         boolean complete;

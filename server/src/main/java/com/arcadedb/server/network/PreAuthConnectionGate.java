@@ -29,6 +29,7 @@ import io.micrometer.core.instrument.Metrics;
 import javax.net.ssl.SSLSocket;
 import java.io.IOException;
 import java.net.Socket;
+import java.net.SocketAddress;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -114,12 +115,17 @@ public class PreAuthConnectionGate {
     private final PreAuthConnectionGate gate;
     private final AtomicBoolean         released = new AtomicBoolean();
     private final Socket                socket;
+    // For a connection that has no socket, see accept(SocketAddress, Runnable)
+    private final SocketAddress         remoteAddress;
+    private final Runnable              onExpired;
     private final long                  deadlineNanos;
 
-    private Ticket(final PreAuthConnectionGate gate, final Socket socket) {
+    private Ticket(final PreAuthConnectionGate gate, final Socket socket, final SocketAddress remoteAddress, final Runnable onExpired) {
       this.gate = gate;
       this.socket = socket;
-      this.deadlineNanos = socket != null && gate.preAuthTimeoutMs > 0 ?
+      this.remoteAddress = remoteAddress;
+      this.onExpired = onExpired;
+      this.deadlineNanos = (socket != null || onExpired != null) && gate.preAuthTimeoutMs > 0 ?
           System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(gate.preAuthTimeoutMs) :
           0L;
     }
@@ -160,6 +166,17 @@ public class PreAuthConnectionGate {
     }
 
     private void expire() {
+      if (onExpired != null) {
+        // Whoever takes the ticket out of the set first wins. The permit goes back with release(), once the connection is closed
+        if (TRACKED.remove(this) && !released.get())
+          try {
+            gate.countExpiry(remoteAddress);
+          } finally {
+            onExpired.run();
+          }
+        return;
+      }
+
       // release() decides the race with the connection authenticating at the same moment: only one of the two wins it
       if (!released.compareAndSet(false, true))
         return;
@@ -168,9 +185,7 @@ public class PreAuthConnectionGate {
         gate.permits.release();
 
       try {
-        gate.expired.incrementAndGet();
-        gate.expiredCounter.increment();
-        gate.logExpiry(socket.getRemoteSocketAddress());
+        gate.countExpiry(socket.getRemoteSocketAddress());
       } finally {
         // the close is what the deadline is: nothing above may leave the socket open with its permit already returned
         try {
@@ -253,7 +268,7 @@ public class PreAuthConnectionGate {
    * socket and carry on accepting. The ticket carries no deadline: {@link #accept(Socket)} is the form a listener uses.
    */
   public Ticket accept() {
-    return accept(null);
+    return accept(null, null, null);
   }
 
   /**
@@ -267,7 +282,19 @@ public class PreAuthConnectionGate {
   public Ticket accept(final Socket socket) {
     if (socket instanceof SSLSocket)
       throw new IllegalArgumentException("The plain socket is expected, not the TLS socket layered over it");
+    return accept(socket, null, null);
+  }
 
+  /**
+   * Same as {@link #accept(Socket)}, for a connection that is not a {@link Socket}. Past the deadline {@code onExpired} is run
+   * once, on the thread that looks after every deadline of the JVM: it asks for the connection to be closed and does not wait.
+   * The permit stays taken until {@link Ticket#release()}, which the caller calls when the connection is closed, whatever closed it.
+   */
+  public Ticket accept(final SocketAddress remoteAddress, final Runnable onExpired) {
+    return accept(null, remoteAddress, onExpired);
+  }
+
+  private Ticket accept(final Socket socket, final SocketAddress remoteAddress, final Runnable onExpired) {
     if (permits != null && !permits.tryAcquire()) {
       refused.incrementAndGet();
       refusedCounter.increment();
@@ -276,7 +303,7 @@ public class PreAuthConnectionGate {
 
     Ticket ticket = null;
     try {
-      ticket = new Ticket(this, socket);
+      ticket = new Ticket(this, socket, remoteAddress, onExpired);
       if (ticket.deadlineNanos != 0L) {
         Reaper.start();
         TRACKED.add(ticket);
@@ -317,6 +344,12 @@ public class PreAuthConnectionGate {
         "%s: refused connection from %s, already holding the maximum of %d connections that have not authenticated "
             + "(%d refused so far; raise %s to allow more)", protocol, remoteAddress, maxConnections, refused.get(),
         GlobalConfiguration.NETWORK_MAX_PREAUTH_CONNECTIONS.getKey());
+  }
+
+  private void countExpiry(final Object remoteAddress) {
+    expired.incrementAndGet();
+    expiredCounter.increment();
+    logExpiry(remoteAddress);
   }
 
   /** Logs a connection closed for not authenticating in time, at most once per {@link #LOG_INTERVAL_MS}. */
