@@ -116,6 +116,13 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
   /** Max query terms detailed in an EXPLAIN/PROFILE scoring breakdown (each costs one posting scan); beyond it the output is truncated. */
   private static final int MAX_EXPLAIN_TERMS = 64;
 
+  /**
+   * Max size of the text of one direct lookup ({@link #get}, which is what the SQL {@code CONTAINSTEXT} operator runs), counted
+   * both as its whitespace-separated words and as the tokens the analyzer makes of them. A lookup on several properties or
+   * conditions shares it among all of them. A longer text is refused rather than cut, which would silently drop matches.
+   */
+  static final int MAX_QUERY_TOKENS = 10_000;
+
   private final LSMTreeIndex          underlyingIndex;
   private final Analyzer              indexAnalyzer;
   private final Analyzer              queryAnalyzer;
@@ -371,17 +378,18 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    */
   List<Set<Object>> lookupPostings(final Object[] keys) {
     final List<Object[]> perProperty = splitPositionalKey(getPropertyNames(), keys);
+    final LookupBudget budget = new LookupBudget();
     if (perProperty == null)
-      return List.of(storedPostings(keys));
+      return List.of(storedPostings(keys, budget));
     final List<Set<Object>> postings = new ArrayList<>(perProperty.size());
     for (final Object[] key : perProperty)
-      postings.add(storedPostings(key));
+      postings.add(storedPostings(key, budget));
     return postings;
   }
 
-  private Set<Object> storedPostings(final Object[] keys) {
+  private Set<Object> storedPostings(final Object[] keys, final LookupBudget budget) {
     final Set<Object> postings = new HashSet<>();
-    for (final String posting : getSimpleQueryTokenBoosts(keys).keySet())
+    for (final String posting : getSimpleQueryTokenBoosts(keys, budget).keySet())
       postings.add(storedPosting(posting));
     return postings;
   }
@@ -508,22 +516,26 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * A word the key repeats is looked up once and counts as many times, so it adds to the score of a match what it always did.
    */
   public IndexCursor get(final Object[] keys, final int limit, final WorkGuard guard) {
+    return get(keys, limit, guard, new LookupBudget());
+  }
+
+  private IndexCursor get(final Object[] keys, final int limit, final WorkGuard guard, final LookupBudget budget) {
     guard.check();
     final List<Object[]> perProperty = splitPositionalKey(getPropertyNames(), keys);
     if (perProperty != null)
-      return rankedCursor(intersectPerProperty(perProperty, key -> get(key, -1, guard), guard), keys, limit, guard);
+      return rankedCursor(intersectPerProperty(perProperty, key -> get(key, -1, guard, budget), guard), keys, limit, guard);
 
     if (underlyingIndex.isStoreTermFrequency())
-      return getBM25(keys, limit, guard);
+      return getBM25(keys, limit, guard, budget);
 
     final HashMap<RID, AtomicInteger> scoreMap = new HashMap<>();
 
     // Parse query text to handle field-specific terms (field:term), keeping each stored key once with the number of times the
     // query asks for it
     final Map<String, int[]> lookups = new LinkedHashMap<>();
-    for (final QueryTerm term : queryTerms(keys)) {
+    for (final QueryTerm term : queryTerms(keys, budget)) {
       // Analyze the term value, with the property's own analyzer when the term is qualified to one that has it (issue #12163)
-      final List<String> keywords = analyzeText(queryAnalyzerFor(term.fieldName), new Object[] { term.value });
+      final List<String> keywords = analyzeQueryTerm(term, budget);
 
       for (final String k : keywords) {
         // A field-specific search looks up the prefixed token; an unqualified one the unprefixed token, under the key it is
@@ -719,8 +731,8 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * token's posting list twice (count df, then accumulate) - {@code 2*T} posting scans for a {@code T}-term query. The SQL
    * {@code SEARCH_INDEX} path is single-pass; prefer it for large or many-term queries.
    */
-  private IndexCursor getBM25(final Object[] keys, final int limit, final WorkGuard guard) {
-    final Map<String, Float> tokenBoosts = getSimpleQueryTokenBoosts(keys);
+  private IndexCursor getBM25(final Object[] keys, final int limit, final WorkGuard guard, final LookupBudget budget) {
+    final Map<String, Float> tokenBoosts = getSimpleQueryTokenBoosts(keys, budget);
 
     // The no-candidate path streams each token's postings twice (df + accumulate). Log at FINE for a multi-term query so an
     // operator debugging a slow direct get() can see it doing 2*T scans and switch to SEARCH_INDEX. FINE keeps normal runs quiet.
@@ -737,6 +749,11 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * logical {@link TypeIndex} can score the same literal query with type-wide statistics across all bucket indexes.
    */
   Map<String, Float> getSimpleQueryTokenBoosts(final Object[] keys) {
+    return getSimpleQueryTokenBoosts(keys, new LookupBudget());
+  }
+
+  /** {@link #getSimpleQueryTokenBoosts(Object[])} for one of the several keys of a lookup, which share {@code budget}. */
+  Map<String, Float> getSimpleQueryTokenBoosts(final Object[] keys, final LookupBudget budget) {
     final String queryText = keys.length > 0 && keys[0] != null ? keys[0].toString() : "";
     // The direct path does not parse Lucene syntax; a caret boost here is silently treated as part of the token and matches
     // nothing. Log at FINE so this surfaces when debugging an unexpected empty result, without spamming normal queries.
@@ -744,14 +761,14 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
       LogManager.instance().log(this, Level.FINE,
           "Full-text get() query '%s' contains a caret; the direct lookup path does not support Lucene syntax (caret/boolean/"
               + "phrase/wildcard) - use SEARCH_INDEX(...) for that.", null, queryText);
-    final List<QueryTerm> queryTerms = queryTerms(keys);
+    final List<QueryTerm> queryTerms = queryTerms(keys, budget);
 
     // Build the scoring tokens (stored-key form) with their field boost, then delegate to the shared scorer. No candidate set:
     // every matching document is scored.
     final Map<String, Float> tokenBoosts = new HashMap<>();
     for (final QueryTerm term : queryTerms) {
       final float boost = term.fieldName != null ? ftMetadata.getFieldBoost(term.fieldName) : 1.0f;
-      for (final String k : analyzeText(queryAnalyzerFor(term.fieldName), new Object[] { term.value })) {
+      for (final String k : analyzeQueryTerm(term, budget)) {
         final String storedKey = term.fieldName != null ? term.fieldName + ":" + k : FullTextKeys.unqualifiedKey(getPropertyNames(), k);
         tokenBoosts.merge(storedKey, boost, Math::max);
       }
@@ -1379,10 +1396,32 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
   }
 
   /** The terms of a direct-lookup key: a positional {@link PropertyValue} whole, a query text as {@link #parseQueryTerms} parses it. */
-  private List<QueryTerm> queryTerms(final Object[] keys) {
+  private List<QueryTerm> queryTerms(final Object[] keys, final LookupBudget budget) {
     if (keys.length == 1 && keys[0] instanceof final PropertyValue propertyValue)
       return List.of(new QueryTerm(propertyValue.property(), propertyValue.value()));
-    return parseQueryTerms(keys.length > 0 && keys[0] != null ? keys[0].toString() : "");
+    return parseQueryTerms(keys.length > 0 && keys[0] != null ? keys[0].toString() : "", budget);
+  }
+
+  /**
+   * Analyzes one term of a direct lookup with the query analyzer of its property. The tokens count towards the budget of the
+   * lookup as they are produced, so those past it are never collected: a single word can make any number of them.
+   */
+  private List<String> analyzeQueryTerm(final QueryTerm term, final LookupBudget budget) {
+    final List<String> tokens = new ArrayList<>();
+    tokenize(queryAnalyzerFor(term.fieldName), term.value, tokens, budget.tokens);
+    budget.tokens -= tokens.size();
+    return tokens;
+  }
+
+  private static FullTextQueryParseException tooLongQueryText() {
+    return new FullTextQueryParseException(
+        "Invalid search text: more than " + MAX_QUERY_TOKENS + " words or tokens in one full-text lookup");
+  }
+
+  /** What is left to one direct lookup of the {@link #MAX_QUERY_TOKENS} words and tokens. Not thread safe: one per lookup. */
+  static final class LookupBudget {
+    private int words  = MAX_QUERY_TOKENS;
+    private int tokens = MAX_QUERY_TOKENS;
   }
 
   /**
@@ -1404,19 +1443,24 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    *
    * @param queryText The raw query string.
    * @return A list of parsed QueryTerms.
+   *
+   * @throws FullTextQueryParseException when the text holds more words than the lookup has left
    */
-  private List<QueryTerm> parseQueryTerms(final String queryText) {
+  private List<QueryTerm> parseQueryTerms(final String queryText, final LookupBudget budget) {
     final List<QueryTerm> terms = new ArrayList<>();
     if (queryText == null || queryText.isEmpty())
       return terms;
 
     final List<String> propertyNames = getPropertyNames();
 
-    // Split by whitespace to get individual terms
-    final String[] parts = queryText.split("\\s+");
+    // Split by whitespace to get individual terms. The split stops just past the budget, so the words of a longer text are not
+    // materialized: two more than what is left, for the empty part in front of a leading whitespace and for the unsplit rest
+    final String[] parts = queryText.split("\\s+", budget.words + 2);
     for (final String part : parts) {
       if (part.isEmpty())
         continue;
+      if (--budget.words < 0)
+        throw tooLongQueryText();
 
       // Check for field:value pattern
       final int colonIdx = part.indexOf(':');
@@ -2246,14 +2290,26 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * Tokenizes a single non-null value with the analyzer and appends the resulting tokens to {@code tokens}.
    */
   private static void tokenize(final Analyzer analyzer, final Object value, final List<String> tokens) {
+    tokenize(analyzer, value, tokens, Integer.MAX_VALUE);
+  }
+
+  /**
+   * {@link #tokenize(Analyzer, Object, List)} for the text of a direct lookup, refused when the analyzer makes more than
+   * {@code maxTokens} tokens of it. Indexed values have no such bound.
+   */
+  private static void tokenize(final Analyzer analyzer, final Object value, final List<String> tokens, final int maxTokens) {
     final TokenStream tokenizer = analyzer.tokenStream(ANALYZED_FIELD, value.toString());
     try {
       tokenizer.reset();
       final CharTermAttribute termAttribute = tokenizer.getAttribute(CharTermAttribute.class);
 
       try {
-        while (tokenizer.incrementToken())
+        int left = maxTokens;
+        while (tokenizer.incrementToken()) {
+          if (--left < 0)
+            throw tooLongQueryText();
           tokens.add(termAttribute.toString());
+        }
 
       } catch (final IOException e) {
         throw new IndexException("Error on analyzing text", e);

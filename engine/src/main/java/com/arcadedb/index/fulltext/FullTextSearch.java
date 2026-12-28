@@ -464,8 +464,9 @@ public class FullTextSearch {
       // back to the lookup below) so the per-property text analysis in getSimpleQueryTokenBoosts runs once, not twice.
       final LinkedHashMap<String, Float> unionScoringTokens = new LinkedHashMap<>();
       final Map<Object[], Map<String, Float>> tokensByProperty = new IdentityHashMap<>();
+      final LSMTreeFullTextIndex.LookupBudget budget = new LSMTreeFullTextIndex.LookupBudget();
       for (final Object[] propertyKey : perProperty) {
-        final Map<String, Float> propertyTokens = bucketIndexes.getFirst().getSimpleQueryTokenBoosts(propertyKey);
+        final Map<String, Float> propertyTokens = bucketIndexes.getFirst().getSimpleQueryTokenBoosts(propertyKey, budget);
         tokensByProperty.put(propertyKey, propertyTokens);
         for (final Map.Entry<String, Float> token : propertyTokens.entrySet())
           unionScoringTokens.merge(token.getKey(), token.getValue(), Math::max);
