@@ -25,6 +25,7 @@ import com.arcadedb.database.MutableDocument;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.function.DistinctNumericKey;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
@@ -59,6 +60,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
 
+import static com.arcadedb.query.opencypher.paths.LegacySteps.MARK;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -632,7 +634,7 @@ class CypherDistinctAndGroupingTest {
     @Test
     void theListHoldsTheValuesOfThePathEnumerationEachOnce() {
       final String walked = "MATCH (a:V {id: 0})-[:E*1..2]->(b:V) RETURN a.id AS s, collect(DISTINCT b.id) AS l";
-      final String enumerated = "MATCH p = (a:V {id: 0})-[:E*1..2]->(b:V) RETURN a.id AS s, collect(DISTINCT b.id) AS l";
+      final String enumerated = MARK + "MATCH p = (a:V {id: 0})-[:E*1..2]->(b:V) RETURN a.id AS s, collect(DISTINCT b.id) AS l";
       assertThat(planOf(walked)).contains(ENDPOINTS);
       assertThat(planOf(enumerated)).doesNotContain(ENDPOINTS);
 
@@ -646,20 +648,20 @@ class CypherDistinctAndGroupingTest {
       for (final String projection : new String[] { "head(collect(DISTINCT b.id))", "collect(DISTINCT b.id)[0]",
           "collect(DISTINCT b.id)[0..1]", "last(collect(DISTINCT b.id))" }) {
         final String walked = "MATCH (a:V {id: 0})-[:E*1..2]->(b:V) RETURN a.id AS s, " + projection + " AS x";
-        final String enumerated = "MATCH p = (a:V {id: 0})-[:E*1..2]->(b:V) RETURN a.id AS s, " + projection + " AS x";
+        final String enumerated = MARK + "MATCH p = (a:V {id: 0})-[:E*1..2]->(b:V) RETURN a.id AS s, " + projection + " AS x";
         assertThat(planOf(walked)).as(walked).doesNotContain(ENDPOINTS);
         assertThat(rows(walked)).as(walked).isEqualTo(rows(enumerated));
       }
     }
 
     private String planOf(final String query) {
-      try (final ResultSet resultSet = database.query("opencypher", "EXPLAIN " + query)) {
+      try (final ResultSet resultSet = LegacySteps.queryAsMarked(database, "EXPLAIN " + query)) {
         return String.valueOf(resultSet.next().<Object>getProperty("executionPlan"));
       }
     }
 
     private List<Object> list(final String query) {
-      try (final ResultSet resultSet = database.query("opencypher", query)) {
+      try (final ResultSet resultSet = LegacySteps.queryAsMarked(database, query)) {
         final Result row = resultSet.next();
         final List<Object> values = new ArrayList<>(row.<List<Object>>getProperty("l"));
         assertThat(resultSet.hasNext()).isFalse();
@@ -669,7 +671,7 @@ class CypherDistinctAndGroupingTest {
 
     private List<String> rows(final String query) {
       final List<String> rows = new ArrayList<>();
-      try (final ResultSet resultSet = database.query("opencypher", query)) {
+      try (final ResultSet resultSet = LegacySteps.queryAsMarked(database, query)) {
         while (resultSet.hasNext()) {
           final Result row = resultSet.next();
           final List<String> cells = new ArrayList<>();

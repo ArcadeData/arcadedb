@@ -108,7 +108,7 @@ class CypherDistinctEndsTest extends TestHelper {
         "WITH DISTINCT x RETURN count(x) AS n"))
       assertThat(plan(chain + tail)).as(tail).doesNotContain("ExpandToDistinctEnds");
 
-    assertThat(plan("MATCH path = (p:P)-[:K]-()-[:K]-(x) WHERE p.id = 1 RETURN count(DISTINCT x) AS n")).doesNotContain(
+    assertThat(plan("MATCH path = (p:P)-[:K]-()-[:K]-(x) WHERE p.id = 1 AND length(path) = 2 RETURN count(DISTINCT x) AS n")).doesNotContain(
         "ExpandToDistinctEnds");
     assertThat(plan("MATCH (p:P)-[r:K]-()-[:K]-(x) WHERE p.id = 1 RETURN count(DISTINCT r) AS n")).doesNotContain(
         "ExpandToDistinctEnds");
@@ -197,7 +197,7 @@ class CypherDistinctEndsTest extends TestHelper {
         "(p:P)-[:K*0..0]-(x)", "(p:P)-[:K*2..3]-(x)"))
       assertThat(plan("MATCH " + pattern + " WHERE p.id = 1 RETURN count(DISTINCT x) AS n")).as(pattern)
           .doesNotContain("ExpandToDistinctEnds");
-    assertThat(plan("MATCH path = (p:P)-[:K*2]-(x) WHERE p.id = 1 RETURN count(DISTINCT x) AS n"))
+    assertThat(plan("MATCH path = (p:P)-[:K*2]-(x) WHERE p.id = 1 AND length(path) = 2 RETURN count(DISTINCT x) AS n"))
         .doesNotContain("ExpandToDistinctEnds");
     assertThat(plan("MATCH (p:P)-[:K*2]-(x) WHERE p.id = 1 RETURN count(x) AS n")).doesNotContain("ExpandToDistinctEnds");
   }
