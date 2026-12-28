@@ -29,8 +29,8 @@ The steps walk a named path from one of its ends. The optimizer can start anywhe
 1. **The path is built once, at the end.** The hops run in the order the optimizer picks and bind their nodes and relationships. A new operator, `BindPath`, then puts them together in the order the query wrote. It runs after every filter that does not read the path, so a row that is dropped never builds one.
 2. **Each hop of a path that is read binds its relationship.** An anonymous one gets a name no query can write. A variable-length hop binds its part of the path under such a name, with the operator that exists. `BindPath` removes those names from the row.
 3. **No graph view for these hops**, as on the steps: a view holds no relationship records. Nodes of the path count as read, so none is left unloaded.
-4. **A path nobody reads is not built.** The pattern is planned as if it had no name. `RETURN *`, `WITH *` and a body that may read any name count as reading it, and so does any statement that writes. `ACYCLIC` always needs its path.
-5. **`ACYCLIC`** is a filter above `BindPath`, with the check the step has now (`AcyclicPathCheckStep.repeatsAVertex`).
+4. **A path nobody reads is not built.** The pattern is planned as if it had no name. `RETURN *`, `WITH DISTINCT *` and a body that may read any name count as reading it, and so does any statement that writes. A `WITH *` only hands it on: what comes after it decides. `ACYCLIC` always needs its path.
+5. **`ACYCLIC`** is checked by `BindPath` itself, with the check the step has now (`AcyclicPathCheckStep.repeatsAVertex`).
 6. **A named single node** has no hop, and today the logical plan learns path names only from hops. It gets a list of the named paths, which the checks for "this condition reads a path" use too.
 7. **The single variable-length hop** keeps its operator, and gains only point 4.
 
