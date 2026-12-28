@@ -209,14 +209,25 @@ class HeapEstimatorNestedValuesTest {
     assertThat(HeapEstimator.estimate(nested)).isBetween(7L * 10_000 * REFERENCE_BYTES, 10L * 10_000 * NUMBER_SLOT);
   }
 
+  /** The list takes a few kilobytes, but the clauses that read the value read it at each position: it is not to be buffered. */
   @Test
   @Timeout(60)
-  void aSmallListHeldTwiceAtEveryLevelIsCountedOnce() {
-    Object nested = "x";
-    for (int i = 0; i < 1_000; i++)
+  void aSmallListHeldTwiceAtEveryLevelIsWalkedOnceAndCountedAtEachPosition() {
+    Object nested = List.of("x");
+    final long single = HeapEstimator.estimate(nested);
+    for (int i = 1; i <= 1_000; i++) {
       nested = List.of(nested, nested);
+      if (i == 10)
+        assertThat(HeapEstimator.estimate(nested)).isGreaterThanOrEqualTo(1_024 * single);
+    }
+    assertThat(HeapEstimator.estimate(row(nested))).isEqualTo(HeapEstimator.MAX_ESTIMATE);
+    assertThat(HeapEstimator.estimate(Collections.nCopies(1_000, nested))).isEqualTo(HeapEstimator.MAX_ESTIMATE);
+    // one an expression builds, and may drop, takes what it takes
+    assertThat(new MeasuredSizes().sizeOf(row(nested))).isPositive().isLessThan(1_000_000L);
 
-    assertThat(HeapEstimator.estimate(row(nested))).isPositive().isLessThan(1_000_000L);
+    final HeapEstimator.Shared shared = new HeapEstimator.Shared();
+    assertThat(shared.add(nested)).isEqualTo(shared.remove(nested));
+    assertThat(shared.add("x")).as("nothing is left of the value before").isEqualTo(HeapEstimator.estimate("x"));
   }
 
   @Test

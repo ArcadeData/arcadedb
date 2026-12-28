@@ -232,6 +232,36 @@ class CypherSharedNestedValueKeysTest extends TestHelper {
       assertThat(outcome.rows()).hasSize(1);
   }
 
+  /** Lists too long to be counted at each position they take: the budget lets the value in, and the label write reads each list once. */
+  @Test
+  void returnDistinctEndsOverLongSharedListsAfterALabelWrite() {
+    database.command("sql", "CREATE VERTEX TYPE Node");
+    database.transaction(() -> database.command("opencypher", "CREATE (:Node {name: 'a'})"));
+    final StringBuilder query = new StringBuilder("MATCH (n:Node) SET n:Marked WITH n, [n] AS x0 ");
+    for (int i = 1; i <= DEPTH; i++)
+      query.append("WITH n, [y IN range(1, 20) | x").append(i - 1).append("] AS x").append(i).append(' ');
+    final Outcome outcome = run(query + "RETURN DISTINCT n, x" + DEPTH + " AS v", true);
+    if (outcome.failure() != null)
+      assertThat(outcome.failure()).isInstanceOf(HeapLimitExceededException.class);
+    else
+      assertThat(outcome.rows()).hasSize(1);
+  }
+
+  @Test
+  void aNodeInsideSharedListsFollowsItsLabelWrite() {
+    database.command("sql", "CREATE VERTEX TYPE Node");
+    database.transaction(() -> database.command("opencypher", "CREATE (:Node {name: 'a'})"));
+    database.transaction(() -> {
+      try (final ResultSet rs = database.command("opencypher",
+          "MATCH (n:Node) WITH n, [n, {k: n}] AS x0 WITH n, [x0, x0] AS x1 WITH n, [x1, x1] AS x2 WITH n, [x2, x2] AS x3 "
+              + "SET n:Marked RETURN labels(x3[1][1][1][0]) AS list, labels(x3[0][1][0][1].k) AS map, x3 AS v")) {
+        final Result row = rs.next();
+        assertThat(row.<List<String>>getProperty("list")).contains("Marked");
+        assertThat(row.<List<String>>getProperty("map")).contains("Marked");
+      }
+    });
+  }
+
   // ---------------------------------------------------------------------------- values the budget lets in: what the keys answer
 
   @Test

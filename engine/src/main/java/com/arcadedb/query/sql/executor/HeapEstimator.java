@@ -75,12 +75,15 @@ public final class HeapEstimator {
   /** A collection, map or array of more elements than this is remembered by a {@link Shared}. */
   static final         int SMALL_ELEMENTS       = 16;
   /**
-   * From this depth a small container that holds more than one element is walked once by one walk, however many times it is met: the
-   * parts of a nested value may be shared at every level, and following each reference to them would take a time exponential in the levels.
+   * From this depth a small container that holds more than one element is walked once by one walk, and counted for the size found then
+   * wherever it is met again: the parts of a nested value may be shared at every level, and following each reference to them would take a
+   * time exponential in the levels. It is counted at each position it takes, as the clauses that read a value read it there.
    */
   static final         int SHARED_DEPTH         = 3;
-  /** From this depth every small container is walked from the list of the ones to walk: the recursion goes no deeper. */
-  static final         int MAX_WALK_DEPTH       = 32;
+  /** From this depth every small container is walked from the list of the ones to walk, and counted once: the recursion goes no deeper. */
+  static final         int MAX_WALK_DEPTH       = 128;
+  // A small container counted for more than this at the positions it takes makes the estimate the largest one: a sum of more could wrap around
+  private static final long MAX_NESTED          = 1L << 36;
   // A map that held more nested containers than this in one walk is not kept for the next one
   private static final int NESTED_KEPT          = 32;
   /** What an estimate is capped at (a petabyte): the sizes a value declares could add up to more than a long counts. */
@@ -136,9 +139,10 @@ public final class HeapEstimator {
     // The large containers met and not walked yet
     private       ArrayList<Held>               toWalk;
     // The small nested containers met by the walk of the element, or of the large container, being counted, and the ones to walk yet
-    private       IdentityHashMap<Object, Object> nested;
+    private       IdentityHashMap<Object, Long> nested;
     private       ArrayList<Object>             nestedToWalk;
     private       boolean                       releasing;
+    private       boolean                       tooLarge;
     // The bytes of the containers whose size was known, or that are given back, in the current call
     private       long                          knownBytes;
     // The elements of the containers walked
@@ -150,7 +154,8 @@ public final class HeapEstimator {
 
     /**
      * @param sizes remembers the size of the large containers across the values that are measured one by one, so that one held by many
-     *              of them is walked once. Only to {@link #add} to: nothing is removed from a registry made with it
+     *              of them is walked once. Only to {@link #add} to: nothing is removed from a registry made with it. A value an expression
+     *              builds is not buffered yet, so a small container it holds at many positions is counted once too
      */
     Shared(final MeasuredSizes sizes) {
       this.sizes = sizes;
@@ -219,14 +224,18 @@ public final class HeapEstimator {
         }
       bytes += knownBytes;
       knownBytes = 0L;
+      if (tooLarge) {
+        tooLarge = false;
+        return MAX_ESTIMATE;
+      }
       return Math.min(bytes, MAX_ESTIMATE);
     }
 
     private long withNested(final long own) {
-      if (nestedToWalk == null || nestedToWalk.isEmpty())
+      if (nested == null || nested.isEmpty())
         return own;
       long bytes = own;
-      while (!nestedToWalk.isEmpty())
+      while (nestedToWalk != null && !nestedToWalk.isEmpty())
         bytes += contents(nestedToWalk.removeLast(), 0, this);
       // The next walk counts what it meets on its own: the bytes of a container do not depend on what was walked before it
       if (nested.size() > NESTED_KEPT)
@@ -237,15 +246,31 @@ public final class HeapEstimator {
       return bytes;
     }
 
-    /** A small container met deep in the value: walked later, and once in the current walk. The slot that refers to it is counted there. */
-    private long referNested(final Object container) {
-      if (nested == null) {
+    /** A small container met deep in the value: walked once in the current walk, whatever the number of references to it. */
+    private long referNested(final Object container, final int depth) {
+      if (nested == null)
         nested = new IdentityHashMap<>();
-        nestedToWalk = new ArrayList<>();
-      }
-      if (nested.put(container, container) == null)
+      // Known before it is walked, for a container that holds itself
+      final Long known = nested.putIfAbsent(container, 0L);
+      if (known != null)
+        return known;
+
+      if (depth >= MAX_WALK_DEPTH) {
+        if (nestedToWalk == null)
+          nestedToWalk = new ArrayList<>();
         nestedToWalk.add(container);
-      return 0L;
+        return 0L;
+      }
+
+      long bytes = contents(container, depth, this);
+      if (sizes == null) {
+        if (bytes > MAX_NESTED) {
+          tooLarge = true;
+          bytes = MAX_NESTED;
+        }
+        nested.put(container, bytes);
+      }
+      return bytes;
     }
 
     /** One more reference to {@code container}, or one less: its content is counted with the first, and given back with the last. */
@@ -417,7 +442,7 @@ public final class HeapEstimator {
     return 32L;
   }
 
-  /** A container: counted where it is met when it is small and near the top of the value, once for all its holders otherwise. */
+  /** A container: counted where it is met when it is small, once for all its holders otherwise. */
   private static long container(final Object container, final int size, final int depth, final Shared shared) {
     return size > SMALL_ELEMENTS ? shared.refer(container, size) : nested(container, size, depth, shared);
   }
@@ -425,7 +450,7 @@ public final class HeapEstimator {
   /** A value that holds others, counted where it is met down to the depth where sharing one at every level would add up. */
   private static long nested(final Object value, final int size, final int depth, final Shared shared) {
     return depth >= MAX_WALK_DEPTH || depth >= SHARED_DEPTH && size > 1 ?
-        shared.referNested(value) :
+        shared.referNested(value, depth) :
         contents(value, depth, shared);
   }
 
