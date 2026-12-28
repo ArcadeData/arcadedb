@@ -132,7 +132,8 @@ jobs:
           retention-days: 30
 
       - name: Comment on PR (if applicable)
-        if: github.event_name == 'pull_request'
+        # Fork PRs can upload the report, but their read-only token cannot post a comment.
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
