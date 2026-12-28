@@ -59,30 +59,38 @@ final class GremlinEvaluationDeadline implements Runnable {
       SUBMITTED.remove();
   }
 
-  /**
-   * The time left to the request this thread runs before it reaches {@code timeoutMs}.
-   *
-   * @throws TraversalInterruptedException when none is left, which TinkerPop answers as a timeout
-   */
-  static long remainingNanos(final long timeoutMs) {
-    final long timeout = TimeUnit.MILLISECONDS.toNanos(timeoutMs);
-    final Long submitted = SUBMITTED.get();
-    if (submitted == null)
-      return timeout;
-    final long remaining = timeout - (System.nanoTime() - submitted);
-    if (remaining <= 0)
-      throw new TraversalInterruptedException();
-    return remaining;
+  /** Whether the request this thread runs has already reached {@code timeoutMs}, typically while waiting for a worker. */
+  static boolean isExpired(final long timeoutMs) {
+    return remainingNanos(timeoutMs) <= 0;
   }
 
-  /** Interrupts this thread when the request it runs reaches {@code timeoutMs}, unless {@link #disarm()} comes first. */
-  static void arm(final long timeoutMs) {
+  /**
+   * Interrupts this thread when the request it runs reaches {@code timeoutMs}, unless {@link #disarm()} comes first. A request
+   * that already reached it is not evaluated, and is answered as a timeout: the two kinds of request need a different signal
+   * for that. TinkerPop answers an exception raised before a bytecode traversal starts as a generic server error, so there the
+   * thread is interrupted at once, which the first step of the traversal reports before doing anything.
+   *
+   * @throws TraversalInterruptedException when a script has no time left
+   */
+  static void arm(final long timeoutMs, final boolean bytecode) {
     final long remaining = remainingNanos(timeoutMs);
+    if (remaining <= 0 && !bytecode)
+      throw new TraversalInterruptedException();
+
     final GremlinEvaluationDeadline deadline = new GremlinEvaluationDeadline(Thread.currentThread());
     synchronized (deadline) {
-      deadline.scheduled = TIMER.schedule(deadline, remaining, TimeUnit.NANOSECONDS);
+      if (remaining <= 0)
+        deadline.run();
+      else
+        deadline.scheduled = TIMER.schedule(deadline, remaining, TimeUnit.NANOSECONDS);
     }
     ARMED.set(deadline);
+  }
+
+  private static long remainingNanos(final long timeoutMs) {
+    final long timeout = TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+    final Long submitted = SUBMITTED.get();
+    return submitted == null ? timeout : timeout - (System.nanoTime() - submitted);
   }
 
   /** Ends the deadline of this thread's request, if any, and takes back an interrupt it raised: the thread is reused. */
@@ -104,7 +112,8 @@ final class GremlinEvaluationDeadline implements Runnable {
 
   private synchronized void cancel() {
     over = true;
-    scheduled.cancel(false);
+    if (scheduled != null)
+      scheduled.cancel(false);
     if (interrupted)
       Thread.interrupted();
   }

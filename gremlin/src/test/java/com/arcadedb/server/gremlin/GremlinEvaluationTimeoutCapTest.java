@@ -28,12 +28,14 @@ import org.apache.tinkerpop.gremlin.driver.Client;
 import org.apache.tinkerpop.gremlin.driver.Cluster;
 import org.apache.tinkerpop.gremlin.driver.RequestOptions;
 import org.apache.tinkerpop.gremlin.driver.ResultSet;
+import org.apache.tinkerpop.gremlin.driver.exception.ResponseException;
 import org.apache.tinkerpop.gremlin.driver.remote.DriverRemoteConnection;
 import org.apache.tinkerpop.gremlin.process.traversal.AnonymousTraversalSource;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__;
 import org.apache.tinkerpop.gremlin.structure.io.binary.TypeSerializerRegistry;
 import org.apache.tinkerpop.gremlin.util.Tokens;
+import org.apache.tinkerpop.gremlin.util.message.ResponseStatusCode;
 import org.apache.tinkerpop.gremlin.util.ser.GraphBinaryMessageSerializerV1;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -46,6 +48,7 @@ import java.util.concurrent.TimeoutException;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 
 /**
  * The {@code evaluationTimeout} of the Gremlin Server is the most a request of a user other than the server administrator gets:
@@ -147,12 +150,44 @@ class GremlinEvaluationTimeoutCapTest extends AbstractGremlinServerIT {
   }
 
   @Test
+  void aTraversalRequestThatWaitedPastTheTimeoutIsNotEvaluated() throws Exception {
+    final Cluster rootCluster = createCluster("root", BaseGraphServerTest.DEFAULT_PASSWORD_FOR_TESTS);
+    final Cluster cluster = createCluster(USER, USER_PASSWORD);
+    try {
+      final GraphTraversalSource g = AnonymousTraversalSource.traversal()
+          .withRemote(DriverRemoteConnection.using(cluster, getDatabaseName()));
+      final long before = g.V().count().next();
+
+      // THE ADMINISTRATOR HOLDS THE ONLY WORKER FOR LONGER THAN THE SERVER TIMEOUT
+      final CompletableFuture<?> holding = rootCluster.connect()
+          .submitAsync("g" + ENDLESS, options().timeout(ROOT_TIMEOUT_MS).create()).thenCompose(ResultSet::all);
+      await().atMost(Duration.ofSeconds(WAIT_SECONDS)).pollInterval(Duration.ofMillis(20))
+          .until(() -> getServer(0).getRunningQueries().getRunning().stream().anyMatch(q -> "root".equals(q.getUser())));
+
+      final CompletableFuture<?> waiting = CompletableFuture.supplyAsync(
+          () -> g.with(Tokens.ARGS_EVAL_TIMEOUT, 0L).addV("V1").toList());
+
+      assertThatThrownBy(() -> waiting.get(WAIT_SECONDS, TimeUnit.SECONDS)).rootCause()
+          .isInstanceOfSatisfying(ResponseException.class,
+              e -> assertThat(e.getResponseStatusCode()).isEqualTo(ResponseStatusCode.SERVER_ERROR_TIMEOUT));
+      assertTimesOut(holding);
+      assertThat(g.V().count().next()).isEqualTo(before);
+    } finally {
+      cluster.close();
+      rootCluster.close();
+    }
+  }
+
+  @Test
   void aShorterTimeoutIsHonoured() throws Exception {
     final Cluster cluster = createCluster(USER, USER_PASSWORD);
     try {
       final Client client = cluster.connect();
 
-      assertTimesOut(client.submitAsync("g" + ENDLESS, options().timeout(500L).create()).thenCompose(ResultSet::all));
+      // THE ANSWER NAMES THE TIMEOUT THAT WAS APPLIED
+      final CompletableFuture<?> request = client.submitAsync("g" + ENDLESS, options().timeout(500L).create())
+          .thenCompose(ResultSet::all);
+      assertThatThrownBy(() -> request.get(WAIT_SECONDS, TimeUnit.SECONDS)).hasStackTraceContaining("threshold of 500 ms");
       assertThat(client.submit("g.V().count()", options().timeout(500L).create()).all().get(WAIT_SECONDS, TimeUnit.SECONDS))
           .hasSize(1);
     } finally {

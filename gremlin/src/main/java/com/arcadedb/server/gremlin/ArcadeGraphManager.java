@@ -29,6 +29,7 @@ import org.apache.tinkerpop.gremlin.groovy.engine.GremlinExecutor;
 import org.apache.tinkerpop.gremlin.jsr223.GremlinScriptChecker;
 import org.apache.tinkerpop.gremlin.jsr223.GremlinScriptEngine;
 import org.apache.tinkerpop.gremlin.jsr223.GremlinScriptEngineManager;
+import org.apache.tinkerpop.gremlin.process.traversal.Bytecode;
 import org.apache.tinkerpop.gremlin.process.traversal.TraversalSource;
 import org.apache.tinkerpop.gremlin.server.GraphManager;
 import org.apache.tinkerpop.gremlin.server.Settings;
@@ -588,9 +589,12 @@ public class ArcadeGraphManager implements GraphManager {
   public void beforeQueryStart(final RequestMessage msg) {
     releaseAdmission();
     final long timeout = timeoutToEnforce(msg);
+    final boolean bytecode = msg.getArgs().get(Tokens.ARGS_GREMLIN) instanceof Bytecode;
     // A REQUEST THAT ALREADY WAITED LONGER THAN THAT TAKES NO ADMISSION SLOT
-    if (timeout > 0)
-      GremlinEvaluationDeadline.remainingNanos(timeout);
+    if (timeout > 0 && GremlinEvaluationDeadline.isExpired(timeout)) {
+      GremlinEvaluationDeadline.arm(timeout, bytecode);
+      return;
+    }
     ADMISSION.set(QueryAdmissionGate.getInstance().admit());
     // Once admitted, listed by "list queries" / SHOW TRANSACTIONS and stopped by a terminate (issue #9689): the traversal's
     // scans and its adjacency steps check the entry. The script or bytecode is described only if somebody lists it
@@ -608,7 +612,7 @@ public class ArcadeGraphManager implements GraphManager {
     }
     // ARMED AFTER THE ADMISSION, WHOSE WAIT HAS A TIMEOUT OF ITS OWN AND COUNTS AGAINST THIS ONE
     if (timeout > 0)
-      GremlinEvaluationDeadline.arm(timeout);
+      GremlinEvaluationDeadline.arm(timeout, bytecode);
   }
 
   /**
