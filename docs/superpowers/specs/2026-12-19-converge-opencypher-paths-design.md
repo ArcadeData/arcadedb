@@ -218,7 +218,15 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
 
 **Tier 3: the rare and the large.**
 
-7. `CALL`/`FOREACH` interleaved with `MATCH` (line 383), and a `MATCH` after a write (`MATCH_AFTER_WRITE`). The write after a row source (line 376), listed here at first as a write before one, moved with item 2 in #15799.
+7. `CALL`/`FOREACH` interleaved with `MATCH` (line 383), and a `MATCH` after a write (`MATCH_AFTER_WRITE`). The write after a row source (line 376), listed here at first as a write before one, moved with item 2 in #15799. Split in two: step 5a is a `CALL` that only reads, step 5b is everything that writes before the `MATCH`.
+
+   **Done in step 5a:** a statement with a `CALL` or a `FOREACH` is planned by its runs of `MATCH` clauses, and a run before or after a `CALL` that only reads is planned by the optimizer. What it needed:
+   - the names a `CALL` leaves on the row are exact: the columns of a `YIELD`, those a procedure declares for a `YIELD *` or for no `YIELD`, and those of a subquery, with a `RETURN *`, a `UNION` and a `REPORT STATUS`. The columns of a function are known only when it runs, so a run after its `YIELD *` stays on the steps (`UNKNOWN_COLUMNS_OF_A_CALL`);
+   - what a `CALL` reads of the row is listed: the arguments and the `WHERE` of a procedure, and the names a subquery imports. A relationship none of them reads is not loaded.
+
+   One answer changed: after a `CALL { ... RETURN * }` that hands out a relationship, the steps took its name in a later `MATCH` for a new relationship, and answered too many rows. Both paths now match the one on the row, as they do when the `RETURN` lists it.
+
+   Still on the steps: a run after a `FOREACH`, a procedure that may write or a body that writes (`MATCH_AFTER_WRITE`). `CALL_OR_FOREACH` is now only the reason a whole statement is planned by its runs.
 8. Inline node `WHERE` and dynamic labels (line 315).
 9. Quantified path patterns (line 303). Deletes `QuantifiedPathStep`.
 10. `shortestPath`/`allShortestPaths` (line 279). Deletes `ShortestPathStep`.

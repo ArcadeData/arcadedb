@@ -38,7 +38,7 @@ The +24% is the one to explain before the PR.
 ## Design
 1. **The gate.** A statement refused for `CALL_OR_FOREACH` is planned by its runs of `MATCH` clauses, as one with a `WITH` is. `segmentRoute` lets a run through after a `CALL` of a procedure that only reads and after a subquery that only reads. `SimpleCypherStatement.isWriteProcedureCall` and `isReadOnly()` decide, as they do for the write barriers.
 2. **The names on the row.** `MatchSegment.scopeAfter` is not exact after a `CALL` today, and has to be: every column of a `YIELD`, and every column of a subquery, `RETURN *` and `UNION` included. Where the names cannot be told, the run stays on the steps.
-3. **What stays on the steps:** a run after a `FOREACH`, a write procedure or a body that writes. The route is renamed to say so: `AFTER_A_WRITE_IN_A_CALL_OR_FOREACH`.
+3. **What stays on the steps:** a run after a `FOREACH`, a write procedure or a body that writes. They have the route a run after any other write has, `MATCH_AFTER_WRITE`. A run after a `CALL` whose columns only the run knows (a `YIELD *`, or no `YIELD`, of a function) has a new one, `UNKNOWN_COLUMNS_OF_A_CALL`.
 
 ## Main risks
 - **A name the planner does not know is on the row.** It would plan a bound node as a free one, and return too many rows. The tests cover `YIELD x AS y`, `RETURN *`, `UNION` bodies and a yielded name that a later `MATCH` uses for a node, a relationship or a path.
