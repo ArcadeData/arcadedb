@@ -62,6 +62,7 @@ import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.executor.VariableLengthDistinctEndpoints;
 import com.arcadedb.query.opencypher.executor.operators.AllNodesScan;
 import com.arcadedb.query.opencypher.executor.operators.BindPath;
+import com.arcadedb.query.opencypher.executor.operators.BoundRelationship;
 import com.arcadedb.query.opencypher.executor.operators.CartesianProduct;
 import com.arcadedb.query.opencypher.executor.operators.EdgeIndexSeek;
 import com.arcadedb.query.opencypher.executor.operators.EdgeTypeScan;
@@ -121,6 +122,7 @@ import com.arcadedb.schema.VertexType;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -327,7 +329,14 @@ public class CypherOptimizer {
     final LogicalPlan logicalPlan = buildLogicalPlan();
     namedPaths = logicalPlan.getNamedPaths();
 
-    // 1a. A variable written in more than one pattern accumulates the labels of every occurrence, and
+    // 1a. A clause that names one relationship variable in two of its patterns cannot match (issue #13867): a relationship occurs
+    // once in a match of a clause
+    for (final MatchClause match : matches())
+      if (match.hasPathPatterns() && match.unsatisfiableRepeatedRelationshipVariable() != null)
+        return noRowsPlan(logicalPlan, "the pattern names the relationship " + match.unsatisfiableRepeatedRelationshipVariable()
+            + " twice");
+
+    // 1c. A variable written in more than one pattern accumulates the labels of every occurrence, and
     // the merged set can be one no physical operator represents: a conjunction, whose composite type
     // name a vertex carrying a third label does not extend; a disjunction crossed with a further
     // label. The planner's AST-level guard sees the occurrences one at a time and admits a query
@@ -339,7 +348,7 @@ public class CypherOptimizer {
     // 1b. A conjunct of the WHERE that no row can satisfy (WHERE false, WHERE 1 = 2) leaves the whole pattern with nothing to match:
     // no scan, expansion or join is planned for it, nor read when the plan runs (issue #15432)
     if (hasUnsatisfiableConjunct(logicalPlan))
-      return noRowsPlan(logicalPlan);
+      return noRowsPlan(logicalPlan, "the WHERE has a conjunct no row satisfies");
 
     // 2. Collect runtime statistics
     final List<String> typeNames = extractTypeNames(logicalPlan);
@@ -358,11 +367,8 @@ public class CypherOptimizer {
 
     // A later MATCH clause can still be a single, disconnected node pattern even when an earlier
     // clause has relationships, e.g. "MATCH (n)-[:E]->(m) MATCH (x)" (issue #5810).
-    // legacyRoute() already admits this shape - a disconnected pattern is only accepted when
-    // it is single-node, on the assumption it is "handled via CartesianProduct" - but until now
-    // nothing here ever built one for it: such a node is a named node absent from every relationship,
-    // so it must be excluded from anchor selection (it cannot seed an expansion chain) and joined back
-    // in explicitly, or it silently disappears from the plan and reads back as an unbound null.
+    // Such a node is in no relationship, so it cannot seed an expansion chain: it is left out of the anchor selection and joined
+    // to the pattern on its own.
     // An anonymous one as well: MATCH (a)-[:E]->(b), (:T) crosses the pattern with every T.
     final List<LogicalNode> isolatedNodes = new ArrayList<>();
     if (!logicalPlan.getRelationships().isEmpty())
@@ -525,9 +531,19 @@ public class CypherOptimizer {
     for (final String name : new TreeSet<>(segment.boundNodes()))
       if (logicalPlan.getNodes().containsKey(name))
         inputNodes.add(name);
-    final List<PatternPart> freeParts = freeParts(logicalPlan, inputNodes);
-    if (!freeParts.isEmpty())
-      return planFreeParts(logicalPlan, inputNodes, freeParts);
+    // A relationship the input rows hold binds both its ends: the parts of the pattern with one of them hold a node too (#15593)
+    final List<LogicalRelationship> heldRelationships = new ArrayList<>();
+    final Set<String> heldNodes = new LinkedHashSet<>(inputNodes);
+    for (final LogicalRelationship relationship : logicalPlan.getRelationships())
+      if (!relationship.isVariableLength() && relationship.getVariable() != null
+          && segment.boundNames().contains(relationship.getVariable())) {
+        heldRelationships.add(relationship);
+        heldNodes.add(relationship.getSourceVariable());
+        heldNodes.add(relationship.getTargetVariable());
+      }
+    final List<PatternPart> freeParts = freeParts(logicalPlan, heldNodes);
+    if (!freeParts.isEmpty() || !heldRelationships.isEmpty())
+      return planFreeParts(logicalPlan, inputNodes, heldRelationships, freeParts);
     if (inputNodes.isEmpty())
       throw new IllegalStateException("No node of the input rows in the pattern of the segment at clause " + segment.firstClause());
 
@@ -594,7 +610,7 @@ public class CypherOptimizer {
    * The connected parts of the pattern of the segment that hold no node of the input rows (#15778), in the order the pattern writes
    * their first node: empty when every part holds one.
    */
-  private static List<PatternPart> freeParts(final LogicalPlan logicalPlan, final List<String> inputNodes) {
+  private static List<PatternPart> freeParts(final LogicalPlan logicalPlan, final Collection<String> heldNodes) {
     final Map<String, Integer> partOf = new HashMap<>();
     final List<List<String>> nodes = new ArrayList<>();
     final List<List<LogicalRelationship>> relationships = new ArrayList<>();
@@ -623,7 +639,7 @@ public class CypherOptimizer {
 
     final List<PatternPart> free = new ArrayList<>();
     for (int i = 0; i < nodes.size(); i++)
-      if (nodes.get(i) != null && Collections.disjoint(nodes.get(i), inputNodes))
+      if (nodes.get(i) != null && Collections.disjoint(nodes.get(i), heldNodes))
         free.add(new PatternPart(nodes.get(i), relationships.get(i)));
     return free;
   }
@@ -665,10 +681,12 @@ public class CypherOptimizer {
    * {@code UNWIND $rows AS r MATCH (n:T {id: r.id})}: the parts that hold one are expanded from the {@link InputRows} first, as
    * {@link #planFromInputRows} does; then each free part, in pattern order, is joined onto those rows by one of its nodes
    * ({@link DisconnectedPatternJoinPlanner#joinEntry}) and expanded from it in its own chain. The input rows stay the left side of
-   * every join, so they are read one at a time, in their order. The conjuncts of the WHERE are evaluated as soon as the rows bind
-   * what they read, the ones the joins decided excepted.
+   * every join, so they are read one at a time, in their order. A hop whose relationship the input rows hold comes before everything
+   * else: it multiplies no row and binds both its nodes ({@link BoundRelationship}, #15593). The conjuncts of the WHERE are evaluated
+   * as soon as the rows bind what they read, the ones the joins decided excepted.
    */
-  private PhysicalPlan planFreeParts(final LogicalPlan logicalPlan, final List<String> inputNodes, final List<PatternPart> freeParts) {
+  private PhysicalPlan planFreeParts(final LogicalPlan logicalPlan, final List<String> inputNodes,
+      final List<LogicalRelationship> heldRelationships, final List<PatternPart> freeParts) {
     final TargetLabels[] labels = new TargetLabels[inputNodes.size()];
     // Rows the clauses before can only give one of are estimated as one: the joins onto them then hold no right side
     final boolean atMostOneRow = inputHoldsAtMostOneRow(statement, segment.firstClause());
@@ -690,7 +708,7 @@ public class CypherOptimizer {
     final List<BooleanExpression> pending = new ArrayList<>();
     for (final WhereClause whereClause : logicalPlan.getWhereFilters())
       pending.addAll(WhereClause.conjuncts(whereClause.getConditionExpression()));
-    final OptimizerDecline unplannable = unplannableFreePart(logicalPlan, freeParts, pending);
+    final OptimizerDecline unplannable = freeParts.isEmpty() ? null : unplannableFreePart(logicalPlan, freeParts, pending);
     if (unplannable != null)
       return decline(unplannable);
 
@@ -710,22 +728,38 @@ public class CypherOptimizer {
     final int[] syntheticEdgeCounter = { 0 };
     final Map<Integer, Set<String>> relVarsPerClause = new HashMap<>();
 
+    for (final LogicalRelationship relationship : heldRelationships) {
+      final Set<String> sameClause = relVarsPerClause.computeIfAbsent(relationship.getClauseIndex(), ignored -> new HashSet<>());
+      final long rows = root.getEstimatedCardinality();
+      root = new BoundRelationship(root, relationship.getVariable(), relationship.getSourceVariable(),
+          relationship.getTargetVariable(), relationship.getDirection(), relationship.getTypes().toArray(new String[0]),
+          TargetLabels.of(labelsOf(logicalPlan, relationship.getSourceVariable())),
+          TargetLabels.of(labelsOf(logicalPlan, relationship.getTargetVariable())),
+          RelationshipFilter.of(relationship.getPattern()), sameClause, root.getEstimatedCost() + rows * costModel.FILTER_COST_PER_ROW, rows);
+      sameClause.add(relationship.getVariable());
+      bindRelationship(relationship, bound, boundNodes);
+      root = filterWhatIsBound(root, pending, bound, logicalPlan, null, null, null);
+    }
+
     // The parts that hold a node of the input rows: one chain from them, as when every part holds one
     AnchorSelection anchor = null;
-    if (!inputNodes.isEmpty()) {
-      final String first = inputNodes.getFirst();
-      anchor = new AnchorSelection(first, logicalPlan.getNodes().get(first), input.getEstimatedCost(), input.getEstimatedCardinality());
+    if (!boundNodes.isEmpty()) {
+      final String first = boundNodes.iterator().next();
+      anchor = new AnchorSelection(first, logicalPlan.getPatternNode(first), root.getEstimatedCost(), root.getEstimatedCardinality());
       final List<LogicalRelationship> boundRelationships = new ArrayList<>(logicalPlan.getRelationships());
+      boundRelationships.removeAll(heldRelationships);
       for (final PatternPart part : freeParts)
         boundRelationships.removeAll(part.relationships());
       if (!boundRelationships.isEmpty()) {
+        final PhysicalOperator chainStart = root;
+        final Set<String> boundAtChainStart = new HashSet<>(bound);
         final ExpansionPlan expansion = buildExpansionChain(logicalPlan, boundRelationships, anchor, root, needsEdgeTracking,
-            gavTracked, syntheticEdgeCounter, null, inputNodes, null);
+            gavTracked, syntheticEdgeCounter, null, new ArrayList<>(boundNodes), relVarsPerClause);
         root = expansion.root();
         relVarsPerClause.putAll(expansion.relationshipVariablesByClause());
         for (final LogicalRelationship relationship : boundRelationships)
           bindRelationship(relationship, bound, boundNodes);
-        root = filterWhatIsBound(root, pending, bound, logicalPlan, anchor.getVariable(), input, null);
+        root = filterWhatIsBound(root, pending, bound, logicalPlan, anchor.getVariable(), chainStart, boundAtChainStart);
       }
     }
 
@@ -791,6 +825,11 @@ public class CypherOptimizer {
       return bound;
     return new FilterOperator(bound, and(logicalPlan.getPathFilters()), bound.getEstimatedCost() + rows * costModel.FILTER_COST_PER_ROW,
         (long) (rows * DEFAULT_FILTER_SELECTIVITY));
+  }
+
+  /** The MATCH clauses the plan is for: those of the segment, or all of the statement. */
+  private List<MatchClause> matches() {
+    return segment != null ? segment.matches() : statement.getMatchClauses();
   }
 
   /** Adds what a relationship of the pattern binds: its two ends, its variable and its path variable. */
@@ -1285,14 +1324,14 @@ public class CypherOptimizer {
   /**
    * The plan that answers no row: the anchor is the first node of the pattern, for what reads it of a plan.
    */
-  private static PhysicalPlan noRowsPlan(final LogicalPlan logicalPlan) {
+  private static PhysicalPlan noRowsPlan(final LogicalPlan logicalPlan, final String reason) {
     final List<String> labels = new ArrayList<>();
     for (final LogicalNode node : logicalPlan.getPatternNodes().values())
       labels.addAll(node.getLabels());
 
     final LogicalNode first = logicalPlan.getPatternNodes().values().iterator().next();
     return new PhysicalPlan(logicalPlan, new AnchorSelection(first.getVariable(), first, 0, 0),
-        new NoRowsOperator("the WHERE has a conjunct no row satisfies", labels), 0, 0);
+        new NoRowsOperator(reason, labels), 0, 0);
   }
 
   private static List<BooleanExpression> whereConditions(final LogicalPlan logicalPlan) {
@@ -1505,7 +1544,7 @@ public class CypherOptimizer {
     Set<String> unread = null;
     Set<String> read = null;
     if (statement.isReadOnly())
-      for (final MatchClause match : segment != null ? segment.matches() : statement.getMatchClauses())
+      for (final MatchClause match : matches())
         if (match.hasPathPatterns())
           for (final PathPattern path : match.getPathPatterns()) {
             if (!path.hasPathVariable() || path.needsAcyclicPathCheck())
@@ -1538,7 +1577,7 @@ public class CypherOptimizer {
     // of what the schema actually has. The same holds for an anonymous node, which is anchored, sought and joined like
     // a named one: every pattern node is collected, not only the named ones.
     for (final LogicalNode node : plan.getPatternNodes().values()) {
-      if (node.isLabelDisjunction()) {
+      if (node.isLabelDisjunction() || node.getLabels().size() > 1) {
         typeNames.addAll(node.getLabels());
         continue;
       }
@@ -3074,7 +3113,7 @@ public class CypherOptimizer {
       for (final String name : segment.boundNames())
         if (isReadOutside(name, used, chainVariables))
           return true;
-    for (final MatchClause mc : segment != null ? segment.matches() : statement.getMatchClauses()) {
+    for (final MatchClause mc : matches()) {
       if (!mc.hasPathPatterns())
         continue;
       for (final PathPattern pathPattern : mc.getPathPatterns())
@@ -3123,7 +3162,7 @@ public class CypherOptimizer {
     final Set<String> usedVariables = new HashSet<>();
     for (final LogicalPlan.NamedPath path : namedPaths)
       usedVariables.addAll(path.nodes());
-    for (final MatchClause mc : segment != null ? segment.matches() : statement.getMatchClauses())
+    for (final MatchClause mc : matches())
       if (mc.hasWhereClause())
         addVariablesRead(mc.getWhereClause().getConditionExpression(), usedVariables);
     if (segment != null) {
