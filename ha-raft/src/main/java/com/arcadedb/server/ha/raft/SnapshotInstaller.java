@@ -675,26 +675,23 @@ public final class SnapshotInstaller {
     if (staged != null)
       staged.accept(databaseName);
 
-    // PHASE 2 - SWAP. Set the server-wide flag BEFORE closing the database so HTTP handlers return 503
-    // while the files are being moved.
-    server.setSnapshotInstallInProgress(true);
-    try {
-      swapAndReopen(databaseName, dbPath, snapshotNew, snapshotBackup, pendingMarker, server, expectedFiles);
-    } finally {
-      server.setSnapshotInstallInProgress(false);
-    }
+    // PHASE 2 - SWAP. Closes the database first, then opens the server-wide 503 window for the file moves only.
+    swapAndReopen(databaseName, dbPath, snapshotNew, snapshotBackup, pendingMarker, server, expectedFiles);
   }
 
   /**
-   * Closes the live database, atomically swaps the staged snapshot into place, and reopens it - the whole
-   * sequence held under the server's database-registry lock ({@link ArcadeDBServer#getDatabasesLock()}).
+   * Closes the live database, atomically swaps the staged snapshot into place, and reopens it - the swap and the
+   * reopen held under the server's database-registry lock ({@link ArcadeDBServer#getDatabasesLock()}) and inside the
+   * node-wide 503 window. The close completes before both are taken, so they cover the file moves only (see
+   * {@link #closeLocalDatabaseIfOpen}).
    * <p>
    * The {@link #atomicSwap} itself moves files entry-by-entry, so for a brief window the on-disk directory holds
    * a mix of old-removed and new-installed files. The {@link ArcadeDBServer#setSnapshotInstallInProgress} flag
    * deflects HTTP clients with a clean 503 during that window, but the engine-internal open paths
    * (reconcile / apply / health-monitor threads calling {@link ArcadeDBServer#getDatabase}) do not consult that
    * flag, and the close here deregisters the database, so a concurrent open could otherwise re-register it from
-   * the half-swapped directory. Holding the registry lock across close -&gt; swap -&gt; reopen makes the swap
+   * the half-swapped directory. Between the close and the lock the {@code .snapshot-pending} marker refuses that
+   * open, and holding the registry lock across swap -&gt; reopen makes the swap
    * window invisible to <i>every</i> open path: a concurrent open blocks on the lock and, once it proceeds, sees
    * the fully installed snapshot (or, on failure, the restored previous copy) - never an intermediate mix
    * (issue #4832).
@@ -731,96 +728,114 @@ public final class SnapshotInstaller {
           + "a failed validation in " + dbPath + " (typically a full volume). The live database is untouched", e);
     }
 
+    // Close + deregister the live database now that a complete snapshot is staged on disk. The DB must be closed
+    // before the file move so no open handles point at the directory being swapped. The registry lock and the 503
+    // window are node-wide, so they are taken only once this database is closed.
+    closeLocalDatabaseIfOpen(server, databaseName);
+
     synchronized (server.getDatabasesLock()) {
-      // Close + deregister the live database now that a complete snapshot is staged on disk. The DB
-      // must be closed before the file move so no open handles point at the directory being swapped.
+      // Nothing to do here unless the database was registered again since the close above.
       closeLocalDatabaseIfOpen(server, databaseName);
 
-      // Test seam: pause inside the critical section so a regression test can prove a concurrent open blocks
-      // on the registry lock rather than re-opening the half-swapped directory. No-op in production.
-      final Runnable barrier = swapBarrierForTesting;
-      if (barrier != null)
-        barrier.run();
-
-      // Swap: live -> backup, new -> live. atomicSwap restores the original live files on a failure in
-      // either phase (see its contract), so on an IOException here dbPath holds the previous copy.
+      server.setSnapshotInstallInProgress(true);
       try {
-        atomicSwap(dbPath, snapshotNew, snapshotBackup);
-      } catch (final IOException swapEx) {
-        // Reopen the restored previous database so the node keeps serving. Leave the pending marker in
-        // place: if atomicSwap's own restore was interrupted, recoverPendingSnapshotSwaps reconciles
-        // dbPath (and removes the leftover .snapshot-new) on the next startup.
-        reopenQuietly(server, databaseName);
-        throw swapEx;
+        swapAndReopenClosedDatabase(databaseName, dbPath, snapshotNew, snapshotBackup, server, expectedFiles);
+      } finally {
+        server.setSnapshotInstallInProgress(false);
       }
-
-      // Swap succeeded: live = new snapshot, .snapshot-backup = previous copy (retained until the new
-      // snapshot is confirmed to open). Cleanup then validate the install by reopening.
-      cleanupWalFiles(dbPath);
-      // Remove the completion marker from the now-live directory
-      Files.deleteIfExists(dbPath.resolve(SNAPSHOT_COMPLETE_FILE));
-
-      // Checked BEFORE the reopen: opening may legitimately rewrite files (the engine rewrites schema.json when it
-      // had to fall back to schema.prev.json), and what must be compared is what the swap installed.
-      final String mismatch = expectedFiles != null ? installedFileMismatches(expectedFiles, dbPath) : null;
-      if (mismatch != null) {
-        LogManager.instance().log(SnapshotInstaller.class, Level.SEVERE,
-            "Installed snapshot for '%s' does not match what the leader sent (%s); rolling back to the previous local copy",
-            null, databaseName, mismatch);
-        rollbackAfterFailedValidation(dbPath, snapshotBackup);
-        reopenQuietly(server, databaseName);
-        throw new IOException("Snapshot for '" + databaseName + "' downloaded but the installed files do not match what the leader sent ("
-            + mismatch + "); rolled back to the previous local copy");
-      }
-
-      try {
-        // Re-open the database so the server registers it (also validates the snapshot is loadable). The pending
-        // marker is still on disk at this point - it is cleared only once this open succeeds - and it is what
-        // stops every other caller from opening the directory, so this one reopen has to say it owns the marker
-        // (issue #7129).
-        // Before it, the columnar projection is marked for a snapshot_install rebuild: a snapshot never carries one, and
-        // the projection of the replaced files must not be served over the new ones. atomicSwap already moved the old
-        // projection into the backup, so what this call adds is the REBUILD marker (the rebuild reason). A failure to write
-        // it still rolls the install back like a snapshot that does not open: a volume that cannot take a small file will
-        // not survive the reopen either, and the backup keeps a copy whose projection matches its files.
-        prepareColumnarProjection(dbPath);
-        final ServerDatabase reopened = server.reopenDatabaseUnderSnapshotRecovery(databaseName);
-        // A copy that opens can still be one the node must not serve (issue #11518): a unique index whose file has no header
-        // page, or a dictionary found empty while the schema declares types. Refused like a copy that does not open, so the
-        // previous copy is restored and the caller keeps any quarantine standing: every install path lifts it on success,
-        // and the database is not reopened through a path that would re-check it while it is being replaced.
-        final LocalCopyDamage damage = LocalCopyDamage.of(reopened);
-        if (damage != null) {
-          closeLocalDatabaseIfOpen(server, databaseName);
-          throw new DatabaseOperationException(
-              "the installed copy of database '" + databaseName + "' opened, but " + damage.describe());
-        }
-      } catch (final RuntimeException openEx) {
-        // The freshly installed snapshot will not open (corrupt/incompatible files). Roll back to the
-        // previous local copy and reopen it so the node is never left with a closed database.
-        // The pending marker is intentionally NOT cleared here: it is dropped only on the success path
-        // below. If rollbackToBackup succeeds, the recorded RESTORING phase tells the next recovery pass that
-        // only cleanup remains, and it clears the marker - so leaving it is harmless and keeps recovery logic
-        // in one place. If the rollback was instead interrupted, that same pass resumes it from the recorded
-        // phase. Either way the marker is the single recovery hook.
-        LogManager.instance().log(SnapshotInstaller.class, Level.SEVERE,
-            "Installed snapshot for '%s' failed to open; rolling back to the previous local copy", openEx, databaseName);
-        rollbackAfterFailedValidation(dbPath, snapshotBackup);
-        reopenQuietly(server, databaseName);
-        throw new IOException("Snapshot for '" + databaseName
-            + "' downloaded but failed to open; rolled back to the previous local copy", openEx);
-      }
-
-      // Success. Clear the pending marker FIRST, then drop the retained backup - the order matters because the
-      // marker is what every reconciliation path keys on. Deleting the backup first and failing (or crashing)
-      // before the marker leaves marker+backup, which reconcileRetainedBackup and startup recovery both read as
-      // "the swap was interrupted" and would answer by restoring the OLD database over the new one that is
-      // already correctly installed. Marker-first leaves at worst a stale backup directory with no marker, which
-      // every path ignores and the next install deletes as leftover.
-      completeSwapRecovery(dbPath);
-
-      HALog.log(SnapshotInstaller.class, HALog.BASIC, "Snapshot for '%s' installed successfully", databaseName);
     }
+  }
+
+  /**
+   * The part of {@link #swapAndReopen} that moves files. The caller has closed the database, holds the registry lock
+   * and has opened the node-wide 503 window.
+   */
+  private static void swapAndReopenClosedDatabase(final String databaseName, final Path dbPath, final Path snapshotNew,
+      final Path snapshotBackup, final ArcadeDBServer server, final Map<String, Long> expectedFiles) throws IOException {
+    // Test seam: pause inside the critical section so a regression test can prove a concurrent open blocks
+    // on the registry lock rather than re-opening the half-swapped directory. No-op in production.
+    final Runnable barrier = swapBarrierForTesting;
+    if (barrier != null)
+      barrier.run();
+
+    // Swap: live -> backup, new -> live. atomicSwap restores the original live files on a failure in
+    // either phase (see its contract), so on an IOException here dbPath holds the previous copy.
+    try {
+      atomicSwap(dbPath, snapshotNew, snapshotBackup);
+    } catch (final IOException swapEx) {
+      // Reopen the restored previous database so the node keeps serving. Leave the pending marker in
+      // place: if atomicSwap's own restore was interrupted, recoverPendingSnapshotSwaps reconciles
+      // dbPath (and removes the leftover .snapshot-new) on the next startup.
+      reopenQuietly(server, databaseName);
+      throw swapEx;
+    }
+
+    // Swap succeeded: live = new snapshot, .snapshot-backup = previous copy (retained until the new
+    // snapshot is confirmed to open). Cleanup then validate the install by reopening.
+    cleanupWalFiles(dbPath);
+    // Remove the completion marker from the now-live directory
+    Files.deleteIfExists(dbPath.resolve(SNAPSHOT_COMPLETE_FILE));
+
+    // Checked BEFORE the reopen: opening may legitimately rewrite files (the engine rewrites schema.json when it
+    // had to fall back to schema.prev.json), and what must be compared is what the swap installed.
+    final String mismatch = expectedFiles != null ? installedFileMismatches(expectedFiles, dbPath) : null;
+    if (mismatch != null) {
+      LogManager.instance().log(SnapshotInstaller.class, Level.SEVERE,
+          "Installed snapshot for '%s' does not match what the leader sent (%s); rolling back to the previous local copy",
+          null, databaseName, mismatch);
+      rollbackAfterFailedValidation(dbPath, snapshotBackup);
+      reopenQuietly(server, databaseName);
+      throw new IOException("Snapshot for '" + databaseName + "' downloaded but the installed files do not match what the leader sent ("
+          + mismatch + "); rolled back to the previous local copy");
+    }
+
+    try {
+      // Re-open the database so the server registers it (also validates the snapshot is loadable). The pending
+      // marker is still on disk at this point - it is cleared only once this open succeeds - and it is what
+      // stops every other caller from opening the directory, so this one reopen has to say it owns the marker
+      // (issue #7129).
+      // Before it, the columnar projection is marked for a snapshot_install rebuild: a snapshot never carries one, and
+      // the projection of the replaced files must not be served over the new ones. atomicSwap already moved the old
+      // projection into the backup, so what this call adds is the REBUILD marker (the rebuild reason). A failure to write
+      // it still rolls the install back like a snapshot that does not open: a volume that cannot take a small file will
+      // not survive the reopen either, and the backup keeps a copy whose projection matches its files.
+      prepareColumnarProjection(dbPath);
+      final ServerDatabase reopened = server.reopenDatabaseUnderSnapshotRecovery(databaseName);
+      // A copy that opens can still be one the node must not serve (issue #11518): a unique index whose file has no header
+      // page, or a dictionary found empty while the schema declares types. Refused like a copy that does not open, so the
+      // previous copy is restored and the caller keeps any quarantine standing: every install path lifts it on success,
+      // and the database is not reopened through a path that would re-check it while it is being replaced.
+      final LocalCopyDamage damage = LocalCopyDamage.of(reopened);
+      if (damage != null) {
+        closeLocalDatabaseIfOpen(server, databaseName);
+        throw new DatabaseOperationException(
+            "the installed copy of database '" + databaseName + "' opened, but " + damage.describe());
+      }
+    } catch (final RuntimeException openEx) {
+      // The freshly installed snapshot will not open (corrupt/incompatible files). Roll back to the
+      // previous local copy and reopen it so the node is never left with a closed database.
+      // The pending marker is intentionally NOT cleared here: it is dropped only on the success path
+      // below. If rollbackToBackup succeeds, the recorded RESTORING phase tells the next recovery pass that
+      // only cleanup remains, and it clears the marker - so leaving it is harmless and keeps recovery logic
+      // in one place. If the rollback was instead interrupted, that same pass resumes it from the recorded
+      // phase. Either way the marker is the single recovery hook.
+      LogManager.instance().log(SnapshotInstaller.class, Level.SEVERE,
+          "Installed snapshot for '%s' failed to open; rolling back to the previous local copy", openEx, databaseName);
+      rollbackAfterFailedValidation(dbPath, snapshotBackup);
+      reopenQuietly(server, databaseName);
+      throw new IOException("Snapshot for '" + databaseName
+          + "' downloaded but failed to open; rolled back to the previous local copy", openEx);
+    }
+
+    // Success. Clear the pending marker FIRST, then drop the retained backup - the order matters because the
+    // marker is what every reconciliation path keys on. Deleting the backup first and failing (or crashing)
+    // before the marker leaves marker+backup, which reconcileRetainedBackup and startup recovery both read as
+    // "the swap was interrupted" and would answer by restoring the OLD database over the new one that is
+    // already correctly installed. Marker-first leaves at worst a stale backup directory with no marker, which
+    // every path ignores and the next install deletes as leftover.
+    completeSwapRecovery(dbPath);
+
+    HALog.log(SnapshotInstaller.class, HALog.BASIC, "Snapshot for '%s' installed successfully", databaseName);
   }
 
   /**
@@ -1260,6 +1275,11 @@ public final class SnapshotInstaller {
    * installs could both pass the {@code existsDatabase} check and the second {@code close} would see an
    * already-closed instance.
    * <p>
+   * Called twice by each caller: first with neither the registry lock nor the node-wide 503 window held, because both
+   * concern every database of the node and the close concerns this one only, then again under the lock, where it
+   * normally finds nothing registered. In between, the {@code .snapshot-pending} marker keeps the closed database from
+   * being opened again.
+   * <p>
    * Both callers - {@link #swapAndReopen} and {@link #reconcileRetainedBackup} - run with the
    * {@code .snapshot-pending} marker on disk, which is the one state in which a registered entry that is
    * <i>not open</i> cannot be resolved at all: {@link ArcadeDBServer#getDatabase} throws
@@ -1347,17 +1367,18 @@ public final class SnapshotInstaller {
     // Same 503 window PHASE 2 opens around swapAndReopen: this moves files under the live database directory
     // too, and the engine-internal open paths do not consult the registry lock's meaning, only HTTP does.
     // Without it a client could be served from the directory mid-restore. Cleared in a finally so a failed
-    // reconciliation cannot leave the server wedged in "install in progress".
-    server.setSnapshotInstallInProgress(true);
-    try {
-      synchronized (server.getDatabasesLock()) {
-        closeLocalDatabaseIfOpen(server, databaseName);
+    // reconciliation cannot leave the server wedged in "install in progress". Opened once the database is closed.
+    closeLocalDatabaseIfOpen(server, databaseName);
+    synchronized (server.getDatabasesLock()) {
+      closeLocalDatabaseIfOpen(server, databaseName);
+      server.setSnapshotInstallInProgress(true);
+      try {
         recoverSingleDatabase(dbPath);
         if (!Files.exists(pendingMarker))
           reopenQuietly(server, databaseName);
+      } finally {
+        server.setSnapshotInstallInProgress(false);
       }
-    } finally {
-      server.setSnapshotInstallInProgress(false);
     }
 
     // recoverSingleDatabase reports its own failures and returns, so the caller has to read the outcome off the
@@ -1749,8 +1770,8 @@ public final class SnapshotInstaller {
 
   /**
    * Runs {@link #recoverSingleDatabase} with every reader of the database excluded from it, the way
-   * {@link #reconcileRetainedBackup} already runs the identical call: the node-wide 503 window open, the registry
-   * lock held, and any registered instance closed first (issue #7530).
+   * {@link #reconcileRetainedBackup} already runs the identical call: any registered instance closed first, then the
+   * registry lock held and the node-wide 503 window open (issue #7530).
    * <p>
    * The maintenance slot {@link #recoverSingleDatabaseHoldingMaintenanceSlot} takes around this excludes a
    * <i>backup</i>. It excludes nothing else, and the repair moves files into and out of the live database
@@ -1786,22 +1807,24 @@ public final class SnapshotInstaller {
       return;
     }
 
-    server.setSnapshotInstallInProgress(true);
-    try {
-      synchronized (server.getDatabasesLock()) {
-        final boolean closedByThisRepair = closeRegisteredDatabaseForRepair(server, databaseName);
+    // Closed before the lock and the window are taken, and checked again under the lock: see closeLocalDatabaseIfOpen.
+    final boolean closedAhead = closeRegisteredDatabaseForRepair(server, databaseName);
+    synchronized (server.getDatabasesLock()) {
+      final boolean closedByThisRepair = closeRegisteredDatabaseForRepair(server, databaseName) || closedAhead;
+      server.setSnapshotInstallInProgress(true);
+      try {
+        recoverSingleDatabase(dbDir);
+      } finally {
+        // In a finally so a RuntimeException escaping the repair cannot skip the decision below.
+        // recoverSingleDatabase reports its own IOExceptions and returns, so the outcome is read off the
+        // filesystem rather than from a return value - the same way reconcileRetainedBackup reads its own.
         try {
-          recoverSingleDatabase(dbDir);
-        } finally {
-          // In a finally so a RuntimeException escaping the repair cannot skip the decision below.
-          // recoverSingleDatabase reports its own IOExceptions and returns, so the outcome is read off the
-          // filesystem rather than from a return value - the same way reconcileRetainedBackup reads its own.
           if (closedByThisRepair)
             reopenIfReconciled(server, databaseName, dbDir);
+        } finally {
+          server.setSnapshotInstallInProgress(false);
         }
       }
-    } finally {
-      server.setSnapshotInstallInProgress(false);
     }
   }
 
@@ -1854,8 +1877,9 @@ public final class SnapshotInstaller {
    * this catch to the lookup alone. A registered, open entry is returned without the lookup ever consulting the
    * marker or the filesystem: by the lock-free fast path when the server is ONLINE, and otherwise by the locked
    * path, whose {@code db == null || !db.isOpen()} guard it fails. So a throwing lookup means the entry is not
-   * open, and an entry that is not open holds no handles in the directory about to be repaired. This call holds
-   * {@link ArcadeDBServer#getDatabasesLock()} throughout, so nothing can open it meanwhile, and
+   * open, and an entry that is not open holds no handles in the directory about to be repaired. The {@code .snapshot-pending}
+   * marker keeps it from being opened until the caller holds {@link ArcadeDBServer#getDatabasesLock()} for the swap or the
+   * repair and makes this call again under it, so nothing can open it meanwhile, and
    * {@code loadDatabases(true)} and the next {@code getDatabase} pick the stale entry up once the marker is gone.
    * <p>
    * Only {@code DatabaseNotAvailableException} is caught, not {@code Exception}: that is the one the reasoning
