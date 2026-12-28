@@ -232,6 +232,8 @@ class CypherPathVariablePlanTest extends TestHelper {
       "MATCH p = (a:A)-[:T {w: 80 + length(p)}]->(b) RETURN p",
       "MATCH p = (a:A)-[:T {w: 70 + length(p)}]->(b)-[:T]->(c) RETURN p",
       "MATCH p = (a:A)-[:T]->(b), q = (b)-[:T {w: 70 + length(p)}]->(c) RETURN p, q",
+      // the distinct far ends of the other pattern are known only once the path let the row through
+      "MATCH p = (a:A), (a)-[:T]->()-[:T]->(c) WHERE nodes(p)[0].id = 2 RETURN DISTINCT c.id",
       // a path read before the MATCH clauses are over
       "MATCH p = (a:A)-[:T]->(b) WHERE nodes(p)[0].id > 1 MATCH (b)-[:R]->(c) RETURN p, c.id",
       "MATCH p = (a:A)-[:T]->(b) WHERE length(p) = 1 MATCH (c:C) RETURN a.id, c.id",
@@ -273,7 +275,10 @@ class CypherPathVariablePlanTest extends TestHelper {
       "MATCH p = (a:A)-[:T]->()-[:T]->() RETURN nodes(p)",
       "MATCH p = (a:A)-[:T*1..2]->(b)-[:R]->(c) RETURN p",
       "MATCH ACYCLIC (a:A)-[:T]->(b)-[:T]->(c) RETURN a.id, c.id",
-      "MATCH (a:A) OPTIONAL MATCH p = (a)-[:T]->(b)-[:T]->(c) RETURN a.id, p"
+      "MATCH (a:A) OPTIONAL MATCH p = (a)-[:T]->(b)-[:T]->(c) RETURN a.id, p",
+      // the view walks the hops of the other pattern, and hands on what the path needs of them
+      "MATCH (x:A)-[:T]->(a)-[:T]->(c), p = (a) RETURN p, c.id",
+      "MATCH p = (b:A)-[:T]->(b) MATCH (b)-[:T]->()-[:T]->(c) RETURN p, c.id"
   })
   void theTwoPathsReturnTheSameRowsBesideAView(final String query) {
     database.command("sql",
@@ -349,6 +354,13 @@ class CypherPathVariablePlanTest extends TestHelper {
     assertThat(GraphAnalyticalViewRegistry.get(database, "v").awaitReady(60, TimeUnit.SECONDS)).isTrue();
     assertThat(plan("MATCH p = (a:A)-[:R]->(b)-[:S]->(c) RETURN a.id, c.id")).contains("GAV");
     assertThat(plan("MATCH p = (a:A)-[:R]->(b)-[:S]->(c) RETURN p")).doesNotContain("GAV").contains("BindPath");
+  }
+
+  /** A predicate on a path may let few nodes of a label through: reading them all by an index, one by one, is no way to their first three. */
+  @Test
+  void aPredicateOnAPathIsNoReasonToReadALabelByItsIndex() {
+    assertThat(plan("MATCH p = (a:A) RETURN p ORDER BY a.id LIMIT 3")).contains("NodeIndexRangeScan");
+    assertThat(plan("MATCH p = (a:A) WHERE length(p) = 1 RETURN p ORDER BY a.id LIMIT 3")).contains("NodeByLabelScan");
   }
 
   /** The filter of a variable-length hop is tested as it walks, from either end: one that reads another name of its pattern is for the steps. */
