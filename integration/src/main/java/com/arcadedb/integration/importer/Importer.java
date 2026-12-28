@@ -345,6 +345,8 @@ public class Importer extends AbstractImporter {
     if (entityType == AnalyzedEntity.EntityType.DOCUMENT)
       createDeferredTypeIdProperty();
 
+    sourceSchema.getContentImporter().checkSchema(sourceSchema.getSchema(), entityType, database, context);
+
     updateDatabaseSchema(sourceSchema.getSchema());
 
     // THE SOURCE IS OWNED BY THIS SCOPE, NOT BY THE FIELD: AN IMPORT READS UP TO FOUR SOURCES (url, documents, vertices,
