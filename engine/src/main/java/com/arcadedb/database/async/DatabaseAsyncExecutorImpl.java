@@ -456,7 +456,7 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
         tx.addAfterCommitCallback(() -> committedIncomingEdges.addAll(created));
         pending = created;
       }
-      pending.add(new CreateIncomingEdgesAsyncTask.IncomingEdge(edge, callback, currentRootEpoch));
+      pending.add(new CreateIncomingEdgesAsyncTask.IncomingEdge(edge, callback, currentRootEpoch, captureCurrentUser()));
     }
 
     /**
