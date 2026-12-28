@@ -750,4 +750,72 @@ class CypherRangeIndexTemporalTest {
       assertThat(readBack("Empty", "after")).isEqualTo(MICROS);
     }
   }
+
+  /**
+   * Regression test for issue #14730: {@code min()} and {@code max()} of a DATETIME property answered from the index
+   * ({@code MIN/MAX FROM INDEX}) returned the raw stored {@code java.time.LocalDateTime} instead of the Cypher temporal the scan
+   * of the label returns.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  // Regression: #14730
+  @Nested
+  class IndexMinMaxTemporal extends TestHelper {
+    @Override
+    protected void beginTest() {
+      final VertexType type = database.getSchema().createVertexType("P");
+      type.createProperty("v", Type.DATETIME);
+      database.getSchema().createVertexType("Q").createProperty("v", Type.DATETIME);
+      database.transaction(() -> {
+        database.command("opencypher",
+            "CREATE (:P {v: localdatetime('2020-01-02T03:04:05')}), (:P {v: localdatetime('2021-01-02T03:04:05')})").close();
+        database.command("opencypher",
+            "CREATE (:Q {v: localdatetime('2020-01-02T03:04:05')}), (:Q {v: localdatetime('2021-01-02T03:04:05')})").close();
+      });
+      type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "v");
+    }
+
+    @Test
+    void theIndexedAnswerIsTheTemporalOfTheScan() {
+      assertThat(plan("MATCH (n:P) RETURN max(n.v) AS m")).contains("MAX FROM INDEX");
+
+      assertThat(single("MATCH (n:P) RETURN max(n.v) AS m")).isEqualTo(single("MATCH (n:Q) RETURN max(n.v) AS m"));
+      assertThat(single("MATCH (n:P) RETURN min(n.v) AS m")).isEqualTo(single("MATCH (n:Q) RETURN min(n.v) AS m"));
+      assertThat(single("MATCH (n:P) RETURN max(n.v) AS m").toString()).isEqualTo("2021-01-02T03:04:05");
+      assertThat(single("MATCH (n:P) RETURN min(n.v) AS m").toString()).isEqualTo("2020-01-02T03:04:05");
+    }
+
+    @Test
+    void theIndexedAnswerOfARangeIsTheTemporalOfTheScan() {
+      final String where = " WHERE n.v > $lo ";
+      final Map<String, Object> params = Map.of("lo", LocalDateTime.parse("2019-01-01T00:00:00"));
+      assertThat(plan("MATCH (n:P)" + where + "RETURN max(n.v) AS m", params)).contains("MAX FROM INDEX");
+
+      assertThat(single("MATCH (n:P)" + where + "RETURN max(n.v) AS m", params)).isEqualTo(
+          single("MATCH (n:Q)" + where + "RETURN max(n.v) AS m", params));
+      assertThat(single("MATCH (n:P)" + where + "RETURN min(n.v) AS m", params)).isEqualTo(
+          single("MATCH (n:Q)" + where + "RETURN min(n.v) AS m", params));
+      assertThat(single("MATCH (n:P)" + where + "RETURN max(n.v) AS m", params).toString()).isEqualTo("2021-01-02T03:04:05");
+    }
+
+    private Object single(final String cypher) {
+      return single(cypher, Map.of());
+    }
+
+    private Object single(final String cypher, final Map<String, Object> params) {
+      try (final ResultSet rs = database.query("opencypher", cypher, params)) {
+        return rs.next().getProperty("m");
+      }
+    }
+
+    private String plan(final String cypher) {
+      return plan(cypher, Map.of());
+    }
+
+    private String plan(final String cypher, final Map<String, Object> params) {
+      try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + cypher, params)) {
+        return rs.getExecutionPlan().get().prettyPrint(0, 2);
+      }
+    }
+  }
 }

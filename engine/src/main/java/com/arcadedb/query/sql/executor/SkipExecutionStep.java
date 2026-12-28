@@ -18,7 +18,7 @@
  */
 package com.arcadedb.query.sql.executor;
 
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.query.sql.parser.Skip;
 
 import java.util.ArrayDeque;
@@ -61,7 +61,8 @@ public class SkipExecutionStep extends AbstractExecutionStep {
 
     final int skipValue = skip.getValue(context);
     if (skipValue < 0)
-      throw new CommandExecutionException("Cannot execute a query with a negative SKIP");
+      // the caller's value, not a server fault: HTTP 400, VALIDATION on the other protocols (issue #14081)
+      throw new InvalidArgumentException("Cannot execute a query with a negative SKIP");
     if (skippedUnloaded < 0) {
       skippedUnloaded = skipUnloaded(context, skipValue);
       skipped = skippedUnloaded;
@@ -110,22 +111,22 @@ public class SkipExecutionStep extends AbstractExecutionStep {
     if (skipValue <= 0)
       return 0;
 
-    String typeName = null;
+    FilterByTypeStep typeFilter = null;
     ExecutionStepInternal step = prev;
     while (step != null) {
       final Class<?> stepClass = step.getClass();
       if (stepClass == ProjectionCalculationStep.class)
         step = ((ProjectionCalculationStep) step).getPrev();
-      else if (stepClass == FilterByTypeStep.class && typeName == null) {
-        typeName = ((FilterByTypeStep) step).getTypeName();
-        step = ((FilterByTypeStep) step).getPrev();
+      else if (stepClass == FilterByTypeStep.class && typeFilter == null) {
+        typeFilter = (FilterByTypeStep) step;
+        step = typeFilter.getPrev();
         // the filter judges the stored record, which the index step knows from its bucket: not a row a projection made of it
         if (step == null || step.getClass() != GetValueFromIndexEntryStep.class && step.getClass() != ParallelExecStep.class)
           return 0;
       } else if (stepClass == GetValueFromIndexEntryStep.class)
-        return ((GetValueFromIndexEntryStep) step).skipUnloaded(context, skipValue, typeName);
+        return ((GetValueFromIndexEntryStep) step).skipUnloaded(context, skipValue, typeFilter);
       else if (stepClass == ParallelExecStep.class)
-        return ((ParallelExecStep) step).skipUnloaded(context, skipValue, typeName);
+        return ((ParallelExecStep) step).skipUnloaded(context, skipValue, typeFilter);
       else
         return 0;
     }

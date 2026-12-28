@@ -37,6 +37,11 @@ import java.math.BigInteger;
  * representable value on each side (inclusive) and the caller checks each entry it gets against the original condition. Unlike
  * {@link IntegralKeyBound} there is no exact key to map to: the scan reads a {@code BigDecimal} of up to 17 significant digits as
  * the double it narrows to, which the check reuses instead of repeating.
+ * <p>
+ * A DECIMAL key is held to it too, for a DOUBLE or FLOAT bound (issue #14700): the scan calls a decimal of at most 17 digits equal to
+ * the double it narrows to ({@link Type#numbersEqual}), and the index converts the bound to the exact decimal of its shortest
+ * spelling and seeks that key alone. So is a FLOAT bound on a DOUBLE key (issue #15884): the scan calls every double that narrows to the
+ * float equal to it. Such a bound is {@link #isLoose loose}: it equals several keys, where the others are only rounded.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -54,13 +59,22 @@ public final class FloatingKeyBound {
     return keyType == BinaryTypes.TYPE_DOUBLE || keyType == BinaryTypes.TYPE_FLOAT;
   }
 
+  /** True when a bound can be lossy for {@code keyType}: a DOUBLE or FLOAT key, and a DECIMAL one read against a DOUBLE or FLOAT bound. */
+  public static boolean isWidenable(final byte keyType) {
+    return isFloating(keyType) || keyType == BinaryTypes.TYPE_DECIMAL;
+  }
+
   /**
    * True when {@code bound} is a number the floating point key type {@code keyType} cannot hold: an integer past the range a
    * double (2^53) or a float (2^24) holds exactly, or a {@code BigDecimal} that is not exactly a double (a float). A {@code Double}
-   * or {@code Float} bound is not: it is read as the key it narrows to, on both sides (issue #8882). Allocates nothing for an
-   * integer or a floating point bound; a {@code BigDecimal} bound allocates its decimal reading of the key.
+   * bound is not, nor a {@code Float} one on a FLOAT key: it is read as the key it narrows to, on both sides (issue #8882). Allocates
+   * nothing for an integer or a floating point bound; a {@code BigDecimal} bound allocates its decimal reading of the key. A
+   * {@link #isLoose loose} bound is lossy too: it selects every key that narrows to it, not the one key the index converts it to.
    */
   public static boolean isLossy(final byte keyType, final Object bound) {
+    if (isLoose(keyType, bound))
+      return true;
+    // A DECIMAL key holds every decimal, so only a loose bound is lossy for it: an integer or a decimal one is the exact key
     if (!isFloating(keyType))
       return false;
     final boolean isDouble = keyType == BinaryTypes.TYPE_DOUBLE;
@@ -84,28 +98,109 @@ public final class FloatingKeyBound {
     return false;
   }
 
+  /**
+   * True when the scan calls {@code bound} equal to several keys of {@code keyType}, each held by the index under an entry of its own: a
+   * finite {@code Double} or {@code Float} on a DECIMAL key, equal to every decimal of at most 17 digits that narrows to it (issue
+   * #14700), and a finite {@code Float} on a DOUBLE key, equal to every double that narrows to it (issue #15884). Even an equality is
+   * then a range of keys, which an index with no key order cannot read. Allocates nothing.
+   */
+  public static boolean isLoose(final byte keyType, final Object bound) {
+    if (bound instanceof Float f)
+      return (keyType == BinaryTypes.TYPE_DOUBLE || keyType == BinaryTypes.TYPE_DECIMAL) && Float.isFinite(f);
+    return keyType == BinaryTypes.TYPE_DECIMAL && bound instanceof Double d && Double.isFinite(d);
+  }
+
+  /** True when a bound can be {@link #isLoose loose} for {@code keyType}. */
+  public static boolean canBeLoose(final Type keyType) {
+    return keyType == Type.DOUBLE || keyType == Type.DECIMAL;
+  }
+
   /** The key {@code bound} rounds to, in the key type: what the index stores, and what a lookup of an unordered index reports back. */
   public static Number rounded(final byte keyType, final Object bound) {
     final Number number = (Number) bound;
+    if (keyType == BinaryTypes.TYPE_DECIMAL)
+      // what the index converts a bound to: the decimal of the shortest spelling of the double or the float
+      return new BigDecimal(number.toString());
     if (keyType == BinaryTypes.TYPE_DOUBLE)
-      return number.doubleValue();
+      // a float is converted through its decimal reading: 0.1f is the key 0.1, not 0.10000000149011612
+      return number instanceof Float f ? Type.widenFloat(f) : number.doubleValue();
     return number.floatValue();
   }
 
   /** The key one step below the one {@code bound} rounds to: the lower end of a seek that holds every key the bound can select. */
   public static Number below(final byte keyType, final Object bound) {
     final Number number = (Number) bound;
+    if (keyType == BinaryTypes.TYPE_DECIMAL)
+      return neighbourDecimal(number, false);
     // not a ternary: the two branches would be promoted to one double type
     if (keyType == BinaryTypes.TYPE_DOUBLE)
-      return Math.nextDown(number.doubleValue());
+      return number instanceof Float f ? neighbourDouble(f, false) : Math.nextDown(number.doubleValue());
     return Math.nextDown(number.floatValue());
   }
 
   /** The key one step above the one {@code bound} rounds to: the upper end of a seek that holds every key the bound can select. */
   public static Number above(final byte keyType, final Object bound) {
     final Number number = (Number) bound;
+    if (keyType == BinaryTypes.TYPE_DECIMAL)
+      return neighbourDecimal(number, true);
     if (keyType == BinaryTypes.TYPE_DOUBLE)
-      return Math.nextUp(number.doubleValue());
+      return number instanceof Float f ? neighbourDouble(f, true) : Math.nextUp(number.doubleValue());
     return Math.nextUp(number.floatValue());
+  }
+
+  /**
+   * Whether a slot of {@code key} holds a bound that is {@link #isLoose loose} for the key type {@code keyTypes} gives it: an index with a
+   * key order is then read around the key.
+   */
+  public static boolean hasLooseSlot(final Type[] keyTypes, final Object[] key) {
+    if (keyTypes == null || key == null)
+      return false;
+    for (int i = 0; i < key.length && i < keyTypes.length; i++)
+      if (canBeLoose(keyTypes[i]) && isLoose(keyTypes[i].getBinaryType(), key[i]))
+        return true;
+    return false;
+  }
+
+  /**
+   * A copy of {@code key} with each slot {@link #hasLooseSlot} reports replaced by the key {@link #below} or {@link #above} it: the two
+   * ends of a seek that holds every key the bound is equal to. The seek holds others too, so its reader checks the equality on what it
+   * finds. A copy, as the array can be the one another seek holds.
+   */
+  public static Object[] widenedKey(final Type[] keyTypes, final Object[] key, final boolean above) {
+    final Object[] widened = key.clone();
+    for (int i = 0; i < key.length && i < keyTypes.length; i++)
+      if (canBeLoose(keyTypes[i])) {
+        final byte keyType = keyTypes[i].getBinaryType();
+        if (isLoose(keyType, key[i]))
+          widened[i] = above ? above(keyType, key[i]) : below(keyType, key[i]);
+      }
+    return widened;
+  }
+
+  /**
+   * The double of the float next to a finite FLOAT bound, above or below it: every double that narrows to the bound lies between its two
+   * neighbours, the double of its shortest text included. One double step, as for the other bounds of a DOUBLE key, is far too short.
+   * Past the greatest finite float the neighbour is an infinity: twice the value is above every double that narrows to it.
+   */
+  private static double neighbourDouble(final float bound, final boolean above) {
+    final float neighbour = above ? Math.nextUp(bound) : Math.nextDown(bound);
+    return Float.isInfinite(neighbour) ? bound * 2d : neighbour;
+  }
+
+  /**
+   * The exact decimal of the double (the float) next to a finite DOUBLE or FLOAT bound, above or below it. Every decimal that narrows to
+   * the bound lies between its two neighbours (the rounding interval of a floating point number is half a step on each side), so the
+   * seek from one to the other holds every key the bound is equal to. Past the greatest finite value the neighbour is an infinity,
+   * which has no decimal: twice the value is above every decimal that narrows to it.
+   */
+  private static BigDecimal neighbourDecimal(final Number bound, final boolean above) {
+    // a float widens to a double exactly, an infinity stays one
+    final double neighbour = bound instanceof Float f ?
+        (above ? Math.nextUp(f) : Math.nextDown(f)) :
+        (above ? Math.nextUp(bound.doubleValue()) : Math.nextDown(bound.doubleValue()));
+    // the exact binary expansion of the double is wanted here: BigDecimal.valueOf or a String would read its shortest text instead
+    return Double.isInfinite(neighbour) ?
+        new BigDecimal(bound.doubleValue()).multiply(BigDecimal.TWO) : // NOPMD: the exact decimal of the double, not its shortest text
+        new BigDecimal(neighbour); // NOPMD: the exact decimal of the double, not its shortest text
   }
 }

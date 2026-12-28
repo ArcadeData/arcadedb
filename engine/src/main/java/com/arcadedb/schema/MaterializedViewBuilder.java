@@ -309,6 +309,7 @@ public class MaterializedViewBuilder {
       final MaterializedViewImpl view = new MaterializedViewImpl(
           databaseInternal, name, query, name, sourceTypeNames,
           refreshMode, simple, refreshInterval);
+      view.setCreator(CreatorScope.current(databaseInternal));
       view.setStatus(MaterializedViewStatus.BUILDING);
 
       // The source link is created with the backing type, before the first save and the initial refresh, so the schema that
@@ -387,6 +388,9 @@ public class MaterializedViewBuilder {
         events.registerListener((BeforeRecordDeleteListener) listener);
       }
     }
+    // Once registered on every source type (issue #15582): a transaction open now that wrote to a source type before this point
+    // captured nothing for the view, and its commit hands the view the pass that reads its writes
+    listener.registered(((DatabaseInternal) schema.getDatabase()).getTransactionManager().materializedViewListenersRegistered());
   }
 
   static void unregisterListeners(final LocalSchema schema, final MaterializedViewImpl view) {

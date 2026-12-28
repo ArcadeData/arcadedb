@@ -48,6 +48,8 @@ import com.arcadedb.schema.IndexBuilder;
 import com.arcadedb.schema.InPlaceIndexRebuild;
 import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.LocalDocumentType;
+import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.PendingIndexRebuild;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
 
@@ -107,6 +109,28 @@ public class RebuildIndexStatement extends DDLStatement {
     }
 
     final Database database = context.getDatabase();
+
+    // The index a truncate dropped and did not create again (issue #14339) is no index of the schema, only its definition: it is
+    // created from it, a failed one included
+    if (!all && !statsOnly && !database.getSchema().existsIndex(name.getValue())) {
+      final LocalSchema localSchema = database.getSchema().getEmbedded();
+      final PendingIndexRebuild pending = localSchema.getPendingIndexRebuild(name.getValue());
+      // the settings of the statement, and the records the build indexed: those of the subtypes too, which an index of a type covers
+      final int pendingBatchSize = batchSize;
+      final int pendingMaxAttempts = maxAttempts;
+      final AtomicLong pendingIndexed = new AtomicLong();
+      if (pending != null && localSchema.rebuildPendingIndex(name.getValue(), builder -> builder.withBatchSize(pendingBatchSize)
+          .withMaxAttempts(pendingMaxAttempts).withCallback((document, totalIndexed) -> pendingIndexed.incrementAndGet()))) {
+        // the index created, found by its family on its properties: its name is not the definition's when another index took it
+        final LocalDocumentType createdOn = localSchema.getTypeOrNull(pending.typeName());
+        final TypeIndex created = createdOn != null ? createdOn.getIndexByProperties(pending.propertyNames(), pending.indexType()) : null;
+        result.setProperty("indexes", List.of(created != null ? created.getName() : name.getValue()));
+        result.setProperty("totalIndexed", pendingIndexed.get());
+        final InternalResultSet rs = new InternalResultSet();
+        rs.add(result);
+        return rs;
+      }
+    }
 
     // The index a named rebuild targets is resolved here, ahead of the waits and outside the try below (issue #11803): a name
     // the schema does not have is the caller's mistake, refused with the SchemaException the lookup raises, which the catch
@@ -561,9 +585,12 @@ public class RebuildIndexStatement extends DDLStatement {
             // Preserve the logical index's own name (issue #5791, follow-up to #4732/#4139): without this the
             // builder falls back to the auto-derived "typeName[properties]" form, so a REBUILD silently renames
             // any explicitly-named index and every SEARCH_INDEX / name-based lookup against the old name breaks.
+            //
+            // A replay of the type's own index: an index a super type declares on the same properties (the type was linked to it after
+            // its index was created) must not refuse it once the own index is dropped, or the type loses it (issue #15279)
             created[0] = database.getSchema().buildTypeIndex(typeName, propertyNames.toArray(new String[propertyNames.size()]))
-                .withType(type).withUnique(unique).withPageSize(pageSize).withCallback(buildCallback).withBatchSize(batchSize)
-                .withMaxAttempts(maxAttempts).withNullStrategy(strategy)
+                .withType(type).withReplayOfOwnIndex(true).withUnique(unique).withPageSize(pageSize).withCallback(buildCallback)
+                .withBatchSize(batchSize).withMaxAttempts(maxAttempts).withNullStrategy(strategy)
                 .withMetadata(rebuildMetadata)
                 .withIndexName(idx.getName())
                 .create();

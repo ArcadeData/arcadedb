@@ -20,8 +20,10 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.ErrorCategory;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
@@ -750,6 +752,107 @@ class CypherVectorIndexTest {
 
     private void command(final String cypher) {
       database.transaction(() -> database.command("opencypher", cypher).close());
+    }
+  }
+
+  /**
+   * Issue #14997: {@code vector()} refuses NaN and infinite coordinates, a FLOAT32 coordinate past the float range (which the
+   * narrowing turned into an infinity) and a dimension below 1, like the integer types refuse a coordinate past their range.
+   */
+  @Nested
+  class Issue14997VectorFloatCoordinates extends TestHelper {
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {//
+        "vector([0.0 / 0.0, 1.0], 2, FLOAT32)|FLOAT32", "vector([1.0 / 0.0, 1.0], 2, FLOAT32)|FLOAT32",
+        "vector([1e39, 1.0], 2, FLOAT32)|1.0E39", "vector([-1e39], 1, FLOAT32)|-1.0E39",
+        "vector('[NaN, 1]', 2, FLOAT32)|FLOAT32", "vector('[Infinity]', 1, FLOAT32)|FLOAT32",
+        "vector([0.0 / 0.0, 1.0], 2, FLOAT)|FLOAT", "vector([1e300 * 1e300, 1.0], 2, FLOAT64)|FLOAT",
+        "vector([-1.0 / 0.0], 1, FLOAT)|FLOAT", "vector('[Infinity]', 1, FLOAT64)|FLOAT" })
+    void aNonFiniteCoordinateIsRefused(final String call, final String message) {
+      assertThatThrownBy(() -> database.query("opencypher", "RETURN " + call + " AS v").next())
+          .hasMessageContaining("not a finite number").hasMessageContaining(message);
+    }
+
+    @Test
+    void aNonFiniteParameterCoordinateIsRefused() {
+      assertThatThrownBy(() -> database.query("opencypher", "RETURN vector($v, 2, FLOAT32) AS v",
+          Map.of("v", new float[] { 1.0f, Float.NaN })).next()).hasMessageContaining("FLOAT32");
+      assertThatThrownBy(() -> database.query("opencypher", "RETURN vector($v, 2, FLOAT32) AS v",
+          Map.of("v", new double[] { 1.0, 1e39 })).next()).hasMessageContaining("1.0E39");
+    }
+
+    @Test
+    void theFloatBoundariesAreKept() {
+      try (final ResultSet rs = database.query("opencypher",
+          "RETURN vector([3.4028234663852886E38, -3.4028234663852886E38, 1.4E-45], 3, FLOAT32) AS f, "
+              + "vector([1.7976931348623157E308, 4.9E-324], 2, FLOAT) AS d")) {
+        final Result r = rs.next();
+        assertThat((float[]) r.getProperty("f")).containsExactly(Float.MAX_VALUE, -Float.MAX_VALUE, Float.MIN_VALUE);
+        assertThat((double[]) r.getProperty("d")).containsExactly(Double.MAX_VALUE, Double.MIN_VALUE);
+      }
+    }
+
+    @Test
+    void aStringIsReadAtThePrecisionOfItsCoordinateType() {
+      // a FLOAT string is parsed as doubles, not through float: 1e39 fits a double and 0.1 is kept exactly
+      try (final ResultSet rs = database.query("opencypher",
+          "RETURN vector('[1e39, 0.1]', 2, FLOAT64) AS d, vector('[1e39]', 1, FLOAT) AS f")) {
+        final Result r = rs.next();
+        assertThat((double[]) r.getProperty("d")).containsExactly(1e39, 0.1);
+        assertThat((double[]) r.getProperty("f")).containsExactly(1e39);
+      }
+      assertThatThrownBy(() -> database.query("opencypher", "RETURN vector('[1e39]', 1, FLOAT32) AS v").next())
+          .hasMessageContaining("1e39 is not a finite number that fits FLOAT32");
+      assertThatThrownBy(() -> database.query("opencypher", "RETURN vector('[1e309]', 1, FLOAT64) AS v").next())
+          .hasMessageContaining("1e309 is not a finite number of FLOAT");
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = { "vector([], 0, FLOAT32)", "vector([], 0, INT8)", "vector([1], -1, FLOAT)" })
+    void aDimensionBelowOneIsRefused(final String call) {
+      assertThatThrownBy(() -> database.query("opencypher", "RETURN " + call + " AS v").next())
+          .hasMessageContaining("dimension must be greater than 0");
+    }
+
+    @Test
+    void aDimensionPastTheNeo4jCapIsKept() {
+      // ArcadeDB vector indexes take up to arcadedb.vectorIndex.maxDimensions (16384 by default), so vector() does not cap at 4096
+      try (final ResultSet rs = database.query("opencypher", "RETURN size(vector(range(1, 5000), 5000, FLOAT32)) AS s")) {
+        assertThat(rs.next().<Number>getProperty("s").intValue()).isEqualTo(5000);
+      }
+    }
+
+    @Test
+    void anIntegerStringIsReadAtTheIntegerPrecision() {
+      // read through float, 16777217 (2^24 + 1) became 16777216 and an INTEGER lost every digit past the float mantissa
+      try (final ResultSet rs = database.query("opencypher",
+          "RETURN vector('[16777217, -16777217]', 2, INT32) AS i, vector('[9007199254740993, -9223372036854775808]', 2, INTEGER) AS l, "
+              + "vector('[3.0, 1e2]', 2, INT16) AS s")) {
+        final Result r = rs.next();
+        assertThat((int[]) r.getProperty("i")).containsExactly(16777217, -16777217);
+        assertThat((long[]) r.getProperty("l")).containsExactly(9007199254740993L, Long.MIN_VALUE);
+        assertThat((short[]) r.getProperty("s")).containsExactly((short) 3, (short) 100);
+      }
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = { "vector('[-9223372036854775809]', 1, INTEGER)|-9223372036854775809 is out of the range of INTEGER",
+        "vector('[9223372036854775808]', 1, INTEGER)|9223372036854775808 is out of the range of INTEGER",
+        "vector('[16777217]', 1, INT16)|16777217 is out of the range of INT16" })
+    void anIntegerStringPastTheRangeIsRefused(final String call, final String message) {
+      final Throwable error = catchThrowable(() -> database.query("opencypher", "RETURN " + call + " AS v").next());
+      assertThat(CauseChain.contains(error, InvalidArgumentException.class)).isTrue();
+      assertThat(error).hasMessageContaining(message);
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "INT8", "INT16", "INT32", "INTEGER", "FLOAT", "FLOAT64", "FLOAT32" })
+    void aStringTokenThatIsNoNumberIsADataError(final String type) {
+      // a raw NumberFormatException used to escape, which is no data error (an HTTP 500 instead of a 400)
+      final Throwable error = catchThrowable(() -> database.query("opencypher", "RETURN vector('[1, abc]', 2, " + type + ") AS v").next());
+      assertThat(CauseChain.contains(error, InvalidArgumentException.class)).isTrue();
+      assertThat(error).hasMessageContaining("must be a number, found: 'abc'");
     }
   }
 }

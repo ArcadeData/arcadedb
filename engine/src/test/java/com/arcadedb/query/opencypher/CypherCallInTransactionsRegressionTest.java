@@ -19,7 +19,9 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionRetryAndRollbackTest;
 import com.arcadedb.event.AfterRecordCreateListener;
 import com.arcadedb.exception.CommandParsingException;
@@ -27,12 +29,21 @@ import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ImplicitTransactionRequiredException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.function.java.JavaClassFunctionLibraryDefinition;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
+import com.arcadedb.query.opencypher.procedures.CypherProcedure;
+import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
+import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
@@ -41,8 +52,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -1102,6 +1115,492 @@ class CypherCallInTransactionsRegressionTest {
         }
       }
       return values;
+    }
+  }
+
+  // Regression: #13872
+  /**
+   * Issue #13872: CALL { ... } IN TRANSACTIONS inside a transaction its caller owns is refused when a row reaches the CALL (Neo4j),
+   * not when the statement is planned: a statement whose MATCH or UNWIND yields no row starts no batch and is accepted, such as
+   * {@code MATCH (n) CALL { WITH n DETACH DELETE n } IN TRANSACTIONS} in an explicit transaction on an empty graph. What a refused
+   * statement wrote before the CALL is taken back with it, and only the outermost IN TRANSACTIONS of the statement asks.
+   */
+  @Nested
+  class CallInTransactionsLazyRefusal extends TestHelper {
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> database.getSchema().createVertexType("X"));
+      CypherProcedureRegistry.registerOrReplace(new RunInTransactionsProcedure());
+    }
+
+    @AfterEach
+    void unregisterProcedure() {
+      CypherProcedureRegistry.unregister(RunInTransactionsProcedure.NAME);
+    }
+
+    @Test
+    void aMatchWithoutRowsIsAcceptedInAnExplicitTransaction() {
+      inClientTransaction(() -> {
+        assertThat(count("MATCH (x:X) CALL { WITH x DETACH DELETE x } IN TRANSACTIONS OF 100 ROWS RETURN 1 AS r")).isZero();
+        database.command("opencypher", "MATCH (x:X) CALL { WITH x SET x.t = 1 } IN TRANSACTIONS OF 100 ROWS").close();
+      });
+    }
+
+    @Test
+    void anEmptyUnwindIsAcceptedInAnExplicitTransaction() {
+      inClientTransaction(
+          () -> database.command("opencypher", "UNWIND [] AS i CALL { WITH i CREATE (:X {i: i}) } IN TRANSACTIONS OF 100 ROWS").close());
+      assertThat(countX()).isZero();
+    }
+
+    @Test
+    void aRowThatReachesTheCallIsRefusedAndNothingIsWritten() {
+      inClientTransaction(() -> assertThatThrownBy(
+          () -> database.command("opencypher", "UNWIND [1, 2] AS i CALL { WITH i CREATE (:X {i: i}) } IN TRANSACTIONS OF 100 ROWS").close())
+          .isInstanceOf(ImplicitTransactionRequiredException.class)
+          .hasMessageContaining("implicit transaction"));
+
+      assertThat(countX()).isZero();
+    }
+
+    @Test
+    void aMatchThatFindsANodeIsRefusedAndTheNodeSurvives() {
+      database.transaction(() -> database.command("opencypher", "CREATE (:X {i: 7})").close());
+
+      inClientTransaction(() -> assertThatThrownBy(
+          () -> database.command("opencypher", "MATCH (x:X) CALL { WITH x DETACH DELETE x } IN TRANSACTIONS OF 100 ROWS").close())
+          .isInstanceOf(ImplicitTransactionRequiredException.class));
+
+      assertThat(countX()).isEqualTo(1L);
+    }
+
+    @Test
+    void onErrorContinueDoesNotSwallowTheRefusal() {
+      // The refusal is not a failed batch: ON ERROR CONTINUE must not carry on past it
+      inClientTransaction(() -> assertThatThrownBy(() -> database.command("opencypher",
+          "UNWIND [1] AS i CALL { WITH i CREATE (:X {i: i}) } IN TRANSACTIONS OF 100 ROWS ON ERROR CONTINUE").close())
+          .isInstanceOf(ImplicitTransactionRequiredException.class));
+
+      assertThat(countX()).isZero();
+    }
+
+    @Test
+    void aNestedInTransactionsThatReceivesNoRowIsAcceptedInAnExplicitTransaction() {
+      inClientTransaction(() -> database.command("opencypher",
+          "UNWIND [] AS i CALL { WITH i CALL { WITH i CREATE (:X) } IN TRANSACTIONS OF 1 ROWS } IN TRANSACTIONS OF 2 ROWS").close());
+    }
+
+    @Test
+    void aWriteOfTheSameExplicitTransactionIsRolledBackAfterAnAcceptedStatement() {
+      database.begin();
+      ((DatabaseInternal) database).getTransaction().setClientManaged(true);
+      try {
+        database.command("opencypher", "UNWIND [] AS i CALL { WITH i CREATE (:X) } IN TRANSACTIONS OF 100 ROWS").close();
+        database.command("opencypher", "CREATE (:X {i: 1})").close();
+      } finally {
+        database.rollback();
+      }
+
+      assertThat(countX()).isZero();
+    }
+
+    @Test
+    void aWriteBeforeTheCallIsTakenBackWithTheRefusedStatementAndTheCallersOwnWritesStay() {
+      // The refusal now comes after the clauses in front of the CALL ran: what they wrote goes with the failed statement, what the
+      // caller wrote before it stays, so a client that carries on and commits keeps exactly its own writes
+      database.begin();
+      ((DatabaseInternal) database).getTransaction().setClientManaged(true);
+      try {
+        database.command("opencypher", "CREATE (:X {i: 100})").close();
+        assertThatThrownBy(() -> database.command("opencypher",
+            "CREATE (:X {i: 0}) WITH 1 AS one UNWIND [1, 2] AS i CALL { WITH i CREATE (:X {i: i}) } IN TRANSACTIONS OF 1 ROWS").close())
+            .isInstanceOf(ImplicitTransactionRequiredException.class);
+        assertThat(database.isTransactionActive()).as("the refusal leaves the caller's transaction open").isTrue();
+        assertThat(countX()).isEqualTo(1L);
+        database.commit();
+      } finally {
+        if (database.isTransactionActive())
+          database.rollback();
+      }
+
+      assertThat(countX()).isEqualTo(1L);
+      try (final ResultSet rs = database.query("opencypher", "MATCH (x:X) RETURN x.i AS i")) {
+        assertThat(rs.next().<Number>getProperty("i").intValue()).isEqualTo(100);
+      }
+    }
+
+    @Test
+    void aWriteBeforeAnInTransactionsNestedInAPlainCallIsTakenBackWithTheRefusedStatement() {
+      inClientTransaction(() -> {
+        assertThatThrownBy(() -> database.command("opencypher",
+            "UNWIND [1] AS i CALL { WITH i CREATE (:X {i: i}) } WITH i CALL { WITH i CREATE (:X {i: i + 10}) } IN TRANSACTIONS OF 1 ROWS").close())
+            .isInstanceOf(ImplicitTransactionRequiredException.class);
+        assertThat(countX()).isZero();
+      });
+    }
+
+    @Test
+    void aReadOnlyBodyIsRefusedWhenARowReachesTheCallAndAcceptedWithoutOne() {
+      // Accepted before #13872 because the statement writes nothing; refused when a row reaches the CALL, as Neo4j does
+      inClientTransaction(() -> {
+        assertThatThrownBy(() -> count("UNWIND [1, 2] AS i CALL { WITH i RETURN i * 2 AS j } IN TRANSACTIONS OF 1 ROWS RETURN j"))
+            .isInstanceOf(ImplicitTransactionRequiredException.class);
+        assertThat(count("UNWIND [] AS i CALL { WITH i RETURN i * 2 AS j } IN TRANSACTIONS OF 1 ROWS RETURN j")).isZero();
+      });
+    }
+
+    @Test
+    void aNestedInTransactionsReachedByARowRunsInsideTheOuterBatch() {
+      // No caller's transaction: the outer batches ask once, the nested IN TRANSACTIONS runs inside the batch's own transaction. The
+      // property names are known up front, or registering them would take one more nested transaction than the default limit allows
+      database.transaction(() -> database.newVertex("X").set("i", 0).set("k", 0).save().delete());
+      database.command("opencypher",
+          "UNWIND [1, 2] AS i CALL { WITH i UNWIND [1, 2] AS k CALL { WITH i, k CREATE (:X {i: i, k: k}) } IN TRANSACTIONS OF 1 ROWS }"
+              + " IN TRANSACTIONS OF 1 ROWS").close();
+
+      assertThat(countX()).isEqualTo(4L);
+    }
+
+    @Test
+    void aSeparateStatementRunFromInsideABatchBodyIsStillAsked() {
+      // The mark of a running batch belongs to its statement, not to the thread: a statement a procedure runs from inside a batch
+      // body runs in the batch's transaction, which is not implicit, and is refused as it is anywhere else
+      final List<String> outcomes = new ArrayList<>();
+      try (final ResultSet rs = database.command("opencypher",
+          "UNWIND [1] AS i CALL { WITH i CALL test.issue13872.runInTransactions() YIELD outcome RETURN outcome } IN TRANSACTIONS OF 1 ROWS"
+              + " RETURN outcome")) {
+        while (rs.hasNext())
+          outcomes.add(rs.next().getProperty("outcome"));
+      }
+
+      assertThat(outcomes).containsExactly("refused");
+      assertThat(countX()).isZero();
+    }
+
+    @Test
+    void withoutATransactionTheStatementStillRunsInBatches() {
+      database.command("opencypher", "UNWIND range(1, 25) AS i CALL { WITH i CREATE (:X {i: i}) } IN TRANSACTIONS OF 10 ROWS").close();
+
+      assertThat(countX()).isEqualTo(25L);
+    }
+
+    private void inClientTransaction(final Runnable body) {
+      database.begin();
+      // What the Bolt BEGIN and the HTTP /begin do for the transaction the client owns
+      ((DatabaseInternal) database).getTransaction().setClientManaged(true);
+      try {
+        body.run();
+      } finally {
+        database.rollback();
+      }
+    }
+
+    private long count(final String query) {
+      try (final ResultSet rs = database.command("opencypher", query)) {
+        long n = 0;
+        while (rs.hasNext()) {
+          rs.next();
+          n++;
+        }
+        return n;
+      }
+    }
+
+    private long countX() {
+      try (final ResultSet rs = database.query("opencypher", "MATCH (x:X) RETURN count(x) AS c")) {
+        return rs.next().<Number>getProperty("c").longValue();
+      }
+    }
+
+    /** Runs a separate CALL { ... } IN TRANSACTIONS statement on the database of its caller and answers whether it was refused. */
+    private static final class RunInTransactionsProcedure implements CypherProcedure {
+      private static final String NAME = "test.issue13872.runInTransactions";
+
+      @Override
+      public String getName() {
+        return NAME;
+      }
+
+      @Override
+      public int getMinArgs() {
+        return 0;
+      }
+
+      @Override
+      public int getMaxArgs() {
+        return 0;
+      }
+
+      @Override
+      public String getDescription() {
+        return "Runs a statement with CALL { ... } IN TRANSACTIONS";
+      }
+
+      @Override
+      public List<String> getYieldFields() {
+        return List.of("outcome");
+      }
+
+      @Override
+      public Stream<Result> execute(final Object[] args, final Result inputRow, final CommandContext context) {
+        String outcome;
+        try {
+          context.getDatabase()
+              .command("opencypher", "UNWIND [1, 2] AS j CALL { WITH j CREATE (:X {j: j}) } IN TRANSACTIONS OF 1 ROWS").close();
+          outcome = "accepted";
+        } catch (final ImplicitTransactionRequiredException e) {
+          outcome = "refused";
+        }
+        final ResultInternal row = new ResultInternal();
+        row.setProperty("outcome", outcome);
+        return Stream.of(row);
+      }
+    }
+  }
+
+  // Regression: #14090
+  /**
+   * Issue #14090: {@code CALL { } IN TRANSACTIONS ... ON ERROR CONTINUE/BREAK} rolls a failed batch back, and the write counters
+   * of the statement no longer count what that batch wrote before it failed, as Neo4j does: they count only the batches that
+   * committed.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class CallInTransactionsFailedBatchCounters extends TestHelper {
+    /**
+     * Rows 1..6 create a node each, row 3 divides by zero. The expected node count is both the counter and what the graph holds:
+     * the batch holding row 3 is rolled back with the nodes its earlier rows created.
+     */
+    @ParameterizedTest
+    @CsvSource({
+        "1, CONTINUE, 5",
+        "1, BREAK, 2",
+        "2, CONTINUE, 4",
+        "2, BREAK, 2",
+        "3, CONTINUE, 3",
+        "3, BREAK, 0",
+        "100, CONTINUE, 0",
+        "100, BREAK, 0" })
+    void countersCountOnlyTheCommittedBatches(final int batchSize, final String mode, final int expectedNodes) {
+      final QueryStatistics stats;
+      try (final ResultSet rs = database.command("opencypher", "UNWIND range(1, 6) AS i CALL { WITH i CREATE (:D {id: 100 / (i - 3)}) } "
+          + "IN TRANSACTIONS OF " + batchSize + " ROWS ON ERROR " + mode + " RETURN count(*) AS c")) {
+        assertThat(rs.next().<Number>getProperty("c").longValue()).isEqualTo(6L);
+        stats = rs.getStatistics().orElseThrow();
+      }
+
+      assertThat(countNodes()).isEqualTo(expectedNodes);
+      assertThat(stats.getNodesCreated()).isEqualTo(expectedNodes);
+      assertThat(stats.getPropertiesSet()).isEqualTo(expectedNodes);
+      assertThat(stats.getLabelsAdded()).isEqualTo(expectedNodes);
+    }
+
+    private long countNodes() {
+      try (final ResultSet rs = database.query("opencypher", "MATCH (n:D) RETURN count(n) AS c")) {
+        return rs.next().<Number>getProperty("c").longValue();
+      }
+    }
+  }
+
+  /** CALL ... IN TRANSACTIONS keeps processing after a batch that answers no row. */
+  @Nested
+  class EmptyBatches extends TestHelper {
+    // Regression: #10886
+    @Test
+    void callInTransactionsKeepsProcessingAfterAnEmptyBatch() {
+      final List<Result> rows = commandNoTx(
+          "UNWIND range(1, 20) AS i CALL (i) { WITH i WHERE i > 10 CREATE (:TxProbe {i: i}) RETURN i AS output } "
+              + "IN TRANSACTIONS OF 10 ROWS RETURN count(output) AS outputRows");
+      assertThat(rows).hasSize(1);
+      assertThat(((Number) rows.getFirst().getProperty("outputRows")).longValue()).isEqualTo(10L);
+      assertThat(countNodes("TxProbe")).isEqualTo(10L);
+    }
+
+    // Regression: #10886
+    @Test
+    void callInTransactionsKeepsProcessingAfterSeveralEmptyBatches() {
+      final List<Result> rows = commandNoTx(
+          "UNWIND range(1, 50) AS i CALL (i) { WITH i WHERE i % 20 = 0 CREATE (:TxProbe {i: i}) RETURN i AS output } "
+              + "IN TRANSACTIONS OF 3 ROWS RETURN i, output");
+      assertThat(rows).hasSize(2);
+      assertThat(countNodes("TxProbe")).isEqualTo(2L);
+    }
+
+    private List<Result> command(final String query) {
+      final List<Result> rows = new ArrayList<>();
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", query)) {
+          while (rs.hasNext())
+            rows.add(rs.next());
+        }
+      });
+      return rows;
+    }
+
+    private List<Result> commandNoTx(final String query) {
+      final List<Result> rows = new ArrayList<>();
+      try (final ResultSet rs = database.command("opencypher", query)) {
+        while (rs.hasNext())
+          rows.add(rs.next());
+      }
+      return rows;
+    }
+
+    private long countNodes(final String label) {
+      final List<Result> rows = command("MATCH (n:" + label + ") RETURN count(n) AS nodes");
+      return ((Number) rows.getFirst().getProperty("nodes")).longValue();
+    }
+  }
+
+  /**
+   * Issue #16084: a batch that changed what the outer WHERE tested made a later batch fail as if another transaction had. A write
+   * whose target was not read yet, a node reached over a relationship, counted as changed since the row read it and had the outer
+   * predicates evaluated again on it, although it was what the statement itself had committed.
+   */
+  @Nested
+  class CallInTransactionsOwnCommit extends TestHelper {
+    private static final String BATCHES = " IN TRANSACTIONS OF 1 ROW";
+
+    @Override
+    protected void beginTest() {
+      database.command("sqlscript", "CREATE VERTEX TYPE A; CREATE EDGE TYPE R");
+      reset();
+    }
+
+    // Regression: #16084
+    @ParameterizedTest
+    @ValueSource(strings = {
+        // The reported statement
+        "MATCH (a:A) WHERE a.v < 4 WITH a ORDER BY a.id CALL (a) { MATCH (a)-[:R]->(b) SET b.v = b.v + 100 RETURN count(*) AS c }# RETURN a.id AS id, a.v AS v, c",
+        "MATCH (a:A) WHERE a.v < 4 WITH a ORDER BY a.id CALL (a) { MATCH (a)-[:R]->(b) SET b += {v: b.v + 100} RETURN count(*) AS c }# RETURN a.id AS id, a.v AS v, c",
+        "MATCH (a:A) WHERE a.v IS NOT NULL WITH a ORDER BY a.id CALL (a) { MATCH (a)-[:R]->(b) REMOVE b.v RETURN count(*) AS c }# RETURN a.id AS id, a.v AS v, c",
+        "MATCH (a:A) WHERE a.v < 4 WITH a ORDER BY a.id CALL (a) { MATCH (a)-[:R]->(b) SET b.v = 100 SET b:Seen RETURN count(*) AS c }# RETURN a.id AS id, a.v AS v, c",
+        "MATCH (a:A) WHERE NOT a:Seen WITH a ORDER BY a.id CALL (a) { MATCH (a)-[:R]->(b) SET b:Seen RETURN count(*) AS c }# RETURN a.id AS id, a.v AS v, c",
+        "MATCH (a:A) WHERE a.v < 4 WITH a ORDER BY a.id CALL (a) { MATCH (a)-[:R]->(b) FOREACH (x IN [b] | SET x.v = 100) RETURN count(*) AS c }# RETURN a.id AS id, a.v AS v, c",
+        "MATCH (a:A) WHERE a.v < 4 WITH a ORDER BY a.id CALL (a) { MATCH (a)-[:R]->(b) CALL (a, b) { SET b.v = 100 } RETURN count(*) AS c }# RETURN a.id AS id, a.v AS v, c",
+        "MATCH (a:A) WHERE a.v < 4 WITH a ORDER BY a.id CALL (a) { MERGE (a)-[:R]->(b) ON MATCH SET b.v = 100 RETURN count(*) AS c }# RETURN a.id AS id, a.v AS v, c",
+        // The inline map of the outer pattern, and an outer variable a WITH renamed
+        "MATCH (a:A {open: true}) WITH a AS x ORDER BY x.id CALL (x) { MATCH (x)-[:R]->(b) SET b.open = false RETURN count(*) AS c }# RETURN x.id AS id, x.v AS v, c",
+        // What the statement wrote before the CALL is committed before the first batch
+        "MATCH (a:A) WHERE a.v < 4 SET a.v = 50 WITH a ORDER BY a.id CALL (a) { MATCH (a)-[:R]->(b) SET b.z = 1 RETURN count(*) AS c }# RETURN a.id AS id, a.v AS v, c",
+        "MATCH (a:A) WHERE a.v < 4 SET a.v = 50 WITH a WHERE a.id = 3 CALL (a) { MATCH (a)-[:R]->(b) SET b.z = 1 RETURN count(*) AS c }# RETURN a.id AS id, a.v AS v, c",
+        "MATCH (a:A) WHERE a.v < 4 SET a.v = 50 WITH a WHERE a.id = 3 CALL (a) { MATCH (a)-[:R]->(b) REMOVE b.open RETURN count(*) AS c }# RETURN a.id AS id, a.v AS v, c",
+        // Writes behind the CALL
+        "MATCH (a:A) WHERE a.v < 4 WITH a ORDER BY a.id CALL (a) { MATCH (a)-[:R]->(b) SET b.v = 100 RETURN count(*) AS c }# WITH a, c ORDER BY a.id SET a.z = 1 RETURN a.id AS id, a.v AS v, c",
+        "MATCH (a:A) WHERE a.v < 4 WITH a ORDER BY a.id CALL (a) { MATCH (a)-[:R]->(b) SET b.v = 100 RETURN count(*) AS c }# WITH a, c ORDER BY a.id DESC REMOVE a.open RETURN a.id AS id, a.v AS v, c",
+        "MATCH (a:A) WHERE a.v < 4 WITH a ORDER BY a.id CALL (a) { MATCH (a)-[:R]->(b) SET b.v = 100 RETURN count(*) AS c }# MATCH (a)-[:R]->(d) SET d.z = 1 RETURN a.id AS id, a.v AS v, c" })
+    void aBatchIsNotRefusedForWhatAnEarlierBatchCommitted(final String statement) {
+      final String expected = run(statement.replace("#", ""));
+      reset();
+      assertThat(run(statement.replace("#", BATCHES))).isEqualTo(expected);
+    }
+
+    // Regression: #16084
+    /** With a view, the body reads the properties from it, and the nodes are loaded only when they are written. */
+    @Test
+    void aBatchThatReadsAGraphViewIsNotRefusedForWhatAnEarlierBatchCommitted() {
+      final String statement = "MATCH (a:A) WHERE a.v < 4 WITH a ORDER BY a.id "
+          + "CALL (a) { MATCH (a)-[:R]->(b) WHERE b.v > 2 SET b.v = b.v + 100 RETURN count(*) AS c }# RETURN a.id AS id, a.v AS v, c";
+      final String expected = run(statement.replace("#", ""));
+      reset();
+      database.command("sql", "CREATE GRAPH ANALYTICAL VIEW gv PROPERTIES (v) UPDATE MODE SYNCHRONOUS").close();
+      assertThat(GraphAnalyticalViewRegistry.get(database, "gv").awaitReady(60, TimeUnit.SECONDS)).isTrue();
+      assertThat(run(statement.replace("#", BATCHES))).isEqualTo(expected);
+    }
+
+    // Regression: #16084
+    @Test
+    void aFailedBatchIsNotReportedForWhatAnEarlierBatchCommitted() {
+      final String statement = "MATCH (a:A) WHERE a.v < 4 WITH a ORDER BY a.id CALL (a) { MATCH (a)-[:R]->(b) SET b.v = b.v + 100 RETURN count(*) AS c }"
+          + BATCHES + " ON ERROR CONTINUE REPORT STATUS AS s RETURN a.id AS id, a.v AS v, s.errorMessage AS c";
+
+      assertThat(run(statement)).startsWith("1/1/null 2/2/null 3/203/null ");
+    }
+
+    /**
+     * The guard stays for what another transaction commits: the node an earlier batch wrote is claimed by another transaction between
+     * the start of the later batch and its write.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = { "SET b.z = 1, b.claimed = CASE a.id WHEN 3 THEN 'me' END", "REMOVE b.open SET b.claimed = CASE a.id WHEN 3 THEN 'me' END" })
+    void aBatchIsRefusedForWhatAnotherTransactionCommitted(final String write) throws Exception {
+      Claim.database = database;
+      database.getSchema().registerFunctionLibrary(new JavaClassFunctionLibraryDefinition("claim", Claim.class));
+      try {
+        assertThatThrownBy(() -> run("MATCH (a:A) WHERE a.claimed IS NULL WITH a ORDER BY a.id "
+            + "CALL (a) { MATCH (a)-[:R]->(b) WHERE `claim.byanother`(a.id) " + write + " RETURN count(*) AS c }" + BATCHES
+            + " RETURN a.id AS id, a.v AS v, c")).hasStackTraceContaining("no longer satisfies the predicates");
+        assertThat(database.lookupByRID(Claim.claimed.get(), true).asVertex().getString("claimed")).isEqualTo("another");
+      } finally {
+        database.getSchema().unregisterFunctionLibrary("claim");
+        Claim.database = null;
+      }
+    }
+
+    /** The same with the claim committed between two batches: the batch that is refused starts after it, and reads it in every variable. */
+    @ParameterizedTest
+    @ValueSource(strings = { "SET b.z = a.id, b.claimed = CASE a.id WHEN 3 THEN 'me' END",
+        "REMOVE b.open SET b.claimed = CASE a.id WHEN 3 THEN 'me' END",
+        "SET b.z = 1 WITH a WHERE a.id = 3 SET a.claimed = 'me'" })
+    void aBatchIsRefusedForWhatAnotherTransactionCommittedBeforeIt(final String write) throws Exception {
+      Claim.database = database;
+      Claim.claimingRow = 2;
+      database.getSchema().registerFunctionLibrary(new JavaClassFunctionLibraryDefinition("claim", Claim.class));
+      try {
+        assertThatThrownBy(() -> run("MATCH (a:A) WHERE a.claimed IS NULL WITH a ORDER BY a.id "
+            + "CALL (a) { WITH a WHERE `claim.byanother`(a.id) MATCH (a)-[:R]->(b) " + write + " RETURN count(*) AS c }" + BATCHES
+            + " RETURN a.id AS id, a.v AS v, c")).hasStackTraceContaining("no longer satisfies the predicates");
+        assertThat(database.lookupByRID(Claim.claimed.get(), true).asVertex().getString("claimed")).isEqualTo("another");
+      } finally {
+        database.getSchema().unregisterFunctionLibrary("claim");
+        Claim.claimingRow = 3;
+        Claim.database = null;
+      }
+    }
+
+    private void reset() {
+      database.command("opencypher", "MATCH (n) DETACH DELETE n").close();
+      database.command("opencypher",
+          "CREATE (:A {id: 1, v: 1, open: true})-[:R]->(c:A {id: 3, v: 3, open: true}), (:A {id: 2, v: 2, open: true}), (c)-[:R]->(c)").close();
+    }
+
+    /** The rows of the statement, then the nodes it left. */
+    private String run(final String statement) {
+      final StringBuilder answer = new StringBuilder();
+      try (final ResultSet rs = database.command("opencypher", statement)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          answer.append(row.<Object>getProperty("id")).append('/').append(row.<Object>getProperty("v")).append('/')
+              .append(row.<Object>getProperty("c")).append(' ');
+        }
+      }
+      try (final ResultSet rs = database.query("opencypher",
+          "MATCH (n) RETURN n.id AS id, labels(n) AS labels, n.v AS v, n.z AS z, n.open AS open ORDER BY id")) {
+        while (rs.hasNext())
+          answer.append('\n').append(new TreeMap<>(rs.next().toMap()));
+      }
+      return answer.toString();
+    }
+
+    /** The function a body calls to have another transaction claim the node 3, when the body runs for the node {@code claimingRow}. */
+    public static final class Claim {
+      private static final AtomicReference<RID> claimed = new AtomicReference<>();
+      private static       Database             database;
+      private static       int                  claimingRow = 3;
+
+      public static boolean byanother(final Object id) throws InterruptedException {
+        if (((Number) id).intValue() == claimingRow) {
+          final Thread another = new Thread(() -> database.transaction(() -> {
+            try (final ResultSet rs = database.command("opencypher", "MATCH (a:A {id: 3}) SET a.claimed = 'another' RETURN a")) {
+              claimed.set(rs.next().<Vertex>getProperty("a").getIdentity());
+            }
+          }));
+          another.start();
+          another.join();
+        }
+        return true;
+      }
     }
   }
 }

@@ -70,11 +70,10 @@ public class SQLFunctionVectorSparseDot extends SQLFunctionVectorAbstract {
   }
 
   private SparseVector toSparseVector(final Object vector) {
-    if (vector instanceof SparseVector sv) {
-      return sv;
-    } else {
-      throw new CommandSQLParsingException("Expected SparseVector, found: " + vector.getClass().getSimpleName());
-    }
+    final SparseVector sparse = SparseVector.of(vector);
+    if (sparse == null)
+      throw new CommandSQLParsingException("Expected a sparse vector, found: " + vector.getClass().getSimpleName());
+    return sparse;
   }
 
   public String getSyntax() {

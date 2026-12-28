@@ -70,7 +70,7 @@ public class RemoteServer extends RemoteHttpComponent {
   }
 
   public boolean exists(final String databaseName) {
-    return (boolean) httpCommand("GET", databaseName, "exists", "SQL", null, null, false, true,
+    return (boolean) httpCommand("GET", pathSegment(databaseName), "exists", "SQL", null, null, false, true,
         (connection, response) -> response.getBoolean("result"));
   }
 
@@ -280,7 +280,7 @@ public class RemoteServer extends RemoteHttpComponent {
     if (databaseName == null || databaseName.isBlank())
       throw new IllegalArgumentException("Database name is required");
 
-    return controlPlaneRequest("POST", "cluster/accept-diverged/" + encodeQueryValue(databaseName), new JSONObject(),
+    return controlPlaneRequest("POST", "cluster/accept-diverged/" + pathSegment(databaseName), new JSONObject(),
         "accept diverged database", null);
   }
 

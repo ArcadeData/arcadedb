@@ -170,7 +170,9 @@ class RefactorProceduresStaleVertexTest {
 
     assertThat(countOf("MATCH (h:Hub)-[r:LINK]->(:Target) RETURN count(r) AS c"))
         .as("every absorbed node's edge rewired onto the survivor").isEqualTo(120);
-    assertThat(countOf("MATCH (s:Spoke) RETURN count(s) AS c")).as("every absorbed node deleted").isZero();
+    // the survivor carries the absorbed nodes' label, as APOC leaves it (issue #14167): the Hub and the Target are all that is left
+    assertThat(countOf("MATCH (n) RETURN count(n) AS c")).as("every absorbed node deleted").isEqualTo(2);
+    assertThat(countOf("MATCH (s:Spoke) RETURN count(s) AS c")).as("the survivor answers to the absorbed label").isEqualTo(1);
     assertThat(this.<List<?>>propertyOf("MATCH (h:Hub) RETURN h.tag AS c"))
         .as("the survivor's own tag plus one per absorbed node").hasSize(121);
   }
@@ -198,7 +200,9 @@ class RefactorProceduresStaleVertexTest {
     assertThat(countOf("MATCH (h:Hub)-[r:LINK]->(:Target) RETURN count(r) AS c"))
         .as("all 50 edges rewired, including the ones rewired by earlier iterations of the same call")
         .isEqualTo(50);
-    assertThat(countOf("MATCH (s:Spoke) RETURN count(s) AS c")).isZero();
+    // the survivor carries the absorbed nodes' label, as APOC leaves it (issue #14167): the Hub and the Target are all that is left
+    assertThat(countOf("MATCH (n) RETURN count(n) AS c")).isEqualTo(2);
+    assertThat(countOf("MATCH (s:Spoke) RETURN count(s) AS c")).isEqualTo(1);
     assertThat(this.<List<?>>propertyOf("MATCH (h:Hub) RETURN h.tag AS c"))
         .as("and every absorbed node's property accumulated on the survivor").hasSize(51);
   }

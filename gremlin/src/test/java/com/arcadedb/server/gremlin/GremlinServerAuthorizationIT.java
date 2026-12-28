@@ -36,6 +36,8 @@ import org.apache.tinkerpop.gremlin.util.ser.GraphBinaryMessageSerializerV1;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
+import java.io.File;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
@@ -55,6 +57,9 @@ class GremlinServerAuthorizationIT extends AbstractGremlinServerIT {
   private static final String OTHER_USER        = "otherDatabaseGremlinUser";
   private static final String OTHER_PASSWORD    = "otherDatabasePassword1";
   private static final String OTHER_DATABASE    = "gremlinOtherDatabase";
+  private static final String PARTIAL_USER      = "partialGroupGremlinUser";
+  private static final String PARTIAL_PASSWORD  = "partialPassword1";
+  private static final String PARTIAL_GROUP     = "gremlinPartialGroup";
   // THE ANSWER OF THE REQUEST CHECK, AS OPPOSED TO AN ERROR RAISED WHILE THE SCRIPT RUNS
   private static final String AUTHORIZATION_REFUSAL = "is not authorized to access database";
 
@@ -236,6 +241,67 @@ class GremlinServerAuthorizationIT extends AbstractGremlinServerIT {
     assertThat(db.query("sql", "SELECT count(*) as c FROM Victim").next().<Long>getProperty("c")).isEqualTo(1L);
   }
 
+  /**
+   * The permissions of a group whose {@code resultSetLimit} is not a number cannot be computed: its users get no access to
+   * the database until the definition is corrected, both for traversals sent as bytecode and for scripts.
+   */
+  @Test
+  void groupWhosePermissionsCannotBeComputedGrantsNoAccessUntilCorrected() {
+    seedVictimData();
+
+    final ServerSecurity security = getServer(0).getSecurity();
+    security.saveGroup(getDatabaseName(), PARTIAL_GROUP, readingGroup().put("resultSetLimit", "unlimited"));
+    security.createUser(new JSONObject()
+        .put("name", PARTIAL_USER)
+        .put("password", security.encodePassword(PARTIAL_PASSWORD))
+        .put("databases", new JSONObject().put(getDatabaseName(), new JSONArray().put(PARTIAL_GROUP))));
+
+    final File export = new File("./target/gremlin-partial-group-export.graphml").getAbsoluteFile();
+    export.delete();
+
+    final Database db = getServerDatabase(0, getDatabaseName());
+    final Cluster cluster = createCluster(PARTIAL_USER, PARTIAL_PASSWORD);
+    try {
+      final GraphTraversalSource g = AnonymousTraversalSource.traversal()
+          .withRemote(DriverRemoteConnection.using(cluster, getDatabaseName()));
+
+      assertThat(catchThrowable(() -> g.V().hasLabel("Victim").values("secret").toList())).as("read")
+          .hasStackTraceContaining("is not allowed to");
+      assertThat(catchThrowable(() -> g.V().count().next())).as("count")
+          .hasStackTraceContaining("is not allowed to");
+      assertThat(catchThrowable(() -> g.addV("Victim").property("secret", "added").iterate())).as("create record")
+          .hasStackTraceContaining("is not allowed to");
+      assertThat(catchThrowable(() -> g.addV("PartialGroupType").iterate())).as("create type")
+          .hasStackTraceContaining("is not allowed to");
+      assertThat(catchThrowable(() -> g.V().drop().iterate())).as("delete")
+          .hasStackTraceContaining("is not allowed to");
+      assertThat(catchThrowable(() -> g.io(export.getPath()).write().iterate())).as("io() step")
+          .hasStackTraceContaining("is not allowed to");
+      assertThat(catchThrowable(
+          () -> cluster.connect().submit("g.V().hasLabel('Victim').values('secret')", gremlinLang()).all().get()))
+          .as("gremlin-lang script").isNotNull();
+
+      assertThat(export).doesNotExist();
+      assertThat(db.query("sql", "SELECT count(*) as c FROM Victim").next().<Long>getProperty("c")).isEqualTo(1L);
+      assertThat(db.getSchema().existsType("PartialGroupType")).isFalse();
+
+      // Nothing is remembered about the failure: the corrected definition applies from the next request
+      security.saveGroup(getDatabaseName(), PARTIAL_GROUP, readingGroup());
+      assertThat(g.V().hasLabel("Victim").values("secret").toList()).containsExactly("topsecret");
+    } finally {
+      cluster.close();
+      export.delete();
+      security.deleteGroup(getDatabaseName(), PARTIAL_GROUP);
+    }
+  }
+
+  /** A group reading every type. */
+  private static JSONObject readingGroup() {
+    return new JSONObject()
+        .put("access", new JSONArray())
+        .put("types", new JSONObject().put("*", new JSONObject().put("access", new JSONArray().put("readRecord"))));
+  }
+
   @Test
   void zeroGrantUserCannotReadViaSessionScript() {
     seedVictimData();
@@ -327,6 +393,8 @@ class GremlinServerAuthorizationIT extends AbstractGremlinServerIT {
           security.dropUser(LIMITED_USER);
         if (security.getUser(READONLY_USER) != null)
           security.dropUser(READONLY_USER);
+        if (security.getUser(PARTIAL_USER) != null)
+          security.dropUser(PARTIAL_USER);
         if (security.getUser(OTHER_USER) != null)
           security.dropUser(OTHER_USER);
       }

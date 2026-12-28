@@ -21,6 +21,8 @@ package com.arcadedb.graph;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
+import com.arcadedb.database.DatabaseLinks.EdgeHolder;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.RecordCallback;
 import com.arcadedb.database.TransactionContext;
@@ -125,6 +127,10 @@ public final class IncomingEdgeLookup {
   private volatile ClosureEntry          lastClosure;
   private volatile Closure               untypedClosure;
   private volatile long                  memoizedAt = -1L;
+  // THE LOOKUPS OF THE LINKED DATABASES THE QUERY REACHES, BY PATH (ISSUE #15819)
+  private          Map<String, IncomingEdgeLookup> linkedDatabases;
+  // THE LINKED DATABASES THAT CAN HOLD EDGES INTO THE VERTICES OF ANOTHER ONE, BY THE LINK NUMBER OF THE LATTER
+  private          Map<Integer, List<EdgeHolder>>  edgeHolders;
 
   public IncomingEdgeLookup() {
     this(false);
@@ -145,14 +151,132 @@ public final class IncomingEdgeLookup {
    */
   public static Iterator<Edge> getEdges(final CommandContext context, final Vertex vertex, final Vertex.DIRECTION direction,
       final String... edgeTypes) {
+    if (vertex instanceof LinkedVertex linked)
+      return getEdgesOfLinked(context, linked, direction, edgeTypes);
     final Involved involved = involved(context, vertex, direction, edgeTypes);
+    return getEdges(involved, vertex, direction, edgeTypes);
+  }
+
+  /**
+   * The edges of a vertex of a linked database (issue #15819): the ones that database holds, completed with the scans of its own
+   * unidirectional types, and the edges of this and of the other linked databases that end in the vertex, always of a unidirectional type. Each
+   * database has a lookup of its own, as a type of the same name is another type in the other one.
+   */
+  private static Iterator<Edge> getEdgesOfLinked(final CommandContext context, final LinkedVertex vertex,
+      final Vertex.DIRECTION direction, final String... edgeTypes) {
+    final IncomingEdgeLookup lookup = context != null ? context.getIncomingEdgeLookup() : null;
+    if (lookup == null || direction == Vertex.DIRECTION.OUT)
+      return vertex.getEdges(direction, edgeTypes).iterator();
+
+    final MultiIterator<Edge> result = new MultiIterator<>();
+    final String[] typesOfTheTarget = vertex.typesOfTheTarget(direction, edgeTypes);
+    if (typesOfTheTarget != null)
+      result.addIterator(vertex.withPending(vertex.getEdges(
+          origin -> getEdges(involved(context, lookup.ofLinkedDatabase(origin.getDatabase()), origin.getDatabase(), direction, typesOfTheTarget),
+              origin, direction, typesOfTheTarget)), direction, edgeTypes));
+    final Involved involved = involved(context, lookup, vertex.getDatabase(), direction, edgeTypes);
+    if (involved != null)
+      for (final Snapshot snapshot : involved.snapshots)
+        result.addIterator(snapshot.edgesInto(vertex.getIdentity()));
+
+    lookup.addEdgesHeldElsewhere(result, context, (DatabaseInternal) vertex.getDatabase(), vertex.getLinkedDatabase(), vertex.getIdentity(),
+        direction, edgeTypes);
+    return result;
+  }
+
+  /**
+   * {@link #getEdges} for the search of a path (issue #15819): a vertex of this database gets the edges its linked databases store towards it
+   * too. A search walks from both ends, and the walk from the target would not meet the edges the one from the source follows. A pattern
+   * reads the vertices of this database without them: it would depend on every linked database, also when it never leaves this one.
+   */
+  public static Iterator<Edge> getEdgesOfPath(final CommandContext context, final Vertex vertex, final Vertex.DIRECTION direction,
+      final String... edgeTypes) {
+    final Iterator<Edge> edges = getEdges(context, vertex, direction, edgeTypes);
+    final Iterator<Edge> held = heldByLinkedDatabases(context, vertex, direction, edgeTypes);
+    if (held == null)
+      return edges;
+    final MultiIterator<Edge> result = new MultiIterator<>();
+    result.addIterator(edges);
+    result.addIterator(held);
+    return result;
+  }
+
+  /** {@link #getVertices} for the search of a path, see {@link #getEdgesOfPath}. */
+  public static Iterator<Vertex> getVerticesOfPath(final CommandContext context, final Vertex vertex, final Vertex.DIRECTION direction,
+      final String... edgeTypes) {
+    final Iterator<Vertex> vertices = getVertices(context, vertex, direction, edgeTypes);
+    final Iterator<Edge> held = heldByLinkedDatabases(context, vertex, direction, edgeTypes);
+    if (held == null)
+      return vertices;
+    final MultiIterator<Vertex> result = new MultiIterator<>();
+    result.addIterator(vertices);
+    result.addIterator(new SourceVertices(held));
+    return result;
+  }
+
+  /** The edges the linked databases store towards a vertex of this one, null when there is none to look for. */
+  private static Iterator<Edge> heldByLinkedDatabases(final CommandContext context, final Vertex vertex, final Vertex.DIRECTION direction,
+      final String[] edgeTypes) {
+    final IncomingEdgeLookup lookup = context != null ? context.getIncomingEdgeLookup() : null;
+    if (lookup == null || direction == Vertex.DIRECTION.OUT || vertex instanceof LinkedVertex || !DatabaseLinks.hasLinks(vertex.getDatabase()))
+      return null;
+    final DatabaseInternal database = (DatabaseInternal) vertex.getDatabase();
+    final MultiIterator<Edge> result = new MultiIterator<>();
+    lookup.addEdgesHeldElsewhere(result, context, database, database, vertex.getIdentity(), direction, edgeTypes);
+    return result;
+  }
+
+  /** The edges into {@code vertex}, of {@code vertexDatabase}, that the linked databases of {@code source} other than that one store. */
+  private void addEdgesHeldElsewhere(final MultiIterator<Edge> result, final CommandContext context, final DatabaseInternal source,
+      final DatabaseInternal vertexDatabase, final RID vertex, final Vertex.DIRECTION direction, final String[] edgeTypes) {
+    visitHeldElsewhere(context, source, vertexDatabase, vertex, direction, edgeTypes,
+        (holder, snapshot, target) -> result.addIterator(LinkedVertex.edgesHeldBy(source, holder, () -> snapshot.edgesInto(target))));
+  }
+
+  /** The unidirectional edges a linked database holds into {@code vertex}, which it knows as {@code target}. */
+  private interface HeldElsewhere {
+    void visit(EdgeHolder holder, Snapshot snapshot, RID target);
+  }
+
+  private void visitHeldElsewhere(final CommandContext context, final DatabaseInternal source, final DatabaseInternal vertexDatabase,
+      final RID vertex, final Vertex.DIRECTION direction, final String[] edgeTypes, final HeldElsewhere visitor) {
+    for (final EdgeHolder holder : edgeHoldersInto(source, vertexDatabase, vertex)) {
+      final DatabaseInternal database = holder.database();
+      final String[] types = LinkedVertex.typesOf(database, edgeTypes);
+      if (types == null)
+        continue;
+      final Involved held = DatabaseLinks.readAsCaller(source, database,
+          () -> involved(context, ofLinkedDatabase(database), database, direction, types));
+      if (held == null)
+        continue;
+      final RID target = new RID(RID.linkedBucketId(holder.linkToVertex(), RID.localBucketOf(vertex.getBucketId())), vertex.getPosition());
+      for (final Snapshot snapshot : held.snapshots)
+        visitor.visit(holder, snapshot, target);
+    }
+  }
+
+  /** Asked per row: the links are read once per query for each linked database. */
+  private synchronized List<EdgeHolder> edgeHoldersInto(final DatabaseInternal source, final DatabaseInternal vertexDatabase, final RID vertex) {
+    if (edgeHolders == null)
+      edgeHolders = new HashMap<>();
+    return edgeHolders.computeIfAbsent(RID.linkOf(vertex.getBucketId()), link -> DatabaseLinks.edgeHoldersInto(source, vertexDatabase));
+  }
+
+  private synchronized IncomingEdgeLookup ofLinkedDatabase(final Database database) {
+    if (linkedDatabases == null)
+      linkedDatabases = new HashMap<>();
+    return linkedDatabases.computeIfAbsent(database.getDatabasePath(), path -> new IncomingEdgeLookup(unchecked));
+  }
+
+  private static Iterator<Edge> getEdges(final Involved involved, final Vertex vertex, final Vertex.DIRECTION direction,
+      final String[] edgeTypes) {
     if (involved == null)
       return vertex.getEdges(direction, edgeTypes).iterator();
 
     final MultiIterator<Edge> result = new MultiIterator<>();
     if (direction == Vertex.DIRECTION.BOTH)
       result.addIterator(vertex.getEdges(Vertex.DIRECTION.OUT, edgeTypes).iterator());
-    if (involved.closure.anyBidirectional)
+    if (hasStoredIncoming(vertex, involved))
       result.addIterator(new StoredIncomingEdges(vertex.getEdges(Vertex.DIRECTION.IN, edgeTypes).iterator(), involved.schema));
     for (final Snapshot snapshot : involved.snapshots)
       result.addIterator(snapshot.edgesInto(vertex.getIdentity()));
@@ -166,6 +290,8 @@ public final class IncomingEdgeLookup {
    */
   public static Iterator<Vertex> getVertices(final CommandContext context, final Vertex vertex,
       final Vertex.DIRECTION direction, final String... edgeTypes) {
+    if (vertex instanceof LinkedVertex linked)
+      return new FarEnds(getEdgesOfLinked(context, linked, direction, edgeTypes), linked.getIdentity());
     final Involved involved = involved(context, vertex, direction, edgeTypes);
     if (involved == null)
       return vertex.getVertices(direction, edgeTypes).iterator();
@@ -188,6 +314,8 @@ public final class IncomingEdgeLookup {
       final Vertex.DIRECTION direction, final String... edgeTypes) {
     if (direction == Vertex.DIRECTION.OUT)
       return Collections.emptyIterator();
+    if (vertex instanceof LinkedVertex linked)
+      return new SourceVertices(getEdgesOfLinked(context, linked, Vertex.DIRECTION.IN, edgeTypes));
     final Involved involved = involved(context, vertex, direction, edgeTypes);
     if (involved == null)
       return vertex.getVertices(Vertex.DIRECTION.IN, edgeTypes).iterator();
@@ -197,9 +325,17 @@ public final class IncomingEdgeLookup {
     return result;
   }
 
+  /**
+   * Whether the incoming list of {@code vertex} can hold edges of the walked types: of a bidirectional one, or of a type of a linked database
+   * (issue #15819), which the schema can lack or have as a unidirectional one.
+   */
+  private static boolean hasStoredIncoming(final Vertex vertex, final Involved involved) {
+    return involved.closure.anyBidirectional || DatabaseLinks.hasLinks(vertex.getDatabase());
+  }
+
   private static void addIncomingVertices(final MultiIterator<Vertex> result, final Vertex vertex, final String[] edgeTypes,
       final Involved involved) {
-    if (involved.closure.anyBidirectional)
+    if (hasStoredIncoming(vertex, involved))
       result.addIterator(new SourceVertices(
           new StoredIncomingEdges(vertex.getEdges(Vertex.DIRECTION.IN, edgeTypes).iterator(), involved.schema)));
     for (final Snapshot snapshot : involved.snapshots)
@@ -211,12 +347,17 @@ public final class IncomingEdgeLookup {
    */
   public static long countEdges(final CommandContext context, final Vertex vertex, final Vertex.DIRECTION direction,
       final String... edgeTypes) {
-    final Involved involved = involved(context, vertex, direction, edgeTypes);
+    if (vertex instanceof LinkedVertex linked)
+      return countEdgesOfLinked(context, linked, direction, false, edgeTypes);
+    return countEdges(involved(context, vertex, direction, edgeTypes), vertex, direction, edgeTypes);
+  }
+
+  private static long countEdges(final Involved involved, final Vertex vertex, final Vertex.DIRECTION direction, final String[] edgeTypes) {
     if (involved == null)
       return vertex.countEdges(direction, edgeTypes);
 
     long count = direction == Vertex.DIRECTION.BOTH ? vertex.countEdges(Vertex.DIRECTION.OUT, edgeTypes) : 0L;
-    if (involved.closure.anyBidirectional)
+    if (hasStoredIncoming(vertex, involved))
       for (final Iterator<Edge> it = new StoredIncomingEdges(vertex.getEdges(Vertex.DIRECTION.IN, edgeTypes).iterator(),
           involved.schema); it.hasNext(); it.next())
         ++count;
@@ -236,14 +377,18 @@ public final class IncomingEdgeLookup {
       final String... edgeTypes) {
     if (direction != Vertex.DIRECTION.BOTH)
       return countEdges(context, vertex, direction, edgeTypes);
+    if (vertex instanceof LinkedVertex linked)
+      return countEdgesOfLinked(context, linked, direction, true, edgeTypes);
+    return countPatternEdges(involved(context, vertex, direction, edgeTypes), vertex, edgeTypes);
+  }
 
-    final Involved involved = involved(context, vertex, direction, edgeTypes);
+  private static long countPatternEdges(final Involved involved, final Vertex vertex, final String[] edgeTypes) {
     if (involved == null)
       return countUndirectedEdges(vertex, edgeTypes);
 
     final RID identity = vertex.getIdentity();
     long count = vertex.countEdges(Vertex.DIRECTION.OUT, edgeTypes);
-    if (involved.closure.anyBidirectional) {
+    if (hasStoredIncoming(vertex, involved)) {
       // THE SELF LOOPS ARE TOLD APART ON THE FAR END THE LIST ENTRY CARRIES: NO EDGE RECORD IS LOADED FOR IT, AND A GHOST
       // ENTRY DOES NOT FAIL THE COUNT
       final Iterator<Edge> stored = vertex instanceof VertexInternal internal ?
@@ -256,6 +401,43 @@ public final class IncomingEdgeLookup {
     // A SELF LOOP OF A UNIDIRECTIONAL TYPE IS IN THE OUTGOING LIST, COUNTED ABOVE: THE SCAN ANSWERS THE OTHER EDGES ONLY
     for (final Snapshot snapshot : involved.snapshots)
       count += snapshot.count(identity, true);
+    return count;
+  }
+
+  /**
+   * The entries of the lists, as for a vertex of this database: no edge is loaded to be counted. Only the ones the open transaction changed
+   * need the edges.
+   *
+   * @param selfLoopOnce under {@link Vertex.DIRECTION#BOTH}, counts a self loop once although it is in both lists
+   */
+  private static long countEdgesOfLinked(final CommandContext context, final LinkedVertex vertex, final Vertex.DIRECTION direction,
+      final boolean selfLoopOnce, final String... edgeTypes) {
+    if (direction == Vertex.DIRECTION.OUT)
+      return vertex.countEdges(direction, edgeTypes);
+    final RID identity = vertex.getIdentity();
+    final IncomingEdgeLookup lookup = context != null ? context.getIncomingEdgeLookup() : null;
+    if (lookup != null && !vertex.hasPending(direction)) {
+      final String[] types = vertex.typesOfTheTarget(direction, edgeTypes);
+      final long[] total = new long[1];
+      if (types != null)
+        total[0] = vertex.count(origin -> {
+          final Involved held = involved(context, lookup.ofLinkedDatabase(origin.getDatabase()), origin.getDatabase(), direction, types);
+          return selfLoopOnce ? countPatternEdges(held, origin, types) : countEdges(held, origin, direction, types);
+        });
+      final Involved involved = involved(context, lookup, vertex.getDatabase(), direction, edgeTypes);
+      if (involved != null)
+        for (final Snapshot snapshot : involved.snapshots)
+          total[0] += snapshot.count(identity, false);
+      final DatabaseInternal source = (DatabaseInternal) vertex.getDatabase();
+      lookup.visitHeldElsewhere(context, source, vertex.getLinkedDatabase(), identity, direction, edgeTypes, (holder, snapshot, target) ->
+          total[0] += DatabaseLinks.readAsCaller(source, holder.database(), () -> snapshot.count(target, false)));
+      return total[0];
+    }
+
+    long count = direction == Vertex.DIRECTION.BOTH ? vertex.countEdges(Vertex.DIRECTION.OUT, edgeTypes) : 0L;
+    for (final Iterator<Edge> it = getEdgesOfLinked(context, vertex, Vertex.DIRECTION.IN, edgeTypes); it.hasNext(); )
+      if (!identity.equals(it.next().getOut()) || !selfLoopOnce)
+        ++count;
     return count;
   }
 
@@ -278,6 +460,28 @@ public final class IncomingEdgeLookup {
   }
 
   /**
+   * {@link #getEdgesConnectedTo(VertexInternal, Vertex.DIRECTION, RID, String...)} for a vertex that may be of a linked database (issue
+   * #15819): every edge is in the outgoing list of its source, whichever database that is in.
+   */
+  public static Iterator<Edge> getEdgesConnecting(final Vertex vertex, final Vertex.DIRECTION direction, final RID target,
+      final String... edgeTypes) {
+    if (vertex instanceof VertexInternal internal)
+      return getEdgesConnectedTo(internal, direction, target, edgeTypes);
+    final List<Edge> connecting = new ArrayList<>();
+    if (direction != Vertex.DIRECTION.IN)
+      addEdgesInto(vertex, target, edgeTypes, connecting);
+    if (direction != Vertex.DIRECTION.OUT && (direction == Vertex.DIRECTION.IN || !target.equals(vertex.getIdentity())))
+      addEdgesInto((Vertex) vertex.getDatabase().lookupByRID(target, true), vertex.getIdentity(), edgeTypes, connecting);
+    return connecting.iterator();
+  }
+
+  private static void addEdgesInto(final Vertex from, final RID to, final String[] edgeTypes, final List<Edge> into) {
+    for (final Edge edge : from.getEdges(Vertex.DIRECTION.OUT, edgeTypes))
+      if (to.equals(edge.getIn()))
+        into.add(edge);
+  }
+
+  /**
    * The edges joining {@code vertex} to {@code target} in {@code direction} over {@code edgeTypes}, found from the end
    * that stores each of them: an incoming edge of {@code vertex} is an outgoing one of {@code target}, and the outgoing
    * side is written for every edge type. Complete for unidirectional types without the scan, and filtered on the
@@ -293,8 +497,14 @@ public final class IncomingEdgeLookup {
 
     Iterator<Edge> incoming;
     try {
-      final VertexInternal targetVertex = (VertexInternal) database.lookupByRID(target, true);
-      incoming = graphEngine.getEdgesConnectedTo(targetVertex, Vertex.DIRECTION.OUT, vertex.getIdentity(), edgeTypes);
+      if (database.lookupByRID(target, true) instanceof VertexInternal targetVertex)
+        incoming = graphEngine.getEdgesConnectedTo(targetVertex, Vertex.DIRECTION.OUT, vertex.getIdentity(), edgeTypes);
+      else {
+        // A VERTEX OF A LINKED DATABASE (ISSUE #15819): ONE THAT LINKS BACK TO THIS DATABASE CAN HAVE AN EDGE INTO THE VERTEX
+        final List<Edge> connected = new ArrayList<>();
+        addEdgesInto((Vertex) database.lookupByRID(target, true), vertex.getIdentity(), edgeTypes, connected);
+        incoming = connected.iterator();
+      }
     } catch (final RecordNotFoundException e) {
       // THE OTHER END WAS DELETED: NO EDGE OF IT CAN REACH THIS VERTEX
       incoming = Collections.emptyIterator();
@@ -385,6 +595,9 @@ public final class IncomingEdgeLookup {
     if (lookup == null)
       return false;
     final Schema schema = database.getSchema();
+    if (DatabaseLinks.hasLinks(schema))
+      // THE VERTEX MAY BE ONE OF A LINKED DATABASE, WHICH HAS OTHER TYPES (ISSUE #15819)
+      return true;
     if (!schema.hasUnidirectionalEdgeTypes())
       return false;
     lookup.refreshMemos(schema);
@@ -398,15 +611,17 @@ public final class IncomingEdgeLookup {
    */
   public static boolean isIncomingSideMissing(final Schema schema, final Vertex.DIRECTION direction,
       final String... edgeTypes) {
-    return direction != Vertex.DIRECTION.OUT && schema.hasUnidirectionalEdgeTypes()
-        && cachedClosure(schema, edgeTypes).unidirectional.length > 0;
+    return direction != Vertex.DIRECTION.OUT && isAnyUnidirectional(schema, edgeTypes);
   }
 
   /**
-   * Whether any of {@code edgeTypes} (all when empty), or one of their subtypes, is declared unidirectional.
+   * Whether any of {@code edgeTypes} (all when empty), or one of their subtypes, is declared unidirectional. Always so in a database with
+   * links: a pattern can go on in a linked database, over the types of that one, and the vertices of this one do not lead back from there
+   * (issue #15819).
    */
   public static boolean isAnyUnidirectional(final Schema schema, final String... edgeTypes) {
-    return schema.hasUnidirectionalEdgeTypes() && cachedClosure(schema, edgeTypes).unidirectional.length > 0;
+    return DatabaseLinks.hasLinks(schema)
+        || schema.hasUnidirectionalEdgeTypes() && cachedClosure(schema, edgeTypes).unidirectional.length > 0;
   }
 
   /**
@@ -465,10 +680,13 @@ public final class IncomingEdgeLookup {
     if (direction == Vertex.DIRECTION.OUT || context == null)
       return null;
     final IncomingEdgeLookup lookup = context.getIncomingEdgeLookup();
-    if (lookup == null)
-      return null;
+    return lookup == null ? null : involved(context, lookup, vertex.getDatabase(), direction, edgeTypes);
+  }
 
-    final Database database = vertex.getDatabase();
+  private static Involved involved(final CommandContext context, final IncomingEdgeLookup lookup, final Database database,
+      final Vertex.DIRECTION direction, final String[] edgeTypes) {
+    if (direction == Vertex.DIRECTION.OUT)
+      return null;
     final Schema schema = database.getSchema();
     if (!schema.hasUnidirectionalEdgeTypes())
       return null;
@@ -1456,6 +1674,20 @@ public final class IncomingEdgeLookup {
       final Edge edge = next;
       next = null;
       return edge;
+    }
+  }
+
+  /** The vertices at the other end of the edges of a vertex. */
+  private record FarEnds(Iterator<Edge> edges, RID vertex) implements Iterator<Vertex> {
+    @Override
+    public boolean hasNext() {
+      return edges.hasNext();
+    }
+
+    @Override
+    public Vertex next() {
+      final Edge edge = edges.next();
+      return vertex.equals(edge.getOut()) ? edge.getInVertex() : edge.getOutVertex();
     }
   }
 

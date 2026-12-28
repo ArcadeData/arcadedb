@@ -25,6 +25,7 @@ import com.arcadedb.database.MutableDocument;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.function.DistinctNumericKey;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
@@ -59,6 +60,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
 
+import static com.arcadedb.query.opencypher.paths.LegacySteps.MARK;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -632,7 +634,7 @@ class CypherDistinctAndGroupingTest {
     @Test
     void theListHoldsTheValuesOfThePathEnumerationEachOnce() {
       final String walked = "MATCH (a:V {id: 0})-[:E*1..2]->(b:V) RETURN a.id AS s, collect(DISTINCT b.id) AS l";
-      final String enumerated = "MATCH p = (a:V {id: 0})-[:E*1..2]->(b:V) RETURN a.id AS s, collect(DISTINCT b.id) AS l";
+      final String enumerated = MARK + "MATCH p = (a:V {id: 0})-[:E*1..2]->(b:V) RETURN a.id AS s, collect(DISTINCT b.id) AS l";
       assertThat(planOf(walked)).contains(ENDPOINTS);
       assertThat(planOf(enumerated)).doesNotContain(ENDPOINTS);
 
@@ -646,20 +648,20 @@ class CypherDistinctAndGroupingTest {
       for (final String projection : new String[] { "head(collect(DISTINCT b.id))", "collect(DISTINCT b.id)[0]",
           "collect(DISTINCT b.id)[0..1]", "last(collect(DISTINCT b.id))" }) {
         final String walked = "MATCH (a:V {id: 0})-[:E*1..2]->(b:V) RETURN a.id AS s, " + projection + " AS x";
-        final String enumerated = "MATCH p = (a:V {id: 0})-[:E*1..2]->(b:V) RETURN a.id AS s, " + projection + " AS x";
+        final String enumerated = MARK + "MATCH p = (a:V {id: 0})-[:E*1..2]->(b:V) RETURN a.id AS s, " + projection + " AS x";
         assertThat(planOf(walked)).as(walked).doesNotContain(ENDPOINTS);
         assertThat(rows(walked)).as(walked).isEqualTo(rows(enumerated));
       }
     }
 
     private String planOf(final String query) {
-      try (final ResultSet resultSet = database.query("opencypher", "EXPLAIN " + query)) {
+      try (final ResultSet resultSet = LegacySteps.queryAsMarked(database, "EXPLAIN " + query)) {
         return String.valueOf(resultSet.next().<Object>getProperty("executionPlan"));
       }
     }
 
     private List<Object> list(final String query) {
-      try (final ResultSet resultSet = database.query("opencypher", query)) {
+      try (final ResultSet resultSet = LegacySteps.queryAsMarked(database, query)) {
         final Result row = resultSet.next();
         final List<Object> values = new ArrayList<>(row.<List<Object>>getProperty("l"));
         assertThat(resultSet.hasNext()).isFalse();
@@ -669,7 +671,7 @@ class CypherDistinctAndGroupingTest {
 
     private List<String> rows(final String query) {
       final List<String> rows = new ArrayList<>();
-      try (final ResultSet resultSet = database.query("opencypher", query)) {
+      try (final ResultSet resultSet = LegacySteps.queryAsMarked(database, query)) {
         while (resultSet.hasNext()) {
           final Result row = resultSet.next();
           final List<String> cells = new ArrayList<>();
@@ -1182,6 +1184,102 @@ class CypherDistinctAndGroupingTest {
 
     private Object scalar(final String query, final Map<String, Object> parameters) {
       try (final ResultSet resultSet = database.query("opencypher", query, parameters)) {
+        final Result row = resultSet.next();
+        return row.getProperty("v");
+      }
+    }
+
+    private List<Result> rows(final String query) {
+      try (final ResultSet resultSet = database.query("opencypher", query)) {
+        return resultSet.stream().toList();
+      }
+    }
+  }
+
+  // Regression: #13840
+  /**
+   * Issue #13840: {@code DISTINCT}, {@code count(DISTINCT ...)}, {@code collect(DISTINCT ...)}, grouping keys and {@code UNION} kept a FLOAT and
+   * an INTEGER of the same value apart when the magnitude is above 2^53, although {@code =} reports them equal and Neo4j merges them. The key of
+   * an integral double was its {@code long} only up to 2^53; every double from there up to 2^63 is an exact integer, so it is the {@code long}
+   * of that value too.
+   * <p>
+   * 2^63 itself is not a {@code long}: {@code (long) 2^63} saturates to {@code Long.MAX_VALUE}, and {@code =} says the two differ (the exact
+   * answer, unlike Neo4j's), so they stay two keys.
+   */
+  @Nested
+  class DistinctNumericBeyond2Pow53 extends TestHelper {
+    private static final String BILLION_BILLION = "1000000000000000000";
+
+    @Test
+    void aFloatAndAnIntegerOfTheSameValueAreOneValueToEveryDuplicateElimination() {
+      assertThat(scalar("RETURN 1e18 = " + BILLION_BILLION + " AS v")).isEqualTo(true);
+
+      assertThat(scalar("UNWIND [1e18, " + BILLION_BILLION + "] AS x RETURN count(DISTINCT x) AS v")).isEqualTo(1L);
+      assertThat(scalar("UNWIND [" + BILLION_BILLION + ", 1e18] AS x RETURN count(DISTINCT x) AS v")).isEqualTo(1L);
+      assertThat(rows("UNWIND [1e18, " + BILLION_BILLION + "] AS x RETURN DISTINCT x")).hasSize(1);
+      assertThat(scalar("UNWIND [1e18, " + BILLION_BILLION + "] AS x WITH DISTINCT x RETURN count(*) AS v")).isEqualTo(1L);
+      assertThat(scalar("UNWIND [1e18, " + BILLION_BILLION + "] AS x RETURN size(collect(DISTINCT x)) AS v")).isEqualTo(1L);
+      assertThat(scalar("UNWIND [1e18, " + BILLION_BILLION + "] AS x RETURN sum(DISTINCT x) AS v")).isEqualTo(1e18);
+
+      final List<Result> groups = rows("UNWIND [1e18, " + BILLION_BILLION + "] AS x RETURN x, count(*) AS c");
+      assertThat(groups).hasSize(1);
+      assertThat((Object) groups.getFirst().getProperty("c")).isEqualTo(2L);
+
+      assertThat(rows("RETURN 1e18 AS x UNION RETURN " + BILLION_BILLION + " AS x")).hasSize(1);
+      assertThat(rows("RETURN 1e18 AS x UNION ALL RETURN " + BILLION_BILLION + " AS x")).hasSize(2);
+    }
+
+    @Test
+    void theSameHoldsInsideListsAndMaps() {
+      assertThat(scalar("UNWIND [[1e18], [" + BILLION_BILLION + "]] AS x RETURN count(DISTINCT x) AS v")).isEqualTo(1L);
+      assertThat(scalar("UNWIND [{a: 1e18}, {a: " + BILLION_BILLION + "}] AS x RETURN count(DISTINCT x) AS v")).isEqualTo(1L);
+    }
+
+    @Test
+    void storedValuesGroupLikeLiterals() {
+      database.transaction(() -> database.command("opencypher",
+          "CREATE (:N {v: 1e18}), (:N {v: " + BILLION_BILLION + "}), (:N {v: 1000000000000000001})"));
+
+      assertThat(scalar("MATCH (n:N) RETURN count(DISTINCT n.v) AS v")).isEqualTo(2L);
+      assertThat(rows("MATCH (n:N) RETURN n.v AS v, count(*) AS c")).hasSize(2);
+      assertThat(rows("MATCH (n:N) RETURN DISTINCT n.v AS v")).hasSize(2);
+    }
+
+    @Test
+    void theBoundariesOfTheRangeOfALong() {
+      // the first doubles above the 2^53 cap, a power of two inside the range and both ends of the long range
+      assertThat(scalar("UNWIND [9007199254740994.0, 9007199254740994] AS x RETURN count(DISTINCT x) AS v")).isEqualTo(1L);
+      assertThat(scalar("UNWIND [4611686018427387904.0, 4611686018427387904] AS x RETURN count(DISTINCT x) AS v")).isEqualTo(1L);
+      assertThat(scalar("UNWIND [-4611686018427387904.0, -4611686018427387904] AS x RETURN count(DISTINCT x) AS v")).isEqualTo(1L);
+      assertThat(scalar("UNWIND [-9223372036854775808.0, -9223372036854775808] AS x RETURN count(DISTINCT x) AS v")).isEqualTo(1L);
+
+      // a long next to the double is not that double: the neighbours stay apart
+      assertThat(scalar("UNWIND [4611686018427387904.0, 4611686018427387904, 4611686018427387905] AS x RETURN count(DISTINCT x) AS v"))
+          .isEqualTo(2L);
+      assertThat(scalar("UNWIND [1e18, 1000000000000000001] AS x RETURN count(DISTINCT x) AS v")).isEqualTo(2L);
+    }
+
+    @Test
+    void twoToTheSixtyThreeIsNotTheLargestLong() {
+      // = is exact here: 2^63 is not Long.MAX_VALUE, so they are two values to DISTINCT as well
+      assertThat(scalar("RETURN 9223372036854775807 = 9.223372036854775807E18 AS v")).isEqualTo(false);
+      assertThat(scalar("UNWIND [9223372036854775807, 9.223372036854775807E18] AS x RETURN count(DISTINCT x) AS v")).isEqualTo(2L);
+      // beyond the range of a long a double is its own key
+      assertThat(scalar("UNWIND [1e19, 1e19] AS x RETURN count(DISTINCT x) AS v")).isEqualTo(1L);
+      assertThat(scalar("UNWIND [1e19, 2e19] AS x RETURN count(DISTINCT x) AS v")).isEqualTo(2L);
+      assertThat(scalar("UNWIND [-1e19, -1e19] AS x RETURN count(DISTINCT x) AS v")).isEqualTo(1L);
+    }
+
+    @Test
+    void theKeysOfTheTwoRepresentationsAreEqual() {
+      assertThat(DistinctNumericKey.canonicalize(1e18)).isEqualTo(DistinctNumericKey.canonicalize(1_000_000_000_000_000_000L));
+      assertThat(DistinctNumericKey.canonicalize(-0x1p63)).isEqualTo(DistinctNumericKey.canonicalize(Long.MIN_VALUE));
+      assertThat(DistinctNumericKey.canonicalize(0x1p63)).isNotEqualTo(DistinctNumericKey.canonicalize(Long.MAX_VALUE));
+      assertThat(DistinctNumericKey.canonicalize(1e300)).isEqualTo(DistinctNumericKey.canonicalize(1e300));
+    }
+
+    private Object scalar(final String query) {
+      try (final ResultSet resultSet = database.query("opencypher", query)) {
         final Result row = resultSet.next();
         return row.getProperty("v");
       }

@@ -34,9 +34,11 @@ import com.arcadedb.exception.DatabaseOperationInProgressException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.GraphBatchInProgressException;
 import com.arcadedb.exception.InvalidPropertyTypeException;
+import com.arcadedb.exception.LeaderNotAvailableException;
 import com.arcadedb.exception.QueryAdmissionException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.QueryNotIdempotentException;
+import com.arcadedb.exception.ReadConsistencyNotConfirmedException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
@@ -58,6 +60,7 @@ import com.arcadedb.server.http.RequestBodyTooLargeException;
 import com.arcadedb.server.http.RequestStillInFlightException;
 import com.arcadedb.server.http.ResultSetTooLargeException;
 import com.arcadedb.server.http.RetryLaterException;
+import com.arcadedb.server.http.UnsupportedContentEncodingException;
 import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
 import io.undertow.io.Sender;
@@ -268,6 +271,14 @@ class HttpErrorStatusMappingTest {
         new MappedFailure("TransactionOutcomeUnknownException", 504,
             () -> new TransactionOutcomeUnknownException("The connection to the leader was lost before it answered",
                 new EOFException("EOF reached while reading"))),
+        // A write a follower had to forward found no elected leader within its wait: nothing ran, an election clears it. It was a
+        // 500 "Error on transaction commit" after the whole wait
+        new MappedFailure("LeaderNotAvailableException", 503,
+            () -> new LeaderNotAvailableException("Cannot forward command to leader: no leader elected within 20000ms")),
+        // A LINEARIZABLE read that found no quorum to confirm it within the quorum timeout: nothing was served. It was a 500
+        // "Internal error" (the Raft module's ReplicationException)
+        new MappedFailure("ReadConsistencyNotConfirmedException", 503,
+            () -> new ReadConsistencyNotConfirmedException("A LINEARIZABLE read of database 'db' could not be confirmed against the quorum")),
         new MappedFailure("ServerIsNotTheLeaderException", 400,
             () -> new ServerIsNotTheLeaderException("Not the leader", "192.168.0.1:2480")),
         new MappedFailure("SecurityException", 403, () -> new SecurityException("Not allowed")),
@@ -608,6 +619,8 @@ class HttpErrorStatusMappingTest {
           new MappedFailure("RequestTooBigException", 413, () -> new UncheckedIOException(new RequestTooBigException("too big"))),
           new MappedFailure("ResultSetTooLargeException", 413, () -> new ResultSetTooLargeException("too many rows", 10)),
           new MappedFailure("RequestBodyTooLargeException", 413, () -> new RequestBodyTooLargeException("too big decoded", 20)),
+          new MappedFailure("UnsupportedContentEncodingException", 415,
+              () -> new UnsupportedContentEncodingException("deflate", "gzip")),
           new MappedFailure("HttpSessionException", 404, () -> new HttpSessionException("session gone")),
           new MappedFailure("DatabaseOperationInProgressException", 409,
               () -> new DatabaseOperationInProgressException("backup running")),
@@ -740,6 +753,8 @@ class HttpErrorStatusMappingTest {
           "TimeSeriesWalkCoarsenedException", "0",//
           "QueryHeapBudgetExceededException", "1",//
           "VectorGraphBuildRefusedException", "1",//
+          "LeaderNotAvailableException", "1",//
+          "ReadConsistencyNotConfirmedException", "1",//
           "QueryAdmissionException", "1");
       for (final MappedFailure failure : MAPPED_FAILURES)
         if (!failure.name().equals("RequestStillInFlightException") && !failure.name().equals("RetryLaterException"))

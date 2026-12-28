@@ -24,6 +24,7 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -358,9 +359,12 @@ public class FromItem extends SimpleNode {
   }
 
   public void setValue(final Object value) {
-    if (value instanceof Identifiable identifiable)
+    if (value instanceof Identifiable identifiable) {
+      // A target written as a variable starts without a RID list: the record the variable holds is added to a new one (issue #14779)
+      if (rids == null)
+        rids = new ArrayList<>(1);
       rids.add(new Rid(identifiable.getIdentity()));
-    else if (value instanceof ResultSet set) {
+    } else if (value instanceof ResultSet set) {
       resultSet = set;
     } else if (value instanceof Result r) {
       if (r.isElement())

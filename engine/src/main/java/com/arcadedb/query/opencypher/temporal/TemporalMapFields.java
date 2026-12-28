@@ -24,6 +24,10 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.temporal.IsoFields;
 import java.time.temporal.WeekFields;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -71,7 +75,63 @@ public final class TemporalMapFields {
   private static final String[] DATE_FIELD_NAMES = { "month", "day", "week", "dayOfWeek", "quarter", "dayOfQuarter", "ordinalDay" };
   private static final int[]    DATE_FIELD_KINDS = { CALENDAR, CALENDAR, WEEK, WEEK, QUARTER, QUARTER, ORDINAL };
 
+  // Every key a temporal map can hold, by its lower-case spelling: Neo4j reads the keys case-insensitively (issue #13923)
+  private static final Map<String, String> CANONICAL_KEYS      = canonicalKeysByLowerCase();
+  private static final Set<String>         CANONICAL_SPELLINGS = Set.copyOf(CANONICAL_KEYS.values());
+
   private TemporalMapFields() {
+  }
+
+  private static Map<String, String> canonicalKeysByLowerCase() {
+    final Map<String, String> keys = new HashMap<>();
+    for (final Set<String> names : List.of(DATE_FIELDS, TIME_FIELDS, SELECTION_KEYS, CypherDuration.DURATION_KEYS))
+      for (final String name : names)
+        keys.put(name.toLowerCase(Locale.ROOT), name);
+    return Map.copyOf(keys);
+  }
+
+  /**
+   * The map with every key spelled as the temporal functions read it ({@code year}, {@code epochMillis}, {@code timezone},
+   * {@code days}...): Neo4j reads the keys of the map of {@code date()}, {@code datetime()}, {@code duration()} and of the adjustment
+   * map of {@code truncate()} case-insensitively, so {@code datetime({epochmillis: ...})}, {@code date({YEAR: 2020})} and
+   * {@code duration({DAYS: 2})} are the calls their camel-case spelling is (issue #13923). A key that is no field of any temporal
+   * is kept as written, for the constructor to refuse.
+   * <p>
+   * The map is returned as it is, with no copy, when every key is already spelled right, which is the case of every call that
+   * does not depend on this.
+   *
+   * @throws IllegalArgumentException when two keys are the same field in two spellings: one would silently overwrite the other
+   */
+  public static Map<String, Object> canonicalKeys(final Map<String, Object> map) {
+    boolean respell = false;
+    for (final String key : map.keySet())
+      if (canonical(key) != key) {
+        respell = true;
+        break;
+      }
+    if (!respell)
+      return map;
+
+    final Map<String, Object> respelled = new LinkedHashMap<>(map.size() * 2);
+    for (final Map.Entry<String, Object> entry : map.entrySet()) {
+      final String key = canonical(entry.getKey());
+      if (respelled.containsKey(key))
+        throw new IllegalArgumentException("Duplicate field: " + key);
+      respelled.put(key, entry.getValue());
+    }
+    return respelled;
+  }
+
+  /**
+   * The spelling of {@code key} the temporal functions read, {@code key} itself (the same instance) when it is spelled so or is
+   * no field of any temporal.
+   */
+  private static String canonical(final String key) {
+    // a key spelled right is looked up as it is: no lower-casing, no allocation, on the path of every call
+    if (key == null || CANONICAL_SPELLINGS.contains(key))
+      return key;
+    final String canonical = CANONICAL_KEYS.get(key.toLowerCase(Locale.ROOT));
+    return canonical != null ? canonical : key;
   }
 
   /**

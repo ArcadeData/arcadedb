@@ -54,21 +54,26 @@ import java.io.InputStream;
 import java.math.BigDecimal;
 import java.net.ConnectException;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.OffsetDateTime;
+import java.time.OffsetTime;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Calendar;
 import java.util.Collection;
 import java.util.Date;
 import java.util.HashMap;
@@ -200,9 +205,11 @@ public class RemoteHttpComponent extends RWLockContext {
 
     this.txRetries = this.configuration.getValueAsInteger(GlobalConfiguration.TX_RETRIES);
 
+    // HTTP/2 only over TLS, where the version is agreed in the handshake. On plain HTTP the JDK client upgrades an HTTP/1.1 connection, and
+    // can lose its place in an answer that arrives meanwhile: the request fails with "exceeds MAX_FRAME_SIZE" (issue #16200)
     httpClient = HttpClient.newBuilder()
         .connectTimeout(Duration.ofSeconds(60))
-        .version(HttpClient.Version.HTTP_2)
+        .version("https".equals(protocol) ? HttpClient.Version.HTTP_2 : HttpClient.Version.HTTP_1_1)
         .build();
 
     requestClusterConfiguration();
@@ -241,7 +248,8 @@ public class RemoteHttpComponent extends RWLockContext {
    * The budget covers the whole exchange, body included, on every JDK: the request's own timeout does not (issue
    * #8473), since on JDK 21-25 it stops once the response headers arrive. On a timeout the exchange is cancelled
    * rather than abandoned, so the connection and its buffers are released instead of draining unbounded in the
-   * background (see issue #5847), and the same happens when the waiting thread is interrupted.
+   * background (see issue #5847), and the same happens when the waiting thread is interrupted. A thread interrupted before
+   * the call sends nothing (issue #16002).
    */
   HttpResponse<String> sendWithWatchdog(final HttpRequest request, final long watchdogMs) throws IOException, InterruptedException {
     return BoundedHttpExchange.send(httpClient, request, HttpResponse.BodyHandlers.ofString(), watchdogMs,
@@ -371,6 +379,14 @@ public class RemoteHttpComponent extends RWLockContext {
     return userPassword;
   }
 
+  /**
+   * Whether the database was opened with an {@code https://} address. For the layers on top of this component that may
+   * open a connection of their own, such as the remote {@code ArcadeGraph}.
+   */
+  public boolean isHttps() {
+    return "https".equals(protocol);
+  }
+
   public CONNECTION_STRATEGY getConnectionStrategy() {
     return connectionStrategy;
   }
@@ -383,8 +399,15 @@ public class RemoteHttpComponent extends RWLockContext {
     this.stickyTransactionServer = server;
   }
 
+  /**
+   * The server the open remote transaction is bound to, or {@code null} outside one. An HTTP session lives on the node that
+   * answered {@code begin}, so every request of the transaction (commands, queries, commit, rollback) has to reach that node
+   * whatever the strategy: under {@code ROUND_ROBIN} a command that was leader-preferred went to the leader while the session was
+   * on the node the client is connected to, and the leader answered "Remote transaction ... not found or expired" (issue #13330).
+   * Set by {@code RemoteDatabase.begin()} and released with the session.
+   */
   private Pair<String, Integer> getStickyPin() {
-    return connectionStrategy == CONNECTION_STRATEGY.STICKY ? stickyTransactionServer : null;
+    return stickyTransactionServer;
   }
 
   Pair<String, Integer> getLeaderServer() {
@@ -440,7 +463,7 @@ public class RemoteHttpComponent extends RWLockContext {
     return getNextReplicaAddress();
   }
 
-  /** The server a raw request ({@link #getUrl(String)}) is routed to: the sticky pin, else the current server. */
+  /** The server a raw request ({@link #getUrl(String)}) is routed to: the server of the open transaction, else the current server. */
   Pair<String, Integer> getRoutedServer() {
     final Pair<String, Integer> pin = getStickyPin();
     return pin != null ? pin : new Pair<>(currentServer, currentPort);
@@ -460,7 +483,7 @@ public class RemoteHttpComponent extends RWLockContext {
   }
 
   // Routing for query/command traffic. RemoteDatabase.begin/commit/rollback build
-  // their URLs through getUrl() instead - any STICKY routing change must update both paths.
+  // their URLs through getUrl() instead - any transaction pin routing change must update both paths.
   Object httpCommand(final String method,
       final String extendedURL,
       final String operation,
@@ -930,13 +953,17 @@ public class RemoteHttpComponent extends RWLockContext {
    * number for them, and the writer sent {@code null}: the parameter was bound as null, and the value stored was null, with no
    * error</li>
    * <li>{@code byte[]}: {@code {"$bytes": "<base64>"}}, rather than a list of integers</li>
-   * <li>{@link Date}: {@code {"$datetime": <epoch millis>}}; {@link LocalDateTime}, {@link Instant} and {@link ZonedDateTime}:
+   * <li>{@link Date} and {@link Calendar}: {@code {"$datetime": <epoch millis>}}, a {@link Calendar} being the DATETIME the engine
+   * stores it as, rather than the LONG epoch milliseconds the JSON writer sent (issue #13937); {@link LocalDateTime}, {@link Instant} and {@link ZonedDateTime}:
    * {@code $localDateTime}, {@code $instant} and {@code $zonedDateTime} with their ISO-8601 text, nanoseconds and zone kept,
    * rather than LONG epoch milliseconds (issue #12187)</li>
    * <li>{@link OffsetDateTime}: {@code $zonedDateTime} with its ISO-8601 offset text, the zone being the fixed offset, so it
    * binds as the {@link ZonedDateTime} of the same instant and offset rather than LONG epoch milliseconds (issue #13181). A
    * predicate binds it exactly as the embedded {@link OffsetDateTime}; an undeclared property stores it as a ZONED_DATETIME
    * that keeps the offset, a declared DATETIME or ZONED_DATETIME property converts it as it converts the embedded value</li>
+   * <li>{@link LocalTime} and {@link OffsetTime}: {@code {"$localTime": "10:15:30"}} and {@code {"$offsetTime": "10:15:30+02:00"}},
+   * their ISO-8601 text with the seconds always spelled, so an undeclared property stores a LOCAL_TIME or an OFFSET_TIME as the
+   * embedded API does, rather than the STRING the plain JSON form was bound as (issue #13937)</li>
    * <li>a document without an identity (an embedded document): a map of its properties, encoded the same way, with its
    * {@code @type}</li>
    * </ul>
@@ -974,6 +1001,8 @@ public class RemoteHttpComponent extends RWLockContext {
       return Map.of("$bytes", Base64.getEncoder().encodeToString(bytes));
     if (value instanceof Date date)
       return Map.of("$datetime", date.getTime());
+    if (value instanceof Calendar calendar)
+      return Map.of("$datetime", calendar.getTimeInMillis());
     if (value instanceof LocalDateTime dateTime)
       return Map.of("$localDateTime", dateTime.toString());
     if (value instanceof Instant instant)
@@ -982,6 +1011,10 @@ public class RemoteHttpComponent extends RWLockContext {
       return Map.of("$zonedDateTime", zoned.format(DateTimeFormatter.ISO_ZONED_DATE_TIME));
     if (value instanceof OffsetDateTime offset)
       return Map.of("$zonedDateTime", offset.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME));
+    if (value instanceof LocalTime time)
+      return Map.of("$localTime", DateTimeFormatter.ISO_LOCAL_TIME.format(time));
+    if (value instanceof OffsetTime time)
+      return Map.of("$offsetTime", DateTimeFormatter.ISO_OFFSET_TIME.format(time));
     if (value instanceof Document document) {
       if (document.getIdentity() != null)
         return Map.of("$rid", document.getIdentity().toString());
@@ -1092,9 +1125,9 @@ public class RemoteHttpComponent extends RWLockContext {
   }
 
   /**
-   * The shared JDK client, reused for the {@code /ws} handshake (issue #7403). Its HTTP/2 preference does not
-   * reach the upgrade: the JDK's own opening handshake pins the request to HTTP/1.1, which is the only version
-   * a WebSocket upgrade is defined over.
+   * The shared JDK client, reused for the {@code /ws} handshake (issue #7403). Its HTTP/2 preference
+   * over TLS does not reach the upgrade: the JDK's own opening handshake pins the request to HTTP/1.1, which is the
+   * only version a WebSocket upgrade is defined over.
    */
   HttpClient getHttpClient() {
     return httpClient;
@@ -1128,6 +1161,8 @@ public class RemoteHttpComponent extends RWLockContext {
     final HttpRequest.Builder builder = HttpRequest.newBuilder()
         .uri(URI.create(url))
         .header("charset", "utf-8")
+        // This client reads the RIDs of linked databases (issue #15819): without the header the server refuses to send them
+        .header("X-ArcadeDB-Linked-RIDs", "true")
         .header("Authorization", authHeader);
     if (withRequestTimeout)
       builder.timeout(Duration.ofMillis(timeout));
@@ -1366,9 +1401,23 @@ public class RemoteHttpComponent extends RWLockContext {
     return false;
   }
 
+  /**
+   * A database name as one segment of a URL path: a space, a quote or a '#', '?' or ';' inside a name the server accepts
+   * would otherwise end the path early or make the request URI invalid. A space is written as {@code %20}: the '+' that
+   * {@link URLEncoder} writes for it means a space in a query string only, in a path the server reads it as a plus sign.
+   * No name gives no segment, which leaves the answer to the server as before.
+   * <p>
+   * Public because the server writes a database name into the URLs it dials on a peer with this same encoding (issue #15630).
+   */
+  public static String pathSegment(final String name) {
+    if (name == null)
+      return null;
+    return URLEncoder.encode(name, StandardCharsets.UTF_8).replace("+", "%20");
+  }
+
   // Routing for raw httpClient.send() callers (RemoteDatabase.begin/commit/rollback).
-  // Regular query/command traffic flows through httpCommand() - any STICKY routing
-  // change must update both paths.
+  // Regular query/command traffic flows through httpCommand() - any transaction pin
+  // routing change must update both paths.
   protected String getUrl(final String command) {
     final Pair<String, Integer> pin = getStickyPin();
     final String host = pin != null ? pin.getFirst() : currentServer;

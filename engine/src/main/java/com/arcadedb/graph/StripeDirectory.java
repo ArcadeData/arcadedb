@@ -316,6 +316,27 @@ public class StripeDirectory extends BaseRecord implements RecordInternal {
     return RECORD_TYPE;
   }
 
+  /** A copy of what this directory holds, to give back with {@link #restoreContent} when a statement that wrote it is taken back. */
+  public synchronized Binary snapshotContent() {
+    checkForLoading();
+    // Exactly the bytes of the record, the ones getContent() serves to the page, whatever size the buffer was left with
+    buffer.size(bufferSize);
+    return buffer.copyOfContent();
+  }
+
+  /**
+   * Gives this directory back the content {@link #snapshotContent} copied: a statement that set a stripe's head on the object the
+   * transaction queued for its commit, and was taken back, leaves it naming chains that exist no more. The object stays the same (the
+   * transaction's caches and the edge list that hold it see the restored slots), but its buffer is REPLACED by a copy of the snapshot,
+   * never written into: the buffer it had can be a view of a page.
+   */
+  public synchronized void restoreContent(final Binary snapshot) {
+    final Binary restored = snapshot.copyOfContent();
+    restored.setAutoResizable(false);
+    this.buffer = restored;
+    this.bufferSize = restored.size();
+  }
+
   /** NOTE: mutates the buffer's position/limit (idempotent, but not re-entrant-safe across threads - directory
    * instances are never shared across threads on the write path). */
   public Binary getContent() {

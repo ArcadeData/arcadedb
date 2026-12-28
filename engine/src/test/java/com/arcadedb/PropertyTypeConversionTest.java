@@ -33,6 +33,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -330,6 +331,78 @@ class PropertyTypeConversionTest {
       final RID[] rid = new RID[1];
       database.transaction(() -> rid[0] = database.newDocument("M").set("p", new ArrayList<>(List.of(LDT))).save().getIdentity());
       assertThat(((List<?>) read(rid[0], "p")).get(0)).isEqualTo(LDT);
+    }
+
+    /**
+     * Regression for #15003: an element of a LIST / MAP OF DATETIME_SECOND, DATETIME or DATETIME_MICROS was stored at its own
+     * precision while a scalar of the type is truncated and the BY ITEM index keys the truncated value, so index and scan
+     * disagreed. Every write form is narrowed like the scalar, before 1970 too (floored, not rounded towards zero).
+     */
+    @Test
+    void listAndMapOfDatetimeElementsAreNarrowedToTheDeclaredPrecision() {
+      final LocalDateTime[] values = { LocalDateTime.of(2024, 1, 1, 10, 0, 0, 987654321),
+          LocalDateTime.of(1969, 12, 31, 23, 59, 59, 987654321) };
+      final String[] declaredTypes = { "DATETIME_SECOND", "DATETIME", "DATETIME_MICROS" };
+      final ChronoUnit[] precisions = { ChronoUnit.SECONDS, ChronoUnit.MILLIS, ChronoUnit.MICROS };
+      for (int d = 0; d < declaredTypes.length; d++) {
+        final String declared = declaredTypes[d];
+        for (final String t : new String[] { "S_" + declared, "I_" + declared }) {
+          database.command("sql", "CREATE DOCUMENT TYPE " + t);
+          database.command("sql", "CREATE PROPERTY " + t + ".s " + declared);
+          database.command("sql", "CREATE PROPERTY " + t + ".l LIST OF " + declared);
+          database.command("sql", "CREATE PROPERTY " + t + ".m MAP OF " + declared);
+        }
+        database.command("sql", "CREATE INDEX ON I_" + declared + " (l BY ITEM) NOTUNIQUE");
+
+        for (final LocalDateTime value : values) {
+          final String text = value.toString().replace('T', ' ');
+          final List<RID> rids = new ArrayList<>();
+          database.transaction(() -> {
+            for (final String t : new String[] { "S_" + declared, "I_" + declared }) {
+              rids.add(database.newDocument(t).set("s", value).set("l", new ArrayList<>(List.of(value)))
+                  .set("m", new LinkedHashMap<>(Map.of("k", value))).save().getIdentity());
+              rids.add(database.command("sql",
+                      "INSERT INTO " + t + " SET s = '" + text + "', l = ['" + text + "'], m = {'k': '" + text + "'}").next()
+                  .getIdentity().get());
+              rids.add(database.command("sql",
+                      "INSERT INTO " + t + " CONTENT {\"s\": \"" + text + "\", \"l\": [\"" + text + "\"], \"m\": {\"k\": \"" + text
+                          + "\"}}").next().getIdentity().get());
+              // the same collections written by an UPDATE of a record that exists, as SET and as CONTENT
+              final RID updatedBySet = database.command("sql", "INSERT INTO " + t + " SET s = '" + text + "'").next().getIdentity()
+                  .get();
+              database.command("sql", "UPDATE " + updatedBySet + " SET l = ['" + text + "'], m = {'k': '" + text + "'}").close();
+              rids.add(updatedBySet);
+              final RID updatedByContent = database.command("sql", "INSERT INTO " + t + " SET s = '" + text + "'").next()
+                  .getIdentity().get();
+              database.command("sql",
+                  "UPDATE " + updatedByContent + " CONTENT {\"s\": \"" + text + "\", \"l\": [\"" + text + "\"], \"m\": {\"k\": \""
+                      + text + "\"}}").close();
+              rids.add(updatedByContent);
+            }
+          });
+          reopenDatabase();
+
+          final Object scalar = read(rids.getFirst(), "s");
+          assertThat(scalar).as(declared + " scalar " + text).isEqualTo(value.truncatedTo(precisions[d]));
+          for (final RID rid : rids) {
+            assertThat(read(rid, "s")).as(declared + " scalar " + text).isEqualTo(scalar);
+            assertThat(((List<?>) read(rid, "l")).getFirst()).as(declared + " list " + text).isEqualTo(scalar);
+            assertThat(((Map<?, ?>) read(rid, "m")).get("k")).as(declared + " map " + text).isEqualTo(scalar);
+          }
+
+          final long scan = database.query("sql", "SELECT count(*) AS c FROM S_" + declared + " WHERE l CONTAINS ?", scalar)
+              .next().<Number>getProperty("c").longValue();
+          final long index = database.query("sql", "SELECT count(*) AS c FROM I_" + declared + " WHERE l CONTAINS ?", scalar)
+              .next().<Number>getProperty("c").longValue();
+          assertThat(scan).as(declared + " scan " + text).isEqualTo(5);
+          assertThat(index).as(declared + " index " + text).isEqualTo(5);
+
+          database.transaction(() -> {
+            database.command("sql", "DELETE FROM S_" + declared).close();
+            database.command("sql", "DELETE FROM I_" + declared).close();
+          });
+        }
+      }
     }
 
     @Test

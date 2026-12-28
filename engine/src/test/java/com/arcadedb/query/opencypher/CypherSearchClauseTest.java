@@ -365,12 +365,29 @@ class CypherSearchClauseTest {
      */
     @Test
     void theDeltaBufferScanStopsAtTheDeadline() {
-      assertDeltaScanStopsAtTheDeadline("");
+      assertDeltaScanStopsAtTheDeadline("", -1);
     }
 
+    /** A set efSearch keeps the graph walk: at the default beam a small graph is scanned, and that scan stops first (#15423). */
     @Test
     void theDeltaBufferScanOfAProductQuantizedIndexStopsAtTheDeadline() {
-      assertDeltaScanStopsAtTheDeadline(", \"quantization\": \"PRODUCT\", \"pqClusters\": 16");
+      assertDeltaScanStopsAtTheDeadline(", \"quantization\": \"PRODUCT\", \"pqClusters\": 16", 100);
+    }
+
+    /** At the default beam the small graph of a PQ index is scanned (issue #15423), and that scan looks at the deadline too. */
+    @Test
+    void theGraphScanOfAProductQuantizedIndexStopsAtTheDeadline() {
+      final Set<RID> inTheGraph = new HashSet<>();
+      final LSMVectorIndex index = indexWithAFilledDeltaBuffer(", \"quantization\": \"PRODUCT\", \"pqClusters\": 16", inTheGraph);
+
+      final WorkGuard guard = WorkGuard.forDeadline("test", System.currentTimeMillis() + 2_000);
+      final int[] tested = new int[2];
+      final Set<RID> slowAllowList = admitAfterTheDeadline(tested, inTheGraph, index);
+
+      assertThatThrownBy(() -> index.findNeighbors(new float[] { 0f, 1f }, 3, -1, 0, slowAllowList, guard))
+          .isInstanceOf(TimeoutException.class);
+      assertThat(tested[0]).as("membership tests before the search stopped").isBetween(1, 2 * 1024);
+      assertThat(tested[1]).as("membership tests of a record of the delta buffer").isZero();
     }
 
     @Test
@@ -379,15 +396,17 @@ class CypherSearchClauseTest {
       final LSMVectorIndex index = indexWithAFilledDeltaBuffer("", inTheGraph);
 
       final WorkGuard guard = WorkGuard.forDeadline("test", System.currentTimeMillis() + 2_000);
-      final int[] tested = new int[1];
+      final int[] tested = new int[2];
       final Set<RID> slowAllowList = admitAfterTheDeadline(tested, inTheGraph, index);
 
-      assertThatThrownBy(() -> index.findNeighborsFromVectorGrouped(new float[] { 0f, 1f }, 3, 1, -1, slowAllowList,
+      // efSearch is set so that the graph is walked, not scanned (issue #15423): the scan of the buffer is what has to stop
+      assertThatThrownBy(() -> index.findNeighborsFromVectorGrouped(new float[] { 0f, 1f }, 3, 1, 100, slowAllowList,
           RID::getPosition, guard)).isInstanceOf(TimeoutException.class);
       assertThat(tested[0]).as("membership tests before the search stopped").isLessThanOrEqualTo(2 * 1024);
+      assertThat(tested[1]).as("membership tests of a record of the delta buffer").isGreaterThan(0);
     }
 
-    private void assertDeltaScanStopsAtTheDeadline(final String extraMetadata) {
+    private void assertDeltaScanStopsAtTheDeadline(final String extraMetadata, final int efSearch) {
       final Set<RID> inTheGraph = new HashSet<>();
       final LSMVectorIndex index = indexWithAFilledDeltaBuffer(extraMetadata, inTheGraph);
 
@@ -395,7 +414,7 @@ class CypherSearchClauseTest {
       final int[] tested = new int[2];
       final Set<RID> slowAllowList = admitAfterTheDeadline(tested, inTheGraph, index);
 
-      assertThatThrownBy(() -> index.findNeighbors(new float[] { 0f, 1f }, 3, -1, 0, slowAllowList, guard))
+      assertThatThrownBy(() -> index.findNeighbors(new float[] { 0f, 1f }, 3, efSearch, 0, slowAllowList, guard))
           .isInstanceOf(TimeoutException.class);
       assertThat(tested[0]).as("membership tests before the search stopped").isLessThanOrEqualTo(2 * 1024);
       // The walk ends on the graph's records; it is the scan of the buffer, which tests the others, that has to stop

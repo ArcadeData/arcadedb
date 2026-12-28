@@ -224,6 +224,11 @@ public class Profiler {
    * a transient DIP, which is exactly the counter-reset artifact this whole change exists to eliminate. Letting the
    * read throw instead surfaces as a failed scrape, which Prometheus already handles by carrying the last value
    * forward. A wrong number is worse than a missing one here.
+   * <p>
+   * That holds for the MONOTONIC sources. The open-file gauges are different: the file manager is read with no open check
+   * ({@link #fileManagerOf}), because {@link DatabaseInternal#getFileManager()} refuses from the start of a close while the
+   * database stays registered until its end, so every snapshot taken during a close used to fail on a database that was only
+   * being counted (#15075). {@link FileManager#getStats()} is documented to stay callable after the close.
    */
   private long[] collectDatabaseStats() {
     final long[] acc = new long[STATS_COUNT];
@@ -236,7 +241,7 @@ public class Profiler {
       final Map<String, Object> walStats = accumulateMonotonic(acc, db);
       acc[STAT_WAL_TOTAL_FILES] += statOf(walStats, "logFiles");
 
-      final FileManager.FileManagerStats fStats = db.getFileManager().getStats();
+      final FileManager.FileManagerStats fStats = fileManagerOf(db).getStats();
       acc[STAT_OPEN_FILES] += fStats.totalOpenFiles;
       acc[STAT_MAX_OPEN_FILES] += fStats.maxOpenFiles;
 
@@ -299,6 +304,17 @@ public class Profiler {
    */
   private static DatabaseAsyncExecutorImpl asyncIfExists(final DatabaseInternal db) {
     return db instanceof final LocalDatabase local ? local.getAsyncIfExists() : null;
+  }
+
+  /**
+   * The file manager of a registered database, read for its counters only. A database stays in the registry until the END of its
+   * close - after the page flush, the file close and the WAL close - while {@link DatabaseInternal#getFileManager()} refuses from the
+   * START of it, so a snapshot taken in between (a scrape of {@code /prometheus}, {@code GET /api/v1/server}) threw
+   * {@code DatabaseIsClosedException} for a database it was only counting. The counters of {@link FileManager#getStats()} are plain
+   * reads that stay valid after the close, and the open-file figure of a closing database is simply what it holds at that moment.
+   */
+  private static FileManager fileManagerOf(final DatabaseInternal db) {
+    return db instanceof final LocalDatabase local ? local.getFileManagerWhileFenced() : db.getFileManager();
   }
 
   /**

@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.Vertex;
@@ -37,7 +38,6 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.MultiTypeIndexes;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
-
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
@@ -1225,6 +1225,57 @@ class CypherIndexDdlTest {
           out.add(rs.next().<Number>getProperty(column).longValue());
       }
       return out;
+    }
+  }
+
+  /**
+   * Issue #13952: a property listed twice in the composite of a {@code CREATE INDEX}, {@code CREATE CONSTRAINT} or
+   * {@code CREATE FULLTEXT INDEX} is refused before anything is created, with Neo4j's text. Read from a live Neo4j 5.26.33. So is a
+   * label or relationship type listed twice in {@code FOR (n:A|A)}, and {@code IF NOT EXISTS} does not hide either refusal.
+   */
+  // Regression: #13952
+  @Nested
+  class CompositeSchemaRepeatedProperty extends TestHelper {
+    @Test
+    void aRepeatedPropertyIsRefusedAndNothingIsCreated() {
+      database.command("opencypher", "CREATE (:RPX {q: 1, r: 2})-[:RPT {q: 1}]->(:RPX)");
+      final String[][] cases = {
+          { "CREATE INDEX rpx_i1 FOR (n:RPX) ON (n.q, n.q)", "Index on (:RPX {q, q}) includes a property more than once." },
+          { "CREATE INDEX rpx_i2 FOR (n:RPX) ON (n.q, n.r, n.q)", "Index on (:RPX {q, r, q}) includes a property more than once." },
+          { "CREATE INDEX rpx_i3 FOR ()-[r:RPT]-() ON (r.q, r.q)", "Index on ()-[:RPT {q, q}]-() includes a property more than once." },
+          { "CREATE CONSTRAINT rpx_c1 FOR (n:RPX) REQUIRE (n.q, n.q) IS UNIQUE", "Constraint on (:RPX {q, q}) includes a property more than once." },
+          { "CREATE CONSTRAINT rpx_c2 FOR ()-[r:RPT]-() REQUIRE (r.q, r.q) IS UNIQUE", "Constraint on ()-[:RPT {q, q}]-() includes a property more than once." },
+          { "CREATE FULLTEXT INDEX rpx_i4 FOR (n:RPX) ON EACH [n.q, n.q]", "Index on (:RPX {q, q}) includes a property more than once." },
+          { "CREATE FULLTEXT INDEX rpx_i5 FOR ()-[r:RPT]-() ON EACH [r.q, r.q]", "Index on ()-[:RPT {q, q}]-() includes a property more than once." },
+          { "CREATE INDEX rpx_i6 IF NOT EXISTS FOR (n:RPX) ON (n.q, n.q)", "Index on (:RPX {q, q}) includes a property more than once." },
+          { "CREATE CONSTRAINT rpx_c3 FOR (n:RPX) REQUIRE (n.q, n.q) IS NODE KEY", "Constraint on (:RPX {q, q}) includes a property more than once." },
+          { "CREATE CONSTRAINT rpx_c4 IF NOT EXISTS FOR (n:RPX) REQUIRE (n.q, n.q) IS UNIQUE", "Constraint on (:RPX {q, q}) includes a property more than once." },
+          { "CREATE FULLTEXT INDEX rpx_i7 FOR (n:RPX|RPX) ON EACH [n.q]", "Index on (:RPX:RPX {q}) includes a label more than once." },
+          { "CREATE FULLTEXT INDEX rpx_i8 FOR ()-[r:RPT|RPT]-() ON EACH [r.q]", "Index on ()-[:RPT|RPT {q}]-() includes a relationship type more than once." } };
+      for (final String[] c : cases)
+        assertThatThrownBy(() -> database.command("opencypher", c[0]).close()).as(c[0]).isInstanceOf(CommandSemanticException.class)
+            .hasMessageContaining(c[1]);
+      try (final ResultSet rs = database.query("opencypher",
+          "SHOW INDEXES YIELD name WHERE name STARTS WITH 'rpx_' RETURN count(*) AS c")) {
+        assertThat(rs.next().<Number>getProperty("c").longValue()).isZero();
+      }
+      try (final ResultSet rs = database.query("opencypher", "SHOW CONSTRAINTS YIELD name WHERE name STARTS WITH 'rpx_' RETURN count(*) AS c")) {
+        assertThat(rs.next().<Number>getProperty("c").longValue()).isZero();
+      }
+    }
+
+    @Test
+    void distinctCompositesAndSinglePropertiesStillCreate() {
+      database.command("opencypher", "CREATE INDEX rpx_ok1 FOR (n:RPX) ON (n.q, n.r)").close();
+      database.command("opencypher", "CREATE INDEX rpx_ok2 FOR (n:RPX) ON (n.q)").close();
+      database.command("opencypher", "CREATE CONSTRAINT rpx_ok3 FOR (n:RPX) REQUIRE (n.r, n.q) IS UNIQUE").close();
+      database.command("opencypher", "CREATE FULLTEXT INDEX rpx_ok4 FOR (n:RPX|RPY) ON EACH [n.q, n.r]").close();
+      try (final ResultSet rs = database.query("opencypher", "SHOW INDEXES YIELD name WHERE name STARTS WITH 'rpx_ok' RETURN collect(name) AS c")) {
+        assertThat(rs.next().<List<String>>getProperty("c")).containsExactlyInAnyOrder("rpx_ok1", "rpx_ok2", "rpx_ok3", "rpx_ok4");
+      }
+      try (final ResultSet rs = database.query("opencypher", "SHOW CONSTRAINTS YIELD name WHERE name = 'rpx_ok3' RETURN count(*) AS c")) {
+        assertThat(rs.next().<Number>getProperty("c").longValue()).isEqualTo(1L);
+      }
     }
   }
 }

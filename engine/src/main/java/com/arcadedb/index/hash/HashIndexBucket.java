@@ -27,6 +27,7 @@ import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.MutablePage;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.PaginatedComponent;
+import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.log.LogManager;
@@ -430,10 +431,11 @@ public class HashIndexBucket extends PaginatedComponent {
           return result;
 
         // Under REPEATABLE_READ the transaction keeps the pages it read: the retry must read them again, not the same stale
-        // copies (its own changes stay, unpinFiles only drops the immutable pages)
+        // copies (its own changes stay, unpinIndexFiles only drops the immutable pages, and of this index only: the pages of the
+        // buckets hold what earlier statements read, #14558)
         final TransactionContext tx = database.getTransactionIfExists();
         if (tx != null)
-          tx.unpinFiles(List.of(fileId));
+          tx.unpinIndexFiles(List.of(fileId));
 
         if (attempt >= MAX_RID_LIST_LOOKUP_RETRIES)
           throw new IndexException("The RID list of a key of hash index '" + getName() + "' (fileId=" + fileId
@@ -1278,13 +1280,16 @@ public class HashIndexBucket extends PaginatedComponent {
    * {@link #checkSupportedPageSize}, which is evaluated in the {@code super()} argument list and therefore before the
    * file exists, this one can only run after {@code super()} has already created and registered it. Refusing in the
    * handler is what keeps the ordinary creation path from leaving an empty file behind.
+   * <p>
+   * The refusal is an {@link IndexBuildRefusedException}, an {@link IndexException}: the definition is the caller's to correct
+   * (HTTP 400), not a server fault (issue #15439).
    */
   static Type[] checkSupportedKeyTypes(final String indexName, final Type[] keyTypes) {
     if (keyTypes == null)
       return null;
     for (final Type keyType : keyTypes)
       if (keyType == null || !isSupportedKeyType(keyType.getBinaryType()))
-        throw new IndexException(
+        throw new IndexBuildRefusedException(
             "Cannot create index '" + indexName + "' of type HASH because "
                 // name(), not toString(): the supported set below is built from name(), and an implicit dependency on
                 // Type not overriding toString() would silently report the two in different spellings.
@@ -1781,7 +1786,11 @@ public class HashIndexBucket extends PaginatedComponent {
     return murmurHash64(data, 0, data.length);
   }
 
-  static long murmurHash64(final byte[] data, final int offset, final int length) {
+  /**
+   * The hash is part of the stored format, of the hash indexes and of the fingerprint of an EXTERNAL value (issue #15897): it must
+   * never change.
+   */
+  public static long murmurHash64(final byte[] data, final int offset, final int length) {
     long h = 0xcafebabe_deadbeefL;
     final int nblocks = length / 8;
 
@@ -2489,9 +2498,18 @@ public class HashIndexBucket extends PaginatedComponent {
    */
   private int findNextEntry(final BasePage page, final int entryCount, final byte[] searchKey, final int tag, final int from) {
     if (tagged) {
-      for (int i = from; i < entryCount; i++)
-        if (readTag(page, i) == tag && keysMatch(page, readSlot(page, i), searchKey))
+      // THE TAG OF EVERY SLOT IS COMPARED, SO THE PAGE SCANS THEM ON ITS BACKING ARRAY WITH A STRIDE: NO PER-SLOT CALL CHAIN,
+      // NO BUFFER BOUNDS CHECK, NO BUFFER BUILT PER CALL ON THE SHARED VIEW (#13020). SLOTS GROW DOWNWARDS FROM THE END OF THE
+      // PAGE, THE TAG BEING THE LAST BYTE OF A SLOT
+      final byte tagByte = (byte) tag;
+      for (int i = from; i < entryCount; i++) {
+        final int skipped = page.findByteDownwards(slotPosition(i) + SLOT_SIZE, TAGGED_SLOT_SIZE, entryCount - i, tagByte);
+        if (skipped < 0)
+          return -1;
+        i += skipped;
+        if (keysMatch(page, readSlot(page, i), searchKey))
           return i;
+      }
       return -1;
     }
 

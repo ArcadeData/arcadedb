@@ -25,6 +25,8 @@ import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.utility.FileUtils;
 
 import java.lang.ref.Cleaner;
+import java.util.HashMap;
+import java.util.Map;
 
 /**
  * The heap the buffers of one query hold, and what it reserved for them from the {@link QueryHeapBudget} shared by
@@ -62,6 +64,8 @@ public final class QueryHeapTracker {
   private final Reservation       reservation = new Reservation();
   private       long              used;
   private       Cleaner.Cleanable cleanable;
+  // What the variables of a script hold charged, so that a new value of one takes the place of the previous one
+  private       Map<String, Long> variables;
 
   /**
    * What the tracker holds reserved from the budget, kept apart from the tracker so the {@link Cleaner} can give it back
@@ -96,6 +100,34 @@ public final class QueryHeapTracker {
     final long missing = used - UNRESERVED_BYTES - reservation.bytes;
     if (missing > 0)
       reserve(missing, bytes, operation);
+  }
+
+  /**
+   * Charges the {@code bytes} the variable {@code name} holds now, in place of what it held before. By name alone: a block run in
+   * a loop assigns it in a new context at every turn.
+   */
+  public synchronized void holdVariable(final String name, final long bytes) {
+    final long previous = variables == null ? 0L : variables.getOrDefault(name, 0L);
+    if (bytes == previous)
+      return;
+    if (bytes > previous)
+      charge(bytes - previous, "LET");
+    else
+      release(previous - bytes);
+    if (variables == null)
+      variables = new HashMap<>();
+    variables.put(name, bytes);
+  }
+
+  /** Gives back what the variables hold charged: their script is over. */
+  public synchronized void releaseVariables() {
+    if (variables == null)
+      return;
+    long bytes = 0L;
+    for (final long held : variables.values())
+      bytes += held;
+    variables = null;
+    release(bytes);
   }
 
   /** Accounts {@code bytes} the query no longer holds, and gives back to the budget what it does not need anymore. */

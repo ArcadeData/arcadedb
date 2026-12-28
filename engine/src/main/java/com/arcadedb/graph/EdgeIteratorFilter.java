@@ -111,6 +111,8 @@ public class EdgeIteratorFilter extends IteratorFilterBase<Edge> {
 
   @Override
   protected void handleCorruption(final Exception e, final RID edge, final RID vertex) {
+    if (isOfLinkedDatabase(e, edge, vertex))
+      return;
     if ((e instanceof RecordNotFoundException || e instanceof SchemaException) &&//
         database.getMode() == ComponentFile.MODE.READ_WRITE) {
 

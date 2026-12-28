@@ -951,11 +951,10 @@ public class JSONImporterFormat implements FormatImporter {
           }
         }
 
-        final MutableEdge edge = ((Vertex) record).newEdge(subTypeName, destVertex);
-
+        // CREATED WITH ITS PROPERTIES IN ONE SAVE (issue #15443): CREATED BARE AND THEN UPDATED, THE EDGE WAS REFUSED ON A PARTITIONED
+        // EDGE TYPE (THE UPDATE CHANGES THE KEY OF A STORED RECORD) AND ON A MANDATORY PROPERTY (THE CREATE HAS NONE)
         attributeMap.keySet().removeIf(name -> name.startsWith("@"));
-        edge.set(attributeMap);
-        edge.save();
+        final MutableEdge edge = ((Vertex) record).newEdge(subTypeName, destVertex, attributeMap);
 
         context.createdEdges.incrementAndGet();
 

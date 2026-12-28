@@ -20,8 +20,6 @@ package com.arcadedb.function.text;
 
 import com.arcadedb.query.sql.executor.CommandContext;
 
-import java.util.regex.Matcher;
-
 /**
  * text.replace(string, regex, replacement) - Replace every match of a regular expression, as {@code apoc.text.replace} does
  * ({@code String.replaceAll}): the replacement refers to groups as {@code $1} or {@code ${name}}, and a null argument answers null
@@ -62,8 +60,8 @@ public class TextReplace extends AbstractTextFunction {
     // character and after the last, an emoji being one character, and the text of a match that does is kept as it is
     return applyRegex(regex, str, context, (pattern, input) -> {
       try {
-        return pattern.matcher(input).replaceAll(
-            match -> splitsSurrogatePair(str, match.start(), match.end()) ? Matcher.quoteReplacement(match.group()) : replacement);
+        return replaceAllBounded(pattern.matcher(input), replacement, context,
+            match -> splitsSurrogatePair(str, match.start(), match.end()));
       } catch (final IndexOutOfBoundsException | IllegalArgumentException e) {
         // a group the pattern does not have ($2), or a lone '$' or '\' at the end of the replacement
         throw new IllegalArgumentException("text.replace() cannot apply the replacement '" + replacement + "': " + e.getMessage(), e);

@@ -267,7 +267,7 @@ public class RemoveStep extends AbstractExecutionStep {
         if (keys == null)
           keys = new String[items.size()];
         final Object keyValue = evaluator.evaluate(item.getKeyExpression(), result, context);
-        keys[i] = keyValue != null ? keyValue.toString() : null; // a null key is a no-op
+        keys[i] = keyValue != null ? SetClauseApplier.propertyKey(keyValue) : null; // a null key is a no-op
       }
     }
 
@@ -301,7 +301,7 @@ public class RemoveStep extends AbstractExecutionStep {
     DeletedEntityMarker.checkNotDeleted(target);
     if (target != null && !(target instanceof Document))
       throw new TypeMismatchException("TypeError: Type mismatch: expected Node or Relationship but was "
-          + CypherFunctionHelper.cypherTypeName(target));
+          + CypherFunctionHelper.cypherTypeNameForError(target));
     return target;
   }
 

@@ -20,12 +20,17 @@ package com.arcadedb.server;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.log.Logger;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ai.AiConfiguration;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -39,6 +44,9 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URI;
 import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -47,8 +55,12 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #7806: issue #7381 bounded the write side of ONE streamed response, the NDJSON answer of
@@ -112,6 +124,99 @@ class StreamedResponseWriteBoundIT extends BaseGraphServerTest {
     final String body = requestAndDrainLate("GET", "/api/v1/query/" + getDatabaseName() + "/sql/" + command, NDJSON,
         null);
     assertStreamCutShort(body, "{\"record\"", "{\"stats\"");
+  }
+
+  /**
+   * On HTTP/2 the client stays connected and simply grants no more flow-control window, so the writer waits on its stream and not on
+   * the socket. The first request of a connection is the h2c upgrade, which Undertow serves without a request channel; the second one is
+   * an ordinary stream (issue #15629).
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = { false, true })
+  @Timeout(300)
+  void aStreamedQueryNobodyReadsOnHttp2ReleasesTheWorker(final boolean secondStream) throws Exception {
+    final Database db = getServerDatabase(0, getDatabaseName());
+    db.getSchema().createDocumentType("Huge15629");
+    final String padding = "x".repeat(ROW_PAYLOAD);
+    // Well above the 16 MB window the JDK client gives a stream
+    db.transaction(() -> {
+      for (int i = 0; i < 2 * ROWS; i++)
+        db.newDocument("Huge15629").set("n", i).set("payload", padding).save();
+    });
+
+    final CountDownLatch givenUp = new CountDownLatch(1);
+    final Logger logger = onWriteGivenUp(givenUp);
+    final HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_2).build();
+    try {
+      if (secondStream)
+        assertThat(client.send(queryRequest("select 1 as one"), HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(200);
+
+      final HttpResponse<InputStream> response = client.send(queryRequest("select from Huge15629"), HttpResponse.BodyHandlers.ofInputStream());
+      assertThat(response.statusCode()).isEqualTo(200);
+      assertThat(response.version()).isEqualTo(HttpClient.Version.HTTP_2);
+
+      // Nothing is read and the client stays connected: the worker leaves only if the server gives up by itself. The warning says that
+      // it did, whenever that is: a worker is blocked for one budget only, which a poll on a loaded machine can miss
+      assertThat(givenUp.await(60, TimeUnit.SECONDS)).as("the server must give up on the response").isTrue();
+      Awaitility.await().atMost(60, TimeUnit.SECONDS).until(() -> !isAWorkerWriting());
+      try (final InputStream body = response.body()) {
+        assertThatThrownBy(body::readAllBytes).as("the response must not look complete").isInstanceOf(IOException.class);
+      }
+    } finally {
+      client.shutdownNow();
+      LogManager.instance().setLogger(logger);
+    }
+    assertThat(HttpClient.newHttpClient().send(queryRequest("select 1 as one"), HttpResponse.BodyHandlers.ofString()).statusCode())
+        .as("the server still answers").isEqualTo(200);
+  }
+
+  /** Counts {@code givenUp} down when a response is given up on, and answers the logger to put back. */
+  private static Logger onWriteGivenUp(final CountDownLatch givenUp) {
+    final Logger previous = LogManager.instance().getLogger();
+    LogManager.instance().setLogger(new Logger() {
+      @Override
+      public void log(final Object r, final Level level, final String message, final Throwable e, final String context, final Object a1,
+          final Object a2, final Object a3, final Object a4, final Object a5, final Object a6, final Object a7, final Object a8,
+          final Object a9, final Object a10, final Object a11, final Object a12, final Object a13, final Object a14, final Object a15,
+          final Object a16, final Object a17) {
+        previous.log(r, level, message, e, context, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17);
+        check(message);
+      }
+
+      @Override
+      public void log(final Object r, final Level level, final String message, final Throwable e, final String context,
+          final Object... args) {
+        previous.log(r, level, message, e, context, args);
+        check(message);
+      }
+
+      @Override
+      public void flush() {
+        previous.flush();
+      }
+
+      private void check(final String message) {
+        if (message.contains("could not be written for"))
+          givenUp.countDown();
+      }
+    });
+    return previous;
+  }
+
+  private static boolean isAWorkerWriting() {
+    for (final StackTraceElement[] stack : Thread.getAllStackTraces().values())
+      for (final StackTraceElement frame : stack)
+        if (frame.getClassName().endsWith(".WriteBoundedOutputStream"))
+          return true;
+    return false;
+  }
+
+  private HttpRequest queryRequest(final String command) {
+    return HttpRequest.newBuilder(URI.create(getServerHttpUrl("/api/v1/query/" + getDatabaseName() + "/sql/"
+            + URLEncoder.encode(command, StandardCharsets.UTF_8).replace("+", "%20"))))
+        .header("Authorization", "Basic " + Base64.getEncoder()
+            .encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes(StandardCharsets.UTF_8)))
+        .header("Accept", NDJSON).build();
   }
 
   @Test

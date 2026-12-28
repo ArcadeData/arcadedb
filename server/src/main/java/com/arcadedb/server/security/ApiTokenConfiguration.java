@@ -694,6 +694,20 @@ public class ApiTokenConfiguration {
     return live;
   }
 
+  /** The token issued under {@code name}, or {@code null} when there is none or it has expired. */
+  JSONObject getTokenByName(final String name) {
+    final long now = System.currentTimeMillis();
+    for (final JSONObject token : tokens.values())
+      if (name.equals(token.getString("name", "")) && !isExpired(token, now))
+        return token;
+    return null;
+  }
+
+  /** Whether {@code token}, a document this class answered, is still the one in force: neither replaced, nor revoked, nor expired. */
+  boolean isInForce(final JSONObject token) {
+    return tokens.get(token.getString("tokenHash")) == token && !isExpired(token, System.currentTimeMillis());
+  }
+
   public List<JSONObject> listTokens() {
     return new ArrayList<>(tokens.values());
   }

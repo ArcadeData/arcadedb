@@ -29,8 +29,10 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.mcp.MCPConfiguration;
+import com.arcadedb.mcp.MCPDispatcher;
 import com.arcadedb.mcp.MCPRefusalException;
 import com.arcadedb.mcp.MCPPermissions;
+import com.arcadedb.server.http.handler.ResponseHeap;
 import com.arcadedb.server.security.ServerSecurityUser;
 
 import java.util.Collections;
@@ -77,8 +79,19 @@ public class ExecuteCommandTool {
             .put("required", new JSONArray().put("database").put("command")));
   }
 
+  /** Charges the answer only while it is built: for a caller that does not keep it accounted while it is sent. */
   public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
       final MCPConfiguration config) {
+    try (final ResponseHeap heap = new ResponseHeap(MCPDispatcher.HEAP_OPERATION)) {
+      return execute(server, user, args, config, heap);
+    }
+  }
+
+  /**
+   * @param heap what the answer is charged to while it is built, until the caller has sent it
+   */
+  public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
+      final MCPConfiguration config, final ResponseHeap heap) {
     final String databaseName = MCPToolUtils.requireString(args, "database");
     final String language = MCPToolUtils.optionalString(args, "language", "cypher");
     final String command = MCPToolUtils.requireString(args, "command");
@@ -113,19 +126,25 @@ public class ExecuteCommandTool {
     // MCPToolUtils.collectInTransaction for why an accumulator that outlives a retry lies (issue #7904). The
     // 'limit' cap is counted on that per-attempt array for the same reason - as a local of the block it
     // restarted at 0 on every attempt while the rows it caps accumulated, so two attempts could return 2 x limit.
-    final JSONArray records = MCPToolUtils.collectInTransaction(database, attemptRecords -> {
+    // With reads denied the command runs the same, and the reply carries the affected count alone
+    final boolean withRecords = access.permissions().isAllowReads();
+    final long[] affected = new long[1];
+    final JSONArray records = MCPToolUtils.collectInTransaction(database, heap, attemptRecords -> {
       final ResultSet analyzedResultSet = analyzed.execute(Collections.emptyMap());
       try (final ResultSet resultSet = analyzedResultSet != null ? analyzedResultSet : database.command(language, command)) {
-        while (resultSet.hasNext() && attemptRecords.length() < limit) {
-          final Result row = resultSet.next();
-          attemptRecords.put(serializer.serializeResult(database, row));
-        }
+        if (withRecords)
+          while (resultSet.hasNext() && attemptRecords.length() < limit) {
+            final Result row = resultSet.next();
+            attemptRecords.put(serializer.serializeResult(database, row, heap.encodingBudget(database)));
+          }
+        else
+          affected[0] = MCPToolUtils.countAffected(resultSet, analyzed.returnsAcknowledgementOnly(), limit);
       }
     });
 
     final JSONObject result = new JSONObject();
     result.put("records", records);
-    result.put("count", records.length());
+    result.put("count", withRecords ? records.length() : affected[0]);
     return result;
   }
 

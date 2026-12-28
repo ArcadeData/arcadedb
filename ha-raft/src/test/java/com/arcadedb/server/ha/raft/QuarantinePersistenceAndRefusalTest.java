@@ -24,6 +24,8 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.ProtocolContext;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.async.AsyncResultsetCallback;
+import com.arcadedb.database.async.DatabaseAsyncExecutor;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONArray;
@@ -62,6 +64,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -1149,6 +1153,48 @@ class QuarantinePersistenceAndRefusalTest {
       cause.set(DivergenceCause.LOCAL_RECOVERY_INCOMPLETE);
       assertThat(ProtocolContext.get()).isEqualTo(ProtocolContext.INTERNAL);
       assertEveryClientEntryPointIsServed(ProtocolContext.INTERNAL);
+    }
+
+    /**
+     * A command a client handed to the async executor before the quarantine runs on a worker after it. It carries the protocol of
+     * its submitter there (#15079), so it is still the client's and is refused when it runs, while the same command of the engine
+     * is served.
+     */
+    // Regression for #15079: an asynchronous command runs under the protocol of the request that submitted it
+    @Test
+    void aClientCommandQueuedOnTheAsyncExecutorIsRefusedWhenItRuns() throws Exception {
+      final DatabaseAsyncExecutor async = replicated.async();
+      cause.set(DivergenceCause.LOCAL_RECOVERY_INCOMPLETE);
+
+      assertThat(runQueued(async, "http")).as("the command of a client").isInstanceOf(NeedRetryException.class)
+          .hasMessageContaining(DB_NAME).hasMessageContaining("quarantined");
+      assertThat(runQueued(async, null)).as("the command of the engine").isNull();
+    }
+
+    /** Submits a query from a thread tagged with the protocol ({@code null} for the engine) and answers how it failed, if it did. */
+    private Exception runQueued(final DatabaseAsyncExecutor async, final String protocol) throws InterruptedException {
+      final CountDownLatch done = new CountDownLatch(1);
+      final AtomicReference<Exception> failure = new AtomicReference<>();
+      if (protocol != null)
+        ProtocolContext.set(protocol);
+      try {
+        async.query("sql", "select from Seed", new AsyncResultsetCallback() {
+          @Override
+          public void onComplete(final ResultSet resultset) {
+            done.countDown();
+          }
+
+          @Override
+          public void onError(final Exception exception) {
+            failure.set(exception);
+            done.countDown();
+          }
+        });
+      } finally {
+        ProtocolContext.clear();
+      }
+      assertThat(done.await(30, TimeUnit.SECONDS)).isTrue();
+      return failure.get();
     }
 
     /** A replication-gap quarantine keeps its documented behaviour: the copy is merely behind, not torn. */

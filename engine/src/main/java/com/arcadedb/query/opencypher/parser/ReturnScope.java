@@ -66,6 +66,8 @@ public final class ReturnScope {
    * at run time; an aggregation cannot group by a key unknown at planning time, so that case is refused rather than answered
    * without its grouping keys.
    * <p>
+   * The star of an aggregating WITH is expanded first, the same way (see {@link #expandStarOfAggregatingWiths}).
+   * <p>
    * The statement is changed in place, once, by the parse that builds it, before the statement cache keeps it. It is also
    * idempotent: an expanded RETURN has no star left, so a second call finds nothing to do.
    */
@@ -75,6 +77,8 @@ public final class ReturnScope {
         expandStarMixedWithItems(branch);
       return;
     }
+
+    expandStarOfAggregatingWiths(statement);
 
     final ReturnClause returnClause = statement.getReturnClause();
     if (returnClause == null || returnClause.isReturnAll())
@@ -99,6 +103,66 @@ public final class ReturnScope {
       return;
     }
 
+    replaceStar(items, starIndex, scope);
+  }
+
+  /**
+   * Replaces the star of every aggregating WITH ({@code WITH *, count(*) AS c}) with the variables in scope at it, which are its
+   * grouping keys. Kept as an item, the star was read by the aggregation as a variable named {@code *}, always null, so the WITH
+   * grouped by nothing and answered one row for its whole input (issue #13879). A WITH without an aggregation forwards its star
+   * as it is, which the projection already resolves. The scope at each WITH is walked the way {@link #scopeAtReturn} walks it;
+   * when it passes through something the walk cannot follow, the aggregation is refused as the one of a RETURN is.
+   */
+  private static void expandStarOfAggregatingWiths(final CypherStatement statement) {
+    final List<ClauseEntry> clauses = statement.getClausesInOrder();
+    if (clauses == null || clauses.isEmpty())
+      return;
+
+    final Set<String> scope = new HashSet<>();
+    boolean known = true;
+    for (final ClauseEntry entry : clauses) {
+      if (entry.getType() == ClauseEntry.ClauseType.WITH) {
+        final List<ReturnClause.ReturnItem> items = ((WithClause) entry.getTypedClause()).getItems();
+        final int starIndex = starIndexOf(items);
+        if (starIndex >= 0 && isAggregating(items)) {
+          if (!known)
+            throw new CommandParsingException(
+                "WITH *, combined with an aggregation is not supported when the variables in scope are only known at run time; "
+                    + "list the grouping keys explicitly");
+          replaceStar(items, starIndex, new TreeSet<>(scope));
+        }
+        // a WITH without a star rebinds the whole scope: what could not be followed before it is out of scope
+        if (starIndexOf(items) < 0)
+          known = true;
+      }
+
+      final ScopeWalk walk = bindClause(entry, scope);
+      if (walk == ScopeWalk.DONE)
+        return;
+      if (walk == ScopeWalk.UNKNOWN)
+        known = false;
+    }
+  }
+
+  private static int starIndexOf(final List<ReturnClause.ReturnItem> items) {
+    for (int i = 0; i < items.size(); i++)
+      if (items.get(i).isStar())
+        return i;
+    return -1;
+  }
+
+  private static boolean isAggregating(final List<ReturnClause.ReturnItem> items) {
+    for (final ReturnClause.ReturnItem item : items)
+      if (!item.isStar() && item.getExpression().containsAggregation())
+        return true;
+    return false;
+  }
+
+  /**
+   * Replaces the star at {@code starIndex} with one item per variable of {@code scope}, in place. An explicit item named like one
+   * of those variables is a column defined twice, refused the way Neo4j refuses it.
+   */
+  private static void replaceStar(final List<ReturnClause.ReturnItem> items, final int starIndex, final Set<String> scope) {
     final Set<String> explicit = new HashSet<>();
     for (final ReturnClause.ReturnItem item : items)
       if (!item.isStar())
@@ -133,6 +197,39 @@ public final class ReturnScope {
   public static List<String> procedureOutputs(final CallClause call) {
     final CypherProcedure procedure = call.resolveProcedure();
     return procedure != null ? new ArrayList<>(procedure.getYieldFields()) : null;
+  }
+
+  /**
+   * The columns a statement answers, in order, read without running it: its RETURN items (see {@link #returnedColumns}), or the
+   * fields a standalone CALL yields (see {@link #standaloneCallColumns}). A UNION answers those of its first branch. {@code null}
+   * when the statement does not fix them before it runs: a FINISH, a write with no RETURN, a {@code RETURN *} over a scope only
+   * the run knows, or a CALL of a procedure the engine does not know without an explicit YIELD.
+   */
+  public static List<String> declaredColumns(final CypherStatement statement) {
+    // The branches of a UNION answer the same columns, under the names of the first one, which can be a braced UNION itself
+    if (statement instanceof UnionStatement union)
+      return declaredColumns(union.getFirstQuery());
+    if (statement.hasFinishClause())
+      return null;
+
+    final ReturnClause returnClause = statement.getReturnClause();
+    if (returnClause == null)
+      return standaloneCallColumns(statement);
+    return returnedColumns(statement, returnClause);
+  }
+
+  /**
+   * The fields a statement made of a single CALL yields: its YIELD items, or every output of the procedure for {@code YIELD *}
+   * and for no YIELD at all. {@code null} for anything else, and for a procedure the engine does not know without an explicit
+   * YIELD (its outputs are not known before it runs).
+   */
+  private static List<String> standaloneCallColumns(final CypherStatement statement) {
+    final List<ClauseEntry> clauses = statement.getClausesInOrder();
+    if (clauses == null || clauses.size() != 1 || clauses.getFirst().getType() != ClauseEntry.ClauseType.CALL)
+      return null;
+    final CallClause call = clauses.getFirst().getTypedClause();
+    // no YIELD: a standalone CALL answers every output of the procedure
+    return call.hasYield() ? yieldedFields(call) : procedureOutputs(call);
   }
 
   /**
@@ -171,9 +268,11 @@ public final class ReturnScope {
    * in (issue #11557, as Neo4j does): the order the clauses bind them in depends on the plan (a pattern walked from a bound end
    * binds its elements backwards), so it is not an order a caller can rely on. Anonymous pattern elements, and the names the
    * executor generates for them, are not variables. {@code null} when the scope passes through something this walk does not
-   * follow.
+   * follow. A UNION answers for its first branch, which can be a braced UNION itself (issue #16026).
    */
   public static Set<String> scopeAtReturn(final CypherStatement statement) {
+    if (statement instanceof UnionStatement union)
+      return scopeAtReturn(union.getFirstQuery());
     final List<ClauseEntry> clauses = statement.getClausesInOrder();
     if (clauses == null || clauses.isEmpty())
       return null;
@@ -259,8 +358,7 @@ public final class ReturnScope {
         // a UNION body return the same columns, under the names of the first one. A RETURN * of the body is the scope at that RETURN,
         // walked the same way (issue #11571): the names the body imports are outer names already, so the walk does not need
         // to seed them, and the WITH that imports them clears and rebinds the body's scope as any WITH does
-        final CypherStatement body = ((SubqueryClause) entry.getTypedClause()).getInnerStatement();
-        final CypherStatement inner = body instanceof UnionStatement union ? union.getQueries().getFirst() : body;
+        final CypherStatement inner = ((SubqueryClause) entry.getTypedClause()).getInnerStatement();
         if (inner == null || inner.getReturnClause() == null)
           yield ScopeWalk.NEXT;
         final List<String> returned = returnedColumns(inner, inner.getReturnClause());
