@@ -76,25 +76,28 @@ final class CsvLineReader implements Closeable {
       while (i < end && buffer[i] != '\n' && buffer[i] != '\r')
         i++;
 
-      int length = i - start;
+      final int length = i - start;
       final int room = maxLength - (line != null ? line.length() : 0);
       if (length > room) {
-        length = room + 1;
-        position = start + length;
-      } else if (i < end) {
+        position = start + room + 1;
+        return complete(line, start, room + 1);
+      }
+      if (i < end) {
         skipLineFeed = buffer[i] == '\r';
         position = i + 1;
-      } else {
-        // The line goes on past what has been read so far
-        if (line == null)
-          line = new StringBuilder(length * 2);
-        line.append(buffer, start, length);
-        position = end;
-        continue;
+        return complete(line, start, length);
       }
 
-      return line == null ? new String(buffer, start, length) : line.append(buffer, start, length).toString();
+      // The line goes on past what has been read so far
+      if (line == null)
+        line = new StringBuilder(length * 2);
+      line.append(buffer, start, length);
+      position = end;
     }
+  }
+
+  private String complete(final StringBuilder line, final int start, final int length) {
+    return line == null ? new String(buffer, start, length) : line.append(buffer, start, length).toString();
   }
 
   @Override
