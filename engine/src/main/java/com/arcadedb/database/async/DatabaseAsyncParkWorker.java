@@ -95,7 +95,13 @@ public class DatabaseAsyncParkWorker extends DatabaseAsyncAbstractTask {
       if (database.isTransactionActive())
         database.rollback();
     } finally {
-      signalParked();
+      try {
+        // #15856: BEFORE THE WORKER COUNTS AS PARKED, OR WHAT THIS COMMIT OWES THE OTHER WORKERS WOULD WAIT FOR THE RELEASE
+        async.handOffIncomingEdges();
+        async.flushBatchBeforeTask();
+      } finally {
+        signalParked();
+      }
     }
 
     try {

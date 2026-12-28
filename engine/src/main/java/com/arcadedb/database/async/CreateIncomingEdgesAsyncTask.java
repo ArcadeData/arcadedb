@@ -20,17 +20,24 @@ package com.arcadedb.database.async;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionRetryPolicy;
-import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.EdgeLinkedList;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.utility.Pair;
 import com.arcadedb.utility.RetryBackoff;
 
-import java.util.Arrays;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.logging.Level;
 
 /**
@@ -42,7 +49,7 @@ import java.util.logging.Level;
  * worker nor a callback can roll them back. An edge that cannot be wired costs the others nothing.
  */
 class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
-  /** Failures in a row, other than a destination that is gone, after which the rest of the group is given up: the database is refusing. */
+  /** Failures in a row, other than a destination that is gone, after which the next edges get one attempt each: the database is refusing. */
   private static final int MAX_FAILURES_IN_A_ROW = 3;
 
   /** @param rootEpoch the one of the task that created the edge, for what its callback schedules */
@@ -69,49 +76,48 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
   public void execute(final DatabaseAsyncExecutorImpl.AsyncThread async, final DatabaseInternal database) {
     async.flushBatchBeforeTask();
 
-    final boolean[] missing = connect(database, 0, edges.size()) == null ? null : connectOneByOne(async, database);
+    final boolean[] skipped = new boolean[edges.size()];
+    if (connect(database, 0, edges.size(), skipped, true) != null)
+      connectOneByOne(async, database, skipped);
 
     // AFTER ALL OF THEM ARE WIRED: WHAT A CALLBACK WRITES STAYS IN THE OPEN BATCH, WHICH THE WIRING MUST NOT RUN INSIDE
-    for (int i = 0; i < edges.size(); ++i)
-      if (missing == null || !missing[i])
+    for (int i = 0; i < skipped.length; ++i)
+      if (!skipped[i])
         report(async, database, edges.get(i));
   }
 
-  /** Answers which edges could not be wired. */
-  private boolean[] connectOneByOne(final DatabaseAsyncExecutorImpl.AsyncThread async, final DatabaseInternal database) {
-    final boolean[] missing = new boolean[edges.size()];
+  int size() {
+    return edges.size();
+  }
+
+  /** Flags in {@code skipped} the edges that could not be wired, too. */
+  private void connectOneByOne(final DatabaseAsyncExecutorImpl.AsyncThread async, final DatabaseInternal database,
+      final boolean[] skipped) {
     int unlisted = 0;
     int failuresInARow = 0;
     Exception last = null;
-    for (int i = 0; i < edges.size(); ++i) {
+    for (int i = 0; i < skipped.length; ++i) {
       final Edge edge = edges.get(i).edge;
-      final Exception failure = connect(database, i, i + 1);
+      final Exception failure = connect(database, i, i + 1, skipped, failuresInARow < MAX_FAILURES_IN_A_ROW);
       if (failure == null) {
         failuresInARow = 0;
         continue;
       }
 
-      missing[i] = true;
+      skipped[i] = true;
       async.onError(failure);
       if (failure instanceof RecordNotFoundException && !database.existsRecord(edge.getIn()) && delete(database, edge))
         continue;
 
       last = failure;
       ++unlisted;
-      final int left = edges.size() - i - 1;
-      if (++failuresInARow >= MAX_FAILURES_IN_A_ROW && left > 0) {
-        unlisted += left;
-        Arrays.fill(missing, i + 1, missing.length, true);
-        async.onError(new DatabaseOperationException("Error on adding " + left + " edges to the incoming edges of their vertices", failure));
-        break;
-      }
+      ++failuresInARow;
     }
 
     if (unlisted > 0)
       LogManager.instance().log(this, Level.WARNING,
           "%d of %d asynchronously created edges are stored but missing from the incoming edges of their vertices: run CHECK DATABASE", last,
-          unlisted, edges.size());
-    return missing;
+          unlisted, skipped.length);
   }
 
   /**
@@ -129,17 +135,24 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
     }
   }
 
-  /** Wires the edges in {@code [from, to)} in one transaction. Answers why it could not, {@code null} once they are committed. */
-  private Exception connect(final DatabaseInternal database, final int from, final int to) {
+  /**
+   * Wires the edges in {@code [from, to)} in one transaction, and flags in {@code skipped} those deleted since their commit. Answers why
+   * it could not, {@code null} once they are committed.
+   */
+  private Exception connect(final DatabaseInternal database, final int from, final int to, final boolean[] skipped, final boolean retries) {
     final ContextConfiguration configuration = database.getConfiguration();
     final TransactionRetryPolicy retryPolicy = TransactionRetryPolicy.onThisNode();
-    final int lastRetry = Math.max(0, configuration.getValueAsInteger(GlobalConfiguration.TX_RETRIES));
+    final int lastRetry = retries ? Math.max(0, configuration.getValueAsInteger(GlobalConfiguration.TX_RETRIES)) : 0;
 
     for (int retry = 0; ; ++retry) {
       try {
         database.begin();
+        findDeleted(database, from, to, skipped);
         for (int i = from; i < to; ++i)
-          connect(database, edges.get(i).edge);
+          if (!skipped[i]) {
+            final Edge edge = edges.get(i).edge;
+            database.getGraphEngine().connectIncomingEdge(edge.getIn(), edge.getOut(), edge.getIdentity());
+          }
         database.commit();
         return null;
       } catch (final Exception e) {
@@ -153,22 +166,75 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
     }
   }
 
-  private static void connect(final DatabaseInternal database, final Edge edge) {
-    if (isStillThere(database, edge))
-      database.getGraphEngine().connectIncomingEdge(edge.getIn(), edge.getOut(), edge.getIdentity());
+  /** The edges are committed, so anybody may have deleted one since. */
+  private void findDeleted(final DatabaseInternal database, final int from, final int to, final boolean[] skipped) {
+    // LIGHTWEIGHT EDGES BY SOURCE AND BUCKET (THE RID WITH A NEGATIVE POSITION): POSITIONS IN THE GROUP BY DESTINATION
+    Map<RID, Map<RID, List<Integer>>> lightweight = null;
+    for (int i = from; i < to; ++i) {
+      final Edge edge = edges.get(i).edge;
+      if (edge.getIdentity().getPosition() >= 0)
+        skipped[i] = !isStored(database, edge);
+      else {
+        skipped[i] = true;
+        if (lightweight == null)
+          lightweight = new HashMap<>();
+        lightweight.computeIfAbsent(edge.getOut(), k -> new HashMap<>()).computeIfAbsent(edge.getIn(), k -> new ArrayList<>()).add(i);
+      }
+    }
+
+    if (lightweight != null)
+      for (final Map.Entry<RID, Map<RID, List<Integer>>> entry : lightweight.entrySet())
+        findStoredLightweight(database, entry.getKey(), entry.getValue(), skipped);
   }
 
-  /** The edge is committed, so anybody may have deleted it since, and its RID may be another edge's by now. */
-  private static boolean isStillThere(final DatabaseInternal database, final Edge edge) {
+  /** Read from the bucket and not with a lookup, which calls the read listeners: one that hides the edge would pass for a delete. */
+  private static boolean isStored(final DatabaseInternal database, final Edge edge) {
     final RID rid = edge.getIdentity();
-    if (rid.getPosition() < 0)
-      // A LIGHTWEIGHT EDGE HAS NO RECORD TO ASK
-      return true;
     try {
-      final Edge stored = database.lookupByRID(rid, true).asEdge();
-      return stored.getOut().equals(edge.getOut()) && stored.getIn().equals(edge.getIn());
+      final Binary content = database.getSchema().getBucketById(rid.getBucketId()).getRecord(rid);
+      // THE RID MAY BE ANOTHER EDGE'S BY NOW
+      return database.getRecordFactory().newImmutableRecord(database, edge.getType(), rid, content, null) instanceof Edge stored
+          && stored.getOut().equals(edge.getOut()) && stored.getIn().equals(edge.getIn());
     } catch (final RecordNotFoundException e) {
       return false;
+    }
+  }
+
+  /**
+   * A lightweight edge has no record: it is there as long as its source lists it. One walk for all the edges of a source, from the newest
+   * entry until the last of them is found, so it does not depend on the degree of the vertex unless one was deleted.
+   */
+  private void findStoredLightweight(final DatabaseInternal database, final RID source, final Map<RID, List<Integer>> byDestination,
+      final boolean[] skipped) {
+    final EdgeLinkedList outgoing;
+    try {
+      outgoing = database.getGraphEngine().getEdgeHeadChunk((VertexInternal) database.lookupByRID(source, true), Vertex.DIRECTION.OUT);
+    } catch (final RecordNotFoundException e) {
+      if (database.existsRecord(source))
+        throw e;
+      return;
+    }
+    if (outgoing == null)
+      return;
+
+    int left = 0;
+    for (final List<Integer> positions : byDestination.values())
+      left += positions.size();
+
+    final Iterator<Pair<RID, RID>> entries = outgoing.entryIterator();
+    while (left > 0 && entries.hasNext()) {
+      final Pair<RID, RID> entry = entries.next();
+      if (entry.getFirst().getPosition() >= 0)
+        continue;
+      final List<Integer> positions = byDestination.get(entry.getSecond());
+      if (positions != null)
+        for (final Integer position : positions)
+          if (skipped[position] && edges.get(position).edge.getIdentity().getBucketId() == entry.getFirst().getBucketId()) {
+            // ONE ENTRY STANDS FOR ONE EDGE: TWINS ARE STORED ONCE EACH
+            skipped[position] = false;
+            --left;
+            break;
+          }
     }
   }
 
@@ -180,7 +246,8 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
       database.begin();
     try {
       async.runAsDescendantOf(incoming.rootEpoch, () -> incoming.callback.call(incoming.edge, false, false));
-    } catch (final Exception e) {
+    } catch (final Throwable e) {
+      // AN ERROR TOO: THE EDGES AFTER THIS ONE ARE STILL TO BE REPORTED
       async.onError(e);
       if (database.isTransactionActive())
         database.rollback();

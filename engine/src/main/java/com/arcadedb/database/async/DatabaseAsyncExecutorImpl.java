@@ -267,6 +267,12 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
 
   // #15856: the transaction attachment listing the edges of the open batch whose IN side another worker owns
   private static final String PENDING_INCOMING_EDGES = "async.pendingIncomingEdges";
+  // #15856: how many groups of incoming edges a worker runs before its queue gets a turn, and how many tasks that turn is
+  private static final int MAX_INCOMING_GROUPS_IN_A_ROW = 16;
+  private static final int QUEUE_TURN_TASKS             = 256;
+  // #15856: the incoming edges waiting on one worker beyond which those that hand them over slow down, by this much per task
+  private static final int MAX_INCOMING_EDGES_BACKLOG   = 65_536;
+  private static final int BACKLOG_WAIT_MS              = 50;
 
   // SPECIAL TASKS
   /** Does nothing: wakes up a worker that waits on its empty queue, for it to look at {@link AsyncThread#incomingEdges}. */
@@ -425,6 +431,12 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
      * workers had nothing to do, which halved the throughput. At most one entry per committed batch of each worker.
      */
     private final    Queue<CreateIncomingEdgesAsyncTask> incomingEdges = new ConcurrentLinkedQueue<>();
+    /** How many edges the groups in {@link #incomingEdges} hold. */
+    private final    AtomicInteger              incomingEdgesBacklog     = new AtomicInteger();
+    /** The last worker this one handed edges to that was over {@link #MAX_INCOMING_EDGES_BACKLOG}. Thread-confined, as the next two. */
+    private          AsyncThread                overloadedDestination    = null;
+    private          int                        incomingInARow           = 0;
+    private          int                        queueTurn                = 0;
 
     /** Has the IN side of {@code edge} wired once the open batch, which created the edge, has committed; never if it rolls back. */
     private void wireIncomingSideAfterCommit(final Edge edge, final NewEdgeCallback callback) {
@@ -446,7 +458,7 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
      * the middle of the batch, and before a task is told it completed: a {@link #waitCompletion(long)} released by it has to find these
      * cascades counted.
      */
-    private void handOffIncomingEdges() {
+    void handOffIncomingEdges() {
       while (!committedIncomingEdges.isEmpty()) {
         final List<CreateIncomingEdgesAsyncTask.IncomingEdge> committed = committedIncomingEdges;
         committedIncomingEdges = new ArrayList<>();
@@ -478,10 +490,16 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
 
     /** Answers {@code false} when {@code target} is leaving the pool and did not take the task. */
     private boolean handOff(final AsyncThread target, final CreateIncomingEdgesAsyncTask task) {
+      // COUNTED BEFORE THE ADD, FOR THE COUNTER NEVER TO GO BELOW ZERO
+      final int backlog = target.incomingEdgesBacklog.addAndGet(task.size());
       target.incomingEdges.add(task);
       // CHECKED AFTER THE ADD: THE FLAG IS SET BEFORE THE WORKER TAKES ITS LAST LOOK AT THE LIST, SO EITHER IT FINDS THE TASK OR THIS DOES
-      if ((target.shutdown || target.forceShutdown || !target.isAlive()) && target.incomingEdges.remove(task))
+      if ((target.shutdown || target.forceShutdown || !target.isAlive()) && target.incomingEdges.remove(task)) {
+        target.incomingEdgesBacklog.addAndGet(-task.size());
         return false;
+      }
+      if (backlog > MAX_INCOMING_EDGES_BACKLOG)
+        overloadedDestination = target;
       if (target.queue.isEmpty())
         target.queue.offer(WAKE_UP);
       counterScheduledTasks.incrementAndGet();
@@ -491,6 +509,8 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
 
     /** Runs {@code task} on this worker, between two tasks. What its callbacks wrote stays in the open batch. */
     private void runHere(final CreateIncomingEdgesAsyncTask task) {
+      // THE IDLE FLUSH GETS HERE WITH NO TASK RUNNING
+      final boolean wasExecuting = executingTask.getAndSet(true);
       try {
         task.execute(this, database);
         if (database.isTransactionActive())
@@ -499,6 +519,8 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
         onError(e);
         if (database.isTransactionActive())
           database.rollback();
+      } finally {
+        executingTask.set(wasExecuting);
       }
     }
 
@@ -662,6 +684,74 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
       }
     }
 
+    /**
+     * The incoming edges first (#15856), but not for ever: the other workers can add them as fast as this one wires them, and a
+     * {@link #waitCompletion(long)} marker waits in {@link #queue}. The queue gets its turn in runs of tasks, not one at a time, because
+     * every group of incoming edges closes the open batch.
+     */
+    private DatabaseAsyncTask nextWithoutWaiting() throws InterruptedException {
+      if (queueTurn == 0) {
+        final DatabaseAsyncTask incoming = pollIncomingEdges();
+        if (incoming != null) {
+          if (++incomingInARow >= MAX_INCOMING_GROUPS_IN_A_ROW) {
+            incomingInARow = 0;
+            queueTurn = QUEUE_TURN_TASKS;
+          }
+          return incoming;
+        }
+        incomingInARow = 0;
+        waitForBacklogOfDestination();
+      } else
+        --queueTurn;
+
+      final DatabaseAsyncTask message = helpDeferredTasks.isEmpty() ? queue.poll() : helpDeferredTasks.pollFirst();
+      if (message != null)
+        return message;
+
+      queueTurn = 0;
+      return pollIncomingEdges();
+    }
+
+    /**
+     * Runs the groups of incoming edges that are here now, before a task that stands for everything scheduled before it: they are not in
+     * {@link #queue}, so their order with it is not kept otherwise. Those that come meanwhile are not waited for, or it might never end.
+     */
+    private void runIncomingEdgesHandedOver() {
+      for (int left = incomingEdges.size(); left > 0 && !forceShutdown; --left) {
+        final DatabaseAsyncTask incoming = pollIncomingEdges();
+        if (incoming == null)
+          break;
+        try {
+          executeTask(incoming);
+        } catch (final Throwable e) {
+          // THE CALLER HOLDS A TASK SOMEBODY WAITS FOR
+          LogManager.instance().log(this, Level.SEVERE, "Error on executing asynchronous operation (asyncThread=%s)", e, getName());
+        }
+      }
+    }
+
+    private CreateIncomingEdgesAsyncTask pollIncomingEdges() {
+      final CreateIncomingEdgesAsyncTask incoming = incomingEdges.poll();
+      if (incoming != null)
+        incomingEdgesBacklog.addAndGet(-incoming.size());
+      return incoming;
+    }
+
+    /**
+     * Slows this worker down while one it handed edges to is far behind, or the backlog, which no queue bounds, would grow with the load.
+     * Never for long, and with its own incoming edges served first: the other worker can be waiting for this one.
+     */
+    private void waitForBacklogOfDestination() throws InterruptedException {
+      final AsyncThread target = overloadedDestination;
+      if (target == null)
+        return;
+      for (int i = 0; i < BACKLOG_WAIT_MS && target.incomingEdgesBacklog.get() > MAX_INCOMING_EDGES_BACKLOG && target.isAlive()
+          && incomingEdges.isEmpty() && !shutdown && !forceShutdown; ++i)
+        Thread.sleep(1);
+      if (target.incomingEdgesBacklog.get() <= MAX_INCOMING_EDGES_BACKLOG || !target.isAlive())
+        overloadedDestination = null;
+    }
+
     private void runLoop() {
       DatabaseContext.INSTANCE.init(database);
 
@@ -683,12 +773,14 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
         try {
           // TASKS PARKED BY THE HELP-WHILE-WAITING PATH RUN FIRST, IN POLL ORDER, NOW THAT THE TASK
           // THAT WAS SUSPENDED WHILE THEY WERE POLLED HAS FULLY UNWOUND (SEE offerHelping)
-          DatabaseAsyncTask message = incomingEdges.poll();
+          DatabaseAsyncTask message = nextWithoutWaiting();
           if (message == null)
-            message = helpDeferredTasks.isEmpty() ? queue.poll(IDLE_BATCH_FLUSH_MS, TimeUnit.MILLISECONDS) : helpDeferredTasks.pollFirst();
+            message = queue.poll(IDLE_BATCH_FLUSH_MS, TimeUnit.MILLISECONDS);
           if (message != null) {
             if (message == FORCE_EXIT)
               break;
+            if (message instanceof DatabaseAsyncCompletion || message instanceof DatabaseAsyncParkWorker)
+              runIncomingEdgesHandedOver();
             executeTask(message);
           } else if (shutdown)
             break;
@@ -1285,7 +1377,7 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
 
     private void drainQueueNotifyingWaiters() {
       CreateIncomingEdgesAsyncTask incoming;
-      while ((incoming = incomingEdges.poll()) != null)
+      while ((incoming = pollIncomingEdges()) != null)
         if (database.isOpen()) {
           // THE EDGES ARE COMMITTED ALREADY (#15856): DROPPED, THEY WOULD STAY WITHOUT THEIR IN SIDE
           runHere(incoming);
