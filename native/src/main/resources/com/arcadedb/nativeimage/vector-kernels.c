@@ -187,7 +187,8 @@ static int detect_width(void) {
 static int vector_width(void) {
 #ifdef _MSC_VER
   static volatile long cached;
-  long width = _InterlockedCompareExchange(&cached, 0, 0);
+  /* An aligned 32-bit read is atomic on x64. Keep locked operations off the hot path. */
+  long width = cached;
   if (!width) {
     width = detect_width();
     _InterlockedExchange(&cached, width);

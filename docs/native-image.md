@@ -569,7 +569,8 @@ cosine, and squared Euclidean distance) are written in C: `native/src/main/resou
 `VectorKernelsFeature` compiles that file while the image is built with the C compiler native-image links with.
 The amd64 `compatibility` and `x86-64-v3` builds link the image's baseline code and versions for AVX2 with FMA and AVX-512.
 On the first distance calculation, the process checks the CPU features and the register state enabled by the OS.
-It selects the widest supported version and caches the choice. This does not lower the CPU requirements of the executable.
+It caches the widest version enabled at that point. On Intel Macs with lazy AVX-512 state activation this can select AVX2
+even on AVX-512 hardware. This does not lower the CPU requirements of the executable.
 Use the compatibility archive on an older x86-64 host. ARM64 and custom targets keep their build-time settings.
 
 There is no library to ship or to load, so it also works in the fully static `linux/amd64`
