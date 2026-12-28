@@ -98,13 +98,14 @@ public class BindPath extends AbstractPhysicalOperator {
   @Override
   public ResultSet execute(final CommandContext context, final int nRecords) {
     final ResultSet input = child.execute(context, nRecords);
+    final boolean ownRows = handsOnRowsOfItsOwn(child);
     return new ResultSet() {
       private Result nextRow;
 
       @Override
       public boolean hasNext() {
         while (nextRow == null && input.hasNext())
-          nextRow = bind(input.next());
+          nextRow = bind(input.next(), ownRows);
         return nextRow != null;
       }
 
@@ -124,9 +125,20 @@ public class BindPath extends AbstractPhysicalOperator {
     };
   }
 
+  /**
+   * Whether the rows of {@code operator} are made for whoever reads them, and nobody else holds one: an expansion makes one per match. The
+   * paths are then put in the row itself, which would otherwise be copied a second time.
+   */
+  private static boolean handsOnRowsOfItsOwn(final PhysicalOperator operator) {
+    PhysicalOperator maker = operator;
+    while (maker instanceof FilterOperator)
+      maker = maker.getChild();
+    return maker instanceof ExpandAll || maker instanceof ExpandInto || maker instanceof VarLengthExpand || maker instanceof SeekOrWalkExpand;
+  }
+
   /** The row with its paths, or null when one of them is no match. */
-  private Result bind(final Result row) {
-    final ResultInternal result = ResultInternal.copyBindings(row, paths.length);
+  private Result bind(final Result row, final boolean ownRow) {
+    final ResultInternal result = ownRow && row instanceof ResultInternal own ? own : ResultInternal.copyBindings(row, paths.length);
     for (final Assembly assembly : paths) {
       final TraversalPath path = assembly.from(row);
       if (assembly.acyclic && AcyclicPathCheckStep.repeatsAVertex(path))
