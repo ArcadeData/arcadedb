@@ -20,6 +20,7 @@ package com.arcadedb.server.http;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.QueryHeapTracker;
 import com.arcadedb.serializer.json.JSONHeapEstimator;
@@ -41,7 +42,7 @@ public final class JsonHeapReservation {
    * @return the tracker holding the reservation, to close when the parsed form is no longer used, or {@code null} when the text
    *     is too small to be counted
    *
-   * @throws com.arcadedb.exception.QueryHeapBudgetExceededException when what else is running leaves no room for it now
+   * @throws QueryHeapBudgetExceededException when what else is running leaves no room for it now
    * @throws RequestBodyTooLargeException                            when it does not fit the budget even alone
    */
   public static QueryHeapTracker reserve(final String json) {
@@ -55,7 +56,7 @@ public final class JsonHeapReservation {
   /**
    * Charges {@code tracker} with {@code bytes} of a parsed JSON text, nothing when the budget is disabled.
    *
-   * @throws com.arcadedb.exception.QueryHeapBudgetExceededException when what else is running leaves no room for it now
+   * @throws QueryHeapBudgetExceededException when what else is running leaves no room for it now
    * @throws RequestBodyTooLargeException                            when the tracker would hold more than the whole budget
    */
   public static void charge(final QueryHeapTracker tracker, final long bytes) {

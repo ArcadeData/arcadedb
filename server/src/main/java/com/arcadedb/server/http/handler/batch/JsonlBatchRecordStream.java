@@ -80,14 +80,14 @@ public class JsonlBatchRecordStream implements BatchRecordStream {
   private static final String DOUBLE_MARKER = "$double";
   private static final String FLOAT_MARKER  = "$float";
 
-  private final BufferedReader reader;
-  private final BatchRecord    record;
-  private       int            lineNumber;
-  private       long           linesSkipped;
-  private       boolean        ready;
-  // The heap reserved for the large lines, created at the first one. The charge of the current line is kept apart, because the
-  // record of it can still be held when the earlier ones are written
+  private final BufferedReader   reader;
+  private final BatchRecord      record;
+  private       int              lineNumber;
+  private       long             linesSkipped;
+  private       boolean          ready;
+  // The heap reserved for the large lines, created at the first one
   private       QueryHeapTracker heap;
+  // Kept apart from the earlier ones: the record of the current line can still be held when those are written
   private       long             currentCharge;
   private       long             earlierCharge;
 

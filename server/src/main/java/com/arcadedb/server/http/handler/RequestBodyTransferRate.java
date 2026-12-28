@@ -33,11 +33,14 @@ import java.util.concurrent.TimeUnit;
  * The minimum average rate a request body has to arrive at: after a grace time of {@code arcadedb.network.socketTimeout} spent
  * waiting for the client, {@link #MIN_BYTES_PER_SECOND} on average. Only the time spent inside a read counts, so what the
  * server does between two reads is never charged to the client. One instance per body, used by the thread reading it.
+ * <p>
+ * The rate is the average over what was received so far, so a body that arrived fast can then pause: for as long as its
+ * average stays above the minimum, the only bound on a pause is the socket timeout.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
 final class RequestBodyTransferRate {
-  static final         long                  MIN_BYTES_PER_SECOND = 16 * 1024;
+  static final         long                   MIN_BYTES_PER_SECOND = 16 * 1024;
   private static final long                  DEFAULT_GRACE_MS     = 30_000;
   private static final AttachmentKey<Boolean> TOO_SLOW            = AttachmentKey.create(Boolean.class);
 

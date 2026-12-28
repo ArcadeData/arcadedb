@@ -18,14 +18,12 @@
  */
 package com.arcadedb.server.http.handler;
 
-import com.arcadedb.server.http.RequestBodyTooSlowException;
-import com.arcadedb.server.http.RequestBodyTooLargeException;
-import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.QueryAdmissionException;
+import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TransactionOutcomeUnknownException;
@@ -46,6 +44,8 @@ import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.HttpSession;
 import com.arcadedb.server.http.HttpSessionException;
 import com.arcadedb.server.http.HttpSessionManager;
+import com.arcadedb.server.http.RequestBodyTooLargeException;
+import com.arcadedb.server.http.RequestBodyTooSlowException;
 import com.arcadedb.server.http.handler.batch.BatchRecord;
 import com.arcadedb.server.http.handler.batch.BatchRecordStream;
 import com.arcadedb.server.http.handler.batch.CsvBatchRecordStream;
@@ -2316,6 +2316,19 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
   }
 
   /**
+   * The answer of a forwarded body this node cut for its rate, or {@code null} when it did not. The leader may have written what
+   * it received, which the answer has to say.
+   */
+  static ExecutionResponse answerIfCutForRate(final CountingInputStream body) {
+    if (body.refusedByThisNode() instanceof RequestBodyTooSlowException tooSlow)
+      return new ExecutionResponse(408, new JSONObject()
+          .put("error", tooSlow.getMessage() + ". The batch may have been applied in part, check before sending it again")
+          .put("exception", tooSlow.getClass().getName())
+          .toString());
+    return null;
+  }
+
+  /**
    * Answers a forwarded body that this node cut off mid-relay for its rate, and rethrows the refusal of one that this node's own
    * cap cut off (issue #8161), so
    * sendMappedErrorResponse answers the same 413 the leader would rather than a leader-blaming 503/504. The stream
@@ -2324,12 +2337,9 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
    */
   private ExecutionResponse answerIfRefused(final CountingInputStream body, final String databaseName)
       throws RequestTooBigException {
-    // Cut for its rate: the leader may have written what it received, which the answer has to say
-    if (body.refusedByThisNode() instanceof RequestBodyTooSlowException tooSlow)
-      return new ExecutionResponse(408, new JSONObject()
-          .put("error", tooSlow.getMessage() + ". The batch may have been applied in part, check before sending it again")
-          .put("exception", tooSlow.getClass().getName())
-          .toString());
+    final ExecutionResponse tooSlow = answerIfCutForRate(body);
+    if (tooSlow != null)
+      return tooSlow;
     final RequestTooBigException tooBig = body.refusedOverCap();
     if (tooBig == null)
       return null;

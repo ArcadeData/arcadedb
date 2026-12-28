@@ -22,7 +22,7 @@ package com.arcadedb.serializer.json;
  * Estimates the heap the tree of a JSON text takes once parsed by {@link JSONObject} or {@link JSONArray}, with one pass over the
  * text and no allocation. The parser is lenient, so the pass reads what the lenient grammar reads: single quoted and unquoted
  * names and values, the three kinds of comments, {@code ;} as a separator, {@code =} and {@code =>} between a name and its value,
- * and the {@code null} of a missing array item. The result is an estimate, meant to err on the high side.
+ * and the {@code null} of a missing array item. The result is an estimate from the size of each kind of node, not an exact measure.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
