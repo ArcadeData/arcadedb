@@ -54,6 +54,7 @@ import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ErrorCategory;
+import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.RecordVetoedException;
@@ -69,7 +70,10 @@ import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.RunningQueryRegistry;
 import com.arcadedb.query.facet.FacetResults;
 import com.arcadedb.query.sql.executor.CommandTimeoutOverride;
+import com.arcadedb.query.sql.executor.HeapEstimator;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
+import com.arcadedb.query.sql.executor.QueryHeapBudget;
+import com.arcadedb.query.sql.executor.QueryHeapTracker;
 import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -81,6 +85,7 @@ import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.security.SecurityManager;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.server.ArcadeDBServer;
@@ -196,6 +201,20 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * entry on a replicated database.
    */
   private static final int GRAPH_BATCH_MAX_VERTEX_BUFFER = 1_000_000;
+
+  /**
+   * The approximate heap the records a graph batch load buffers may take before they are written, for the vertices waiting here and
+   * for the properties of the edges waiting in the {@link GraphBatch}. A buffer is flushed when it reaches either this or its number
+   * of records. Well above what a default buffer of ordinary records takes, so only a load of large records commits in smaller
+   * units. It bounds a buffer, not a record: a larger record is flushed on its own.
+   */
+  static final long GRAPH_BATCH_MAX_BUFFER_BYTES = 32L * 1024 * 1024;
+
+  /** The longest {@code temp_id} a vertex may declare, in characters: every one of them is kept until the load ends. */
+  static final int GRAPH_BATCH_MAX_TEMP_ID_LENGTH = 4 * 1024;
+
+  /** What a {@code temp_id} takes beside its text while the load keeps it: the entry of the map and the RID. */
+  private static final int GRAPH_BATCH_TEMP_ID_ENTRY_BYTES = HeapEstimator.HASH_ENTRY_BYTES + 24;
 
   // Transaction management - now stores TransactionContext with executor for thread affinity
   private final Map<String, TransactionContext> activeTransactions = new ConcurrentHashMap<>();
@@ -3923,6 +3942,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final Set<String> bufferedTempIds = new HashSet<>();
     final String[] currentType = { null };
     final long[] counts = new long[2]; // [0]=vertices, [1]=edges
+    // The approximate heap of what is buffered and not flushed yet, see GRAPH_BATCH_MAX_BUFFER_BYTES
+    final long[] bufferedBytes = new long[2]; // [0]=vertices, [1]=properties of the edges
+    // The temp_ids of the flushed vertices are kept until the end of the load: charged to the budget the buffers of the queries
+    // share, and given back with the entry of the load, on every path that ends it. Null when the budget is disabled
+    final QueryHeapTracker tempIdHeap = QueryHeapBudget.isEnabled() ? new QueryHeapTracker() : null;
     final boolean[] inEdgePhase = { false };
     // Resolved from the first chunk's options, then fixed for the whole stream.
     final int[] vertexBatchSize = { GRAPH_BATCH_VERTEX_BUFFER };
@@ -3932,6 +3956,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
     // Issue #9875: listed by "list queries" from the first chunk to the end of the stream, and stopped by "terminate query"
     final StreamingLoadEntry entry = new StreamingLoadEntry(runningQueries(), "GraphBatchLoad");
+    // The load is over: idempotent, as every callback that may be the last one of the call runs it
+    final Runnable endOfLoad = () -> {
+      if (tempIdHeap != null)
+        tempIdHeap.close();
+      entry.close();
+    };
     // Ends a terminated load: the batch is dropped like after any other failure - what it flushed stays committed and is
     // finished into whole edges by abandon() (issue #13163), the trailers say how much - and the entry goes. Idempotent:
     // whatever runs it next finds no batch left, and the synchronized observer drops a second terminal call. Runs on a
@@ -3944,7 +3974,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         abandonAsStreamUser(abandoned, dbRef.get(), principal[0], streamUser[0]);
         out.onError(terminatedLoadError(entry, abandoned, counts, tempIdMap, startedAt, conceal));
       } finally {
-        entry.close();
+        endOfLoad.run();
       }
     };
 
@@ -3962,7 +3992,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     setOnCloseHandler(call, () -> {
       if (entry.isTerminated())
         endTerminated.run();
-      entry.close();
+      endOfLoad.run();
     });
     call.request(1);
 
@@ -4013,6 +4043,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               return;
             }
 
+            // Before the batch is opened: the database runs one at a time
+            SecurityHelper.checkCreateOnAnyGraphType(db);
+
             dbRef.set(db);
             final GraphBatchOptions options = chunk.hasOptions() ? chunk.getOptions() : null;
             if (options != null) {
@@ -4029,8 +4062,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             }
             // Sized once the buffer is known, rather than at the default, so a load that asked for a different
             // one does not spend the start of the stream growing two lists it keeps for the whole load.
-            vertexPropsBatch.ensureCapacity(vertexBatchSize[0]);
-            vertexTempIds.ensureCapacity(vertexBatchSize[0]);
+            // The default at most: past it the lists grow with the vertices that arrive.
+            vertexPropsBatch.ensureCapacity(Math.min(vertexBatchSize[0], GRAPH_BATCH_VERTEX_BUFFER));
+            vertexTempIds.ensureCapacity(Math.min(vertexBatchSize[0], GRAPH_BATCH_VERTEX_BUFFER));
             final GraphBatch.Builder builder = db.batch();
             configureGraphBatchOptions(builder, options);
             try {
@@ -4075,11 +4109,22 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               // Flush remaining vertices on transition to edge phase
               if (!inEdgePhase[0]) {
                 if (!vertexPropsBatch.isEmpty())
-                  counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, bufferedTempIds, tempIdMap);
+                  counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, bufferedTempIds, tempIdMap,
+                      bufferedBytes, tempIdHeap);
                 inEdgePhase[0] = true;
               }
               processEdge(batch, rec, dbRef.get(), tempIdMap);
               counts[1]++;
+              if (batch.getBufferedEdgeCount() == 0)
+                // The edge filled the buffer of the batch, which flushed it
+                bufferedBytes[1] = 0L;
+              else if (!rec.getPropertiesMap().isEmpty()) {
+                bufferedBytes[1] += GrpcTypeConverter.heapSizeOf(rec.getPropertiesMap());
+                if (bufferedBytes[1] >= GRAPH_BATCH_MAX_BUFFER_BYTES) {
+                  batch.flushAll();
+                  bufferedBytes[1] = 0L;
+                }
+              }
             } else {
               if (inEdgePhase[0])
                 throw new IllegalArgumentException("Vertex record received after edges. All vertices must appear before edges");
@@ -4087,10 +4132,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               // Type change -> flush
               final String prevType = currentType[0];
               if (prevType != null && !prevType.equals(rec.getTypeName()))
-                counts[0] += flushVertexBatch(batch, prevType, vertexPropsBatch, vertexTempIds, bufferedTempIds, tempIdMap);
+                counts[0] += flushVertexBatch(batch, prevType, vertexPropsBatch, vertexTempIds, bufferedTempIds, tempIdMap,
+                    bufferedBytes, tempIdHeap);
               currentType[0] = rec.getTypeName();
 
               final String tempId = rec.getTempId().isEmpty() ? null : rec.getTempId();
+              if (tempId != null && tempId.length() > GRAPH_BATCH_MAX_TEMP_ID_LENGTH)
+                throw new IllegalArgumentException("Vertex record declares a temp_id of " + tempId.length()
+                    + " characters, the maximum is " + GRAPH_BATCH_MAX_TEMP_ID_LENGTH);
               // A temporary id names one vertex, as HTTP /batch refuses it (#11801): a second one took the id over, and the
               // edges that named it attached to the later vertex only (issue #14527). Refused before the vertex is buffered, so
               // it is never created: the flushed vertices are in tempIdMap, the buffered ones in bufferedTempIds
@@ -4101,9 +4150,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               final Object[] props = rec.getPropertiesMap().isEmpty() ? new Object[0] : toPropertyArray(rec.getPropertiesMap());
               vertexPropsBatch.add(props);
               vertexTempIds.add(tempId);
+              bufferedBytes[0] += 2 * HeapEstimator.REFERENCE_BYTES + HeapEstimator.OBJECT_BYTES
+                  + GrpcTypeConverter.heapSizeOf(rec.getPropertiesMap());
+              if (tempId != null)
+                bufferedBytes[0] += HeapEstimator.HASH_ENTRY_BYTES + GrpcTypeConverter.heapSizeOf(tempId);
 
-              if (vertexPropsBatch.size() >= vertexBatchSize[0])
-                counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, bufferedTempIds, tempIdMap);
+              if (vertexPropsBatch.size() >= vertexBatchSize[0] || bufferedBytes[0] >= GRAPH_BATCH_MAX_BUFFER_BYTES)
+                counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, bufferedTempIds, tempIdMap,
+                    bufferedBytes, tempIdHeap);
             }
           }
         } catch (final Exception e) {
@@ -4134,7 +4188,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           if (entry.isTerminated())
             endTerminated.run();
           else if (errorSent[0])
-            entry.close();
+            endOfLoad.run();
           if (!cancelled.get() && !errorSent[0])
             call.request(1);
         }
@@ -4147,7 +4201,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           endTerminated.run();
         else
           closeQuietly(batchRef.getAndSet(null), dbRef.get(), principal[0], streamUser[0]);
-        entry.close();
+        endOfLoad.run();
       }
 
       @Override
@@ -4158,7 +4212,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           // transport could not deliver). After a failed chunk there is no batch left and this drops nothing
           if (entry.isTerminated())
             endTerminated.run();
-          entry.close();
+          endOfLoad.run();
           return;
         }
         final StreamingLoadEntry.Bound bound = entry.enter();
@@ -4180,7 +4234,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
           // Flush remaining vertices
           if (!vertexPropsBatch.isEmpty())
-            counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, bufferedTempIds, tempIdMap);
+            counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, bufferedTempIds, tempIdMap,
+                bufferedBytes, tempIdHeap);
 
           // Close batch -> flushes edges, connects incoming edges
           batch.close();
@@ -4221,7 +4276,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           if (entry.isTerminated())
             endTerminated.run();
           // LAST: THE ENTRY LEAVING THE LIST IS THE PROOF THE WORK IS OVER
-          entry.close();
+          endOfLoad.run();
         }
       }
     };
@@ -5188,12 +5243,15 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   /**
    * Creates the buffered vertices and moves their temporary ids from {@code bufferedTempIds} to {@code tempIdMap}: from then on
    * an id is known by the map, which {@code graphBatchLoad} reads together with the buffered ids to refuse a temporary id that
-   * a second vertex declares (issue #14527).
+   * a second vertex declares (issue #14527). What the map takes is charged to {@code tempIdHeap} before the vertices are created,
+   * so a refusal writes none of them.
    */
   private int flushVertexBatch(final GraphBatch batch, final String typeName,
       final List<Object[]> propsBatch, final List<String> tempIds, final Set<String> bufferedTempIds,
-      final Map<String, RID> tempIdMap) {
+      final Map<String, RID> tempIdMap, final long[] bufferedBytes, final QueryHeapTracker tempIdHeap) {
     final int count = propsBatch.size();
+    if (tempIdHeap != null && !bufferedTempIds.isEmpty())
+      chargeTempIds(tempIdHeap, bufferedTempIds);
     final Object[][] propsArray = propsBatch.toArray(new Object[count][]);
     final RID[] rids = batch.createVertices(typeName, propsArray);
     for (int i = 0; i < count; i++) {
@@ -5204,7 +5262,21 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     propsBatch.clear();
     tempIds.clear();
     bufferedTempIds.clear();
+    bufferedBytes[0] = 0L;
     return count;
+  }
+
+  /** Charges what {@code tempIds} take in the map of the load, or ends the load with {@code RESOURCE_EXHAUSTED}. */
+  private static void chargeTempIds(final QueryHeapTracker heap, final Set<String> tempIds) {
+    long bytes = 0;
+    for (final String tempId : tempIds)
+      bytes += GRAPH_BATCH_TEMP_ID_ENTRY_BYTES + GrpcTypeConverter.heapSizeOf(tempId);
+    try {
+      heap.charge(bytes, "mapping of the temp_ids of a graph batch load");
+    } catch (final HeapLimitExceededException e) {
+      // The map alone is larger than the budget: no retry can help, unlike when the other queries hold most of it
+      throw Status.RESOURCE_EXHAUSTED.withDescription("graphBatchLoad: " + e.getMessage()).withCause(e).asRuntimeException();
+    }
   }
 
   private void processEdge(final GraphBatch batch, final GraphBatchRecord rec, final Database db,
