@@ -3731,7 +3731,7 @@ public class PostgresNetworkExecutor extends Thread {
    * hold it all in memory. The rows a live cursor sends are batched up to the same size.
    */
   private static final int    COPY_FLUSH_THRESHOLD  = 64 * 1024;
-  /** The most bytes of a batch of rows handed to the channel at once. */
+  /** The most bytes of a batch of rows handed to the channel at once, or fewer when the channel accepts fewer. */
   private static final int    MAX_BATCH_WRITE       = 1024 * 1024;
   /** The buffer the text rows of a COPY are encoded in, which a longer row replaces with a larger one. */
   private static final int    COPY_ENCODE_BUFFER    = 4 * 1024;
@@ -3816,11 +3816,13 @@ public class PostgresNetworkExecutor extends Thread {
           // In parts: the channel limits the length of one write, which a batch with a large row in it may exceed
           final ByteBuffer bytes = out.getByteBuffer();
           final int length = bytes.limit();
-          if (length <= MAX_BATCH_WRITE)
+          final int part = Math.max(1, Math.min(MAX_BATCH_WRITE,
+              server.getConfiguration().getValueAsInteger(GlobalConfiguration.HA_REPLICATION_CHUNK_MAXSIZE)));
+          if (length <= part)
             channel.writeBuffer(bytes);
           else
-            for (int offset = 0; offset < length; offset += MAX_BATCH_WRITE) {
-              channel.writeBuffer(bytes.slice(offset, Math.min(MAX_BATCH_WRITE, length - offset)));
+            for (int offset = 0; offset < length; offset += part) {
+              channel.writeBuffer(bytes.slice(offset, Math.min(part, length - offset)));
               mark += 2;
               writeMark = mark;
             }

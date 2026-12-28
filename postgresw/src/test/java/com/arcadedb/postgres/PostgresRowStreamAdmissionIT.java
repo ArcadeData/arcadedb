@@ -157,19 +157,26 @@ class PostgresRowStreamAdmissionIT extends PostgresWireProtocolTestBase {
   /** The first row is short enough to share its batch with the second one, which is close to the longest write a channel accepts. */
   @Test
   void aBatchLongerThanOneWriteOfTheChannelArrivesWhole() throws Exception {
-    final int limit = (Integer) GlobalConfiguration.HA_REPLICATION_CHUNK_MAXSIZE.getDefValue();
+    for (final int limit : new int[] { (Integer) GlobalConfiguration.HA_REPLICATION_CHUNK_MAXSIZE.getDefValue(), 128 * 1024 })
+      assertBatchArrivesWhole(limit);
+  }
+
+  private void assertBatchArrivesWhole(final int limit) throws Exception {
+    // Read by each connection when it opens
+    getServer(0).getConfiguration().setValue(GlobalConfiguration.HA_REPLICATION_CHUNK_MAXSIZE, limit);
+    final String type = "RowStreamLarge" + limit;
     final Database database = getServerDatabase(0, getDatabaseName());
-    database.getSchema().createDocumentType("RowStreamLarge").createProperty("text", Type.STRING);
+    database.getSchema().createDocumentType(type).createProperty("text", Type.STRING);
     database.transaction(() -> {
-      database.newDocument("RowStreamLarge").set("text", "a".repeat(50_000)).save();
-      database.newDocument("RowStreamLarge").set("text", "b".repeat(limit - 10_000)).save();
+      database.newDocument(type).set("text", "a".repeat(50_000)).save();
+      database.newDocument(type).set("text", "b".repeat(limit - 10_000)).save();
     });
     for (final boolean copy : new boolean[] { true, false })
       try (final WireClient client = new WireClient()) {
         if (copy)
-          client.simpleQuery("COPY RowStreamLarge TO STDOUT");
+          client.simpleQuery("COPY " + type + " TO STDOUT");
         else
-          client.extendedQuery("SELECT text FROM RowStreamLarge", 0);
+          client.extendedQuery("SELECT text FROM " + type, 0);
         final Answer answer = client.readAnswer();
         assertThat(answer.error).as("copy=%s", copy).isNull();
         assertThat(copy ? answer.copyData : answer.dataRows).isEqualTo(2);
