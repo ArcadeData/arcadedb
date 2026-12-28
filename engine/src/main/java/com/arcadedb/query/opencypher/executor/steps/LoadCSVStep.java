@@ -65,8 +65,6 @@ public class LoadCSVStep extends AbstractExecutionStep {
   // Characters of source text after which a batch is handed on, however few rows it holds
   private static final int BATCH_TEXT_LENGTH = 4 * 1024 * 1024;
 
-  private static final char BYTE_ORDER_MARK = '﻿';
-
   private final LoadCSVClause loadCSVClause;
   private final ExpressionEvaluator evaluator;
 
