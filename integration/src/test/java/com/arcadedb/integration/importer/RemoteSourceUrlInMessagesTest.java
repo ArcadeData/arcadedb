@@ -100,6 +100,12 @@ class RemoteSourceUrlInMessagesTest {
         "/truncated.zip");
   }
 
+  @Test
+  void importOfAUrlThatCannotBeParsed() {
+    assertMasked(catchThrowable(() -> new Importer(new String[] { "-url", url("/x") + "%ZZ", "-database", DATABASE_PATH,
+        "-documentType", "Doc", "-forceDatabaseCreate", "true" }).setAllowLocalUrls(true).load()), "/x");
+  }
+
   private String url(final String path) {
     return "http://jay:hunter2secret@" + address + path + "?sig=k3yOfTheSource";
   }

@@ -65,5 +65,8 @@ class UrlRedactionTest {
         "a[jay:hunter2:admin]{import:https://u:p@h/seed.csv?sig=k1;part=k2};b[ann:secret12]{restore:http://h/b.zip?t=k3}"))
         .isEqualTo(
             "a[jay:*****:admin]{import:https://*****@h/seed.csv?*****};b[ann:*****]{restore:http://h/b.zip?*****}");
+    // the characters the entries and their fields are split on, inside the user information of a URL
+    assertThat(GlobalConfiguration.SERVER_DEFAULT_DATABASES.publishableValue("a[jay:hunter2]{import:https://u:pa;x:word@h/x}"))
+        .isEqualTo("a[jay:*****]{import:https://*****@h/x}");
   }
 }

@@ -5384,9 +5384,9 @@ public enum GlobalConfiguration {
       return "*****";
 
     if (this == SERVER_DEFAULT_DATABASES && value instanceof String databases && !databases.isEmpty())
-      // the URLs of the {commands} segments lose their user information and query string too. After the credentials, because
-      // a query string may hold the characters the entries are split on
-      return UrlRedaction.redactStartupCommands(redactDefaultDatabaseCredentials(databases));
+      // the URLs of the {commands} segments lose their user information and query string too. BEFORE the credentials, because a
+      // URL may hold the characters the entries are split on, and reading it as entries removes what marks where it ends
+      return redactDefaultDatabaseCredentials(UrlRedaction.redactStartupCommands(databases));
 
     if (value instanceof Class<?> clazz)
       return clazz.getName();
@@ -5400,7 +5400,7 @@ public enum GlobalConfiguration {
    * user names, the group each user is granted and any trailing {@code {commands}} segment are copied through
    * exactly as written. What an operator needs from this report is which databases exist and who may reach them
    * with which role; the password is the only field of this block that cannot be shown. The URLs of the commands segment
-   * are masked afterwards, by {@link UrlRedaction}.
+   * are masked before this runs, by {@link UrlRedaction}.
    * <p>
    * That is why this copies by default and replaces one span, rather than splitting the value up and
    * reassembling it: reassembly silently normalises what it did not think to preserve - a trailing {@code ';'},

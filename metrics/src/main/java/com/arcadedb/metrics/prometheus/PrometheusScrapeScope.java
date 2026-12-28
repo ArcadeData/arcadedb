@@ -49,8 +49,8 @@ class PrometheusScrapeScope {
 
   private final ArcadeDBServer       server;
   private final ServerSecurityUser   user;
-  // Asked once per database, and per type of it: a scrape repeats the same labels on many series
-  private final Map<String, Boolean> answers = new HashMap<>();
+  // Asked once per type of each database: a scrape repeats the same labels on many series
+  private final Map<String, Map<String, Boolean>> answers = new HashMap<>();
 
   PrometheusScrapeScope(final ArcadeDBServer server, final ServerSecurityUser user) {
     this.server = server;
@@ -132,13 +132,9 @@ class PrometheusScrapeScope {
   }
 
   private boolean isTypeVisible(final String databaseName, final String typeName) {
-    final String key = databaseName + '\n' + typeName;
-    Boolean visible = answers.get(key);
-    if (visible == null) {
-      visible = canReadType(databaseName, typeName);
-      answers.put(key, visible);
-    }
-    return visible;
+    // one map per database: no character can join the two names into one key, as a name may hold any
+    return answers.computeIfAbsent(databaseName, k -> new HashMap<>())
+        .computeIfAbsent(typeName, k -> canReadType(databaseName, k));
   }
 
   private boolean canReadType(final String databaseName, final String typeName) {

@@ -28,6 +28,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
+import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URL;
 import java.net.URLConnection;
@@ -171,12 +172,21 @@ public class SafeHttpFetcher {
     return configured >= 0 ? configured : fallback;
   }
 
+  /** The exception names no URL and carries no cause: the one the JDK raises quotes the whole text it was given. */
+  private static URL parse(final String url, final String context) throws MalformedURLException {
+    try {
+      return URI.create(url).toURL();
+    } catch (final IllegalArgumentException e) {
+      throw new IllegalArgumentException(context + ": the URL cannot be parsed");
+    }
+  }
+
   public static HttpURLConnection open(final String url, final Predicate<InetAddress> blocked, final String context,
       final int maxRedirects, final int connectTimeoutMs, final int readTimeoutMs) throws IOException {
 
     String current = url;
     for (int hop = 0; hop <= maxRedirects; hop++) {
-      final URL netUrl = URI.create(current).toURL();
+      final URL netUrl = parse(current, context);
 
       final String protocol = netUrl.getProtocol().toLowerCase(Locale.ROOT);
       if (!protocol.equals("http") && !protocol.equals("https"))
