@@ -1632,7 +1632,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
           parsed.add(new TimeSeriesBucket(bucket.getLong("timestamp"), jsonValues(bucket.getJSONArray("values"))));
         }
       return new TimeSeriesQueryResult(response.getString("type"), List.of(), List.of(), stringList(aggregations),
-          parsed, false);
+          parsed, response.getBoolean("truncated", false));
     }
 
     final JSONArray rows = response.getJSONArray("rows", null);

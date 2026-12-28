@@ -28,6 +28,7 @@ import com.arcadedb.engine.timeseries.MultiColumnAggregationResult;
 import com.arcadedb.engine.timeseries.TagFilter;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.engine.timeseries.TimeSeriesNaN;
+import com.arcadedb.engine.timeseries.TimeSeriesReadBounds;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.schema.LocalTimeSeriesType;
@@ -69,6 +70,8 @@ public class AggregateFromTimeSeriesStep extends AbstractExecutionStep {
   private       Iterator<ResultInternal>           resultIterator;
   private       boolean                            fetched = false;
   private       AggregationMetrics                 aggregationMetrics;
+  /** What the buckets are charged to until the last row is read, {@code null} once they were given back. */
+  private       TimeSeriesReadBounds               bounds;
   /** The non-timestamp columns in schema order, the numbering an engine row uses past its timestamp; built on first use. */
   private       ColumnDefinition[]                 nonTsColumns;
 
@@ -181,6 +184,7 @@ public class AggregateFromTimeSeriesStep extends AbstractExecutionStep {
     final long begin = context.isProfiling() ? System.nanoTime() : 0;
     try {
       if (!fetched) {
+        boolean failed = true;
         try {
           // Gated accessor: the push-down aggregation reads the very same samples a plain scan would, so it has
           // to apply the same per-type read check (a TimeSeries type owns no bucket to gate by file id).
@@ -195,16 +199,19 @@ public class AggregateFromTimeSeriesStep extends AbstractExecutionStep {
           final OperationHeapLimit limit = OperationHeapLimit.of(context, "buckets", "time series aggregation");
           // A NON-POSITIVE CAP MEANS NO LIMIT, WHICH IS ALSO WHAT A CEILING OF 0 MEANS TO THE ENGINE
           final int ceiling = (int) Math.min(Math.max(limit.getMaxElements(), 0L), Integer.MAX_VALUE);
+          // THE CAP COUNTS BUCKETS, WHATEVER THE NUMBER OF AGGREGATES EACH ONE HOLDS: WHAT THEY TAKE IS CHARGED TO THE QUERY AS WELL
+          bounds = TimeSeriesReadBounds.forCommand(context);
           if (groupColumns != null) {
             final GroupedAggregationResult grouped = engine.aggregateGrouped(fromTs, toTs, requests, bucketIntervalMs, bucketOffsetMs,
-                groupColumns, tagFilter, fieldFilter, aggregationMetrics, ceiling);
+                groupColumns, tagFilter, fieldFilter, aggregationMetrics, ceiling, bounds);
             limit.check(grouped.getUsedBucketCount());
             resultIterator = groupedRows(grouped, context);
             fetched = true;
+            failed = false;
             return resultSet(nRecords);
           }
           final MultiColumnAggregationResult aggResult = engine.aggregateMulti(fromTs, toTs, requests, bucketIntervalMs, bucketOffsetMs,
-              tagFilter, fieldFilter, aggregationMetrics, ceiling);
+              tagFilter, fieldFilter, aggregationMetrics, ceiling, bounds);
           // THE SCAN STOPS ONE BLOCK PAST THE CEILING AT MOST, AND WHAT COMES BACK OVER IT IS REFUSED HERE
           limit.check(aggResult.getUsedBucketCount());
 
@@ -222,6 +229,7 @@ public class AggregateFromTimeSeriesStep extends AbstractExecutionStep {
             rowCount++;
             resultIterator = List.of(row).iterator();
             fetched = true;
+            failed = false;
             return resultSet(nRecords);
           }
 
@@ -252,10 +260,14 @@ public class AggregateFromTimeSeriesStep extends AbstractExecutionStep {
             }
           };
           fetched = true;
+          failed = false;
         } catch (final CommandExecutionException e) {
           throw e;
         } catch (final IOException e) {
           throw new CommandExecutionException("Error in TimeSeries push-down aggregation", e);
+        } finally {
+          if (failed)
+            releaseBounds();
         }
       }
 
@@ -266,13 +278,31 @@ public class AggregateFromTimeSeriesStep extends AbstractExecutionStep {
     }
   }
 
+  private void releaseBounds() {
+    if (bounds != null) {
+      bounds.close();
+      bounds = null;
+    }
+  }
+
+  @Override
+  public void close() {
+    releaseBounds();
+    super.close();
+  }
+
   private ResultSet resultSet(final int nRecords) {
     return new ResultSet() {
       private int count = 0;
 
       @Override
       public boolean hasNext() {
-        return count < nRecords && resultIterator.hasNext();
+        if (count >= nRecords)
+          return false;
+        if (resultIterator.hasNext())
+          return true;
+        releaseBounds();
+        return false;
       }
 
       @Override

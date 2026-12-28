@@ -48,7 +48,7 @@ class PromQLResponseFormatterTest {
         new RangeSeries(Map.of("__name__", "cnt", "host", "b"), List.<double[]>of(new double[] { 1_700_000_010_000L, 5 }),
             1_699_999_980_000L, 1_700_000_040_000L)));
 
-    final JSONObject response = new JSONObject(PromQLResponseFormatter.formatSuccess(vector));
+    final JSONObject response = new JSONObject(PromQLResponseFormatter.formatSuccess(vector, -1L));
 
     assertThat(response.getString("status")).isEqualTo("success");
     final JSONObject data = response.getJSONObject("data");
@@ -68,5 +68,23 @@ class PromQLResponseFormatterTest {
     final JSONArray bValues = result.getJSONObject(1).getJSONArray("values");
     assertThat(bValues.length()).isEqualTo(1);
     assertThat(bValues.getJSONArray(0).getString(1)).isEqualTo("5");
+  }
+
+  @Test
+  void theSamplesPastTheLimitAreLeftOutAndTheAnswerSaysSo() {
+    final RangeVector vector = new RangeVector(List.of(
+        new RangeSeries(Map.of("host", "web1"), List.of(new double[] { 1_000, 1.0 }, new double[] { 2_000, 2.0 }), 0, 2_000),
+        new RangeSeries(Map.of("host", "web2"), List.of(new double[] { 1_000, 3.0 }, new double[] { 2_000, 4.0 }), 0, 2_000)));
+
+    final JSONObject cut = new JSONObject(PromQLResponseFormatter.formatSuccess(vector, 3));
+    final JSONArray result = cut.getJSONObject("data").getJSONArray("result");
+    assertThat(result.getJSONObject(0).getJSONArray("values").length()).isEqualTo(2);
+    assertThat(result.getJSONObject(1).getJSONArray("values").length()).isEqualTo(1);
+    assertThat(cut.getBoolean("truncated")).isTrue();
+    assertThat(cut.getJSONArray("warnings").length()).isEqualTo(1);
+
+    final JSONObject whole = new JSONObject(PromQLResponseFormatter.formatSuccess(vector, 4));
+    assertThat(whole.has("truncated")).isFalse();
+    assertThat(whole.has("warnings")).isFalse();
   }
 }

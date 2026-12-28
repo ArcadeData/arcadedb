@@ -255,6 +255,8 @@ public class GrafanaApiSpec implements OpenApiContributor {
         "Result for one target. Carries 'error' instead of frames when the target could not be "
             + "resolved.");
     perTarget.addProperty("frames", SpecBuilders.arrayOf(frame, "Frames produced by the target"));
+    perTarget.addProperty("truncated", SpecBuilders.bool(
+        "Present, and true, when the 'resultSetLimit' of the user's groups cut the answer"));
     perTarget.addProperty("error", SpecBuilders.string(
         "Why the target could not be resolved. Present only when it failed; 'frames' is then empty."));
     // 'frames' is written on both the success and the failure path - empty on the latter - so it is the one

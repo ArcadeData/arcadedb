@@ -30,6 +30,7 @@ import com.arcadedb.utility.TimeBoundRegex;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
 import com.arcadedb.engine.timeseries.TagFilter;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
+import com.arcadedb.engine.timeseries.TimeSeriesReadBounds;
 import com.arcadedb.engine.timeseries.promql.PromQLResult.InstantVector;
 import com.arcadedb.engine.timeseries.promql.PromQLResult.MatrixResult;
 import com.arcadedb.engine.timeseries.promql.PromQLResult.MatrixSeries;
@@ -166,11 +167,24 @@ public class PromQLEvaluator {
   /**
    * Makes the evaluation charge what it holds in memory to the query of {@code context}, which is what {@code promql()} of SQL passes:
    * the heap budget the running queries share is then one budget for the SQL query and for the evaluation inside it. Without one, the
-   * evaluation is a query of its own, as the PromQL HTTP endpoints run it. Set it before evaluating.
+   * evaluation is a query of its own. Set it before evaluating.
    */
   public void setCommandContext(final CommandContext context) {
     this.heapContext = context;
+    this.bounds = TimeSeriesReadBounds.forCommand(context);
   }
+
+  /**
+   * Holds the evaluation, and every scan it runs, to {@code bounds}, which is what the PromQL HTTP endpoints pass: it is charged to
+   * their query and ends when they say. The caller closes them. Set it before evaluating.
+   */
+  public void setReadBounds(final TimeSeriesReadBounds bounds) {
+    this.heapContext = bounds.getContext();
+    this.bounds = bounds;
+  }
+
+  // What the scans are held to, null for nothing. They charge the rows they hold for the length of one scan
+  private TimeSeriesReadBounds bounds;
 
   // What one evaluation holds in memory, counted against arcadedb.queryMaxHeapElementsAllowedPerOp and charged to the heap budget the
   // running queries share (arcadedb.queryMaxHeapRAM), in two parts: the matrix a range query builds, which stays until the evaluation
@@ -382,6 +396,8 @@ public class PromQLEvaluator {
       final long stepMs, final int depth) {
     if (depth > MAX_RECURSION_DEPTH)
       throw new IllegalArgumentException("PromQL expression exceeds maximum nesting depth of " + MAX_RECURSION_DEPTH);
+    if (bounds != null)
+      bounds.check();
     final int next = depth + 1;
     return switch (expr) {
       case NumberLiteral nl -> new ScalarResult(nl.value(), evalTimeMs);
@@ -461,7 +477,7 @@ public class PromQLEvaluator {
         if (latestByLabels.size() != seriesBefore)
           holdSeriesInStep(labels);
         return true;
-      });
+      }, bounds);
     } catch (final IOException e) {
       LogManager.instance().log(this, Level.WARNING,
           "Error querying TimeSeries type '%s': %s", null, typeName, e.getMessage());
@@ -546,7 +562,7 @@ public class PromQLEvaluator {
         holdPointInStep();
         points.add(new double[] { (long) row[0], value });
         return true;
-      });
+      }, bounds);
     } catch (final IOException e) {
       LogManager.instance().log(this, Level.WARNING,
           "Error querying TimeSeries type '%s': %s", null, typeName, e.getMessage());
