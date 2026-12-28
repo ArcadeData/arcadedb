@@ -123,6 +123,8 @@ class CorruptDatabaseFilesIT {
       // still a database of the server, and a request for it is answered with the reason it cannot be opened
       assertThat(server.isDatabaseOfServer("bad")).isTrue();
       assertThatThrownBy(() -> server.getDatabaseForClient("bad")).matches(ArcadeDBServer::isUnreadableFilesFailure);
+      assertThat(server.getEventLog().getCurrentEvents().toString())
+          .contains("Database 'bad' was NOT opened: its files cannot be read (").contains("'drop database bad'");
 
       final ServerControlPlane controlPlane = new ServerControlPlane(server);
       controlPlane.dropDatabase("bad");
@@ -206,7 +208,9 @@ class CorruptDatabaseFilesIT {
       assertThat(server.existsDatabase("bad")).as("not registered").isFalse();
       assertThat(server.isDatabaseOfServer("bad")).as("still a database of the server").isTrue();
       assertThat(server.getDatabaseForOperator("good").getSchema().existsType("V")).isTrue();
-      // the reason is not hidden: a request is answered with it
+      // the reason is not hidden: the server event log names the database and the cause, and a request is answered with it
+      assertThat(server.getEventLog().getCurrentEvents().toString())
+          .contains("Database 'bad' was NOT opened: ").contains("'open database bad'").doesNotContain("%s");
       assertThatThrownBy(() -> server.getDatabaseForClient("bad")).hasStackTraceContaining("recovery");
       // and the drop does not delete the files of a database whose files are readable
       assertThatThrownBy(() -> new ServerControlPlane(server).dropDatabase("bad")).hasStackTraceContaining("recovery");
