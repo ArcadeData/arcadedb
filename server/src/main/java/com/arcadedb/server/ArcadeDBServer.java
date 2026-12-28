@@ -3370,7 +3370,7 @@ public class ArcadeDBServer {
             final int commandSeparator = command.indexOf(":");
             if (commandSeparator < 0) {
               LogManager.instance().log(this, Level.WARNING, "Error in startup command configuration format: '%s'",
-                  UrlRedaction.redact(commands));
+                  UrlRedaction.redactStartupCommands(commands));
               break;
             }
             final String commandType = command.substring(0, commandSeparator).toLowerCase(Locale.ENGLISH);
@@ -3424,8 +3424,10 @@ public class ArcadeDBServer {
               break;
 
             default:
-              LogManager.instance().log(this, Level.SEVERE,
-                  "Unsupported command in startup commands: '%s'", null, UrlRedaction.redact(commands));
+              // the name only, and only when it reads as one: the parameters, and a fragment of a URL that was split on a ',',
+              // stay out of the log
+              LogManager.instance().log(this, Level.SEVERE, "Unsupported command '%s' in the startup commands of database '%s'",
+                  null, commandType.matches("[a-z]+") ? commandType : "?", dbName);
             }
           }
         } else {

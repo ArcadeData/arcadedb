@@ -23,6 +23,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
+import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.server.security.ServerSecurityUser;
 import com.arcadedb.mcp.tools.GetServerSettingsTool;
 import com.arcadedb.mcp.tools.SetServerSettingTool;
@@ -91,6 +92,19 @@ class GetServerSettingsToolRedactionIT extends BaseGraphServerTest {
             .contains("mcpsettingsother[owner:*****]");
         assertThat(GetServerSettingsTool.execute(getServer(serverIndex), null, new JSONObject(), config).toString())
             .doesNotContain("mcpsettingsother");
+
+        final ServerSecurity security = getServer(serverIndex).getSecurity();
+        security.createUser(new JSONObject()
+            .put("name", "mcpsettingsreader")
+            .put("password", security.encodePassword("mcpsettingsreader1"))
+            .put("databases", new JSONObject().put(getDatabaseName(), new JSONArray().put("admin"))));
+        try {
+          final ServerSecurityUser reader = security.authenticate("mcpsettingsreader", "mcpsettingsreader1", null);
+          assertThat(GetServerSettingsTool.execute(getServer(serverIndex), reader, new JSONObject(), config).toString())
+              .doesNotContain("mcpsettingsother");
+        } finally {
+          security.dropUser("mcpsettingsreader");
+        }
       } finally {
         configuration.setValue(GlobalConfiguration.SERVER_DEFAULT_DATABASES, previous);
       }

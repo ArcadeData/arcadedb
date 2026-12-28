@@ -46,10 +46,16 @@ class UrlRedactionTest {
   }
 
   @Test
+  void aUrlOnItsOwnIsNotReadAsStartupCommands() {
+    assertThat(UrlRedaction.redact("https://h/x?token=abc,restore:def")).isEqualTo("https://h/x?*****");
+    assertThat(UrlRedaction.redact("https://u:a,import:b@h/x")).isEqualTo("https://*****@h/x");
+  }
+
+  @Test
   void theTextAroundAUrlIsKept() {
     assertThat(UrlRedaction.redact("Cannot read 'https://h/x?k=a'b' now")).isEqualTo("Cannot read 'https://h/x?*****'b' now");
     assertThat(UrlRedaction.redact("fetching: http://h/x?k=a'b,c")).isEqualTo("fetching: http://h/x?*****");
-    assertThat(UrlRedaction.redact("import:http://h/x?k=a,b,restore:http://u:p@h/y?k=c}"))
+    assertThat(UrlRedaction.redactStartupCommands("import:http://h/x?k=a,b,restore:http://u:p@h/y?k=c}"))
         .isEqualTo("import:http://h/x?*****,restore:http://*****@h/y?*****}");
   }
 

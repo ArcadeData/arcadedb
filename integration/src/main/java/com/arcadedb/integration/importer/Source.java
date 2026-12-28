@@ -19,8 +19,8 @@
 package com.arcadedb.integration.importer;
 
 import com.arcadedb.log.LogManager;
-
 import com.arcadedb.utility.UrlRedaction;
+
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;

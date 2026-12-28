@@ -34,8 +34,8 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.SafeHttpFetcher;
-
 import com.arcadedb.utility.UrlRedaction;
+
 import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -442,7 +442,8 @@ public class SourceDiscovery {
   }
 
   private ImportException htmlPageRefusal() {
-    return new ImportException("Cannot import the source '" + UrlRedaction.redact(url) + "': it is an HTML page, not data. A remote server may have "
+    return new ImportException("Cannot import the source '" + UrlRedaction.redact(url)
+        + "': it is an HTML page, not data. A remote server may have "
         + "answered with an error or a login page");
   }
 
@@ -681,7 +682,8 @@ public class SourceDiscovery {
         logger.logLine(1, "Recognized format %s", format.getFormat());
         return format;
       }
-      throw new ImportException("Cannot determine the format of the source '" + UrlRedaction.redact(sourceUrl) + "': its extension is ." + extension
+      throw new ImportException("Cannot determine the format of the source '" + UrlRedaction.redact(sourceUrl)
+          + "': its extension is ." + extension
           + " but its content does not begin like " + extension.toUpperCase(Locale.ENGLISH)
           + ". Set the file type explicitly (-fileType or -documentsFileType) if the content is right");
     }

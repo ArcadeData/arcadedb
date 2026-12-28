@@ -485,7 +485,7 @@ public class SafeHttpFetcher {
         // A SocketTimeoutException AND NOT A PLAIN IOException, SO A CALLER THAT ALREADY DISTINGUISHES A STALLED
         // SOURCE FROM A BROKEN ONE KEEPS DOING SO. THE MESSAGE IS WHAT CHANGES
         final SocketTimeoutException described = new SocketTimeoutException(
-            context + ": the remote source '" + url + "' sent nothing for " + readTimeoutMs
+            context + ": the remote source '" + UrlRedaction.redact(url) + "' sent nothing for " + readTimeoutMs
                 + "ms and the read timed out. Raise '" + GlobalConfiguration.NETWORK_REMOTE_FETCH_READ_TIMEOUT.getKey()
                 + "' (milliseconds, 0 = wait forever) if the origin is legitimately this slow");
         described.initCause(e);

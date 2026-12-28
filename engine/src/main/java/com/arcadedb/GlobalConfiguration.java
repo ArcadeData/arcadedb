@@ -31,8 +31,8 @@ import com.arcadedb.utility.Callable;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.IPAddressBlocklist;
 import com.arcadedb.utility.SystemVariableResolver;
-
 import com.arcadedb.utility.UrlRedaction;
+
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
@@ -5386,7 +5386,7 @@ public enum GlobalConfiguration {
     if (this == SERVER_DEFAULT_DATABASES && value instanceof String databases && !databases.isEmpty())
       // the URLs of the {commands} segments lose their user information and query string too. After the credentials, because
       // a query string may hold the characters the entries are split on
-      return UrlRedaction.redact(redactDefaultDatabaseCredentials(databases));
+      return UrlRedaction.redactStartupCommands(redactDefaultDatabaseCredentials(databases));
 
     if (value instanceof Class<?> clazz)
       return clazz.getName();

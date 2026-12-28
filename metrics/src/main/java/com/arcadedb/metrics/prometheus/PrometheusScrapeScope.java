@@ -43,8 +43,9 @@ class PrometheusScrapeScope {
   private static final String STATEMENT_METER_PREFIX = "arcadedb_query_duration";
   /** The database label of the series every database shares. */
   private static final String SHARED_DATABASE        = "*";
-  /** The {@code type} label of a time series read whose types are not one. */
-  private static final String EXPRESSION_TYPE        = "(expression)";
+  /** The meters of the time series reads, where {@value #EXPRESSION_TYPE} stands for a read whose types are not one. */
+  private static final String TIMESERIES_METER_PREFIX = "arcadedb_timeseries_read";
+  private static final String EXPRESSION_TYPE         = "(expression)";
 
   private final ArcadeDBServer       server;
   private final ServerSecurityUser   user;
@@ -124,7 +125,8 @@ class PrometheusScrapeScope {
       // counted for a name no database has, stays out: it would tell a name that exists from one that does not
       return (database.equals("none") || database.equals("other")) && !server.isDatabaseAvailable(database);
 
-    if (type == null || type.equals(EXPRESSION_TYPE) || database.equals("other") && !server.isDatabaseAvailable(database))
+    if (type == null || type.equals(EXPRESSION_TYPE) && scrape.startsWith(TIMESERIES_METER_PREFIX, begin)
+        || database.equals("other") && !server.isDatabaseAvailable(database))
       return true;
     return isTypeVisible(database, type);
   }
@@ -147,10 +149,8 @@ class PrometheusScrapeScope {
       final ServerDatabase database = server.getDatabase(databaseName, false, false);
       final SecurityDatabaseUser databaseUser = user.getDatabaseUser(database);
       final DocumentType type = database.getSchema().getTypeOrNull(typeName);
-      // a label of a type that is gone: only for who may read whatever it was
-      return type != null ?
-          SecurityHelper.canAccessType(databaseUser, type, SecurityDatabaseUser.ACCESS.READ_RECORD) :
-          SecurityHelper.canReadEveryType(database, databaseUser);
+      // the series of a type that is gone are left out: the grants it had cannot be asked any more
+      return type != null && SecurityHelper.canAccessType(databaseUser, type, SecurityDatabaseUser.ACCESS.READ_RECORD);
     } catch (final RuntimeException e) {
       // closed or dropped under this scrape
       LogManager.instance().log(this, Level.FINE, "Cannot resolve the types of database '%s': %s", null, databaseName,
