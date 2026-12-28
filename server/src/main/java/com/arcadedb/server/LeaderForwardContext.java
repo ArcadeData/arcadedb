@@ -109,7 +109,8 @@ public final class LeaderForwardContext {
   /**
    * Request header of a command that code stored in the database (the body of a JAVASCRIPT or JAVA trigger, or of a js function) ran on
    * the forwarding node: the receiving node runs it as stored code too. The user travels by name, which does not say it. It needs no
-   * peer capability: the rest of the request is unchanged, and an older node ignores it and runs the command as it always did. Honoured under the same cluster-token gate as the headers above.
+   * peer capability: the rest of the request is unchanged, and an older node ignores it and runs the command as it always did.
+   * Honoured under the same cluster-token gate as the headers above.
    */
   public static final String FORWARDED_STORED_CODE_HEADER = "X-ArcadeDB-Stored-Code";
 
