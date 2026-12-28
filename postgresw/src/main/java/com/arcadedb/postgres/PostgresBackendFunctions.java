@@ -174,10 +174,10 @@ public final class PostgresBackendFunctions {
         return false;
       // The statement first, so its work stops at its next check rather than running on against a closed socket
       backend.cancelRunningStatement(caller);
-      // Ends the connection's thread, which rolls back what its transaction left open. Safe from this thread: close()
+      // Ends the connection's thread, which rolls back what its transaction left open. Safe from this thread: disconnect()
       // only raises the shutdown flag and closes the socket, and the connection's own thread - blocked reading, or
       // writing - fails out of its I/O and runs its cleanup (the rollback included) itself
-      backend.close();
+      backend.disconnect();
       return true;
     }
 
