@@ -37,6 +37,7 @@ import org.bson.codecs.BsonDocumentCodec;
 import org.bson.codecs.EncoderContext;
 import org.bson.io.BasicOutputBuffer;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.io.DataInputStream;
@@ -102,6 +103,7 @@ class MongoConnectionAdmissionTest extends BaseMongoServerTest {
   }
 
   @Test
+  @Tag("slow")
   void aConnectionThatSendsRequestsWithoutALoginOutlivesTheDeadline() throws Exception {
     final Socket monitor = connect();
     assertAnswered(monitor);
@@ -112,6 +114,7 @@ class MongoConnectionAdmissionTest extends BaseMongoServerTest {
   }
 
   @Test
+  @Tag("slow")
   void anAuthenticatedConnectionOutlivesTheDeadline() throws Exception {
     final Socket socket = connect();
     login(socket);

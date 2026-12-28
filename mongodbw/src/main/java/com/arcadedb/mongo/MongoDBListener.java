@@ -44,7 +44,7 @@ import java.util.concurrent.TimeUnit;
 /**
  * Listens for MongoDB clients on one local address. It does what the library's {@link MongoServer} does, with the library's own
  * handlers, plus {@link MongoConnectionAdmission} on each connection: {@link MongoServer} builds the pipeline itself and has no
- * place for another handler.
+ * place for another handler. The pipeline is the one of mongo-java-server 1.47.0: compare it when the library is upgraded.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
