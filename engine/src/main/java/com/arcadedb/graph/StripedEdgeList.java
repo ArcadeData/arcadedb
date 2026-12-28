@@ -414,6 +414,12 @@ public class StripedEdgeList extends EdgeLinkedList {
     return iterator;
   }
 
+  /** Interleaved, so a caller that looks for recent entries finds them without walking whole stripes first. */
+  @Override
+  public Iterator<Pair<RID, RID>> wholeEntryIterator() {
+    return interleaved(EdgeLinkedList::wholeEntryIterator, true);
+  }
+
   @Override
   public Iterator<Edge> edgeIterator(final String... edgeTypes) {
     return interleaved(chain -> chain.edgeIterator(edgeTypes));
@@ -690,14 +696,18 @@ public class StripedEdgeList extends EdgeLinkedList {
    * for, without anyone having to tell the edge list what the query's LIMIT was.
    */
   private <T> MultiIterator<T> interleaved(final ChainIteratorFactory<T> factory) {
+    // NOT strict: a read tolerates a chain whose head is not visible yet, see addChain.
+    return interleaved(factory, false);
+  }
+
+  private <T> MultiIterator<T> interleaved(final ChainIteratorFactory<T> factory, final boolean strict) {
     final MultiIterator<T> iterator = new MultiIterator<>();
     final List<EdgeLinkedList> chains = new ArrayList<>();
     final long rounds = database.getConfiguration().getValueAsInteger(GlobalConfiguration.GRAPH_SUPERNODE_INTERLEAVE_ROUNDS);
     for (int g = directory.getGenerationCount() - 1; g >= 0; g--) {
       chains.clear();
       for (int s = 0; s < directory.getStripes(g); s++)
-        // NOT strict: a read tolerates a chain whose head is not visible yet, see addChain.
-        addChain(chains, directory.getHead(g, s), false);
+        addChain(chains, directory.getHead(g, s), strict);
 
       final int size = chains.size();
       if (size == 0)

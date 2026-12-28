@@ -75,6 +75,7 @@ import com.arcadedb.server.support.SupportService;
 import com.arcadedb.utility.CodeUtils;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.LockException;
+import com.arcadedb.utility.SafeHttpFetcher;
 import com.arcadedb.utility.ServerPathUtils;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -2571,7 +2572,7 @@ public class ArcadeDBServer {
    * (a backup schedule, for instance) stays in step with the registry instead of outliving its database (issue #6752).
    * <p>
    * Called after the registry mutation, on the thread that performed it. That thread may still hold
-   * {@link #databasesLock} - the HA snapshot installer holds it across its whole close-&gt;swap-&gt;reopen sequence -
+   * {@link #databasesLock} - the HA snapshot installer holds it across its swap-&gt;reopen sequence -
    * so an implementation has to be short and non-blocking.
    * <p>
    * Dispatching here rather than inside the lock keeps plugin code off the monitor that every database open
@@ -2896,7 +2897,7 @@ public class ArcadeDBServer {
     // runs, the slow path returns the plain instance too (issue #8270). What makes that instance safe to hand out
     // is the write refusal wrapForHA() puts on it, not this gate.
     //
-    // The other lock holder is the runtime HA snapshot installer (close->swap->reopen while ONLINE). The HTTP request
+    // The other lock holder is the runtime HA snapshot installer (swap->reopen while ONLINE). The HTTP request
     // path is normally deflected with 503 during an install (snapshotInstallInProgress), though that is a check at
     // request entry rather than a hard guarantee for the whole request or for non-HTTP callers. Once the installer
     // closes and removeDatabase-s the entry, databases.get() returns null/closed here and the lookup falls through to
@@ -3514,6 +3515,8 @@ public class ArcadeDBServer {
    *                                                         nothing is published.
    */
   void restoreDatabaseFromStartupCommand(final String databaseName, final String url, final String databasePath) {
+    requireDirectRestoreSource(url);
+
     // Issue #7454. Taken FIRST, before the drop and before anything is published: a refusal must leave the
     // database on disk exactly as it found it. Released in the finally at the bottom, which is the only exit.
     //
@@ -3625,6 +3628,22 @@ public class ArcadeDBServer {
     } finally {
       releaseDatabaseNameReservedForRestore(databaseName);
       backupCoordinator.end(databaseName, Operation.RESTORE);
+    }
+  }
+
+  /**
+   * Refuses, before the existing database is dropped, a remote archive that the restore would refuse to fetch because the JVM
+   * is configured to reach it through a proxy.
+   */
+  private void requireDirectRestoreSource(final String url) {
+    if (!url.startsWith("http://") && !url.startsWith("https://"))
+      return;
+    if (new ServerControlPlane(this).isRestoreImportLocalUrlsAllowed())
+      return;
+    try {
+      SafeHttpFetcher.requireDirectConnection(url, "RESTORE DATABASE");
+    } catch (final IOException e) {
+      throw new CommandExecutionException("Error on restoring database", e);
     }
   }
 

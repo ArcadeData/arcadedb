@@ -287,20 +287,21 @@ public enum GlobalConfiguration {
       () -> TypeBuilder.MAX_BUCKETS),
 
   BUCKET_DEFAULT_PAGE_SIZE("arcadedb.bucketDefaultPageSize", SCOPE.DATABASE,
-      "Default page size in bytes for buckets. Existing buckets keep their page size. Minimum is 12298 bytes, the room a page needs for its header, its slot table and 4KB of records. Default is 64KB",
-      Integer.class, 65_536, () -> LocalBucket.minimumPageSize(LocalBucket.CURRENT_VERSION)),
+      "Default page size in bytes for buckets. Existing buckets keep their page size. Minimum is 12298 bytes, the room a page needs for its header, its slot table and 4KB of records. Maximum is 1048576 bytes (1MB). Default is 64KB",
+      Integer.class, 65_536, () -> LocalBucket.minimumPageSize(LocalBucket.CURRENT_VERSION), () -> LocalBucket.MAXIMUM_PAGE_SIZE),
 
   INDEX_DEFAULT_PAGE_SIZE("arcadedb.indexDefaultPageSize", SCOPE.DATABASE,
-      "Default page size in bytes for new plain LSM-tree indexes (not full-text, geo or vector ones) created without an explicit page size (SQL CREATE INDEX has no page-size clause). A transaction that changes an index page works on a private copy of the whole page, so a smaller page makes small write transactions cheaper while a larger one makes lookups slightly faster. Existing indexes keep their page size. Minimum is 8KB. Default is 256KB. In a cluster, keep it identical on all the servers",
-      Integer.class, 262_144),
+      "Default page size in bytes for new plain LSM-tree indexes (not full-text, geo or vector ones) created without an explicit page size (SQL CREATE INDEX has no page-size clause). A transaction that changes an index page works on a private copy of the whole page, so a smaller page makes small write transactions cheaper while a larger one makes lookups slightly faster. Existing indexes keep their page size. Minimum is 8KB. Maximum is 1048576 bytes (1MB). Default is 256KB. In a cluster, keep it identical on all the servers",
+      Integer.class, 262_144, null, () -> LocalBucket.MAXIMUM_PAGE_SIZE),
 
   MATERIALIZED_VIEW_PER_RECORD_MAX_DELTA("arcadedb.materializedViewPerRecordMaxDelta", SCOPE.DATABASE,
       "Maximum number of changed source records a REFRESH INCREMENTAL per-record materialized view re-evaluates in one pass; past it the pass rewrites the whole view instead. Also the cap on the source records one transaction changes, and on the groups one pass updates, for a grouped view maintained by delta; past it the view is rebuilt from its source. Default 10000",
       Integer.class, 10_000),
 
   EXTERNAL_PROPERTY_BUCKET_DEFAULT_PAGE_SIZE("arcadedb.externalPropertyBucketDefaultPageSize", SCOPE.DATABASE,
-      "Default page size in bytes for paired external-property buckets. They hold heavy property payloads (vector embeddings, large strings, embedded JSON) so the default is larger than for primary buckets to reduce multi-page chunking. Existing buckets keep their page size. Minimum is 5130 bytes. Matches the LSM-index default (256KB)",
-      Integer.class, 262_144, () -> LocalBucket.minimumPageSize(LocalBucket.EXTERNAL_BUCKET_VERSION)),
+      "Default page size in bytes for paired external-property buckets. They hold heavy property payloads (vector embeddings, large strings, embedded JSON) so the default is larger than for primary buckets to reduce multi-page chunking. Existing buckets keep their page size. Minimum is 5130 bytes. Maximum is 1048576 bytes (1MB). Matches the LSM-index default (256KB)",
+      Integer.class, 262_144, () -> LocalBucket.minimumPageSize(LocalBucket.EXTERNAL_BUCKET_VERSION),
+      () -> LocalBucket.MAXIMUM_PAGE_SIZE),
 
   EXTERNAL_PROPERTY_BUCKET_PATH("arcadedb.externalPropertyBucketPath", SCOPE.DATABASE,
       "Filesystem directory where new paired external-property buckets are created. If empty (default), external buckets sit alongside primary buckets in the database directory. Set to a path on cheaper/slower storage (HDD, network mount) to tier the heavy payloads away from the topology files. The directory must exist and be writable. Existing external buckets are not relocated when this changes. A value set for one database (ALTER DATABASE, which needs the updateSecurity permission) must lie inside the database directory or inside the directory the server-level value names.",
@@ -355,6 +356,19 @@ public enum GlobalConfiguration {
         final long maxHeap = Runtime.getRuntime().maxMemory();
         // Heap is unbounded (no -Xmx): keep the floor rather than a budget derived from a number that means "no limit".
         return maxHeap == Long.MAX_VALUE ? floor : Math.max(floor, maxHeap / 32);
+      }),
+
+  DICTIONARY_MAX_RAM("arcadedb.dictionaryMaxRAM", SCOPE.DATABASE, """
+      Maximum amount of RAM (in MB) the schema dictionary of a database may reach by writing records. The dictionary holds \
+      every type and property name ever used, stays in the heap while the database is open and never shrinks. Once it holds \
+      this much, a record that uses a property name the dictionary does not have yet is refused; records that use the names \
+      already registered are written as before, and creating or altering types and properties is never limited. A name counts \
+      as two bytes per character plus 128 bytes. A database whose dictionary is already larger still opens. 0 or a negative \
+      value disables the limit. When left at the default it auto-scales with the JVM max heap (heap/32, never below 8MB).""",
+      Long.class, 8L, null, value -> {
+        final long maxHeap = Runtime.getRuntime().maxMemory();
+        // Heap is unbounded (no -Xmx): keep the floor rather than a budget derived from a number that means "no limit".
+        return maxHeap == Long.MAX_VALUE ? 8L : Math.max(8L, maxHeap / 32 / 1024 / 1024);
       }),
 
   BUCKET_REUSE_SPACE_MODE("arcadedb.bucketReuseSpaceMode", SCOPE.DATABASE,
@@ -1081,8 +1095,9 @@ public enum GlobalConfiguration {
       Comma-separated list of CIDR ranges that LOAD CSV remote http(s) fetches are NOT allowed to reach. Enforced against the \
       resolved IP address of the target host and re-checked on every redirect hop to prevent Server-Side Request Forgery (SSRF). \
       Defaults to loopback, private (RFC 1918), link-local (including the cloud metadata address 169.254.169.254), the cloud \
-      host endpoint 168.63.129.16, IPv6 site-local, carrier-grade NAT, multicast and reserved ranges. Set to an empty string \
-      to disable IP filtering (not recommended).""",
+      host endpoint 168.63.129.16, IPv6 site-local, carrier-grade NAT, multicast and reserved ranges. While the list is not \
+      empty the fetch connects directly to the resolved address, and a URL that the JVM is configured to reach through a proxy \
+      is refused. Set to an empty string to disable IP filtering (not recommended).""",
       String.class, IPAddressBlocklist.DEFAULT_RESERVED_RANGES),
 
   OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH("arcadedb.opencypher.loadCsv.maxRecordLength", SCOPE.DATABASE,
@@ -2673,8 +2688,9 @@ public enum GlobalConfiguration {
   SERVER_SECURITY_IMPORT_BLOCK_LOCAL_NETWORKS("arcadedb.server.security.importBlockLocalNetworks", SCOPE.SERVER,
       "When enabled (default), the SQL `IMPORT DATABASE` command refuses HTTP(S) URLs that resolve to loopback, link-local, "
           + "private (site-local), wildcard or multicast addresses. This mitigates Server-Side Request Forgery (SSRF) against "
-          + "cloud metadata endpoints (e.g. 169.254.169.254) and internal services. Disable only in trusted environments that "
-          + "legitimately import from internal hosts", Boolean.class, true),
+          + "cloud metadata endpoints (e.g. 169.254.169.254) and internal services. When enabled, a URL that the "
+          + "JVM is configured to reach through a proxy is refused. Disable only in trusted environments that legitimately import "
+          + "from internal hosts", Boolean.class, true),
 
   SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS("arcadedb.server.security.importAllowedLocalPaths", SCOPE.SERVER,
       "Comma-separated list of directories the SQL `IMPORT DATABASE` command and the openCypher `LOAD CSV` clause are allowed to "

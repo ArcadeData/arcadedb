@@ -60,6 +60,7 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.logging.Level;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -189,6 +190,7 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
       final long beginTime = System.currentTimeMillis();
       final ParallelZipExtractor.ExtractStats stats = extractAndCheck(inputSource, stagingDirectory);
       final long elapsedInSecs = (System.currentTimeMillis() - beginTime) / 1000;
+      removeFunctionCreators(stagingDirectory);
 
       // THE FILES WERE SYNCED ONE BY ONE AS THEY WERE EXTRACTED; THEIR NAMES LIVE IN THE DIRECTORY, AND THE DIRECTORY ITSELF
       // IS RENAMED INTO ITS PARENT, SO BOTH ARE FORCED TOO OR A POWER LOSS CAN STILL LOSE THE RESTORE (ISSUE #8626)
@@ -244,6 +246,37 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
       throw new RestoreException(
           "The directory '%s' is not empty and does not hold a database: it will not be replaced by the restore, even with '-o'".formatted(
               settings.databaseDirectory));
+  }
+
+  /**
+   * Takes the creators of the functions out of the restored schema, and out of the previous copy of it the open can fall back to: the
+   * names in an archive are of users of the server the backup was made on. Restored, the functions are as the ones defined before
+   * creators were recorded.
+   */
+  private void removeFunctionCreators(final File databaseDirectory) throws IOException {
+    final Set<String> libraries = new TreeSet<>();
+    for (final String fileName : new String[] { LocalSchema.SCHEMA_FILE_NAME, LocalSchema.SCHEMA_PREV_FILE_NAME }) {
+      final File file = new File(databaseDirectory, fileName);
+      if (!isUsable(file))
+        continue;
+      final JSONObject schema;
+      try {
+        // AS THE OPEN PARSES IT: ONE IT CANNOT PARSE IS NOT LOADED BY IT EITHER
+        schema = LocalSchema.parseSchemaJSON(FileUtils.readFileAsString(file));
+      } catch (final RuntimeException e) {
+        continue;
+      }
+      final Set<String> changed = LocalSchema.removeFunctionCreators(schema);
+      if (!changed.isEmpty()) {
+        FileUtils.atomicWriteSharedFile(file, schema.toString());
+        libraries.addAll(changed);
+      }
+    }
+
+    if (!libraries.isEmpty())
+      LogManager.instance().log(this, Level.WARNING,
+          "Restore of '%s': the creators recorded in the archive are not kept for the functions of %s. Replacing or deleting one needs the "
+              + "permission to update the security", null, settings.inputFileURL, libraries);
   }
 
   /**
@@ -652,7 +685,7 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
           database != null ? database.getConfiguration() : null;
 
       final HttpURLConnection connection = SafeHttpFetcher.open(settings.inputFileURL,
-          address -> !allowLocalUrls && RESERVED_ADDRESSES.isBlocked(address), "RESTORE DATABASE", configuration);
+          allowLocalUrls ? null : RESERVED_ADDRESSES::isBlocked, "RESTORE DATABASE", configuration);
 
       // body() and not getInputStream(): the read timeout the fetch applies is reported as a timeout naming the
       // setting that relaxes it, rather than as a bare "Read timed out" inside a restore failure (issue #7500).

@@ -126,19 +126,25 @@ public class ExecuteCommandTool {
     // MCPToolUtils.collectInTransaction for why an accumulator that outlives a retry lies (issue #7904). The
     // 'limit' cap is counted on that per-attempt array for the same reason - as a local of the block it
     // restarted at 0 on every attempt while the rows it caps accumulated, so two attempts could return 2 x limit.
+    // With reads denied the command runs the same, and the reply carries the affected count alone
+    final boolean withRecords = access.permissions().isAllowReads();
+    final long[] affected = new long[1];
     final JSONArray records = MCPToolUtils.collectInTransaction(database, heap, attemptRecords -> {
       final ResultSet analyzedResultSet = analyzed.execute(Collections.emptyMap());
       try (final ResultSet resultSet = analyzedResultSet != null ? analyzedResultSet : database.command(language, command)) {
-        while (resultSet.hasNext() && attemptRecords.length() < limit) {
-          final Result row = resultSet.next();
-          attemptRecords.put(serializer.serializeResult(database, row, heap.encodingBudget(database)));
-        }
+        if (withRecords)
+          while (resultSet.hasNext() && attemptRecords.length() < limit) {
+            final Result row = resultSet.next();
+            attemptRecords.put(serializer.serializeResult(database, row, heap.encodingBudget(database)));
+          }
+        else
+          affected[0] = MCPToolUtils.countAffected(resultSet, analyzed.returnsAcknowledgementOnly(), limit);
       }
     });
 
     final JSONObject result = new JSONObject();
     result.put("records", records);
-    result.put("count", records.length());
+    result.put("count", withRecords ? records.length() : affected[0]);
     return result;
   }
 
