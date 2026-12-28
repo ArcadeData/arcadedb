@@ -32,12 +32,16 @@ import com.arcadedb.query.opencypher.ast.PathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.ReturnClause;
 import com.arcadedb.query.opencypher.ast.ShortestPathPattern;
+import com.arcadedb.query.opencypher.ast.SimpleCypherStatement;
 import com.arcadedb.query.opencypher.ast.SubqueryClause;
 import com.arcadedb.query.opencypher.ast.UnwindClause;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.executor.operators.InputRows;
+import com.arcadedb.query.opencypher.executor.steps.SubqueryStep;
 import com.arcadedb.query.opencypher.optimizer.plan.LogicalPlan;
+import com.arcadedb.query.opencypher.parser.ReturnScope;
+import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -55,15 +59,18 @@ import java.util.Set;
  * @param lastClause  the position of its last MATCH clause there
  * @param matches     its MATCH clauses, in order
  * @param boundNodes  the node variables of its patterns the input row binds
- * @param boundNames  every name the input row holds, for an OPTIONAL MATCH the number of the row too. Exact after MATCH, WITH, UNWIND and LOAD CSV clauses only:
+ * @param boundNames  every name the input row holds, for an OPTIONAL MATCH the number of the row too. Exact after clauses that only
+ *                    read, when {@code knowsItsInput}:
  *                    {@link CypherExecutionPlanner#segmentRoute} keeps a segment after any other clause on the steps
  * @param readLater   the names the row holds after the segment that a later clause may read. When a later clause reads what
- *                    cannot be listed (a {@code RETURN *}, a {@code WITH DISTINCT *}, a procedure call, a write), every name
+ *                    cannot be listed (a {@code RETURN *}, a {@code WITH DISTINCT *}, a write), every name
  *                    the row holds counts as read
+ * @param knowsItsInput whether {@code boundNames} are all the names of the input row: not after a CALL whose columns only the run
+ *                    knows (#15593)
  * @param seeded      whether the statement is the body of a subquery, which starts from a row of the enclosing statement (#15593)
  */
 public record MatchSegment(int firstClause, int lastClause, List<MatchClause> matches, Set<String> boundNodes,
-                           Set<String> boundNames, Set<String> readLater, boolean seeded) {
+                           Set<String> boundNames, Set<String> readLater, boolean knowsItsInput, boolean seeded) {
 
   /** Whether rows come to the segment: those of the clause before it, or for the first clause of a subquery body its seed row. */
   public boolean readsInputRows() {
@@ -293,7 +300,7 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
         return List.of();
       // Nothing tells what comes after the MATCH clauses: everything they bind counts as read
       final Set<String> bound = Collections.unmodifiableSet(variablesOf(matches));
-      return List.of(new MatchSegment(0, matches.size() - 1, List.copyOf(matches), Set.of(), Set.of(), bound, seeded));
+      return List.of(new MatchSegment(0, matches.size() - 1, List.copyOf(matches), Set.of(), Set.of(), bound, true, seeded));
     }
 
     // What each clause reads, null when it cannot be listed
@@ -304,10 +311,12 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
 
     final List<MatchSegment> segments = new ArrayList<>();
     Set<String> scope = new LinkedHashSet<>(seedNames);
+    boolean knowsScope = true;
     int i = 0;
     while (i < size) {
       final ClauseEntry clause = clauses.get(i);
       if (clause.getType() != ClauseEntry.ClauseType.MATCH) {
+        knowsScope &= addColumnsOf(clause, scope);
         scope = scopeAfter(clause, scope);
         if (seedsGlobal)
           scope.addAll(seedNames);
@@ -338,7 +347,7 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
         readLater.add(InputRows.ROW_NUMBER);
       }
       segments.add(new MatchSegment(first, last, List.copyOf(matches), Collections.unmodifiableSet(boundNodes),
-          Collections.unmodifiableSet(boundNames), Collections.unmodifiableSet(readLater), seeded));
+          Collections.unmodifiableSet(boundNames), Collections.unmodifiableSet(readLater), knowsScope, seeded));
     }
     return segments;
   }
@@ -357,7 +366,7 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
     return read;
   }
 
-  /** The names the row holds after {@code clause}. */
+  /** The names the row holds after {@code clause}, those of a CALL aside ({@link #addColumnsOf}). */
   private static Set<String> scopeAfter(final ClauseEntry clause, final Set<String> scope) {
     switch (clause.getType()) {
     case UNWIND -> scope.add(clause.<UnwindClause>getTypedClause().getVariable());
@@ -375,20 +384,6 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
         return projected;
       scope.addAll(projected);
     }
-    // Not exact, which segmentRoute knows: a segment after one of these stays on the steps
-    case CALL -> {
-      final CallClause call = clause.getTypedClause();
-      if (call.getYieldItems() != null)
-        for (final CallClause.YieldItem item : call.getYieldItems())
-          scope.add(item.getOutputName());
-    }
-    case SUBQUERY -> {
-      final CypherStatement inner = clause.<SubqueryClause>getTypedClause().getInnerStatement();
-      if (inner != null && inner.getReturnClause() != null)
-        for (final ReturnClause.ReturnItem item : inner.getReturnClause().getReturnItems())
-          if (!item.isStar())
-            scope.add(item.getOutputName());
-    }
     default -> {
     }
     }
@@ -396,8 +391,50 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
   }
 
   /**
+   * Adds the names a CALL adds to its input rows to {@code scope} (#15593), none for any other clause: the columns of the YIELD, those
+   * a procedure declares for a YIELD * or for none, those the body of a subquery returns, and the variable of a REPORT STATUS.
+   *
+   * @return false when only the run knows them all; those known before it are added
+   */
+  public static boolean addColumnsOf(final ClauseEntry clause, final Set<String> scope) {
+    if (clause.getType() == ClauseEntry.ClauseType.CALL) {
+      final CallClause call = clause.getTypedClause();
+      if (call.hasYield() && !call.isYieldAll()) {
+        for (final CallClause.YieldItem item : call.getYieldItems())
+          scope.add(item.getOutputName());
+        return true;
+      }
+      final CypherProcedure procedure = call.resolveProcedure();
+      if (procedure == null || procedure.getYieldFields() == null)
+        return false;
+      scope.addAll(procedure.getYieldFields());
+      return true;
+    }
+    if (clause.getType() == ClauseEntry.ClauseType.SUBQUERY) {
+      final SubqueryClause subquery = clause.getTypedClause();
+      if (subquery.getReportStatusVariable() != null)
+        scope.add(subquery.getReportStatusVariable());
+      final CypherStatement body = subquery.getInnerStatement();
+      final ReturnClause returnClause = body.getReturnClause();
+      if (returnClause == null)
+        return true;
+      final List<String> returned = ReturnScope.returnedColumns(body, returnClause);
+      if (returned != null) {
+        scope.addAll(returned);
+        return true;
+      }
+      for (final ReturnClause.ReturnItem item : returnClause.getReturnItems())
+        if (!item.isStar())
+          scope.add(item.getOutputName());
+      return false;
+    }
+    return true;
+  }
+
+  /**
    * The names {@code clause} may read, a superset of them, or null when they cannot be listed: a star that is returned or
-   * compared by a DISTINCT, a procedure call, a write, or an expression {@link CypherReferencedVariables} does not model.
+   * compared by a DISTINCT, a body that imports every name, a write, one of a CALL too, or an
+   * expression {@link CypherReferencedVariables} does not model.
    */
   private static Set<String> readsOf(final ClauseEntry clause, final CypherStatement statement) {
     final Set<String> names = new LinkedHashSet<>();
@@ -433,6 +470,21 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
           complete &= add(names, item.getExpression());
         yield complete && addOrderBy(names, statement.getOrderByClause()) && addOptional(names, statement.getSkip())
             && addOptional(names, statement.getLimit());
+      }
+      case CALL -> {
+        final CallClause call = clause.getTypedClause();
+        boolean complete = !SimpleCypherStatement.isWriteProcedureCall(call);
+        for (final Expression argument : call.getArguments())
+          complete &= add(names, argument);
+        yield complete && addWhere(names, call.getYieldWhere());
+      }
+      case SUBQUERY -> {
+        final SubqueryClause subquery = clause.getTypedClause();
+        // null when the body imports every name
+        final Set<String> imported = SubqueryStep.computeImportedVariables(subquery);
+        if (imported != null)
+          names.addAll(imported);
+        yield imported != null && subquery.getInnerStatement().isReadOnly();
       }
       case FINISH -> true;
       default -> false;

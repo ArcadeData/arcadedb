@@ -178,19 +178,21 @@ public class CypherExecutionPlanner {
   }
 
   /**
-   * Whether the statement is planned by its runs of MATCH clauses (#15769, #15799): the gate refused it for the order of its clauses,
-   * a MATCH after another clause or a write after one that makes rows. Or for a pattern of its MATCH clauses, taken all together,
-   * that shares no node with the others, where the order of its clauses alone would have refused it for that: connected is a property
-   * of the patterns of one run, which {@link #segmentRoute} judges for each run on its own, and so is what the filter of a relationship
-   * reads, or what a path is joined to, a name an earlier run bound being one of the input row (#15593). A statement refused for the shape of one
-   * of its clauses (a shortest path, a quantified path, ...) keeps its steps, every run of it. One the gate lets through, but with a
-   * path a clause reads before its MATCH clauses are over, is planned by its runs too ({@link MatchSegment#lastClauseOf}).
+   * Whether the statement is planned by its runs of MATCH clauses (#15769, #15799): the gate refused it for the order of its
+   * clauses, a MATCH after another clause, a write after one that makes rows, a CALL or a FOREACH (#15593). Or for a pattern of its
+   * MATCH clauses, taken all together, that shares no node with the others, where the order of its clauses alone would have refused
+   * it for that: connected is a property of the patterns of one run, which {@link #segmentRoute} judges for each run on its own,
+   * and so is what the filter of a relationship reads, or what a path is joined to, a name an earlier run bound being one of the
+   * input row (#15593). A statement refused for the shape of one of its clauses (a shortest path, a quantified path, ...) keeps its
+   * steps, every run of it. One the gate lets through, but with a path a clause reads before its MATCH clauses are over, is planned
+   * by its runs too ({@link MatchSegment#lastClauseOf}).
    */
   private boolean plansBySegments(final LegacyRoute route) {
     final LegacyRoute orderRoute = (route == LegacyRoute.DISCONNECTED_MULTI_HOP || route == LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN
         || route == LegacyRoute.FILTER_JOINS_ON_A_PATH)
         && patternRoute(statement.getMatchClauses(), false, Set.of()) == null ? clauseOrderRoute() : route;
     return orderRoute == LegacyRoute.MATCH_AFTER_NON_MATCH || orderRoute == LegacyRoute.WRITE_AFTER_ROW_SOURCE
+        || orderRoute == LegacyRoute.CALL_OR_FOREACH
         || (orderRoute == null && MatchSegment.splitsARun(statement.getClausesInOrder()));
   }
 
@@ -241,15 +243,15 @@ public class CypherExecutionPlanner {
   }
 
   /**
-   * Why one segment of the statement stays on the step path, or null when the optimizer plans it on its own (#15769). Consulted only
-   * for a statement planned by its segments (see {@link #plansBySegments}). A segment moves when the clauses before it are MATCH, WITH,
-   * UNWIND or LOAD CSV (whose bindings {@link MatchSegment} knows), its patterns pass the checks the gate makes on a statement's
-   * patterns, and it names no path or variable-length relationship the input row holds. A part of its pattern that holds no node of the
-   * input rows is joined onto them (#15778), unless it is bounded by a range or a STARTS WITH the input row gives on a property an ordered index
-   * covers ({@link LegacyRoute#RANGE_FROM_THE_INPUT_ROW}).
-   * In a statement that writes (#15799) a segment after a write stays on the steps ({@link LegacyRoute#MATCH_AFTER_WRITE}), and so does
-   * one whose rows reach a write in a body ({@link LegacyRoute#WRITES_IN_A_BODY}). One a DELETE takes nodes or relationships from
-   * moves: the DELETE waits for the rows still to come, behind a WITH too (#15817).
+   * Why one segment of the statement stays on the step path, or null when the optimizer plans it on its own (#15769). Consulted
+   * only for a statement planned by its segments (see {@link #plansBySegments}). A segment moves when the clauses before it only
+   * read and {@link MatchSegment} knows what they bind ({@link LegacyRoute#UNKNOWN_COLUMNS_OF_A_CALL}), its patterns pass the
+   * checks the gate makes on a statement's patterns, and it names no path or variable-length relationship the input row holds. A
+   * part of its pattern that holds no node of the input rows is joined onto them (#15778), unless it is bounded by a range or a
+   * STARTS WITH the input row gives on a property an ordered index covers ({@link LegacyRoute#RANGE_FROM_THE_INPUT_ROW}).
+   * In a statement that writes (#15799) a segment after a write, one of a CALL or a FOREACH too, stays on the steps ({@link
+   * LegacyRoute#MATCH_AFTER_WRITE}), and so does one whose rows reach a write in a body ({@link LegacyRoute#WRITES_IN_A_BODY}). One
+   * a DELETE takes nodes or relationships from moves: the DELETE waits for the rows still to come, behind a WITH too (#15817).
    * A segment this method gives to the optimizer has no fallback: what the optimizer throws on it reaches the user.
    */
   public LegacyRoute segmentRoute(final MatchSegment segment) {
@@ -257,12 +259,11 @@ public class CypherExecutionPlanner {
     if (clauses != null)
       for (int i = 0; i < segment.firstClause() && i < clauses.size(); i++) {
         final ClauseEntry.ClauseType type = clauses.get(i).getType();
-        if (MUTATING_CLAUSES.contains(type))
+        if (MUTATING_CLAUSES.contains(type) || type == ClauseEntry.ClauseType.FOREACH || writesInACall(clauses.get(i)))
           return LegacyRoute.MATCH_AFTER_WRITE;
-        if (type != ClauseEntry.ClauseType.MATCH && type != ClauseEntry.ClauseType.WITH && type != ClauseEntry.ClauseType.UNWIND
-            && type != ClauseEntry.ClauseType.LOAD_CSV)
-          return LegacyRoute.CALL_OR_FOREACH;
       }
+    if (!segment.knowsItsInput())
+      return LegacyRoute.UNKNOWN_COLUMNS_OF_A_CALL;
     if (!statement.isReadOnly() && writesInABody(segment))
       return LegacyRoute.WRITES_IN_A_BODY;
 
@@ -287,6 +288,15 @@ public class CypherExecutionPlanner {
     if (readsARangeFromTheInputRow(segment))
       return LegacyRoute.RANGE_FROM_THE_INPUT_ROW;
     return null;
+  }
+
+  /** Whether {@code clause} is a CALL that may write: of a procedure, or of a subquery whose body does. */
+  private static boolean writesInACall(final ClauseEntry clause) {
+    return switch (clause.getType()) {
+      case CALL -> SimpleCypherStatement.isWriteProcedureCall(clause.getTypedClause());
+      case SUBQUERY -> !clause.<SubqueryClause>getTypedClause().getInnerStatement().isReadOnly();
+      default -> false;
+    };
   }
 
   /**

@@ -91,7 +91,6 @@ import com.arcadedb.query.opencypher.planner.CypherEagernessAnalyzer;
 import com.arcadedb.query.opencypher.planner.MatchSegment;
 import com.arcadedb.query.opencypher.optimizer.CypherOptimizer;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
-import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.ExecutionStepInternal;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -1216,7 +1215,7 @@ final class CypherStepBuilder {
         // following MATCH starts from, not to that MATCH's own clause. Registering them is what lets the
         // MATCH push a predicate that reads one of them down into its scan, and what keeps a yielded
         // relationship out of the MATCH's clause-scoped uniqueness set (issue #7165).
-        collectCallOutputVariables(callClause, boundVariables);
+        MatchSegment.addColumnsOf(entry, boundVariables);
         currentSegmentBindings.add(entry);
         break;
 
@@ -1324,8 +1323,9 @@ final class CypherStepBuilder {
           eagerness.observeSubqueryDeletion();
         eagerness.observeClause(entry, false, boundVariables);
         // What the subquery returns joins the outer scope, exactly as a CALL's YIELD names do, so a following
-        // MATCH can push a predicate that reads one of them into its scan instead of filtering behind it.
-        collectSubqueryOutputVariables(subqueryClause, boundVariables);
+        // MATCH can push a predicate that reads one of them into its scan instead of filtering behind it, and matches
+        // a relationship among them instead of taking its name for a new one: of a RETURN * too (#15593).
+        MatchSegment.addColumnsOf(entry, boundVariables);
         // A name the body returns for an imported tainted variable is that entity under a new name (issue #11534)
         EagerBarriers.propagateTaintThroughSubquery(subqueryClause, disconnectedTaintedVariables);
         currentSegmentBindings.add(entry);
@@ -1669,52 +1669,6 @@ final class CypherStepBuilder {
   }
 
   /**
-   * Adds the names a {@code CALL { }} subquery makes visible to the clauses that follow it: its own
-   * {@code RETURN} items, which join the outer scope rather than replacing it. A {@code RETURN *} forwards the
-   * subquery body's own variables rather than listing them here, so it contributes nothing. That costs the
-   * push-down below and nothing else: the join against a variable the subquery already bound is enforced when
-   * the following MATCH runs, against the value the row carries, not from this bookkeeping - a
-   * {@code RETURN *} subquery answers exactly as the same query written with an explicit list, or with
-   * {@code WITH}, which is what {@link
-   * com.arcadedb.query.opencypher.CypherRelationshipUniquenessRegressionTest.ClauseScopedRelationshipUniqueness} pins.
-   */
-  private static void collectSubqueryOutputVariables(final SubqueryClause subqueryClause,
-      final Set<String> boundVariables) {
-    if (subqueryClause.getReportStatusVariable() != null)
-      boundVariables.add(subqueryClause.getReportStatusVariable());
-    final ReturnClause returnClause = subqueryClause.getInnerStatement() != null ?
-        subqueryClause.getInnerStatement().getReturnClause() : null;
-    if (returnClause == null)
-      return;
-    for (final ReturnClause.ReturnItem item : returnClause.getReturnItems())
-      if (!item.isStar())
-        boundVariables.add(item.getOutputName());
-  }
-
-  /**
-   * Adds the names a {@code CALL} makes visible to the clauses that follow it: the YIELD aliases when the
-   * clause lists them, otherwise the procedure's own declared output fields, which is what {@code YIELD *}
-   * and a bare {@code CALL} put into the row. A name the registry does not know contributes nothing: it may
-   * still run - an ArcadeDB SQL function reached through {@code CALL} resolves further down in
-   * {@link com.arcadedb.query.opencypher.executor.steps.CallStep} - it just declares no output fields to read
-   * here. What is missed is the push-down below, never a row: relationship uniqueness is scoped to the MATCH
-   * clause's own variables and asks this set nothing.
-   */
-  private static void collectCallOutputVariables(final CallClause callClause, final Set<String> boundVariables) {
-    if (callClause.hasYield() && !callClause.isYieldAll()) {
-      for (final CallClause.YieldItem item : callClause.getYieldItems())
-        boundVariables.add(item.getOutputName());
-      return;
-    }
-    final CypherProcedure procedure = callClause.resolveProcedure();
-    if (procedure == null)
-      return;
-    final List<String> yieldFields = procedure.getYieldFields();
-    if (yieldFields != null)
-      boundVariables.addAll(yieldFields);
-  }
-
-  /**
    * The rows the ORDER BY of a RETURN has to keep when a LIMIT follows it: see {@link #topKRows(Integer, Integer)}.
    */
   private static Integer topKRows(final CypherStatement statement, final CypherFunctionFactory functionFactory, final CommandContext context) {
@@ -1755,7 +1709,7 @@ final class CypherStepBuilder {
    * is the only thing that puts a {@code CallClause} on a statement and it always appends the matching entry to
    * {@code clausesInOrder}, so a statement carrying a CALL never reaches here - this method runs only when that
    * list is null or empty. Should that ever stop holding, a {@code case CALL:} added here has to register the
-   * clause's YIELD names the way the ordered builder does (see {@link #collectCallOutputVariables}), or a
+   * clause's YIELD names the way the ordered builder does (see {@link MatchSegment#addColumnsOf}), or a
    * predicate reading one of them silently stops being pushed into the following MATCH's scan. Relationship
    * uniqueness is not at stake either way: its scope comes from the MATCH clause's own AST rather than from
    * what earlier clauses registered, which is the whole point of #7165.
