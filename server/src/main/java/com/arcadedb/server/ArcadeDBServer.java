@@ -75,6 +75,7 @@ import com.arcadedb.server.support.SupportService;
 import com.arcadedb.utility.CodeUtils;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.LockException;
+import com.arcadedb.utility.SafeHttpFetcher;
 import com.arcadedb.utility.ServerPathUtils;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -3514,6 +3515,8 @@ public class ArcadeDBServer {
    *                                                         nothing is published.
    */
   void restoreDatabaseFromStartupCommand(final String databaseName, final String url, final String databasePath) {
+    requireDirectRestoreSource(url);
+
     // Issue #7454. Taken FIRST, before the drop and before anything is published: a refusal must leave the
     // database on disk exactly as it found it. Released in the finally at the bottom, which is the only exit.
     //
@@ -3625,6 +3628,22 @@ public class ArcadeDBServer {
     } finally {
       releaseDatabaseNameReservedForRestore(databaseName);
       backupCoordinator.end(databaseName, Operation.RESTORE);
+    }
+  }
+
+  /**
+   * Refuses, before the existing database is dropped, a remote archive that the restore would refuse to fetch because the JVM
+   * is configured to reach it through a proxy.
+   */
+  private void requireDirectRestoreSource(final String url) {
+    if (!url.startsWith("http://") && !url.startsWith("https://"))
+      return;
+    if (new ServerControlPlane(this).isRestoreImportLocalUrlsAllowed())
+      return;
+    try {
+      SafeHttpFetcher.requireDirectConnection(url, "RESTORE DATABASE");
+    } catch (final IOException e) {
+      throw new CommandExecutionException("Error on restoring database", e);
     }
   }
 
