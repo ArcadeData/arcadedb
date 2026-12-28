@@ -22,24 +22,29 @@ import com.arcadedb.database.BaseRecord;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
-import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.query.opencypher.ast.ClauseEntry;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.schema.DocumentType;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
- * The content the records a running statement wrote had before it wrote them, which is what the rows it had matched already were
- * selected on (issue #16158). A write lines the later rows up with the written copy, so when {@link SelectionPredicates} evaluates the
- * predicates of such a row again, a predicate that also reads another record would be answered by the statement's own write of
- * that record, and refuse the row as if a concurrent commit had unselected it.
+ * The content the records a running statement wrote had before it wrote them (issue #16158). A write lines the later rows up with the
+ * written copy, so when {@link SelectionPredicates} evaluates the predicates of such a row again, a predicate that also reads another
+ * record would be answered by the statement's own write of that record, and refuse the row as if a concurrent commit had
+ * unselected it.
  * <p>
- * A copy taken for update keeps the content it was built from until the commit, so in a transaction that had written nothing
- * nothing is kept here. Only when the transaction had written before does that content differ from what the statement matched, and
- * then the content of each record is noted before the first write the statement makes to it. Nothing at all is done for a
- * statement none of whose predicates reads two records.
+ * A row was matched on the writes of the clauses before its MATCH, and not on those of the clauses after it: a record is noted before
+ * the first write of the clauses after each MATCH whose predicates read two records, and answered as of the MATCH that is asked
+ * for. A note is the content the copy was read with while the transaction had assigned nothing to it, which costs a reference, and a
+ * snapshot otherwise. Nothing is noted for a statement none of whose predicates reads two records of a row, and what was noted goes
+ * when a batch of a {@code CALL { } IN TRANSACTIONS} ends: a record no note answers for is read as it is now.
  * <p>
  * Only the records a row binds are answered: a predicate that reaches a record through the graph ({@code EXISTS { }},
  * {@code endNode(r)}) reads it as the transaction left it.
@@ -51,17 +56,27 @@ import java.util.Map;
 public final class MatchedContent {
   private static final String CONTEXT_KEY = "$cypher.matchedContent";
 
-  // The content before the first write of the statement: the buffer of a record the transaction had assigned nothing to, else a
-  // snapshot of what it had assigned. Null until the first note
-  private Map<RID, Object> noted;
-  private boolean          started;
-  private boolean          notes;
+  /**
+   * One content of a record: what it held before {@code writer} wrote it.
+   *
+   * @param time    how many notes were taken before this one
+   * @param content the buffer the record was read with, or the record itself when no later write reaches it
+   */
+  private record Note(long time, SelectionPredicates writer, DocumentType type, RID rid, Object content) {
+  }
+
+  // By record, in the order they were taken. A vertex a label write moved shares the notes of the one it replaced
+  private final Map<RID, List<Note>>                 notes = new HashMap<>();
+  // When the current run of each body began: a body runs again for every outer row, and matches what its earlier runs wrote
+  private final IdentityHashMap<List<ClauseEntry>, Long> runs = new IdentityHashMap<>();
+  private       long                                 time;
+  private       boolean                              started;
 
   private MatchedContent() {
   }
 
   /** The instance of the statement {@code context} runs, created on first use. */
-  static MatchedContent of(final CommandContext context) {
+  public static MatchedContent of(final CommandContext context) {
     if (context.getCachedValue(CONTEXT_KEY) instanceof MatchedContent existing)
       return existing;
     final MatchedContent created = new MatchedContent();
@@ -71,71 +86,106 @@ public final class MatchedContent {
 
   /** Makes a nested plan that writes note in, and read from, the instance of the enclosing statement. */
   public static void inherit(final CommandContext inner, final CommandContext outer) {
-    if (outer != null)
-      inner.setCachedValue(CONTEXT_KEY, of(outer));
+    inner.setCachedValue(CONTEXT_KEY, of(outer));
+  }
+
+  /** Called when the body whose clauses are {@code clauses} starts to run for an outer row. */
+  public void bodyRuns(final List<ClauseEntry> clauses) {
+    if (clauses != null)
+      runs.put(clauses, time);
+  }
+
+  /** Called when the transaction of a batch ended: what its records held before is not kept for the batches after it. */
+  public static void batchEnded(final CommandContext context) {
+    if (context.getCachedValue(CONTEXT_KEY) instanceof MatchedContent content)
+      content.notes.clear();
   }
 
   boolean isStarted() {
     return started;
   }
 
-  /**
-   * Called before the statement writes the first row that a predicate reading two records selected: from here on {@link #beforeWrite}
-   * notes what the statement writes, if the transaction had written something already.
-   */
-  void start(final CommandContext context) {
+  /** Called before the statement writes the first row that a predicate reading two records selected: nothing is noted until then. */
+  void start() {
     started = true;
-    notes = context.getDatabase().getTransaction().hasWrittenRecords();
   }
 
-  /** Called with the copy a clause is about to assign or remove a property of, before it does. */
-  public void beforeWrite(final MutableDocument record) {
-    if (!notes)
+  /**
+   * Called with the copy a clause is about to change, or the vertex it is about to move to another type, before it does.
+   *
+   * @param writer the predicates in force at the clause
+   */
+  public void beforeWrite(final Document record, final SelectionPredicates writer) {
+    if (!started)
       return;
     final RID rid = record.getIdentity();
     // A lightweight relationship holds no content, and a record with no identity was matched by no row
     if (rid == null || rid.getPosition() < 0)
       return;
-    if (noted == null)
-      noted = new HashMap<>();
-    else if (noted.containsKey(rid))
+    final List<Note> taken = notes.get(rid);
+    if (!writer.needsNote(this, rid))
       return;
-    final Binary read = record.getBuffer();
-    noted.put(rid, read == null || record.arePropertiesAssigned() ? record.snapshot() : read);
+    final Object content;
+    if (!(record instanceof MutableDocument copy))
+      content = record;
+    else {
+      final Binary read = ((BaseRecord) copy).getBuffer();
+      content = read == null || copy.arePropertiesAssigned() ? copy.snapshot() : read;
+    }
+    final Note note = new Note(time++, writer, record.getType(), rid, content);
+    if (taken != null)
+      taken.add(note);
+    else {
+      final List<Note> first = new ArrayList<>(1);
+      first.add(note);
+      notes.put(rid, first);
+    }
+  }
+
+  /** Called when a label write gave the vertex {@code from} the new identity {@code to}. */
+  public void moved(final RID from, final RID to) {
+    final List<Note> taken = notes.get(from);
+    if (taken != null)
+      notes.put(to, taken);
+  }
+
+  /** Whether the current run of the statement or body whose clauses are {@code clauses} is known. */
+  boolean knowsRun(final List<ClauseEntry> clauses, final boolean body) {
+    return !body || runs.containsKey(clauses);
+  }
+
+  /** Whether {@link #asMatched} answers from a note for {@code rid}. */
+  boolean isNoted(final RID rid, final List<ClauseEntry> clauses, final int position) {
+    return noteOf(rid, clauses, position) != null;
   }
 
   /**
-   * {@code record}, which a row binds, as it was before the statement wrote it, or {@code record} itself when the statement did not.
-   * A vertex a label write of the statement moved to another type is answered as the one that was matched.
+   * {@code record}, which a row binds, as the clause at {@code position} of {@code clauses} matched it: as it was before the first
+   * write of the clauses after that one in the current run, or {@code record} itself when none is noted.
    */
-  Document asMatched(final Document record, final CommandContext context) {
-    final LabelReplacements replacements = LabelReplacements.existing(context);
-    final Document moved = replacements != null ? replacements.originalOf(record) : null;
-    final Document matched = moved != null ? moved : record;
-    final RID rid = matched.getIdentity();
-    if (rid == null || rid.getPosition() < 0)
-      return matched;
-
-    final Object before = noted != null ? noted.get(rid) : null;
-    if (before instanceof Document snapshot)
-      return snapshot;
-    if (before instanceof Binary content)
-      return withContent(matched, content);
-    // With nothing noted for it, a copy assigned before the statement ran is as the statement matched it
-    if (!notes && matched instanceof MutableDocument written && written.arePropertiesAssigned() && written.getBuffer() != null)
-      return withContent(written, written.getBuffer());
-    return matched;
-  }
-
-  /** Whether {@code record} holds what an earlier batch of the statement committed, so that what was matched is not known any more. */
-  static boolean isCommittedByStatement(final Document record, final CommandContext context) {
-    return record instanceof BaseRecord stored && CommittedContent.holds(record.getIdentity(), stored.getBuffer(), context);
-  }
-
-  private static Document withContent(final Document record, final Binary content) {
+  Document asMatched(final Document record, final List<ClauseEntry> clauses, final int position) {
+    final RID rid = record.getIdentity();
+    final Note note = rid != null ? noteOf(rid, clauses, position) : null;
+    if (note == null)
+      return record;
+    if (note.content() instanceof Document kept)
+      return kept;
     final DatabaseInternal database = (DatabaseInternal) record.getDatabase();
+    final Binary content = (Binary) note.content();
     content.rewind();
-    return (ImmutableDocument) database.getRecordFactory()
-        .newImmutableRecord(database, record.getType(), record.getIdentity(), content, null);
+    return (Document) database.getRecordFactory().newImmutableRecord(database, note.type(), note.rid(), content, null);
+  }
+
+  private Note noteOf(final RID rid, final List<ClauseEntry> clauses, final int position) {
+    final List<Note> taken = notes.get(rid);
+    if (taken == null)
+      return null;
+    final Long began = runs.get(clauses);
+    for (int i = 0; i < taken.size(); i++) {
+      final Note note = taken.get(i);
+      if ((began == null || note.time() >= began) && note.writer().writesAfter(clauses, position))
+        return note;
+    }
+    return null;
   }
 }

@@ -968,11 +968,6 @@ public final class LabelReplacements {
       put(origins, replacementRid, root);
   }
 
-  /** The record a row matched that {@code record} replaced, or {@code null} when {@code record} is no replacement. */
-  Document originalOf(final Document record) {
-    return !origins.isEmpty() && originOf(record) instanceof Document original ? original : null;
-  }
-
   /**
    * The record at the start of the replacement chain {@code record} belongs to, or {@code null} when it is no replacement.
    */
