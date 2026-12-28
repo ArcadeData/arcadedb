@@ -1254,4 +1254,94 @@ class CypherPatternComprehensionTest {
       assertThat(names).containsExactly("t2");
     }
   }
+
+  /**
+   * Regression tests for issue #16169: a node variable the pattern names twice is one node, also when it is the pattern itself
+   * that binds it and not the outer row.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class Issue16169RepeatedNodeVariable extends TestHelper {
+    @Override
+    protected void beginTest() {
+      // A chain with no loop and no cycle
+      database.command("opencypher", "CREATE (:O4A {id: 1})-[:R]->(:O4A {id: 2})-[:R]->(:O4A {id: 3})");
+    }
+
+    @Test
+    void anUnboundRepeatedEndpointMatchesNoEdgeBetweenDistinctNodes() {
+      assertThat(list("RETURN [p = (a)-[]->(a) | p] AS l")).isEmpty();
+      assertThat(list("RETURN [p = (a)-[]->(a) WHERE EXISTS { RETURN 1 } | p] AS l")).isEmpty();
+      assertThat(list("RETURN [(a:O4A)<-[:R]-(a) | a.id] AS l")).isEmpty();
+      assertThat(list("RETURN [(a)-[]-(a) | a.id] AS l")).isEmpty();
+      assertThat(list("RETURN [(a)-[]->(b) | a.id] AS l")).containsExactlyInAnyOrder(1, 2);
+      assertThat(number("RETURN size([(a)-[]->(a) | a]) AS l")).isZero();
+    }
+
+    @Test
+    void anUnboundRepeatedEndpointMatchesTheSelfLoop() {
+      selfLoopOn(2);
+      assertThat(list("RETURN [(a)-[]->(a) | a.id] AS l")).containsExactly(2);
+      assertThat(list("RETURN [(a)<-[]-(a) | a.id] AS l")).containsExactly(2);
+      assertThat(list("RETURN [(a)-[]-(a) | a.id] AS l")).containsExactly(2);
+      assertThat(list("RETURN [p = (a)-[]->(a) | length(p)] AS l")).containsExactly(1L);
+      assertThat(number("RETURN size([(a)-[]->(a) | a]) AS l")).isEqualTo(1L);
+    }
+
+    @Test
+    void aVariableLengthHopEndsOnTheNodeItStartedFrom() {
+      assertThat(list("RETURN [(a)-[*1..3]->(a) | a.id] AS l")).isEmpty();
+      assertThat(list("RETURN [(a)-[*0..3]->(a) | a.id] AS l")).containsExactlyInAnyOrder(1, 2, 3);
+      closeTheCycle();
+      assertThat(list("RETURN [(a)-[*1..3]->(a) | a.id] AS l")).containsExactlyInAnyOrder(1, 2, 3);
+    }
+
+    @Test
+    void aVariableRepeatedAcrossHopsIsOneNode() {
+      assertThat(list("RETURN [(a)-[]->(b)-[]->(a) | a.id] AS l")).isEmpty();
+      assertThat(list("RETURN [(a)-[]->(b)-[]->(c)-[]->(a) | a.id] AS l")).isEmpty();
+      closeTheCycle();
+      assertThat(list("RETURN [(a)-[]->(b)-[]->(a) | a.id] AS l")).isEmpty();
+      assertThat(list("RETURN [(a)-[]->(b)-[]->(c)-[]->(a) | a.id] AS l")).containsExactlyInAnyOrder(1, 2, 3);
+    }
+
+    @Test
+    void aVariableRepeatedInsideAPatternWithABoundStartIsOneNode() {
+      // The start is bound by the outer row, b is bound by the pattern alone
+      assertThat(list("MATCH (a:O4A {id: 1}) RETURN [(a)-[]->(b)-[]->(b) | b.id] AS l")).isEmpty();
+      selfLoopOn(2);
+      assertThat(list("MATCH (a:O4A {id: 1}) RETURN [(a)-[]->(b)-[]->(b) | b.id] AS l")).containsExactly(2);
+    }
+
+    @Test
+    void theComprehensionAnswersWhatTheMatchSpellingDoes() {
+      closeTheCycle();
+      selfLoopOn(3);
+      for (final String pattern : List.of("(a)-[]->(a)", "(a)-[]-(a)", "(a)-[]->(b)-[]->(b)", "(a)-[]->(b)-[]->(a)",
+          "(a)-[*1..3]->(a)", "(a)-[]->(b)-[*1..2]->(a)", "(a)-[]->(b)-[]->(c)-[]->(a)"))
+        assertThat(list("RETURN [" + pattern + " | a.id] AS l")).as(pattern)
+            .containsExactlyInAnyOrderElementsOf(list("MATCH " + pattern + " RETURN collect(a.id) AS l"));
+    }
+
+    private void closeTheCycle() {
+      database.command("opencypher", "MATCH (x:O4A {id: 3}), (y:O4A {id: 1}) CREATE (x)-[:R]->(y)");
+    }
+
+    private void selfLoopOn(final int id) {
+      database.command("opencypher", "MATCH (x:O4A {id: " + id + "}) CREATE (x)-[:R]->(x)");
+    }
+
+    private List<Object> list(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        return new ArrayList<>(rs.next().<List<Object>>getProperty("l"));
+      }
+    }
+
+    private long number(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        return rs.next().<Number>getProperty("l").longValue();
+      }
+    }
+  }
 }
