@@ -38,7 +38,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * A {@code WHERE n.prop IN <list>} on an indexed property seeks the index on the legacy MATCH path too, which every query
- * with an OPTIONAL MATCH takes, instead of scanning the type and comparing each record with every element. Each query is
+ * with a path variable takes, instead of scanning the type and comparing each record with every element. Each query is
  * checked against the same predicate on {@code idCopy}, an unindexed copy of {@code id}, so the scan defines the answer.
  * <p>
  * The rows are compared as they come back, never sorted first (issue #10392): a comparison that sorts cannot see a difference of
@@ -48,7 +48,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * partition it, and one order under an ORDER BY.
  */
 class CypherLegacyInListIndexSeekTest extends TestHelper {
-  private static final String OPTIONAL_TAIL = " OPTIONAL MATCH (p)-[:KNOWS]->(q:Person) RETURN p.id AS id";
+  private static final String OPTIONAL_TAIL = " OPTIONAL MATCH z = (p)-[:KNOWS]->(q:Person) RETURN p.id AS id";
 
   @Override
   protected void beginTest() {
@@ -319,7 +319,7 @@ class CypherLegacyInListIndexSeekTest extends TestHelper {
     // seek holds
     QueryHeapBudgetTestSupport.awaitNoReservationLeft();
     final long baseline = QueryHeapBudget.getReservedBytes();
-    final String query = "MATCH (b:Big) WHERE b.k IN $keys OPTIONAL MATCH (b)-[:KNOWS]->(q) RETURN b.k AS id";
+    final String query = "MATCH (b:Big) WHERE b.k IN $keys OPTIONAL MATCH z = (b)-[:KNOWS]->(q) RETURN b.k AS id";
     assertThat(plan(query + " LIMIT 1", Map.of("keys", keys))).contains("[index: Big[k]]");
 
     final ResultSet rs = database.query("opencypher", query, Map.of("keys", keys));

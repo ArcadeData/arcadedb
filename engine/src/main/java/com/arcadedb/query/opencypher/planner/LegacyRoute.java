@@ -35,8 +35,6 @@ public enum LegacyRoute {
   UNSATISFIABLE_REPEATED_RELATIONSHIP,
   /** Two fixed-length hops name the same relationship variable (#14044). */
   REPEATED_RELATIONSHIP_VARIABLE,
-  /** OPTIONAL MATCH. */
-  OPTIONAL_MATCH,
   /** Disconnected patterns of one clause with an inline relationship predicate. */
   DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE,
   /** shortestPath or allShortestPaths. */
@@ -47,8 +45,8 @@ public enum LegacyRoute {
   QUANTIFIED_PATH,
   /** A relationship property map given as a whole parameter, -[r $props]->. */
   RELATIONSHIP_PROPERTIES_PARAMETER,
-  /** Inline properties or WHERE on a fixed-length relationship (#5093). */
-  FIXED_LENGTH_RELATIONSHIP_FILTER,
+  /** The property map or the WHERE of a fixed-length relationship reads a name another part of the pattern binds (#15593). */
+  RELATIONSHIP_FILTER_READS_THE_PATTERN,
   /** An inline node WHERE or dynamic labels. */
   NODE_WHERE_OR_DYNAMIC_LABELS,
   /** A label conjunction, (n:A:B). */
@@ -63,7 +61,7 @@ public enum LegacyRoute {
    */
   WRITE_AFTER_ROW_SOURCE,
   /**
-   * A MATCH after any clause that is not a MATCH. The statement is planned by its runs of MATCH clauses instead (#15769, #15799), each
+   * A MATCH after any clause that is not a MATCH, or an OPTIONAL MATCH. The statement is planned by its runs of MATCH clauses instead (#15769, #15799), each
    * run routed on its own: it keeps this route only when the optimizer plans none of them.
    */
   MATCH_AFTER_NON_MATCH,

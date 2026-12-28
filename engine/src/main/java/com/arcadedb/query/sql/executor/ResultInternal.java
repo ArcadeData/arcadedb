@@ -442,6 +442,15 @@ public class ResultInternal implements Result {
     return this;
   }
 
+  /**
+   * Forgets a binding of a row that has no backing element, as if it had never been set. Unlike {@link #removeProperty}, it leaves no
+   * mark of it: a row whose element holds the name shows that value again.
+   */
+  public void dropBinding(final String name) {
+    if (content != null)
+      content.remove(name);
+  }
+
   public void removeProperty(final String name) {
     if (content != null)
       content.remove(name);

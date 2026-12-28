@@ -35,7 +35,6 @@ import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.Schema;
-import com.arcadedb.schema.Type;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -52,12 +51,12 @@ import java.util.function.LongSupplier;
  * select (#15730): {@code MATCH (a:T), (b) WHERE b.uuid = a.uuid} seeks every type, {@code (n:A|B {id: row.id})} the types of A and
  * B (#15778). What {@link IndexNestedLoopJoin} does with the one index of a label. The node is sought by the values of its keys, or
  * by the list of an {@code n.p IN <list>} the row gives ({@code UNWIND $lists AS ks MATCH (n) WHERE n.uuid IN ks}), one key of the
- * list at a time, as the steps seek it. Nothing is buffered.
+ * list at a time, as the steps seek it. Nothing is buffered, but for the vertices several rows would walk ({@link RereadLabelTable}).
  * <p>
  * The indexes are resolved for each row, as {@link MultiTypeNodeSeek} resolves them, so neither a plan made before an index was
  * dropped nor a type that had no vertex when the plan was made loses a row. A row whose value no index can be keyed by walks every
- * vertex of the types. The WHERE is still evaluated above the join, and the conjuncts on the sought node alone before its row is
- * merged.
+ * vertex of the types, or is given the ones of its key from the second such row on. The WHERE is still evaluated
+ * above the join, and the conjuncts on the sought node alone before its row is merged.
  */
 public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
   /**
@@ -221,6 +220,8 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
         if (lookup.getUsedIndexNames() != null)
           usedIndexes = lookup.getUsedIndexNames();
         lookup.close();
+        if (plan.walked != null)
+          plan.walked.close();
         rows.forgetRejected();
         if (leftResults != null) {
           leftResults.close();
@@ -240,6 +241,24 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
     private boolean                made;
     private MultiTypeNodeIndexPlan forAnyValue;
     private boolean                readableChecked;
+    // The vertices of the types hashed by the keys, for the left rows a walk answers (#16132), and the properties of its keys
+    private RereadLabelTable       walked;
+    private String[]               walkedProperties;
+
+    /** The vertices that can match a left row a walk would answer, or null when the row has to walk them. */
+    private Iterator<Identifiable> candidatesWalkedBefore(final CommandContext context, final Map<String, Object> values) {
+      if (walked == null) {
+        walkedProperties = keys.keySet().toArray(new String[0]);
+        final EquiJoinKey[] walkedKeys = new EquiJoinKey[walkedProperties.length];
+        for (int i = 0; i < walkedKeys.length; i++)
+          walkedKeys[i] = keys.get(walkedProperties[i]);
+        walked = new RereadLabelTable(context, variable, walkedKeys, () -> everyVertex(context));
+      }
+      final Object[] leftValues = new Object[walkedProperties.length];
+      for (int i = 0; i < leftValues.length; i++)
+        leftValues[i] = values.get(walkedProperties[i]);
+      return walked.candidates(leftValues);
+    }
 
     /** The plan for any value, null when no index answers the keys, which no value can change. */
     private MultiTypeNodeIndexPlan forAnyValue(final CommandContext context) {
@@ -277,14 +296,20 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
             leftValues[i] = value;
       if (value == null)
         return null; // a null equals nothing
-      // Cypher reads a float through its decimal form: the index would widen its bits instead
-      values.put(key.getKey(), value instanceof Float f ? Type.widenFloat(f) : value);
+      // A FLOAT is sought as it is: the lookup reads the keys of a DOUBLE index around it (#15884)
+      values.put(key.getKey(), value);
     }
 
     final MultiTypeNodeIndexPlan forAnyValue = executionPlan.forAnyValue(context);
+    final boolean keyable = forAnyValue != null && forAnyValue.seeksAreKeyableBy(values);
+    if (!keyable || forAnyValue.walksForALooseKey(values)) {
+      final Iterator<Identifiable> walkedBefore = executionPlan.candidatesWalkedBefore(context, values);
+      if (walkedBefore != null)
+        return walkedBefore;
+    }
     if (forAnyValue == null)
       return walk(context, lookup);
-    if (forAnyValue.seeksAreKeyableBy(values)) {
+    if (keyable) {
       executionPlan.checkReadable(context);
       return lookup.open(forAnyValue, values);
     }
@@ -324,10 +349,13 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
     return walk(context, lookup);
   }
 
-  @SuppressWarnings("unchecked")
   private Iterator<Identifiable> walk(final CommandContext context, final MultiTypeNodeLookup lookup) {
-    return lookup.trackScan(
-        (Iterator<Identifiable>) (Object) Labels.iterateMatchingVertices(context.getDatabase(), labels, labelDisjunction));
+    return lookup.trackScan(everyVertex(context));
+  }
+
+  @SuppressWarnings("unchecked")
+  private Iterator<Identifiable> everyVertex(final CommandContext context) {
+    return (Iterator<Identifiable>) (Object) Labels.iterateMatchingVertices(context.getDatabase(), labels, labelDisjunction);
   }
 
   @Override

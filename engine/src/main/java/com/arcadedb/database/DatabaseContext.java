@@ -480,6 +480,8 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
     private      Binary                   temporaryBuffer2;
     private      int                      maxNested                = 3;
     private      SecurityDatabaseUser     currentUser              = null;
+    /** Whose triggers the writes of {@link LinkedCommit}, made with no user bound, fire: null when it is not writing. */
+    private      LinkedCommit.TriggerUser triggerUser              = null;
     // The stateful client session bound to this thread context (GQL SESSION statements).
     // Set by the protocol owner (HTTP/Bolt) alongside the transaction; null in plain embedded use.
     private      QuerySession             querySession = null;
@@ -502,6 +504,8 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
     private      boolean                  firingReadEvents = false;
     /** Whether the reads of this thread are made by an index for itself, see {@link IndexMaintenanceReads}. */
     private      boolean                  indexMaintenanceRead = false;
+    /** Where the read events of the lookup running on this thread are kept back, or null when none is: see {@link DeferredReadEvents}. */
+    private      DeferredReadEvents       deferredReadEvents = null;
     /**
      * The existence constraints the statement running on this thread has deferred to its own end, or null when no
      * statement has opened such a scope. See {@link DeferredExistenceChecks}.
@@ -565,6 +569,15 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
       this.firingReadEvents = firingReadEvents;
     }
 
+    /** See {@link #deferredReadEvents}. */
+    public DeferredReadEvents getDeferredReadEvents() {
+      return deferredReadEvents;
+    }
+
+    void setDeferredReadEvents(final DeferredReadEvents deferredReadEvents) {
+      this.deferredReadEvents = deferredReadEvents;
+    }
+
     /** See {@link #indexMaintenanceRead}. */
     boolean isIndexMaintenanceRead() {
       return indexMaintenanceRead;
@@ -608,6 +621,15 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
 
     public void setCurrentUser(final SecurityDatabaseUser currentUser) {
       this.currentUser = currentUser;
+    }
+
+    /** See {@link #triggerUser}. */
+    public LinkedCommit.TriggerUser getTriggerUser() {
+      return triggerUser;
+    }
+
+    void setTriggerUser(final LinkedCommit.TriggerUser triggerUser) {
+      this.triggerUser = triggerUser;
     }
 
     public QuerySession getQuerySession() {

@@ -522,8 +522,8 @@ class CypherUnlabelledNodePlanningTest {
       assertThat(lineOf(profile(withRow, Map.of()), "IndexNestedLoopJoin")).contains(":Doc) [index=Doc[key], key=k]");
       assertThat(ints(withRow, Map.of())).containsExactlyInAnyOrder(5, 15, 25, 35, 45, 55);
 
-      // an OPTIONAL MATCH keeps the statement on the steps, which start from the Doc once per row
-      final String onTheSteps = "UNWIND $keys AS k MATCH (x)-[:OF]->(:Doc {key: k}) OPTIONAL MATCH (x)-[:NONE]->(z) RETURN x.i AS i";
+      // a path variable keeps the statement on the steps, which start from the Doc once per row
+      final String onTheSteps = "UNWIND $keys AS k MATCH (x)-[:OF]->(:Doc {key: k}) OPTIONAL MATCH p = (x)-[:NONE]->(z) RETURN x.i AS i";
       final String stepPlan = profile(onTheSteps, params);
       assertThat(stepPlan).doesNotContain("Cost-Based");
       assertThat(stepPlan.indexOf(":Doc)")).as(stepPlan).isLessThan(stepPlan.indexOf("MATCH RELATIONSHIP"));
@@ -695,8 +695,9 @@ class CypherUnlabelledNodePlanningTest {
       for (final String query : queries)
         assertKeepsTheWrittenOrder(query, Map.of());
 
-      // an OPTIONAL MATCH binds its pattern in the order written, whichever plan answers it
-      final String optional = "OPTIONAL MATCH (x)-[:OF]->(d:Doc {key: 1}) RETURN x.i AS i";
+      // with a path variable an OPTIONAL MATCH binds its pattern in the order written, without one it starts from the Doc of the index
+      assertThat(profile("OPTIONAL MATCH (x)-[:OF]->(d:Doc {key: 1}) RETURN x.i AS i", Map.of())).contains("NodeIndexSeek(d:Doc)");
+      final String optional = "OPTIONAL MATCH p = (x)-[:OF]->(d:Doc {key: 1}) RETURN x.i AS i";
       assertThat(lineOf(profile(optional, Map.of()), "MATCH NODE")).contains("MATCH NODE (x");
 
       assertThat(ints(STEPS + "MATCH (x)-[:U]->(d:Doc {key: 1}) RETURN x.i AS i", Map.of())).hasSize(6);

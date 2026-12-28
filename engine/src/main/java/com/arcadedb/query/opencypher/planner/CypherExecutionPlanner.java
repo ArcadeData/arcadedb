@@ -168,8 +168,10 @@ public class CypherExecutionPlanner {
    * statement, what the optimizer throws is the answer to the statement.
    *
    * @param seedsGlobal see {@link MatchSegment#ofBody}
+   * @param readsViews  whether a hop of it may be planned over a Graph Analytical View
    */
-  PhysicalPlan planAsBody(final Set<String> seedNames, final boolean seedsGlobal) {
+  PhysicalPlan planAsBody(final Set<String> seedNames, final boolean seedsGlobal, final boolean readsViews) {
+    this.readsViews = readsViews;
     final PhysicalPlan plan = optimizeSegments(MatchSegment.ofBody(statement, seedNames, seedsGlobal),
         CypherPlanningObserver.installed());
     return plan != null ? plan : PhysicalPlan.ofSegments(Map.of());
@@ -179,12 +181,13 @@ public class CypherExecutionPlanner {
    * Whether the statement is planned by its runs of MATCH clauses (#15769, #15799): the gate refused it for the order of its clauses,
    * a MATCH after another clause or a write after one that makes rows. Or for a pattern of its MATCH clauses, taken all together,
    * that shares no node with the others, where the order of its clauses alone would have refused it for that: connected is a property
-   * of the patterns of one run, which {@link #segmentRoute} judges for each run on its own. A statement refused for the shape of one
-   * of its clauses (an OPTIONAL MATCH, a path variable, ...) keeps its steps, every run of it.
+   * of the patterns of one run, which {@link #segmentRoute} judges for each run on its own, and so is what the filter of a relationship
+   * reads, a name an earlier run bound being one of the input row (#15593). A statement refused for the shape of one
+   * of its clauses (a path variable, a quantified path, ...) keeps its steps, every run of it.
    */
   private boolean plansBySegments(final LegacyRoute route) {
-    final LegacyRoute orderRoute = route == LegacyRoute.DISCONNECTED_MULTI_HOP
-        && patternRoute(statement.getMatchClauses(), false) == null ? clauseOrderRoute() : route;
+    final LegacyRoute orderRoute = (route == LegacyRoute.DISCONNECTED_MULTI_HOP || route == LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN)
+        && patternRoute(statement.getMatchClauses(), false, Set.of()) == null ? clauseOrderRoute() : route;
     return orderRoute == LegacyRoute.MATCH_AFTER_NON_MATCH || orderRoute == LegacyRoute.WRITE_AFTER_ROW_SOURCE;
   }
 
@@ -260,7 +263,7 @@ public class CypherExecutionPlanner {
     if (!statement.isReadOnly() && writesInABody(segment))
       return LegacyRoute.WRITES_IN_A_BODY;
 
-    final LegacyRoute patternRoute = patternRoute(segment.matches());
+    final LegacyRoute patternRoute = patternRoute(segment.matches(), true, segment.boundNames());
     if (patternRoute != null)
       return patternRoute;
 
@@ -478,7 +481,8 @@ public class CypherExecutionPlanner {
         // Validate ordering before updating state
         if (seenRowSource && mutating)
           return LegacyRoute.WRITE_AFTER_ROW_SOURCE;
-        if (seenNonMatch && type == ClauseEntry.ClauseType.MATCH)
+        // An OPTIONAL MATCH is planned on its own wherever it stands: its WHERE may not reach the rows of the other clauses
+        if (type == ClauseEntry.ClauseType.MATCH && (seenNonMatch || clause.<MatchClause>getTypedClause().isOptional()))
           return LegacyRoute.MATCH_AFTER_NON_MATCH;
 
         switch (type) {
@@ -532,11 +536,15 @@ public class CypherExecutionPlanner {
    * segments (#15769): null when the optimizer can plan them.
    */
   static LegacyRoute patternRoute(final List<MatchClause> matches) {
-    return patternRoute(matches, true);
+    return patternRoute(matches, true, Set.of());
   }
 
-  /** @param connected whether the patterns of {@code matches}, taken together, have to be connected */
-  private static LegacyRoute patternRoute(final List<MatchClause> matches, final boolean connected) {
+  /**
+   * @param oneRun     whether the patterns of {@code matches} are planned together: they have to be connected then, and the filter of a
+   *                   relationship may not read a name another hop binds
+   * @param boundNames the names the rows the patterns start from bind already
+   */
+  private static LegacyRoute patternRoute(final List<MatchClause> matches, final boolean oneRun, final Set<String> boundNames) {
     // Multiple MATCH clauses: supported when the patterns form a connected graph via shared variables,
     // or when the pattern that does not connect is a single node (handled via CartesianProduct).
     // Connectivity is read over all the patterns of all the clauses, in any order: a clause may write several
@@ -545,7 +553,7 @@ public class CypherExecutionPlanner {
     // through the second clause, `MATCH (t), (p)<-[]-(m), (m)-[]->(t)` through the third pattern. The logical plan
     // keeps every relationship's MATCH clause (LogicalRelationship#getClauseIndex), so relationship uniqueness stays
     // scoped to each clause, as in a statement of one MATCH clause.
-    if (connected && matches.size() > 1) {
+    if (oneRun && matches.size() > 1) {
       final List<PathPattern> pending = new ArrayList<>();
       for (final MatchClause match : matches) {
         if (!match.hasPathPatterns())
@@ -591,7 +599,6 @@ public class CypherExecutionPlanner {
 
     // For Phase 4: Start with simple queries only
     // Disable optimizer for queries with features not yet fully integrated:
-    // - OPTIONAL MATCH (needs special handling)
     // - Complex write operations after MATCH
     // - Variable-length forms without a native physical capability
 
@@ -619,11 +626,7 @@ public class CypherExecutionPlanner {
               return LegacyRoute.REPEATED_RELATIONSHIP_VARIABLE;
           }
 
-    // Check for OPTIONAL MATCH and disconnected patterns
     for (final MatchClause match : matches) {
-      if (match.isOptional())
-        return LegacyRoute.OPTIONAL_MATCH; // Not yet supported in optimizer
-
       // Independently planned relationship components cannot evaluate an inline edge expression
       // that may read a sibling component's bindings. Keep that combined shape on the ordered
       // traditional evaluator until correlated component planning exists.
@@ -646,11 +649,9 @@ public class CypherExecutionPlanner {
               && (path.getRelationshipCount() != 1 || !path.getRelationship(0).isVariableLength()))
             return LegacyRoute.PATH_VARIABLE;
 
-          // Inline relationship property filters (e.g., [r:LINK {w: 1}]) and inline relationship
-          // WHERE predicates (e.g., [r:LINK WHERE r.w = 1]) are not applied by the optimizer's
-          // ExpandAll/ExpandInto operators (and the GAV/CSR fast paths never load edge objects,
-          // so they cannot evaluate edge predicates at all). Fall back to the legacy path, whose
-          // MatchRelationshipStep applies both filters correctly. See issue #5093.
+          // The hop tests the property map and the WHERE of its relationship itself (#5093, #15593), on a row that
+          // binds the input names and both its ends: a filter that reads any other name of the pattern waits for a
+          // hop the plan may put after it.
           for (int ri = 0; ri < path.getRelationshipCount(); ri++) {
             final RelationshipPattern relP = path.getRelationship(ri);
             // A GQL quantified path pattern (issue #4531) is a repeated sub-pattern with per-repetition
@@ -662,8 +663,8 @@ public class CypherExecutionPlanner {
               return LegacyRoute.QUANTIFIED_PATH;
             if (relP.getPropertiesParameterName() != null)
               return LegacyRoute.RELATIONSHIP_PROPERTIES_PARAMETER;
-            if ((relP.hasProperties() || relP.hasWhereExpression()) && !relP.isVariableLength())
-              return LegacyRoute.FIXED_LENGTH_RELATIONSHIP_FILTER;
+            if (oneRun && !relP.isVariableLength() && readsAnotherNameOfThePattern(relP, path.getNode(ri), path.getNode(ri + 1), matches, boundNames))
+              return LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN;
           }
 
           for (final NodePattern node : path.getNodes()) {
@@ -705,16 +706,8 @@ public class CypherExecutionPlanner {
     for (final MatchClause match : matches) {
       final Set<String> variables = new HashSet<>();
       if (match.hasPathPatterns())
-        for (final PathPattern path : match.getPathPatterns()) {
-          if (path.hasPathVariable())
-            variables.add(path.getPathVariable());
-          for (final NodePattern node : path.getNodes())
-            if (node.getVariable() != null)
-              variables.add(node.getVariable());
-          for (final RelationshipPattern relationship : path.getRelationships())
-            if (relationship.getVariable() != null)
-              variables.add(relationship.getVariable());
-        }
+        for (final PathPattern path : match.getPathPatterns())
+          addNamesOf(path, variables);
       bound.add(variables);
     }
 
@@ -741,6 +734,44 @@ public class CypherExecutionPlanner {
             return true;
     }
     return false;
+  }
+
+  /**
+   * Whether the property map or the {@code WHERE} of a relationship reads a name the patterns of {@code matches} bind that is neither
+   * its own, nor one of the ends of its hop, nor bound before them (#15593). Yes when the names it reads cannot all be listed.
+   */
+  private static boolean readsAnotherNameOfThePattern(final RelationshipPattern relationship, final NodePattern left,
+      final NodePattern right, final List<MatchClause> matches, final Set<String> boundNames) {
+    if (!relationship.hasProperties() && !relationship.hasWhereExpression())
+      return false;
+    final Set<String> others = new HashSet<>();
+    for (final MatchClause match : matches)
+      if (match.hasPathPatterns())
+        for (final PathPattern path : match.getPathPatterns())
+          addNamesOf(path, others);
+    others.removeAll(boundNames);
+    // The map is read before the far node is reached. One that reads a name of its own clause is in the WHERE of the clause by now
+    if (relationship.hasProperties())
+      for (final Object value : relationship.getProperties().values())
+        if (value instanceof Expression expression && CypherReferencedVariables.of(expression).referencesAny(others))
+          return true;
+    if (!relationship.hasWhereExpression())
+      return false;
+    others.remove(relationship.getVariable());
+    others.remove(left.getVariable());
+    others.remove(right.getVariable());
+    return CypherReferencedVariables.freeOf(relationship.getWhereExpression()).referencesAny(others);
+  }
+
+  private static void addNamesOf(final PathPattern path, final Set<String> names) {
+    if (path.hasPathVariable())
+      names.add(path.getPathVariable());
+    for (final NodePattern node : path.getNodes())
+      if (node.getVariable() != null)
+        names.add(node.getVariable());
+    for (final RelationshipPattern relationship : path.getRelationships())
+      if (relationship.getVariable() != null)
+        names.add(relationship.getVariable());
   }
 
   private static Set<String> pathVariables(final PathPattern path) {

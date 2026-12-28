@@ -685,10 +685,6 @@
       "allDeclaredFields": true
     },
     {
-      "type": "com.arcadedb.query.sql.executor.SelectExecutionPlanner$RowColumn",
-      "allDeclaredFields": true
-    },
-    {
       "type": "com.arcadedb.query.sql.parser.Alias",
       "allDeclaredFields": true
     },
@@ -1014,6 +1010,14 @@
     },
     {
       "type": "com.arcadedb.query.sql.parser.DropPropertyStatement",
+      "allDeclaredFields": true
+    },
+    {
+      "type": "com.arcadedb.query.sql.parser.CreateDatabaseLinkStatement",
+      "allDeclaredFields": true
+    },
+    {
+      "type": "com.arcadedb.query.sql.parser.DropDatabaseLinkStatement",
       "allDeclaredFields": true
     },
     {

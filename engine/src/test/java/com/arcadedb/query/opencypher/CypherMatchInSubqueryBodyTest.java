@@ -151,13 +151,14 @@ class CypherMatchInSubqueryBodyTest extends TestHelper {
         new Pin("MATCH (a:A) CALL (a) { MATCH (a)-[:R]->(b) RETURN count(b) AS c, sum(b.id) AS s } RETURN a.id, c, s", "1-2-5", "2-1-3",
             "3-2-4", "4-0-0"),
         new Pin("MATCH (a:A) CALL (a) { MATCH (a)-[:R]->(b) MATCH (b)-[:L]->(t) RETURN DISTINCT t.name AS x } RETURN a.id, x", "1-c", "3-b"),
+        new Pin("MATCH (a:A) CALL (a) { OPTIONAL MATCH (a)-[:L]->(t) RETURN t.name AS x } RETURN a.id, x", "1-b", "2-c", "3-null", "4-null"),
         new Pin("MATCH (a:A) CALL (a) { MATCH (a)-[:R]->(b) RETURN b.id AS x } RETURN a.id, x ORDER BY a.id, x LIMIT 2", "1-2", "1-3"));
   }
 
   /** Bodies the gate keeps on the steps. */
   static Stream<Pin> onTheSteps() {
     return Stream.of(//
-        new Pin("MATCH (a:A) CALL (a) { OPTIONAL MATCH (a)-[:L]->(t) RETURN t.name AS x } RETURN a.id, x", "1-b", "2-c", "3-null",
+        new Pin("MATCH (a:A) CALL (a) { OPTIONAL MATCH p = (a)-[:L]->(t) RETURN t.name AS x } RETURN a.id, x", "1-b", "2-c", "3-null",
             "4-null"),
         new Pin("MATCH (a:A)-[r:R]->(b) WHERE EXISTS { MATCH (a)-[r]->(c) WHERE c.id = 3 } RETURN a.id, b.id", "1-3", "2-3", "3-3"),
         new Pin("MATCH (a:A) RETURN a.id, COLLECT { MATCH (t:T) WHERE t.id > a.id RETURN t.id } AS l", "1-[2, 3, 5]", "2-[3, 5]", "3-[5]",
@@ -236,11 +237,12 @@ class CypherMatchInSubqueryBodyTest extends TestHelper {
     assertThat(bodyRoutes(query, expected)).isEmpty();
   }
 
-  /** The bodies of a statement that writes are planned per outer row, so they stay on the steps. */
+  /** The body of a statement that writes is planned once too, not once per outer row, and its plan kept. */
   @Test
-  void theBodiesOfAStatementThatWritesStayOnTheSteps() {
-    database.transaction(() -> assertThat(bodyRoutes(
-        "MATCH (a:A) WHERE EXISTS { MATCH (a)-[:R]->(b) WHERE b.id = 3 } SET a.seen = true RETURN a.id", "1", "2", "3")).isEmpty());
+  void theBodyOfAStatementThatWritesIsPlannedOnce() {
+    final String query = "MATCH (a:A) WHERE EXISTS { MATCH (t:T {code: a.code}) } SET a.code = a.id RETURN a.id";
+    database.transaction(() -> assertThat(bodyRoutes(query, "1", "2", "3")).containsExactly("OPTIMIZER"));
+    database.transaction(() -> assertThat(bodyRoutes(query, "1", "2", "3")).isEmpty());
   }
 
   /**
@@ -343,7 +345,7 @@ class CypherMatchInSubqueryBodyTest extends TestHelper {
   /** The plan of the first run of MATCH clauses of a body that starts from a row with the names. */
   private String bodyPlan(final String body, final String... names) {
     final CypherStatement statement = new Cypher25AntlrParser().parse(body);
-    final PhysicalPlan plan = SubqueryBodyPlanner.DEFAULT.plan((DatabaseInternal) database, statement, Map.of(), Set.of(names), true);
+    final PhysicalPlan plan = SubqueryBodyPlanner.DEFAULT.plan((DatabaseInternal) database, statement, Map.of(), Set.of(names), true, true);
     for (int i = 0; i < statement.getClausesInOrder().size(); i++)
       if (plan.getSegment(i) != null)
         return plan.getSegment(i).explain();
@@ -364,8 +366,8 @@ class CypherMatchInSubqueryBodyTest extends TestHelper {
           .withBodyPlanner(new SubqueryBodyPlanner() {
             @Override
             public PhysicalPlan plan(final DatabaseInternal db, final CypherStatement body, final Map<String, Object> parameters,
-                final Set<String> seedNames, final boolean seedsGlobal) {
-              root.setChild(planNow(db, body, parameters, seedNames, seedsGlobal).getSegment(0).getRootOperator());
+                final Set<String> seedNames, final boolean seedsGlobal, final boolean readsViews) {
+              root.setChild(planNow(db, body, parameters, seedNames, seedsGlobal, readsViews).getSegment(0).getRootOperator());
               return PhysicalPlan.ofSegments(Map.of(0, new PhysicalPlan(null, null, root, 1, 1)));
             }
           });
@@ -589,8 +591,18 @@ class CypherMatchInSubqueryBodyTest extends TestHelper {
       final List<String> expand = List.of("MATCH (o:Open) CALL (o) { MATCH (o)-[:R]->(n) RETURN n.id AS id } RETURN id",
           "MATCH (o:Open) RETURN COLLECT { MATCH (n {id: o.id}) RETURN n.id } AS l");
       final String answered = "MATCH (o:Open) RETURN COUNT { MATCH (n:Plain {id: o.id}) WHERE n.id > 1 } AS c";
+      final List<String> refusedWrites = List.of(
+          "MATCH (o:Open) SET o.x = COUNT { MATCH (n:SecretPlain {id: o.id}) WHERE n.id > 0 } RETURN o.x",
+          "MATCH (o:Open) CALL (o) { MATCH (o)-[:R]->(n) RETURN n.id AS id } SET o.x = id RETURN id",
+          "MATCH (o:Open) CALL (o) { MATCH (n:Secret {id: o.id}) SET n.x = 1 RETURN n.id AS id } RETURN id",
+          "MATCH (o:Open) CALL (o) { MATCH (n:SecretPlain {id: o.id}) CREATE (:Plain {id: n.id}) RETURN n.id AS id } RETURN id");
       for (final String query : refused)
         assertThat(rows(restricted, query)).as(query).isNotNull();
+      for (final String query : refusedWrites) {
+        restricted.begin();
+        assertThat(rows(restricted, query)).as(query).hasSize(3);
+        restricted.rollback();
+      }
       for (final String query : expand)
         assertThat(rows(restricted, query)).as(query).hasSize(3);
 
@@ -603,6 +615,11 @@ class CypherMatchInSubqueryBodyTest extends TestHelper {
         // no label names the type: refused when the plan the other user left in the cache reads it, as on the steps
         assertThatThrownBy(() -> rows(restricted, query)).as(query).isInstanceOf(SecurityException.class);
         BothPaths.assertBothPathsAgree(restricted, query, Map.of());
+      }
+      for (final String query : refusedWrites) {
+        restricted.begin();
+        assertThatThrownBy(() -> rows(restricted, query)).as(query).isInstanceOf(SecurityException.class);
+        restricted.rollback();
       }
       assertThat(rows(restricted, answered)).containsExactlyInAnyOrder("0", "1", "1");
       BothPaths.assertBothPathsAgree(restricted, answered, Map.of());
@@ -619,6 +636,15 @@ class CypherMatchInSubqueryBodyTest extends TestHelper {
 
   /** The route of each run of MATCH clauses of a subquery body the statement plans. */
   private List<String> bodyRoutes(final String query, final String... expected) {
+    return bodyRoutes(() -> {
+      final List<String> rows = rows(query);
+      if (expected.length > 0)
+        assertThat(rows).as(query).containsExactlyInAnyOrder(expected);
+    });
+  }
+
+  /** The route of each run of MATCH clauses of a subquery body the thread plans while it runs the statement. */
+  static List<String> bodyRoutes(final Runnable statement) {
     final List<String> routes = new ArrayList<>();
     final CypherPlanningObserver before = CypherPlanningObserver.installed();
     final Thread thread = Thread.currentThread();
@@ -641,9 +667,7 @@ class CypherMatchInSubqueryBodyTest extends TestHelper {
       }
     });
     try {
-      final List<String> rows = rows(query);
-      if (expected.length > 0)
-        assertThat(rows).as(query).containsExactlyInAnyOrder(expected);
+      statement.run();
     } finally {
       CypherPlanningObserver.install(before);
     }

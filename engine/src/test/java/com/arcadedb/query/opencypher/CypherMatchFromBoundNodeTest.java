@@ -354,11 +354,6 @@ class CypherMatchFromBoundNodeTest extends TestHelper {
     assertThat(explain(LABEL_OF_A_REACHED_NODE.query())).contains("GAVExpandAll(a)").contains("InputRows(b:B)");
   }
 
-  /** The pins whose MATCH after another clause is not planned by the optimizer, each for a reason of its own shape. */
-  static final List<Pin> ON_THE_STEPS = List.of(
-      // the first MATCH clauses hold an OPTIONAL MATCH, which keeps the whole statement on the steps
-      FROM_OPTIONAL_MATCH);
-
   @Test
   void theMatchAfterAnotherClauseRunsOnTheOptimizer() {
     final List<String> onTheOptimizer = new ArrayList<>();
@@ -367,8 +362,7 @@ class CypherMatchFromBoundNodeTest extends TestHelper {
       final String explain = explain(pin.query());
       if (explain.contains("Using Cost-Based Query Optimizer for runs of MATCH clauses") && explain.contains("InputRows"))
         onTheOptimizer.add(pin.query());
-      if (!ON_THE_STEPS.contains(pin))
-        expected.add(pin.query());
+      expected.add(pin.query());
     }
     assertThat(onTheOptimizer).containsExactlyInAnyOrderElementsOf(expected);
   }
@@ -376,20 +370,17 @@ class CypherMatchFromBoundNodeTest extends TestHelper {
   @Test
   void bothPathsAgreeOnEveryPin() {
     for (final Pin pin : ALL)
-      if (!ON_THE_STEPS.contains(pin))
-        BothPaths.assertBothPathsAgree(database, pin.query(), Map.of());
+      BothPaths.assertBothPathsAgree(database, pin.query(), Map.of());
   }
 
   /**
    * Whether the patterns are connected is judged for each run of MATCH clauses on its own: a run is not kept on the steps because a
-   * node pattern alone in another run shares no name with its hop. The statement whose first run holds an OPTIONAL MATCH keeps its
-   * steps, every run of it.
+   * node pattern alone in another run shares no name with its hop.
    */
   @Test
   void eachRunOfMatchClausesIsConnectedOnItsOwn() {
-    for (final Pin pin : List.of(NOT_A_NODE, NOT_THE_LABEL, WITH_ALIAS, TWO_BOUND_NODES))
+    for (final Pin pin : List.of(NOT_A_NODE, NOT_THE_LABEL, WITH_ALIAS, TWO_BOUND_NODES, FROM_OPTIONAL_MATCH))
       assertThat(explain(pin.query())).as(pin.query()).contains("OPTIMIZED MATCH (physical operators, clause 0)").contains("InputRows");
-    assertThat(explain(FROM_OPTIONAL_MATCH.query())).doesNotContain("OPTIMIZED MATCH");
   }
 
   @Test

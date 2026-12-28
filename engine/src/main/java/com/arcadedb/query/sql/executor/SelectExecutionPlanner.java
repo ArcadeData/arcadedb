@@ -1500,7 +1500,7 @@ public class SelectExecutionPlanner {
       info.projectionAfterOrderBy.setItems(new ArrayList<>());
       boolean keepsAll = false;
       for (final ProjectionItem item : info.projection.getItems()) {
-        final ProjectionItem after = readBackColumn(item, info);
+        final ProjectionItem after = readBackColumn(new Identifier(item.getProjectionAliasAsString()));
         // an excluded column stays excluded, rather than coming back as a null column (#12453)
         after.exclude = item.exclude;
         keepsAll |= item.isAll();
@@ -1518,7 +1518,7 @@ public class SelectExecutionPlanner {
         for (int i = 0; i < info.unwind.getItems().size(); i++) {
           final Identifier alias = info.unwind.getItems().get(i);
           if (info.unwind.getExpression(i) != null && !projectedAliases.contains(alias.getStringValue()))
-            info.projectionAfterOrderBy.getItems().add(projectionFromAlias(alias));
+            info.projectionAfterOrderBy.getItems().add(readBackColumn(alias));
         }
 
       for (final ProjectionItem item : additionalOrderByProjections) {
@@ -1556,35 +1556,15 @@ public class SelectExecutionPlanner {
   }
 
   /**
-   * The item by which a projection that runs after {@code info.projection} (after the ORDER BY or the UNWIND) reads the column of
-   * {@code item} back. By its name, except a {@code $} column of a GROUP BY: a {@code $} name resolves to the context variable before the
-   * column of the row, so a LET key answered the last record's value for every group. That one is read off the row.
+   * The item by which a projection reads back the column {@code name} that an earlier projection of the same plan wrote. By its name,
+   * except a {@code $} column: a {@code $} name resolves to the context variable before the column of the row, and a row that comes out
+   * of an aggregation carries no LET value of its own, so a LET key answered the last record's value for every group. That one is taken
+   * off the row as it is ({@link ProjectionItem#readsRowColumn}), which also keeps a column that shares its name with a LET variable.
    */
-  private static ProjectionItem readBackColumn(final ProjectionItem item, final QueryPlanningInfo info) {
-    final String name = item.getProjectionAliasAsString();
-    if (info.groupBy == null || item.exclude || !name.startsWith("$"))
-      return projectionFromAlias(new Identifier(name));
-    return new RowColumn(new Identifier(name));
-  }
-
-  /**
-   * A column taken from the row as it is, whatever its name. Computing it a second time under another alias instead would give an ORDER BY
-   * and the result two different values of a nondeterministic item.
-   */
-  private static final class RowColumn extends ProjectionItem {
-    private RowColumn(final Identifier name) {
-      super(new Expression(name), name, null);
-    }
-
-    @Override
-    public Object execute(final Result row, final CommandContext context) {
-      return row.getProperty(getProjectionAliasAsString());
-    }
-
-    @Override
-    public ProjectionItem copy() {
-      return new RowColumn(getAlias().copy());
-    }
+  private static ProjectionItem readBackColumn(final Identifier name) {
+    final ProjectionItem result = projectionFromAlias(name);
+    result.readsRowColumn = name.getStringValue().startsWith("$");
+    return result;
   }
 
   /**
@@ -1692,7 +1672,7 @@ public class SelectExecutionPlanner {
       info.projectionAfterUnwind.setItems(new ArrayList<>());
       boolean keepsAll = false;
       for (final ProjectionItem item : info.projection.getItems()) {
-        final ProjectionItem after = readBackColumn(item, info);
+        final ProjectionItem after = readBackColumn(new Identifier(item.getProjectionAliasAsString()));
         // an excluded column stays excluded, rather than coming back as a null column
         after.exclude = item.exclude;
         keepsAll |= item.isAll();
@@ -1708,19 +1688,20 @@ public class SelectExecutionPlanner {
           }
       for (final String alias : unwindAliases)
         if (!allAliases.contains(alias))
-          info.projectionAfterUnwind.getItems().add(projectionFromAlias(new Identifier(alias)));
+          info.projectionAfterUnwind.getItems().add(readBackColumn(new Identifier(alias)));
 
       // Add the UNWIND fields to the current projection
       for (final ProjectionItem item : additionalUnwindProjections) {
         if (info.preAggregateProjection != null) {
           info.preAggregateProjection.getItems().add(item);
-          info.aggregateProjection.getItems().add(projectionFromAlias(item.getAlias()));
-          info.projection.getItems().add(projectionFromAlias(item.getAlias()));
+          // an unwound LET variable the projection does not list (UNWIND $x) is a $ column of the aggregated row too (#15990)
+          info.aggregateProjection.getItems().add(readBackColumn(item.getAlias()));
+          info.projection.getItems().add(readBackColumn(item.getAlias()));
         } else if (info.groupBy != null && info.aggregateProjection != null) {
           // the unsplit GROUP BY: its aggregated row holds only the keys, so the aggregation takes what the UNWIND reads from a record
           // of the group, as it does with an aggregate in the projection, or the UNWIND would read null (#15992)
           info.aggregateProjection.getItems().add(item);
-          info.projection.getItems().add(projectionFromAlias(item.getAlias()));
+          info.projection.getItems().add(readBackColumn(item.getAlias()));
         } else {
           info.projection.getItems().add(item);
         }
@@ -2798,6 +2779,7 @@ public class SelectExecutionPlanner {
     case "graphanalyticalviews" -> plan.chain(new FetchFromSchemaGraphAnalyticalViewsStep(context));
     case "continuousaggregates" -> plan.chain(new FetchFromSchemaContinuousAggregatesStep(context));
     case "triggers" -> plan.chain(new FetchFromSchemaTriggersStep(context));
+    case "databaselinks" -> plan.chain(new FetchFromSchemaDatabaseLinksStep(context));
     case "stats" -> plan.chain(new FetchFromSchemaStatsStep(context));
     case "dictionary" -> plan.chain(new FetchFromSchemaDictionaryStep(context));
     default -> {
@@ -5398,7 +5380,7 @@ public class SelectExecutionPlanner {
           else
             filterClusterIds = typez.getBucketIds(true);
 
-          subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds, decimalScanFor(bestIndex, typez, filterClusters)));
+          subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds, looseScanFor(bestIndex, typez, filterClusters)));
           if (bestIndex.requiresDistinctStep()) {
             subPlan.chain(new DistinctExecutionStep(context));
           }
@@ -7124,9 +7106,9 @@ public class SelectExecutionPlanner {
       }
       final boolean indexOrderApplied = orderAsc != null && info.orderBy != null && !info.subTypesConcatenated
           && fullySorted(info, (AndBlock) desc.keyCondition, desc.getIndex(), context);
-      final GetValueFromIndexEntryStep.ScanFallback decimalScan = decimalScanFor(desc, clazz, filterClusters);
+      final GetValueFromIndexEntryStep.ScanFallback looseScan = looseScanFor(desc, clazz, filterClusters);
       result.add(new GetValueFromIndexEntryStep(context, filterClusterIds,
-          decimalScan != null || indexOrderApplied ? decimalScan : scanFallbackFor(desc, clazz, filterClusters, info, context),
+          looseScan != null || indexOrderApplied ? looseScan : scanFallbackFor(desc, clazz, filterClusters, info, context),
           readsEveryEntry(info, indexOrderApplied) ? planIndexIntersection(desc, clazz, info, context) : null));
       if (desc.requiresDistinctStep()) {
         result.add(new DistinctExecutionStep(context));
@@ -7268,22 +7250,33 @@ public class SelectExecutionPlanner {
 
   /** Whether the entries of a search come in the order of the ORDER BY, so that no sort step is needed. */
   private boolean fullySorted(final QueryPlanningInfo info, final AndBlock conditions, final Index idx, final CommandContext context) {
-    return keysCoverSort(info, conditions, idx) && !readsSeveralKeysOfAnEquality(conditions, idx, context);
+    return keysCoverSort(info, conditions, idx) && !readsSeveralKeysOfAnEquality(info, conditions, idx, context);
   }
 
   /**
-   * Whether an equality of the key can select more than one key: a DOUBLE or a FLOAT looked up in a DECIMAL key equals every decimal that
-   * narrows to it (issue #14700). The slots after it are then in order only within each of those keys, and so are the entries of a list of
-   * values looked up after it (issue #15882). It depends on the value, so a plan made for a parameter is not reused for another one.
+   * Whether the entries of a search whose key covers the sort ({@link #keysCoverSort}) are out of order all the same, because an equality
+   * of the key selects several keys ({@link FloatingKeyBound#isLoose}): a DOUBLE or a FLOAT looked up in a DECIMAL key (issue #14700), a
+   * FLOAT in a DOUBLE one (issue #15884). The slots after it are then in order only within each of those keys, and so are the entries of a
+   * list of values looked up after it (issue #15882). It depends on the value, so a plan made for a parameter is not reused for another
+   * one. An equality on the property sorted on, or after it, is not asked when the search is a single lookup: the entries of that lookup
+   * are in the order of the key, however many keys it selects, and the plan stays in the cache.
    */
-  private boolean readsSeveralKeysOfAnEquality(final AndBlock conditions, final Index idx, final CommandContext context) {
+  private boolean readsSeveralKeysOfAnEquality(final QueryPlanningInfo info, final AndBlock conditions, final Index idx,
+      final CommandContext context) {
     final Type[] keyTypes = idx instanceof IndexInternal internal ? internal.getKeyTypes() : null;
-    if (!FetchFromIndexStep.holdsDecimal(keyTypes))
+    if (!FetchFromIndexStep.holdsLooseKeyType(keyTypes))
       return false;
     final List<BooleanExpression> slots = conditions.getSubBlocks();
+    // only the last slot can be anything but an equality here: a comparison is a range of one lookup, a list is a lookup for each value
+    final boolean singleLookup = !slots.isEmpty() && slots.getLast() instanceof BinaryCondition
+        && !IndexSearchDescriptor.hasExpandedProperty(idx.getPropertyNames());
+    final String firstSorted = orderByPropertyName(info.orderBy.getItems().getFirst(), info);
     for (int i = 0; i < slots.size() && i < keyTypes.length; i++) {
-      if (keyTypes[i] != Type.DECIMAL || !(slots.get(i) instanceof BinaryCondition condition)
-          || !(condition.getOperator() instanceof EqualsCompareOperator))
+      if (!(slots.get(i) instanceof BinaryCondition condition) || !(condition.getOperator() instanceof EqualsCompareOperator))
+        continue;
+      if (singleLookup && condition.getLeft().toString().equals(firstSorted))
+        return false;
+      if (!FloatingKeyBound.canBeLoose(keyTypes[i]))
         continue;
       final Expression right = condition.getRight();
       if (!right.isLiteral()) {
@@ -7292,7 +7285,7 @@ public class SelectExecutionPlanner {
           return true;
         planDependsOnInputParameters = true;
       }
-      if (FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, right.execute((Result) null, context)))
+      if (FloatingKeyBound.isLoose(keyTypes[i].getBinaryType(), right.execute((Result) null, context)))
         return true;
     }
     return false;
@@ -7408,7 +7401,7 @@ public class SelectExecutionPlanner {
       if (filterClusters != null)
         filterClusterIds = BucketIdSet.idsOf(filterClusters, context.getDatabase().getSchema());
 
-      subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds, decimalScanFor(desc, type, filterClusters)));
+      subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds, looseScanFor(desc, type, filterClusters)));
       if (desc.requiresMultipleIndexLookups()) {
         subPlan.chain(new DistinctExecutionStep(context));
       }
@@ -7506,14 +7499,15 @@ public class SelectExecutionPlanner {
 
   /**
    * The scan that answers a lookup of a hash index with a DECIMAL key when the value looked up turns out to be a DOUBLE or a FLOAT (issue
-   * #15853), or null for any other index. Such a value is equal to every decimal that narrows to it, and an index with no key order finds
+   * #15853), or with a DOUBLE key when it is a FLOAT (issue #15884), null for any other index. Such a value is equal to every key that
+   * narrows to it, and an index with no key order finds
    * only the one it converts to. The value can be a parameter of a cached plan, so the step decides when it runs. A scan filtered by the
    * key conditions answers what a key index does, see {@link #withoutKeyIndexes()}, and a hash index serves no order to keep.
    */
-  private static GetValueFromIndexEntryStep.ScanFallback decimalScanFor(final IndexSearchDescriptor desc, final DocumentType type,
+  private static GetValueFromIndexEntryStep.ScanFallback looseScanFor(final IndexSearchDescriptor desc, final DocumentType type,
       final Set<String> filterBuckets) {
     if (!(desc.getIndex() instanceof IndexInternal index) || index.getType() != Schema.INDEX_TYPE.HASH
-        || !FetchFromIndexStep.holdsDecimal(index.getKeyTypes()))
+        || !FetchFromIndexStep.holdsLooseKeyType(index.getKeyTypes()))
       return null;
     final AndBlock keyFilter = new AndBlock();
     for (final BooleanExpression block : desc.getSubBlocks())

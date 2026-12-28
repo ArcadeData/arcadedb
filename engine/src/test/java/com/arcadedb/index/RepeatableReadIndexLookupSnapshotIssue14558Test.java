@@ -21,6 +21,7 @@ package com.arcadedb.index;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DeferredReadEvents;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.LocalBucket;
@@ -50,8 +51,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * newest committed state: two identical index reads of one transaction answered different values, and an update built on the old
  * value passed the version check at commit (a lost update).
  * <p>
- * The overlap is made deterministic with an after-read listener: it commits a record of an unrelated type from another thread while
- * the lookup is loading its first record, which is inside the window the lookup samples the publication sequence around.
+ * The overlap is made deterministic with the observer of the records a lookup loads, which needs a read listener to be there: it
+ * commits a record of an unrelated type from another thread while the lookup is loading its first record, which is inside the window
+ * the lookup samples the publication sequence around.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
@@ -62,6 +64,7 @@ class RepeatableReadIndexLookupSnapshotIssue14558Test extends TestHelper {
 
   private RID                          counterRid;
   private final AtomicInteger          overlaps       = new AtomicInteger();
+  private final AtomicInteger          loadsAfterOverlap = new AtomicInteger();
   private final AtomicReference<Runnable> overlapWork = new AtomicReference<>();
   private final AtomicReference<Thread> reader        = new AtomicReference<>();
   private AfterRecordReadListener      listener;
@@ -93,20 +96,24 @@ class RepeatableReadIndexLookupSnapshotIssue14558Test extends TestHelper {
         database.newDocument("Wide").set("id", i).set("n", 0).set("pad", pad).save();
     });
 
-    listener = record -> {
-      final Runnable work = overlapWork.get();
-      if (work != null && Thread.currentThread() == reader.get() && overlapWork.compareAndSet(work, null)) {
+    listener = record -> record;
+    DeferredReadEvents.setRecordLoadedObserver(() -> {
+      if (Thread.currentThread() != reader.get())
+        return;
+      final Runnable work = overlapWork.getAndSet(null);
+      if (work != null) {
         overlaps.incrementAndGet();
         work.run();
-      }
-      return record;
-    };
+      } else if (overlaps.get() > 0)
+        loadsAfterOverlap.incrementAndGet();
+    });
     database.getSchema().getType("Counter").getEvents().registerListener(listener);
     database.getSchema().getType("Wide").getEvents().registerListener(listener);
   }
 
   @AfterEach
   void unregister() {
+    DeferredReadEvents.setRecordLoadedObserver(null);
     overlapWork.set(null);
     if (listener != null && database != null && database.isOpen()) {
       database.getSchema().getType("Counter").getEvents().unregisterListener(listener);
@@ -136,6 +143,7 @@ class RepeatableReadIndexLookupSnapshotIssue14558Test extends TestHelper {
       final List<IndexCursorEntry> entries = ConsistentKeyLookup.lookup((DatabaseInternal) database, counterIndex(),
           List.<Object[]>of(new Object[] { 0 }));
       assertThat(overlaps.get()).as("the unrelated commit landed inside the lookup").isEqualTo(1);
+      assertThat(loadsAfterOverlap.get()).as("the lookup was made again").isGreaterThanOrEqualTo(1);
       assertThat(entries).hasSize(1);
       assertThat(entries.getFirst().record.asDocument().getInteger("n")).isEqualTo(0);
 
@@ -161,6 +169,7 @@ class RepeatableReadIndexLookupSnapshotIssue14558Test extends TestHelper {
       overlapWithAnUnrelatedCommit();
       assertThat(nBySql("Counter", 0)).isEqualTo(0);
       assertThat(overlaps.get()).as("the unrelated commit landed inside the lookup").isEqualTo(1);
+      assertThat(loadsAfterOverlap.get()).as("the lookup was made again").isGreaterThanOrEqualTo(1);
 
       assertThat(nBySql("Counter", 0)).isEqualTo(0);
       assertThat(nOfRid(counterRid)).isEqualTo(0);
@@ -190,6 +199,7 @@ class RepeatableReadIndexLookupSnapshotIssue14558Test extends TestHelper {
         database.commit();
       }).isInstanceOf(NeedRetryException.class);
       assertThat(overlaps.get()).as("the unrelated commit landed inside the lookup").isEqualTo(1);
+      assertThat(loadsAfterOverlap.get()).as("the lookup was made again").isGreaterThanOrEqualTo(1);
     } finally {
       if (database.isTransactionActive())
         database.rollback();

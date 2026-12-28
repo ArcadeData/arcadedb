@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.executor.steps;
 
 import com.arcadedb.query.opencypher.planner.GatelessPlan;
 import com.arcadedb.query.opencypher.planner.CypherPlanningObserver;
+import com.arcadedb.query.opencypher.executor.CommittedContent;
 import com.arcadedb.query.opencypher.executor.SubqueryPlans;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
@@ -36,6 +37,7 @@ import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.InternalVariables;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
@@ -61,6 +63,7 @@ import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.utility.RidHashSet;
 
 import java.math.BigDecimal;
@@ -114,13 +117,17 @@ public class SubqueryStep extends AbstractExecutionStep {
   private final ExpressionEvaluator expressionEvaluator;
   private final Set<String> importedVariables;
   private final boolean importAllVariables;
-  // What each branch of an implicit-scope UNION body imports, when the branches differ (null entry = all); else null
+  // What each single query of an implicit-scope UNION body imports, when they differ (null entry = all); else null
   private final List<Set<String>> branchImports;
   private final boolean innerMayWrite;
   // The predicates in force at the CALL (issue #12593)
   private final SelectionPredicates enclosing;
   // SET BY THE PLANNER FOR A STATEMENT THAT CANNOT WRITE: THE BODY'S ROWS ARE THEN HANDED ON AS THEY ARE READ
   private boolean streamBody;
+  // SET BY THE PLANNER WHEN A LATER CLAUSE READS WHAT THE BODY WRITES: THE BODY RUNS FOR EVERY ROW BEFORE THE FIRST ONE IS HANDED ON
+  private boolean drainInput;
+  // SET BY THE PLANNER WHEN A LATER CLAUSE WRITES TOO AND NONE READS WHAT THE BODY WRITES
+  private boolean oneRowAtATime;
   // THE BODY RESULT SET BEING STREAMED, CLOSED WHEN IT ENDS OR WHEN THE CONSUMER STOPS EARLY
   private ResultSet streamedBody;
   // THE BODY'S PLAN, BUILT ON THE FIRST OUTER ROW AND RUN FOR EVERY LATER ONE (ISSUE #12136)
@@ -133,6 +140,8 @@ public class SubqueryStep extends AbstractExecutionStep {
   private OperationHeapLimit collectedHeapLimit;
   // THE ROWS OF AN IN TRANSACTIONS BATCH, MERGED AND WAITING TO BE SERVED
   private OperationHeapLimit servedHeapLimit;
+  // THE MERGED ROWS HELD UNTIL THE BODY HAS RUN FOR EVERY OUTER ROW, SEE drainInput
+  private OperationHeapLimit drainedHeapLimit;
   // THE STEPS AFTER THIS ONE THAT ASKED WHAT THE BATCHES OF IN TRANSACTIONS COMMIT (ISSUE #14803): NULL UNTIL ONE ASKS, SO A
   // STATEMENT WITH NO SUCH STEP COLLECTS NOTHING
   private List<CommittedBatches> committedBatchesWatchers;
@@ -241,15 +250,16 @@ public class SubqueryStep extends AbstractExecutionStep {
 
   /**
    * The imports of each branch of an implicit-scope UNION body, in branch order: a branch sees only the outer variables its
-   * own importing WITH names, none without one (issue #14991). Null when every branch imports the same, so the one seed row
-   * serves them all, and for an explicit scope, which imports into every branch.
+   * own importing WITH names, none without one (issue #14991). A branch that is a braced UNION counts as the queries it combines,
+   * in the order of {@link UnionStatement#getLeafQueries} (issue #16026). Null when every branch imports the same, so the one
+   * seed row serves them all, and for an explicit scope, which imports into every branch.
    */
   private static List<Set<String>> computeBranchImports(final SubqueryClause clause) {
     if (clause.getScopeVariables() != null || !(clause.getInnerStatement() instanceof UnionStatement union))
       return null;
     final List<Set<String>> imports = new ArrayList<>();
     boolean differ = false;
-    for (final CypherStatement branch : union.getQueries()) {
+    for (final CypherStatement branch : union.getLeafQueries()) {
       final Set<String> branchImport = collectImportingWithVariables(branch);
       if (!imports.isEmpty() && !Objects.equals(imports.getFirst(), branchImport))
         differ = true;
@@ -310,6 +320,24 @@ public class SubqueryStep extends AbstractExecutionStep {
     this.streamBody = streamBody && !innerMayWrite && subqueryClause.getInnerStatement().getReturnClause() != null;
   }
 
+  /**
+   * Runs the body for every outer row before the first row is handed on, as a SET outside a {@code CALL} runs for its whole input
+   * first: a row an earlier run answered can hold a record a later run writes, and the clauses after the {@code CALL} read it as
+   * every run left it (issue #16085). {@code IN TRANSACTIONS} hands its rows on batch by batch whatever is asked here.
+   */
+  public void drainInput() {
+    this.drainInput = true;
+  }
+
+  /**
+   * Called when no clause after this one reads what the body writes but one of them writes too: the rows are handed out one at a
+   * time, so the body of a row and the writes the clauses after it make for that row run before the body of the next row, as in
+   * Neo4j (issue #16131).
+   */
+  public void streamRowsOneAtATime() {
+    this.oneRowAtATime = true;
+  }
+
   @Override
   public ResultSet syncPull(final CommandContext context, final int nRecords) throws TimeoutException {
     // What an earlier pull of this step still holds goes back before this one counts its own rows
@@ -321,6 +349,8 @@ public class SubqueryStep extends AbstractExecutionStep {
       return syncPullInTransactions(context, nRecords);
     }
 
+    if (drainInput)
+      drainedHeapLimit = OperationHeapLimit.of(context, "CALL subquery read/write barrier");
     return syncPullNormal(context, nRecords);
   }
 
@@ -329,6 +359,8 @@ public class SubqueryStep extends AbstractExecutionStep {
       collectedHeapLimit.release();
     if (servedHeapLimit != null)
       servedHeapLimit.release();
+    if (drainedHeapLimit != null)
+      drainedHeapLimit.release();
   }
 
   private ResultSet syncPullNormal(final CommandContext context, final int nRecords) {
@@ -349,8 +381,11 @@ public class SubqueryStep extends AbstractExecutionStep {
         if (finished)
           return false;
         try {
-          fetchMore(nRecords);
+          fetchMore(oneRowAtATime ? 1 : nRecords);
         } catch (final RuntimeException | Error e) {
+          // A failed drain hands out nothing: its rows go with their charge
+          if (drainInput)
+            buffer.clear();
           releaseHeap();
           throw e;
         }
@@ -361,7 +396,20 @@ public class SubqueryStep extends AbstractExecutionStep {
       public Result next() {
         if (!hasNext())
           throw new NoSuchElementException();
-        return liveRow(buffer.get(bufferIndex++), context);
+        final Result row = liveRow(buffer.get(bufferIndex++), context);
+        if (drainInput && bufferIndex == buffer.size()) {
+          // Every row was served: the buffer is not needed anymore, even if the consumer keeps the result set open
+          buffer.clear();
+          bufferIndex = 0;
+          drainedHeapLimit.release();
+        }
+        return row;
+      }
+
+      private void addRow(final Result row) {
+        buffer.add(row);
+        if (drainInput)
+          drainedHeapLimit.add(buffer.size(), row);
       }
 
       private void fetchMore(final int n) {
@@ -395,7 +443,13 @@ public class SubqueryStep extends AbstractExecutionStep {
           }
         }
 
-        while (buffer.size() < n) {
+        // Where the rows of the last run of the body start in the buffer: no later run wrote what they hold
+        int lastRunStart = 0;
+        // The drain is one region the statement-level deadline check cannot reach
+        final WorkGuard guard = drainInput ? WorkGuard.forCommandDeadline(context) : null;
+        while (drainInput || buffer.size() < n) {
+          if (guard != null)
+            guard.check();
           // If we have inner results from a previous outer row, continue consuming them
           if (currentInnerResults != null && currentInnerResults.hasNext()) {
             final long begin = context.isProfiling() ? System.nanoTime() : 0;
@@ -404,7 +458,7 @@ public class SubqueryStep extends AbstractExecutionStep {
                 rowCount++;
 
               final Result innerRow = currentInnerResults.next();
-              buffer.add(mergeResults(currentOuterRow, innerRow));
+              addRow(mergeResults(currentOuterRow, innerRow));
             } finally {
               if (context.isProfiling())
                 cost += System.nanoTime() - begin;
@@ -423,6 +477,7 @@ public class SubqueryStep extends AbstractExecutionStep {
           }
 
           currentOuterRow = prevResults.next();
+          lastRunStart = buffer.size();
           final long begin = context.isProfiling() ? System.nanoTime() : 0;
           try {
             if (context.isProfiling())
@@ -451,7 +506,7 @@ public class SubqueryStep extends AbstractExecutionStep {
             if (innerResults.isEmpty()) {
               // OPTIONAL CALL - produce the outer row with nulls for inner columns (issue #11632)
               if (subqueryClause.isOptional())
-                buffer.add(withReturnedColumnsNull(currentOuterRow));
+                addRow(withReturnedColumnsNull(currentOuterRow));
               // Non-optional: no output rows for this outer row
               currentInnerResults = null;
             } else {
@@ -462,6 +517,8 @@ public class SubqueryStep extends AbstractExecutionStep {
               cost += System.nanoTime() - begin;
           }
         }
+        if (drainInput)
+          resolveWrittenRows(buffer.subList(0, lastRunStart), context);
       }
 
       @Override
@@ -615,6 +672,7 @@ public class SubqueryStep extends AbstractExecutionStep {
         final List<List<Result>> innerResultsPerRow = new ArrayList<>(batch.size());
         final String transactionId = String.valueOf(++batchNumber);
         committedWrites = commitStatementWrites(committedWrites);
+        statementCommitted(context);
         final boolean callerTransaction = database.isTransactionActive();
         final int nesting = database.getNestedTransactions();
         // A label the batch writes replaces the node by a new record, noted for the outer rows to follow: a batch that does not
@@ -650,6 +708,10 @@ public class SubqueryStep extends AbstractExecutionStep {
           }
           reserveServed(servedRows, collectedHeapLimit.getChargedBytes());
           if (innerMayWrite) {
+            // The rows a run answered hold what the later runs of the batch wrote (issue #16085): lined up here, while the
+            // transaction that has the written copies is the current one
+            for (int i = 0; i < innerResultsPerRow.size() - 1; i++)
+              resolveWrittenRows(innerResultsPerRow.get(i), context);
             // What this batch wrote is a version ahead, once it commits, of the copies the outer rows not run yet hold
             final TransactionContext tx = database.getTransactionIfExists();
             if (tx != null && tx.hasWrittenRecords()) {
@@ -663,6 +725,7 @@ public class SubqueryStep extends AbstractExecutionStep {
           // and the record can no longer be taken back (issue #13221)
           DeferredExistenceChecks.checkBeforeCommit(database);
           commitBatch();
+          statementCommitted(context);
         } catch (final TimeoutException | HeapLimitExceededException | QueryHeapBudgetExceededException e) {
           // The statement's deadline and the limits of the heap it may hold end it whatever ON ERROR says: it is not a failure of
           // the batch's own work
@@ -780,6 +843,13 @@ public class SubqueryStep extends AbstractExecutionStep {
       inner.setCachedValue(INSIDE_BATCH_KEY, Boolean.TRUE);
   }
 
+  /** The bodies that start from here on read the graph views as this commit left them (issue #15593). */
+  private static void statementCommitted(final CommandContext context) {
+    final GraphViewPins pins = context.getGraphViewPins();
+    if (pins != null)
+      pins.statementCommitted();
+  }
+
   /**
    * Commits what the statement wrote before a batch of {@code CALL { ... } IN TRANSACTIONS}, then begins its transaction again
    * for the clauses that follow (issue #13172). The batch's own transaction does not see the statement's uncommitted writes, so a
@@ -820,7 +890,9 @@ public class SubqueryStep extends AbstractExecutionStep {
     DeferredExistenceChecks.checkBeforeCommit(database);
 
     final Database.TRANSACTION_ISOLATION_LEVEL isolationLevel = tx.getIsolationLevel();
+    final CommittedContent.Pending writtenContent = CommittedContent.beforeCommit(tx);
     database.commit();
+    CommittedContent.committed(writtenContent, context);
     database.begin(isolationLevel);
     database.getTransaction().setImplicit(true);
     return written;
@@ -845,7 +917,9 @@ public class SubqueryStep extends AbstractExecutionStep {
       createdVertices = new ArrayList<>();
       batch.collectCreatedVertexIds(createdVertices);
     }
+    final CommittedContent.Pending written = wroteSomething ? CommittedContent.beforeCommit(batch) : null;
     database.commit();
+    CommittedContent.committed(written, context);
     if (createdVertices != null)
       for (int i = 0; i < committedBatchesWatchers.size(); i++)
         committedBatchesWatchers.get(i).committed(createdVertices);
@@ -891,12 +965,11 @@ public class SubqueryStep extends AbstractExecutionStep {
   private String[] returnedColumns() {
     if (returnedColumns == null) {
       final CypherStatement body = subqueryClause.getInnerStatement();
-      final CypherStatement first = body instanceof UnionStatement union ? union.getQueries().getFirst() : body;
-      final ReturnClause innerReturn = first != null ? first.getReturnClause() : null;
+      final ReturnClause innerReturn = body != null ? body.getReturnClause() : null;
       if (innerReturn == null)
         returnedColumns = new String[0];
       else {
-        List<String> columns = ReturnScope.returnedColumns(first, innerReturn);
+        List<String> columns = ReturnScope.returnedColumns(body, innerReturn);
         if (columns == null) {
           columns = new ArrayList<>();
           for (final ReturnClause.ReturnItem item : innerReturn.getReturnItems())
@@ -1040,6 +1113,22 @@ public class SubqueryStep extends AbstractExecutionStep {
   }
 
   /**
+   * Lines up the rows the earlier runs of the body answered with what the later runs wrote (issue #16085): each record a row holds, in a
+   * list, a map or a path too, becomes the copy the transaction wrote. A node a later run replaced by a label write is redirected
+   * first, so that what was written to the replacement is read too.
+   * <p>
+   * The rows of the last run are left as the body answered them: a branch of a UNION body answers its nodes as it read them, not
+   * as a later branch of the same run left them, as a UNION outside a {@code CALL} does.
+   */
+  private static void resolveWrittenRows(final List<Result> rows, final CommandContext context) {
+    final LabelReplacements labelReplacements = LabelReplacements.of(context);
+    if (!labelReplacements.isEmpty())
+      for (final Result row : rows)
+        labelReplacements.redirect(row);
+    WrittenCopy.resolveRows(context, rows);
+  }
+
+  /**
    * Runs the body seeded with the outer row, {@code batchSize} rows at a time, as far as the returned result set is pulled.
    * The body is planned once for the step, and in a statement that cannot write its step chain is run again for each outer
    * row (issue #12136).
@@ -1052,7 +1141,7 @@ public class SubqueryStep extends AbstractExecutionStep {
       // The variables a scope clause imports are global to the body: a WITH of it that does not list them leaves them readable (issue #14315)
       innerPlan = new CypherExecutionPlan(database, subqueryClause.getInnerStatement(), parameters, context.getConfiguration(),
           null, expressionEvaluator).withSeedGlobalToBody(subqueryClause.getScopeVariables() != null);
-      if (innerMayWrite || SubqueryPlans.of(context) == null)
+      if (SubqueryPlans.of(context) == null)
         CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.CALL_SUBQUERY_BODY, subqueryClause.getInnerStatement());
       // A write of the body is checked against the outer predicates the body can see: those reading the variables it imports.
       // A UNION branch sees only its own imports, so it is checked only against the predicates on those (issue #14991)

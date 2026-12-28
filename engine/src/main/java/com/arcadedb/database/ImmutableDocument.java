@@ -23,11 +23,13 @@ import com.arcadedb.engine.BasePage;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseIsClosedException;
+import com.arcadedb.exception.DatabaseLinkException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.Interruptions;
@@ -54,6 +56,8 @@ public class ImmutableDocument extends BaseDocument {
   // #8610: a read that went stale is kept as STALE_READ - id, in place of the id of the transaction it was read in (one
   // field, not two), so the mark still names that transaction
   private static final int STALE_READ = -2;
+  // #16124: in place of the version of the page the content was read from, for content read from none: see markNotStoredContent()
+  private static final long NOT_STORED = Long.MAX_VALUE;
 
   /**
    * Version of the page this record's content was read from, when it was read straight from its own page by a scan
@@ -100,7 +104,7 @@ public class ImmutableDocument extends BaseDocument {
     final Binary content = requireBuffer("read a property of");
     try {
       return database.getSerializer().deserializePropertyOf(database, content, this, propertyName, rid, null);
-    } catch (final DatabaseIsClosedException | ConcurrentModificationException e) {
+    } catch (final DatabaseIsClosedException | DatabaseLinkException | ConcurrentModificationException e) {
       // A CLOSED DATABASE IS NOT A DAMAGED RECORD: LET THE CALLER SEE IT, AS db.query() DOES (SAME AT EVERY CATCH BELOW). NOR IS AN
       // EXTERNAL VALUE A CONCURRENT TRANSACTION CHANGED: THE CALLER RETRIES (ISSUE #15897)
       throw e;
@@ -123,7 +127,7 @@ public class ImmutableDocument extends BaseDocument {
     final Binary content = requireBuffer("read a property of");
     try {
       return database.getSerializer().deserializePropertyOf(database, content, this, propertyName, rid, absentValue);
-    } catch (final DatabaseIsClosedException | ConcurrentModificationException e) {
+    } catch (final DatabaseIsClosedException | DatabaseLinkException | ConcurrentModificationException e) {
       throw e;
     } catch (Exception e) {
       Interruptions.rethrowIfInterruption(e);
@@ -190,6 +194,29 @@ public class ImmutableDocument extends BaseDocument {
     this.contentPageVersion = pageVersion;
   }
 
+  /**
+   * Marks the content of this record as the one of a {@link MutableDocument#snapshot()}: it answers what the record held then, and a
+   * {@link #modify()} the transaction has no working copy for reads the record again instead of building on it.
+   */
+  void markNotStoredContent() {
+    contentPageVersion = NOT_STORED;
+  }
+
+  /**
+   * This record, or a {@link MutableDocument#snapshot()} of it when its type keeps values in a paired external bucket: a record decodes
+   * those when they are asked for, so a later write of the transaction would be read through it (issue #16124).
+   */
+  public ImmutableDocument withExternalValues() {
+    if (contentPageVersion == NOT_STORED || rid == null || rid.getPosition() < 0 || !(type instanceof LocalDocumentType localType)
+        || !localType.hasExternalProperties() || !loadContent())
+      return this;
+    final Binary content = copyOfContentForModify(requireBuffer("copy"));
+    final MutableDocument copy = (MutableDocument) database.getRecordFactory().newMutableRecord(database, type);
+    copy.setIdentity(rid);
+    copy.restoreContent(content, false, false);
+    return copy.snapshot();
+  }
+
   @Override
   public void reload() {
     // THE RELOADED CONTENT COMES FROM THE BUCKET, NOT FROM A PAGE WHOSE VERSION THIS RECORD KNOWS
@@ -244,8 +271,12 @@ public class ImmutableDocument extends BaseDocument {
         // implicit transaction (auto-transaction mode) and verifies there that the record is still the one read (#6950),
         // so modifying outside a transaction is legitimate for a vertex, as it already was for a document (issue #7096).
         pinPageAndReloadIfStale();
-      else
+      else if (contentPageVersion != NOT_STORED)
         reloadIfPageMoved();
+
+      // What a snapshot answers is never what a write builds on (#16124): read again, unless one of the above did
+      if (contentPageVersion == NOT_STORED)
+        reload();
     } catch (final IOException e) {
       throw new DatabaseOperationException("Error on reloading " + kind + " " + rid, e);
     }

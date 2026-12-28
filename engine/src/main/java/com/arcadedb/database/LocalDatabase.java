@@ -335,6 +335,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    * reset, because an instance is single-use: it is opened once, by the factory that builds it, and a reopen is a new one.
    */
   private volatile boolean                                     closedForReopen           = false;
+  private final    LinkedCommit.State                          linkedCommitState         = new LinkedCommit.State();
   private            boolean                                   readYourWrites            = true;
   // Database-wide durability settings (issue #8352): null until set, so every thread follows the database's
   // configuration as it is at its commit (issue #15265). A thread's own setting (Transaction.setUseWAL() and siblings) wins.
@@ -1044,8 +1045,39 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     stats.txRollbacks.incrementAndGet();
   }
 
+  LinkedCommit.State getLinkedCommitState() {
+    return linkedCommitState;
+  }
+
   @Override
   public void commit() {
+    final TransactionContext tx = getTransactionIfExists();
+    if (tx != null && tx.getLinkedChanges() != null)
+      // EDGES BETWEEN THIS DATABASE AND A LINKED ONE (#15819): ONE COMMIT WRITES BOTH
+      commitOverLinkedDatabases(tx);
+    else
+      commitTransaction(null);
+  }
+
+  private void commitOverLinkedDatabases(final TransactionContext tx) {
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(getDatabasePath());
+    final List<Runnable> owed = new ArrayList<>(0);
+    try {
+      LinkedCommit.underLocks(this, tx, () -> commitTransaction(owed));
+    } finally {
+      // READ BEFORE THE CALLBACKS RUN, WITH THE ENDED TRANSACTION STILL ON TOP: THEIRS BEGIN ON THIS VERY CONTEXT
+      final boolean ended = tx.getStatus() != TransactionContext.STATUS.BEGUN;
+      try {
+        LinkedCommit.runOwed(this, owed);
+      } finally {
+        if (ended && context.getLastTransaction() == tx)
+          context.popIfNotLastTransaction();
+      }
+    }
+  }
+
+  /** @param owed gets the callbacks of a commit over linked databases, which its caller runs before it pops the transaction. Null for any other */
+  private void commitTransaction(final List<Runnable> owed) {
     executeInReadLock(() -> {
       checkTransactionToEnd();
 
@@ -1056,7 +1088,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       current.handStatementsToOuterTransaction();
       try {
         schema.saveConfigurationBeforeCommit();
-        final Binary result = committing.commit();
+        final Binary result = owed != null ? LinkedCommit.commit(this, committing, owed) : committing.commit();
         if (result != null) {
           stats.writeTx.incrementAndGet();
           markModified();
@@ -1067,7 +1099,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // THAT CANNOT TAKE WRITES) LEAVES THE TRANSACTION BEGUN, FOR THE CALLER TO ROLL BACK (TransactionContext.commit1stPhase). A
         // NESTED ONE POPPED HERE WAS DROPPED LIVE: NEVER ROLLED BACK, ITS EXPLICIT LOCKS AND COMPLETION CALLBACKS NEVER RELEASED, AND
         // THE ROLLBACK() THE EXCEPTION ASKS FOR ROLLED BACK THE ENCLOSING TRANSACTION INSTEAD
-        if (committing.getStatus() != TransactionContext.STATUS.BEGUN)
+        if (owed == null && committing.getStatus() != TransactionContext.STATUS.BEGUN)
           current.popIfNotLastTransaction();
         // AFTER THE POP, AND FOR A FAILED COMMIT TOO: THE DDL IT RAN STANDS EITHER WAY (#8635). A COMMIT CANCELLED IN ITS 2ND PHASE
         // CARRIES THE INTERRUPT FLAG OUT (#10416): THE SAVE CLEARS IT FOR ITSELF AND HANDS IT BACK (#13431)
@@ -1365,6 +1397,18 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (user == null)
       return;
 
+    if (RID.linkOf(fileId) != 0) {
+      // THE BUCKET OF A LINKED DATABASE (issue #15819): THE GRANT IS THE ONE THE USER HAS THERE
+      DatabaseLinks.checkPermissionsOnBucket(this, fileId, access);
+      return;
+    }
+
+    if (access != SecurityDatabaseUser.ACCESS.READ_RECORD) {
+      final DocumentType written = schema.getTypeByBucketId(fileId);
+      if (written != null)
+        LinkedCommit.checkNotPendingType(this, written.getName());
+    }
+
     if (user.requestAccessOnFile(fileId, access))
       return;
 
@@ -1443,6 +1487,14 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (rid == null)
       throw new IllegalArgumentException("Record is null");
 
+    if (rid.getBucketId() > RID.MAX_LINK_BUCKET)
+      // A RECORD OF A LINKED DATABASE (#15819): AN UNAVAILABLE OR REFUSED DATABASE IS AN ERROR, NOT A MISSING RECORD
+      try {
+        return DatabaseLinks.lookup(wrappedDatabaseInstance, rid) != null;
+      } catch (final RecordNotFoundException e) {
+        return false;
+      }
+
     return (boolean) executeInReadLock((Callable<Object>) () -> {
       checkDatabaseIsOpen();
 
@@ -1481,6 +1533,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
     if (rid == null)
       throw new IllegalArgumentException("Record id is null");
+
+    // A RECORD OF A LINKED DATABASE (#15819): RESOLVED OUTSIDE THIS DATABASE'S LOCK, AS IT TAKES THE TARGET'S ONE
+    if (rid.getBucketId() > RID.MAX_LINK_BUCKET)
+      return DatabaseLinks.lookup(wrappedDatabaseInstance, rid);
 
     return (Record) executeInReadLock((Callable<Object>) () -> {
       // CHECK IN TX CACHE FIRST. THE THREAD'S CONTEXT IS RESOLVED ONCE FOR THE OPEN CHECK AND THE TRANSACTION: A GRAPH WALK READS
@@ -2670,6 +2726,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     markModified();
     if (record.getIdentity() == null)
       throw new IllegalArgumentException("Cannot delete a non persistent record");
+    if (record.getIdentity().getBucketId() > RID.MAX_LINK_BUCKET)
+      throw DatabaseLinks.readOnly("Deleting", record.getIdentity());
 
     // THE STORAGE OF AN EDGE LIST IS REMOVED BY THE GRAPH ENGINE, WITH THE VERTEX OR THE EDGE LIST THAT OWNS IT. Named by a caller it is refused: the
     // grants of its bucket are those of the vertex type, which say nothing of the edge types the list holds. A bucket no type keeps any more
@@ -2982,7 +3040,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
             + "and its delete. Please retry the operation");
       // THE COPY DETACHES THE IMAGE FROM A PAGE THAT CHANGED UNDER THE CALLER'S; A RECORD READ HERE FIRST IS A VIEW, AS ANY READ IS
       stored = readImage == null ? current : current.copyOfContent();
-    } else if ((document instanceof MutableDocument mutable && mutable.isDirty()) || base.isContentRewrittenByListener()) {
+    } else if (readImage != null && ((document instanceof MutableDocument mutable && mutable.isDirty())
+        || base.isContentRewrittenByListener())) {
       // A RECORD A LISTENER REWROTE ANSWERS WHAT THE LISTENER RETURNED, WHICH IS NOT WHAT THE INDEXES AND THE EXTERNAL VALUES WERE
       // WRITTEN FROM: THE STORED IMAGE IS (ISSUE #12579)
       readImage.rewind();
@@ -4936,14 +4995,25 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     // The type's own listeners and the triggers of its lineage, a trigger on a super type included (issue #10207)
     final LocalDocumentType typeEvents = record instanceof Document document ? (LocalDocumentType) document.getType() : null;
 
-    if (!events.hasAfterReadListeners() && (typeEvents == null || !typeEvents.hasAfterReadListeners()))
+    final boolean listening = events.hasAfterReadListeners() || typeEvents != null && typeEvents.hasAfterReadListeners();
+    if (!listening && !events.hasBeforeReadListenersInDatabase())
       return record;
 
     final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
     if (context == null)
-      return dispatchAfterRead(record, typeEvents);
+      return listening ? dispatchAfterRead(record, typeEvents) : record;
 
     if (context.isFiringReadEvents())
+      return record;
+
+    final DeferredReadEvents deferred = context.getDeferredReadEvents();
+    if (deferred != null) {
+      // The BEFORE READ events were kept back too (LocalBucket.fireBeforeReadEvents)
+      deferred.add(record);
+      return record;
+    }
+
+    if (!listening)
       return record;
 
     context.setFiringReadEvents(true);

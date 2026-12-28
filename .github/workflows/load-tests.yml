@@ -96,11 +96,14 @@ jobs:
           path: |
             load-tests/target/container-logs/
             load-tests/target/facet-load/
+            load-tests/target/failsafe-reports/
           retention-days: 7
           if-no-files-found: warn
 
+      # continue-on-error: publishing the report talks to the GitHub API, and the check below is the verdict
       - name: Tests Reporter
-        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
+        continue-on-error: true
         if: success() || failure()
         with:
           name: IT Tests Report${{ matrix.image == 'native' && ' (native)' || '' }}
@@ -108,3 +111,9 @@ jobs:
           list-tests: "failed"
           list-suites: "failed"
           reporter: java-junit
+
+      # Maven exits 0 under --fail-never, and the reporter reads TEST*.xml only: a test JVM that dies writes none for the
+      # class it was running, so the run would be green (issue #16106)
+      - name: Check test results
+        if: success() || failure()
+        run: ./.github/scripts/check-test-results.py failsafe-reports

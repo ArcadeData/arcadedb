@@ -24,6 +24,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.exception.LinkedRecordsNotSupportedException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -50,6 +51,7 @@ import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.serializer.json.NonFiniteNumbers;
+import com.arcadedb.server.UndeclaredLinkedRIDs;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.RequestRefusedBeforeExecutionException;
 import io.undertow.server.HttpServerExchange;
@@ -244,7 +246,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
    * facets with a member JSON does not round-trip (final review C-I8; a STATS sum and average have entries of their own).
    */
   static JSONObject facetsJson(final Database database, final FacetResults facets, final boolean includeTypeHints) {
-    return JsonSerializer.createJsonSerializer().setIncludeTypeHints(includeTypeHints).serializeFacets(database, facets);
+    return JsonSerializer.createJsonSerializer().setIncludeTypeHints(includeTypeHints).serializeFacets(database, UndeclaredLinkedRIDs.checked(facets));
   }
 
   /**
@@ -436,7 +438,10 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       final ResponseHeap rowHeap = new ResponseHeap("streamed row");
       try {
         while (qResult != null && qResult.hasNext()) {
-          final JSONObject row = serializerImpl.serializeResult(database, qResult.next(), rowHeap.encodingBudget(database));
+          final JSONObject row = serializerImpl.serializeResult(database, UndeclaredLinkedRIDs.checked(database, qResult.next()),
+              rowHeap.encodingBudget(database));
+          if (refusesLinkedRIDs(database, row))
+            throw LinkedRecordsNotSupportedException.undeclared(LINKED_RIDS_HEADER);
           stream.writeRecord(row);
           rowHeap.close();
           ++returned;
@@ -465,6 +470,8 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       try {
         final FacetResults facets = qResult != null ? qResult.getFacets() : null;
         facetsJson = facets != null ? facetsJson(database, facets, includeTypeHints) : null;
+        if (facetsJson != null && refusesLinkedRIDs(database, facetsJson))
+          throw LinkedRecordsNotSupportedException.undeclared(LINKED_RIDS_HEADER);
       } catch (final RuntimeException e) {
         return streamFailed(exchange, database, stream, e, returned);
       }
@@ -550,13 +557,13 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       final ExpansionWalk walk = new ExpansionWalk(heap);
 
       while (qResult.hasNext()) {
-        final Result row = qResult.next();
+        final Result row = UndeclaredLinkedRIDs.checked(database, qResult.next());
         walk.nextRow();
 
         if (row.isVertex()) {
           final Vertex v = row.getVertex().get();
           if (includedVertices.add(v.getIdentity()))
-            putElement(vertices, serializerImpl.serializeGraphElement(v, heap.encodingBudget(database)), heap);
+            putElement(vertices, serializeElement(database, serializerImpl, v, heap), heap);
         } else if (row.isEdge()) {
           addEdge(database, serializerImpl, includedEdges, edges, row.getEdge().get(), heap);
         } else if (analyzeResultContent(database, serializerImpl, includedVertices, resultVertices, includedEdges, vertices,
@@ -596,7 +603,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       final ExpansionWalk walk = new ExpansionWalk(heap);
 
       while (qResult.hasNext()) {
-        final Result row = qResult.next();
+        final Result row = UndeclaredLinkedRIDs.checked(database, qResult.next());
         walk.nextRow();
 
         try {
@@ -609,16 +616,16 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
             if (resultVertices.add(v.getIdentity()))
               heap.addIdentity();
             if (includedVertices.add(v.getIdentity()))
-              putElement(vertices, serializerImpl.serializeGraphElement(v, heap.encodingBudget(database)), heap);
+              putElement(vertices, serializeElement(database, serializerImpl, v, heap), heap);
           } else if (row.isEdge()) {
             final Edge e = row.getEdge().get();
             if (addEdge(database, serializerImpl, includedEdges, edges, e, heap)) {
               try {
                 if (includedVertices.add(e.getIn())) {
-                  putElement(vertices, serializerImpl.serializeGraphElement(e.getInVertex(), heap.encodingBudget(database)), heap);
+                  putElement(vertices, serializeElement(database, serializerImpl, e.getInVertex(), heap), heap);
                 }
                 if (includedVertices.add(e.getOut())) {
-                  putElement(vertices, serializerImpl.serializeGraphElement(e.getOutVertex(), heap.encodingBudget(database)), heap);
+                  putElement(vertices, serializeElement(database, serializerImpl, e.getOutVertex(), heap), heap);
                 }
               } catch (RecordNotFoundException ex) {
                 LogManager.instance().log(this, Level.SEVERE, "Record %s not found during serialization", ex.getRID());
@@ -627,7 +634,8 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
           } else if (analyzeResultContent(database, serializerImpl, includedVertices, resultVertices, includedEdges, vertices,
               edges, row, limit, heap, walk))
             expansionCut = true;
-        } catch (final QueryHeapBudgetExceededException | HeapLimitExceededException | TimeoutException | QueryTerminatedException e) {
+        } catch (final QueryHeapBudgetExceededException | HeapLimitExceededException | TimeoutException | QueryTerminatedException
+                       | LinkedRecordsNotSupportedException e) {
           // The response does not fit the heap budget, or its time is over: it fails as a whole, not as an element left out of it
           throw e;
         } catch (Exception e) {
@@ -688,6 +696,16 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
   }
 
   /**
+   * A graph element of the response. It can come from a row that only names it, so what it holds is checked here too, for a client that
+   * does not read the RIDs of linked databases (issue #15819).
+   */
+  private static JSONObject serializeElement(final Database database, final JsonGraphSerializer serializerImpl, final Document element,
+      final ResponseHeap heap) {
+    UndeclaredLinkedRIDs.check(database, element);
+    return serializerImpl.serializeGraphElement(element, heap.encodingBudget(database));
+  }
+
+  /**
    * Puts a graph element in its array, after charging the identity kept to tell it from the others to the heap budget the response is
    * built under. The element itself was charged while it was serialized.
    */
@@ -708,7 +726,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
     final JSONArray result = new JSONArray();
     final JsonEncodingBudget budget = heap.encodingBudget(database);
     while (qResult.hasNext()) {
-      final Result r = qResult.next();
+      final Result r = UndeclaredLinkedRIDs.checked(database, qResult.next());
       result.put(serializerImpl.serializeResult(database, r, budget));
       if (limit > 0 && result.length() >= limit)
         break;
@@ -797,7 +815,8 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
         } else if (analyzePropertyValue(database, serializerImpl, includedVertices, resultVertices, includedEdges, vertices,
             edges, value, limit, heap, walk))
           return true;
-      } catch (final QueryHeapBudgetExceededException | HeapLimitExceededException | TimeoutException | QueryTerminatedException e) {
+      } catch (final QueryHeapBudgetExceededException | HeapLimitExceededException | TimeoutException | QueryTerminatedException
+                       | LinkedRecordsNotSupportedException e) {
         // The response does not fit the heap budget, or its time is over: it fails as a whole, not as an element left out of it
         throw e;
       } catch (Exception e) {
@@ -831,7 +850,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
           if (elementCapReached(vertices, edges, limit))
             return true;
           includedVertices.add(rid);
-          putElement(vertices, serializerImpl.serializeGraphElement(identifiable.asVertex(true), heap.encodingBudget(database)), heap);
+          putElement(vertices, serializeElement(database, serializerImpl, identifiable.asVertex(true), heap), heap);
         }
         // A vertex the query surfaced through a property is a result vertex, so the studio edge-completion
         // pass may connect it to the other result vertices (ops #738).
@@ -848,11 +867,11 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
           try {
             if (includedVertices.add(edge.getIn())) {
               final Vertex inV = edge.getInVertex();
-              putElement(vertices, serializerImpl.serializeGraphElement(inV, heap.encodingBudget(database)), heap);
+              putElement(vertices, serializeElement(database, serializerImpl, inV, heap), heap);
             }
             if (includedVertices.add(edge.getOut())) {
               final Vertex outV = edge.getOutVertex();
-              putElement(vertices, serializerImpl.serializeGraphElement(outV, heap.encodingBudget(database)), heap);
+              putElement(vertices, serializeElement(database, serializerImpl, outV, heap), heap);
             }
           } catch (RecordNotFoundException e) {
             LogManager.instance().log(this, Level.SEVERE, "Error on loading connecting vertices for edge %s: vertex %s not found",
@@ -887,7 +906,8 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
             if (analyzePropertyValue(database, serializerImpl, includedVertices, resultVertices, includedEdges, vertices, edges,
                 it.next(), limit, heap, walk))
               return true;
-          } catch (final QueryHeapBudgetExceededException | HeapLimitExceededException | TimeoutException | QueryTerminatedException e) {
+          } catch (final QueryHeapBudgetExceededException | HeapLimitExceededException | TimeoutException | QueryTerminatedException
+                       | LinkedRecordsNotSupportedException e) {
             // The response does not fit the heap budget, or its time is over: it fails as a whole, not as an element left out of it
             throw e;
           } catch (Exception e) {
@@ -935,7 +955,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       final Edge edge, final Object key, final ResponseHeap heap) {
     if (!includedEdges.add(key))
       return false;
-    final JSONObject json = serializerImpl.serializeGraphElement(edge, heap.encodingBudget(database));
+    final JSONObject json = serializeElement(database, serializerImpl, edge, heap);
     if (key instanceof String elementId)
       json.put("r", elementId);
     putElement(edges, json, heap);

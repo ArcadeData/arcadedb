@@ -36,6 +36,7 @@ import com.arcadedb.graph.VirtualVertex;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.SetClause;
+import com.arcadedb.query.opencypher.executor.CommittedContent;
 import com.arcadedb.query.opencypher.executor.CreatedReadonlyRecords;
 import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.opencypher.executor.DeletedEntityMarker;
@@ -606,8 +607,9 @@ public final class SetClauseApplier {
     // what they read leaves a record the statement no longer selects: writing it would build on that commit, and two concurrent
     // "MATCH (r {k: $k}) WHERE r.claimed IS NULL SET r.claimed = $me" both claimed the record. The transaction's own copy is what
     // this transaction wrote, not a concurrent commit: the statement's own writes never unselect a row it already matched. Unless
-    // it assigned no property yet and was built on a concurrent commit (#15831)
-    if (!ownCopy || staleRead && !mutable.arePropertiesAssigned())
+    // it assigned no property yet and was built on a concurrent commit (#15831). Nor is what an earlier batch of the statement
+    // committed (#16084)
+    if (!ownCopy && !CommittedContent.holds(rid, mutable.getBuffer(), context) || staleRead && !mutable.arePropertiesAssigned())
       selection.requireStillSelected(rid, result, context);
     if (reloadedRids == null)
       reloadedRids = new HashSet<>();
@@ -666,7 +668,8 @@ public final class SetClauseApplier {
       if (doc instanceof ImmutableDocument read)
         read.markCopyBuiltOnNewerRead(mutable);
       requireOwnCopyStillSelected(mutable, row, selection, context);
-    } else if (mutable.isBasedOnStaleRead() || holdsOtherContent(doc, readImage))
+    } else if ((mutable.isBasedOnStaleRead() || holdsOtherContent(doc, readImage)) && !CommittedContent.holds(rid, mutable.getBuffer(),
+        context))
       selection.requireStillSelected(rid, row, context);
     return mutable;
   }

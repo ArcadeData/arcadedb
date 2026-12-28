@@ -224,7 +224,8 @@ public class WebSocketReceiveListener extends AbstractReceiveListener {
         // Read before anything is subscribed: a frame that is refused leaves the connection as it was
         final var type = optionalString(message, "type");
         final var changeTypes = changeTypesOf(message);
-        this.webSocketEventBus.subscribe(database, type, changeTypes, channel);
+        final var linkedRIDs = optionalBoolean(message, WebSocketEventBus.LINKED_RIDS);
+        this.webSocketEventBus.subscribe(database, type, changeTypes, linkedRIDs, channel);
         this.sendAck(channel, action);
         break;
       case UNSUBSCRIBE:
@@ -277,6 +278,15 @@ public class WebSocketReceiveListener extends AbstractReceiveListener {
     if (!(value instanceof String text))
       throw new RefusedFrameException("Property '" + name + "' must be a string.");
     return text;
+  }
+
+  private static boolean optionalBoolean(final JSONObject message, final String name) {
+    final Object value = message.opt(name);
+    if (value == null)
+      return false;
+    if (!(value instanceof Boolean flag))
+      throw new RefusedFrameException("Property '" + name + "' must be a boolean.");
+    return flag;
   }
 
   /** As {@link #optionalString}, for a property the frame cannot go without: a missing or null one is refused too. */

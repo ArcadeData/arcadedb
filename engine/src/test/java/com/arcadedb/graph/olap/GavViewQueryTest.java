@@ -752,7 +752,8 @@ class GavViewQueryTest {
         "MATCH (a:P)-[:K]->(b:Q) RETURN a.id AS a, b.id AS b | GAVExpandAll",
         "MATCH (a:P)-[:K]->(b:Q)-[:L]->(c:Q) RETURN a.id AS a, c.id AS b | GAVFusedChain",
         "MATCH (a:P)-[:K]->(b:Q) WITH a, b MATCH (b)-[:L]->(c:Q) RETURN a.id AS a, c.id AS b | InputRows(b)",
-        "MATCH (a:P)-[:K]->(b:Q) WITH a, b OPTIONAL MATCH (b)-[:L]->(c:Q) RETURN a.id AS a, c.id AS b | MATCH RELATIONSHIP" })
+        "MATCH (a:P)-[:K]->(b:Q) WITH a, b OPTIONAL MATCH (b)-[:L]->(c:Q) RETURN a.id AS a, c.id AS b | OPTIMIZED OPTIONAL MATCH",
+        "MATCH (a:P)-[:K]->(b:Q) WITH a, b OPTIONAL MATCH p = (b)-[:L]->(c:Q) RETURN a.id AS a, c.id AS b | MATCH RELATIONSHIP" })
     void aRebuildWhileTheRowsStreamDoesNotChangeTheVerticesTheyName(final String query, final String operator) {
       final GraphAnalyticalView view = createView();
       try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + query)) {

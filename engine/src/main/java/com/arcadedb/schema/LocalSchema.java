@@ -24,7 +24,9 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinkTable;
 import com.arcadedb.database.DocumentValidator;
+import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.ExternalValueRecord;
@@ -529,7 +531,10 @@ public class LocalSchema implements Schema {
    * every record write: empty, the common case, it costs one volatile read.
    */
   private volatile    Map<String, BackingTypeOwner>         backingTypeOwners             = Map.of();
-  protected final     Map<String, JSONObject>               extensions                    = new LinkedHashMap<>();
+  /** Replaced by a copy on every change, never changed in place: a reader takes no lock, and always finds a whole generation. */
+  protected volatile  Map<String, JSONObject>               extensions                    = Map.of();
+  // THE EXTENSION OF THE DATABASE LINKS, READ (ISSUE #15819)
+  private volatile    ReadDatabaseLinks                     databaseLinks;
   /** The index names of the truncates running on this node, each with its thread (issue #14339), see {@link #truncateRunning}. */
   private final       Map<String, Thread>                   runningTruncates              = new ConcurrentHashMap<>();
   /**
@@ -1766,7 +1771,7 @@ public class LocalSchema implements Schema {
    * ({@code DatabaseFactory.setReplicatedNode}), and the settings are read too, on the rule the HA plugin starts on (the flag, or
    * a server list alone), for a node configured JVM-wide.
    */
-  boolean isReplicatedNode() {
+  public boolean isReplicatedNode() {
     if (database.getEmbedded() instanceof LocalDatabase local && local.isReplicatedNode())
       return true;
     final ContextConfiguration configuration = database.getConfiguration();
@@ -2336,6 +2341,37 @@ public class LocalSchema implements Schema {
     return ext != null ? ext.copy() : null;
   }
 
+  /** The links of this database to other ones (issue #15819), null when it never had any. */
+  public DatabaseLinkTable getDatabaseLinks() {
+    // A CHANGE REPLACES THE EXTENSION, SEE setExtension()
+    final JSONObject extension = extensions.get(DatabaseLinkTable.EXTENSION);
+    if (extension == null)
+      return null;
+    final ReadDatabaseLinks read = databaseLinks;
+    if (read != null && read.extension == extension)
+      return read.table;
+    final DatabaseLinkTable table = DatabaseLinkTable.of(extension);
+    databaseLinks = new ReadDatabaseLinks(extension, table);
+    return table;
+  }
+
+  private record ReadDatabaseLinks(JSONObject extension, DatabaseLinkTable table) {
+  }
+
+  /**
+   * Runs {@code change}, which reads the links and then writes them, in one schema frame: with locking off
+   * ({@code arcadedb.backup.enabled=false}) the write lock of the database lets another one in between, the frame does not.
+   */
+  public <T> T changeDatabaseLinks(final Callable<Object> change) {
+    database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    return recordFileChanges(change);
+  }
+
+  /** Whether the calling thread is inside a schema change of this database, whose write lock it holds then. */
+  public boolean isChangedByCurrentThread() {
+    return frameOwner == Thread.currentThread();
+  }
+
   @Override
   public void setExtension(final String name, final JSONObject value) {
     if (PENDING_INDEX_REBUILD.equals(name))
@@ -2344,12 +2380,17 @@ public class LocalSchema implements Schema {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     // Inside a schema recording session, not followed by a bare saveConfiguration(): under HA only the session ships the
     // schema, so the extension existed on the leader alone (issue #9747)
-    recordChange(() -> {
-      if (value == null)
-        extensions.remove(name);
-      else
-        extensions.put(name, value);
-    });
+    // THE CALLER GOES ON CHANGING ITS OWN OBJECT
+    recordChange(() -> replaceExtension(name, value != null ? value.copy() : null));
+  }
+
+  private synchronized void replaceExtension(final String name, final JSONObject value) {
+    final Map<String, JSONObject> changed = new LinkedHashMap<>(extensions);
+    if (value == null)
+      changed.remove(name);
+    else
+      changed.put(name, value);
+    extensions = changed;
   }
 
   /**
@@ -2922,11 +2963,7 @@ public class LocalSchema implements Schema {
 
   /** Replaces the extension by {@code pending}, or removes it when it is empty. A new object, so a copy read before stays as it was. */
   private synchronized void storePendingIndexRebuilds(final PendingIndexRebuilds pending) {
-    final JSONObject extension = pending.toExtension();
-    if (extension == null)
-      extensions.remove(PENDING_INDEX_REBUILD);
-    else
-      extensions.put(PENDING_INDEX_REBUILD, extension);
+    replaceExtension(PENDING_INDEX_REBUILD, pending.toExtension());
   }
 
   @Override
@@ -3714,6 +3751,7 @@ public class LocalSchema implements Schema {
     // The trigger is a schema object too, so the schema permission is asked of the one that creates host code as well: the security
     // permission is asked on top of it, never instead of it.
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    LinkedCommit.checkNotPendingType(database, definition.getTypeName());
     if (definition.getActionType() == Trigger.ActionType.JAVASCRIPT || definition.getActionType() == Trigger.ActionType.JAVA)
       database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY);
 
@@ -4366,7 +4404,7 @@ public class LocalSchema implements Schema {
     syncPreviousSchemaCopy();
     materializedViews.clear();
     continuousAggregates.clear();
-    extensions.clear();
+    extensions = Map.of();
     files.clear();
     for (final DocumentType type : published.types().values()) {
       if (type instanceof LocalTimeSeriesType tsType)
@@ -4632,6 +4670,7 @@ public class LocalSchema implements Schema {
 
   public void dropType(final String typeName) {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    LinkedCommit.checkNotPendingType(database, typeName);
 
     // A RENAME OF THE TYPE MOVES ITS FILES OUTSIDE THE WRITE LOCK, SO THE ONLY LOCK THAT KEEPS A DROP FROM RUNNING IN THE MIDDLE OF THOSE
     // MOVES IS THE ONE OF THE TYPE: A DROP THAT DID TORE DOWN THE TYPE AND ITS BUCKETS, AND THE RENAME THEN PUBLISHED THE TYPE UNDER THE NEW
@@ -7000,7 +7039,7 @@ public class LocalSchema implements Schema {
         stage != null ? stage.continuousAggregates : continuousAggregates;
     final Map<String, FunctionLibraryDefinition> libraryTarget =
         stage != null ? stage.functionLibraries : functionLibraries;
-    final Map<String, JSONObject> extensionTarget = stage != null ? stage.extensions : extensions;
+    final Map<String, JSONObject> extensionTarget = stage != null ? stage.extensions : new LinkedHashMap<>(extensions);
 
     int failures = 0;
 
@@ -7293,7 +7332,9 @@ public class LocalSchema implements Schema {
       final JSONObject extJSON = root.getJSONObject("extensions");
       for (final String extName : extJSON.keySet()) {
         // INTERNAL TO THE DATABASE THAT WROTE IT (issue #14339): THE INDEXES ONE OF ITS TRUNCATES OWES, WHICH AN IMPORT DOES NOT OWE
-        if (source == SchemaMemberSource.IMPORTED_FILE && PENDING_INDEX_REBUILD.equals(extName))
+        // SO ARE ITS LINKS (issue #15819): THE FILE HOLDS NO RID THAT GOES THROUGH THEM, AND THEY WOULD REPLACE THE ONES THIS DATABASE HAS,
+        // WHOSE RIDS WOULD THEN LEAD TO ANOTHER DATABASE
+        if (source == SchemaMemberSource.IMPORTED_FILE && (PENDING_INDEX_REBUILD.equals(extName) || DatabaseLinkTable.EXTENSION.equals(extName)))
           continue;
         try {
           extensionTarget.put(extName, extJSON.getJSONObject(extName));
@@ -7304,6 +7345,8 @@ public class LocalSchema implements Schema {
         }
       }
     }
+    if (stage == null)
+      extensions = extensionTarget;
 
     return failures;
   }
@@ -7360,8 +7403,7 @@ public class LocalSchema implements Schema {
     functionLibraries.values().removeIf(l -> l.getLanguage() != null);
     functionLibraries.putAll(stage.functionLibraries);
 
-    extensions.clear();
-    extensions.putAll(stage.extensions);
+    extensions = new LinkedHashMap<>(stage.extensions);
     reportedPendingIndexRebuildProblems.clear();
 
     migratedFileIds.clear();
@@ -7492,6 +7534,15 @@ public class LocalSchema implements Schema {
    * shipped to the followers like any other schema change instead of existing in the leader's file alone.
    */
   public void recordIndexStatisticsChange(final Runnable change) {
+    recordChange(change);
+  }
+
+  /**
+   * Runs {@code change}, the several steps of an {@code ALTER TYPE}, inside one schema recording session (issue #16013): the database
+   * write lock is held from the first step to the last, so no record is created while the type is between two of them. Unlike
+   * {@link #bulkChange}, an exception ends the session without publishing it: {@code change} throws only when it changed nothing.
+   */
+  public void recordTypeAlteration(final Runnable change) {
     recordChange(change);
   }
 
@@ -7791,7 +7842,7 @@ public class LocalSchema implements Schema {
     if (!extensionsToWrite.isEmpty()) {
       final JSONObject extJSON = new JSONObject();
       for (final Map.Entry<String, JSONObject> entry : extensionsToWrite.entrySet())
-        extJSON.put(entry.getKey(), entry.getValue());
+        extJSON.put(entry.getKey(), entry.getValue().copy());
       root.put("extensions", extJSON);
     }
 

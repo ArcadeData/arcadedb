@@ -30,6 +30,7 @@ import com.arcadedb.schema.Schema;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * The anchor of a cost-based plan that starts from a relationship instead of a node (issue #11481): it seeks the index of the
@@ -58,6 +59,8 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator implements Relations
   private final EdgeIndexSeedPlanner.EndpointFilter sourceFilter;
   private final EdgeIndexSeedPlanner.EndpointFilter targetFilter;
   private final Schema                              schema;
+  /** The property map of the relationship, which the step tests on each edge it finds (#15593); null for none. */
+  private final Map<String, Object>                 relationshipProperties;
   /**
    * Whether the last execution read a type in place of its seek, shown by {@link #explain} (issue #13966). A flag rather than the
    * step: the operator lives as long as the cached plan, and must not keep the context and the parameters of a finished execution
@@ -66,15 +69,18 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator implements Relations
    */
   private volatile boolean                          answeredByTypeScan;
 
-  public EdgeIndexSeek(final List<EdgeIndexSeedPlanner.TypeSeek> seeks, final Direction direction, final String sourceVariable,
+  public EdgeIndexSeek(final List<EdgeIndexSeedPlanner.TypeSeek> seeks, final Map<String, Object> relationshipProperties,
+      final Direction direction, final String sourceVariable,
       final String relationshipVariable, final String targetVariable, final EdgeIndexSeedPlanner.EndpointFilter sourceFilter,
       final EdgeIndexSeedPlanner.EndpointFilter targetFilter, final Schema schema, final double estimatedCost,
       final long estimatedCardinality) {
-    this(seeks, null, List.of(), direction, sourceVariable, relationshipVariable, targetVariable, sourceFilter, targetFilter, schema,
+    this(seeks, null, relationshipProperties, List.of(), direction, sourceVariable, relationshipVariable, targetVariable, sourceFilter,
+        targetFilter, schema,
         estimatedCost, estimatedCardinality);
   }
 
-  private EdgeIndexSeek(final List<EdgeIndexSeedPlanner.TypeSeek> seeks, final InListValues ids, final List<String> edgeTypes,
+  private EdgeIndexSeek(final List<EdgeIndexSeedPlanner.TypeSeek> seeks, final InListValues ids,
+      final Map<String, Object> relationshipProperties, final List<String> edgeTypes,
       final Direction direction, final String sourceVariable, final String relationshipVariable, final String targetVariable,
       final EdgeIndexSeedPlanner.EndpointFilter sourceFilter, final EdgeIndexSeedPlanner.EndpointFilter targetFilter,
       final Schema schema, final double estimatedCost, final long estimatedCardinality) {
@@ -89,14 +95,16 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator implements Relations
     this.sourceFilter = sourceFilter;
     this.targetFilter = targetFilter;
     this.schema = schema;
+    this.relationshipProperties = relationshipProperties;
   }
 
   /** A seek of the edges of {@code edgeTypes} (any type when empty) the ids name, fetched by RID (issue #12134). */
-  public static EdgeIndexSeek byIds(final InListValues ids, final List<String> edgeTypes, final Direction direction,
+  public static EdgeIndexSeek byIds(final InListValues ids, final Map<String, Object> relationshipProperties,
+      final List<String> edgeTypes, final Direction direction,
       final String sourceVariable, final String relationshipVariable, final String targetVariable,
       final EdgeIndexSeedPlanner.EndpointFilter sourceFilter, final EdgeIndexSeedPlanner.EndpointFilter targetFilter,
       final Schema schema, final double estimatedCost, final long estimatedCardinality) {
-    return new EdgeIndexSeek(List.of(), ids, edgeTypes, direction, sourceVariable, relationshipVariable, targetVariable,
+    return new EdgeIndexSeek(List.of(), ids, relationshipProperties, edgeTypes, direction, sourceVariable, relationshipVariable, targetVariable,
         sourceFilter, targetFilter, schema, estimatedCost, estimatedCardinality);
   }
 
@@ -111,9 +119,9 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator implements Relations
   private AbstractExecutionStep newStep(final CommandContext context) {
     if (ids != null)
       return new MatchEdgeByIdStep(ids, edgeTypes, direction, sourceVariable, relationshipVariable, targetVariable, sourceFilter,
-          targetFilter, null, context);
+          targetFilter, relationshipProperties, context);
     final MatchEdgeByIndexStep step = new MatchEdgeByIndexStep(seeks, direction, sourceVariable, relationshipVariable, targetVariable,
-        sourceFilter, targetFilter, null, context);
+        sourceFilter, targetFilter, relationshipProperties, context);
     answeredByTypeScan = false;
     step.onTypeScan(() -> answeredByTypeScan = true);
     return step;

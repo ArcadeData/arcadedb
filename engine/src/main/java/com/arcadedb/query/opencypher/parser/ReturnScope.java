@@ -205,9 +205,10 @@ public final class ReturnScope {
    * when the statement does not fix them before it runs: a FINISH, a write with no RETURN, a {@code RETURN *} over a scope only
    * the run knows, or a CALL of a procedure the engine does not know without an explicit YIELD.
    */
-  public static List<String> declaredColumns(final CypherStatement parsed) {
-    // The branches of a UNION answer the same columns, under the names of the first one
-    final CypherStatement statement = parsed instanceof UnionStatement union ? union.getQueries().getFirst() : parsed;
+  public static List<String> declaredColumns(final CypherStatement statement) {
+    // The branches of a UNION answer the same columns, under the names of the first one, which can be a braced UNION itself
+    if (statement instanceof UnionStatement union)
+      return declaredColumns(union.getFirstQuery());
     if (statement.hasFinishClause())
       return null;
 
@@ -267,9 +268,11 @@ public final class ReturnScope {
    * in (issue #11557, as Neo4j does): the order the clauses bind them in depends on the plan (a pattern walked from a bound end
    * binds its elements backwards), so it is not an order a caller can rely on. Anonymous pattern elements, and the names the
    * executor generates for them, are not variables. {@code null} when the scope passes through something this walk does not
-   * follow.
+   * follow. A UNION answers for its first branch, which can be a braced UNION itself (issue #16026).
    */
   public static Set<String> scopeAtReturn(final CypherStatement statement) {
+    if (statement instanceof UnionStatement union)
+      return scopeAtReturn(union.getFirstQuery());
     final List<ClauseEntry> clauses = statement.getClausesInOrder();
     if (clauses == null || clauses.isEmpty())
       return null;
@@ -355,8 +358,7 @@ public final class ReturnScope {
         // a UNION body return the same columns, under the names of the first one. A RETURN * of the body is the scope at that RETURN,
         // walked the same way (issue #11571): the names the body imports are outer names already, so the walk does not need
         // to seed them, and the WITH that imports them clears and rebinds the body's scope as any WITH does
-        final CypherStatement body = ((SubqueryClause) entry.getTypedClause()).getInnerStatement();
-        final CypherStatement inner = body instanceof UnionStatement union ? union.getQueries().getFirst() : body;
+        final CypherStatement inner = ((SubqueryClause) entry.getTypedClause()).getInnerStatement();
         if (inner == null || inner.getReturnClause() == null)
           yield ScopeWalk.NEXT;
         final List<String> returned = returnedColumns(inner, inner.getReturnClause());

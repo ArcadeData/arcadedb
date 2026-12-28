@@ -20,6 +20,7 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DatabaseRID;
+import com.arcadedb.database.DeferredReadEvents;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
@@ -71,8 +72,9 @@ import java.util.stream.Collectors;
  * the conditions the index does not answer, see {@link ParallelAggregationSource}. The threshold falls with the
  * workers the scan would run on, since the index entries are read by one thread whatever the parallelism.
  * <p>
- * A lookup of a hash index with a DECIMAL key has a {@link ScanFallback} of another kind ({@code decimalLookup}): the type is scanned
- * when, and only when, the value looked up is a DOUBLE or a FLOAT, whose equal decimals such an index cannot find (issue #15853).
+ * A lookup of a hash index with a DECIMAL or DOUBLE key has a {@link ScanFallback} of another kind ({@code looseLookup}): the type is scanned
+ * when, and only when, the value looked up is one that equals several keys (a DOUBLE or a FLOAT on a DECIMAL key, a FLOAT on a DOUBLE
+ * one), which such an index cannot find (issues #15853 and #15884).
  *
  * Created by luigidellaquila on 16/03/17.
  */
@@ -83,12 +85,12 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
    * @param typeName    the type the planner targets (scanned polymorphically, like the index buckets are)
    * @param bucketNames the buckets the planner narrowed the target to, or null for all the type's buckets
    * @param keyFilter   the conditions the index search answers, to evaluate on every scanned record instead
-   * @param decimalLookup whether the scan is for the values the index cannot answer ({@link FetchFromIndexStep#missesEqualDecimals}),
+   * @param looseLookup whether the scan is for the values the index cannot answer ({@link FetchFromIndexStep#missesEqualKeys}),
    *                    rather than for a range that holds a large share of the type
    */
-  public record ScanFallback(String typeName, Set<String> bucketNames, WhereClause keyFilter, boolean decimalLookup) {
+  public record ScanFallback(String typeName, Set<String> bucketNames, WhereClause keyFilter, boolean looseLookup) {
     ScanFallback copy() {
-      return new ScanFallback(typeName, bucketNames, keyFilter.copy(), decimalLookup);
+      return new ScanFallback(typeName, bucketNames, keyFilter.copy(), looseLookup);
     }
   }
 
@@ -128,6 +130,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
   private ResultSet                   prevResult = null;
   // The rows of a point lookup, loaded against one committed state (#9369), and the entries read past what that takes
   private ArrayDeque<Result>          consistentRows;
+  private DeferredReadEvents          deferredReadEvents;
   private boolean                     consistentTried;
   private final ArrayDeque<Result>    pendingEntries = new ArrayDeque<>();
   private boolean                     prevExhausted;
@@ -457,7 +460,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
 
         if (!consistentTried && prevStep instanceof FetchFromIndexStep indexStep && indexStep.isPointLookup()) {
           consistentTried = true;
-          consistentRows = loadPointLookup(context, indexStep, nRecords, guard);
+          consistentRows = fireReadEvents(loadPointLookup(context, indexStep, nRecords, guard), guard);
         }
         if (consistentRows != null) {
           nextItem = consistentRows.pollFirst();
@@ -519,7 +522,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
                 if (nextItem == null) {
                   // A range scan reads its entries as it goes, so only an entry whose record is gone is reconciled (#9369). A row
                   // found again is held to the range too: its RID may now name a record a commit wrote outside it (issue #11790)
-                  for (final Result row : reconcile(indexStep, key, rid, context, guard))
+                  for (final Result row : fireReadEvents(new ArrayDeque<>(reconcile(indexStep, key, rid, context, guard)), guard))
                     if (rangeRowStillMatches(indexStep, row, key))
                       recovered.add(row);
                   nextItem = recovered.pollFirst();
@@ -967,8 +970,8 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
    * the scan threshold. See the class comment.
    */
   private void chooseStrategy(final CommandContext context, final ExecutionStepInternal prevStep) {
-    if (scanFallback != null && scanFallback.decimalLookup() && prevStep instanceof FetchFromIndexStep indexStep
-        && indexStep.missesEqualDecimals(context)) {
+    if (scanFallback != null && scanFallback.looseLookup() && prevStep instanceof FetchFromIndexStep indexStep
+        && indexStep.missesEqualKeys(context)) {
       startScan(context);
       return;
     }
@@ -987,7 +990,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
 
     // The threshold is a share of the records the target buckets hold, so it needs them named: the planner always does
     // when it builds a fallback, and a step without buckets keeps the index order
-    if (scanFallback == null || scanFallback.decimalLookup() || !(prevStep instanceof FetchFromIndexStep indexStep)
+    if (scanFallback == null || scanFallback.looseLookup() || !(prevStep instanceof FetchFromIndexStep indexStep)
         || filterBucketIds == null) {
       strategy = Strategy.INDEX_ORDER;
       return;
@@ -1119,6 +1122,37 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
 
   private static final int MAX_RECONCILE_ATTEMPTS   = 8;
   private static final int MAX_POINT_LOOKUP_ENTRIES = 256;
+
+  /**
+   * The rows to serve of what a read against one committed state loaded. The read events run code of the application, which may commit:
+   * they fire here, once, and not while the read compares commits or holds them off.
+   */
+  private ArrayDeque<Result> fireReadEvents(final ArrayDeque<Result> loaded, final WorkGuard guard) {
+    final DeferredReadEvents events = deferredReadEvents;
+    deferredReadEvents = null;
+    if (loaded == null || events == null || events.isEmpty())
+      return loaded;
+    final ArrayDeque<Result> rows = new ArrayDeque<>(loaded.size());
+    for (final Result row : loaded) {
+      // a statement cancelled or past its deadline starts no other listener (#9893)
+      guard.check();
+      final Document read = row.getElement().orElse(null);
+      final Document served = (Document) events.fire(read);
+      if (served == read)
+        rows.add(row);
+      else if (served != null)
+        rows.add(new ResultInternal(served));
+    }
+    return rows;
+  }
+
+  /** Keeps back the read events of the records loaded until {@link DeferredReadEvents#end()}, see {@link #fireReadEvents}. */
+  private DeferredReadEvents deferReadEvents(final CommandContext context) {
+    if (deferredReadEvents == null)
+      deferredReadEvents = new DeferredReadEvents((DatabaseInternal) context.getDatabase());
+    deferredReadEvents.begin();
+    return deferredReadEvents;
+  }
 
   /**
    * Loads the rows of a point lookup - an equality or an {@code IN} - against ONE committed state (#9369). A commit puts its
@@ -1284,25 +1318,30 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
         break;
     }
     final ArrayDeque<Result> rows = new ArrayDeque<>(entries.size());
-    for (final Result entry : entries) {
-      final Object value = entry.getProperty("rid");
-      if (!passesFilters(value))
-        continue;
-      // a record load each, I/O: checked on every one, or a termination waits for the whole chunk (#9893)
-      guard.check();
-      final Result row = toResult(value, context, false);
-      if (row != null) {
-        if (indexStep.readsOlderPins() && !mayHoldKey(indexStep, row, entry.getProperty("key")))
-          pointLookupReplaced = true;
-        else
-          rows.add(row);
-      } else if (value instanceof RID rid) {
-        pointLookupDangling = true;
-        markStale((DatabaseInternal) context.getDatabase(), rid);
-        if (warnDangling)
-          LogManager.instance()
-              .log(GetValueFromIndexEntryStep.class, Level.WARNING, "Record %s not found. Skip it from the result set", null, rid);
+    final DeferredReadEvents events = deferReadEvents(context);
+    try {
+      for (final Result entry : entries) {
+        final Object value = entry.getProperty("rid");
+        if (!passesFilters(value))
+          continue;
+        // a record load each, I/O: checked on every one, or a termination waits for the whole chunk (#9893)
+        guard.check();
+        final Result row = toResult(value, context, false);
+        if (row != null) {
+          if (indexStep.readsOlderPins() && !mayHoldKey(indexStep, row, entry.getProperty("key")))
+            pointLookupReplaced = true;
+          else
+            rows.add(row);
+        } else if (value instanceof RID rid) {
+          pointLookupDangling = true;
+          markStale((DatabaseInternal) context.getDatabase(), rid);
+          if (warnDangling)
+            LogManager.instance()
+                .log(GetValueFromIndexEntryStep.class, Level.WARNING, "Record %s not found. Skip it from the result set", null, rid);
+        }
       }
+    } finally {
+      events.end();
     }
     return rows;
   }
@@ -1405,19 +1444,24 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
     markStale(database, missing);
     unpinStale(database, indexStep);
     final List<Result> found = new ArrayList<>(1);
-    final List<RID> fresh = indexStep.isIndexUnique() ? indexStep.lookupKeyAgain(key, guard) : null;
-    for (final RID rid : fresh != null ? fresh : List.of(missing)) {
-      if (!passesFilters(rid))
-        continue;
-      Result row = toResult(rid, context, false);
-      if (row == null && fresh != null && !rid.equals(missing) && isRepeatableRead(database)) {
-        // The key now names another record than the one that was missing, created after this transaction pinned the page it is on
-        // (#13159): that page is read again as the page of the missing one was, and no other
-        database.getTransaction().unpinPageOf(rid.getBucketId(), rid.getPosition());
-        row = toResult(rid, context, false);
+    final DeferredReadEvents events = deferReadEvents(context);
+    try {
+      final List<RID> fresh = indexStep.isIndexUnique() ? indexStep.lookupKeyAgain(key, guard) : null;
+      for (final RID rid : fresh != null ? fresh : List.of(missing)) {
+        if (!passesFilters(rid))
+          continue;
+        Result row = toResult(rid, context, false);
+        if (row == null && fresh != null && !rid.equals(missing) && isRepeatableRead(database)) {
+          // The key now names another record than the one that was missing, created after this transaction pinned the page it is on
+          // (#13159): that page is read again as the page of the missing one was, and no other
+          database.getTransaction().unpinPageOf(rid.getBucketId(), rid.getPosition());
+          row = toResult(rid, context, false);
+        }
+        if (row != null)
+          found.add(row);
       }
-      if (row != null)
-        found.add(row);
+    } finally {
+      events.end();
     }
     return found;
   }
@@ -1455,6 +1499,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
   public void reset() {
     prevResult = null;
     consistentRows = null;
+    deferredReadEvents = null;
     consistentTried = false;
     pendingEntries.clear();
     prevExhausted = false;
@@ -1536,9 +1581,9 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
     if (intersection != null)
       intersection.prettyPrint(result, spaces, context.isProfiling());
 
-    if (scanFallback != null && scanFallback.decimalLookup()) {
+    if (scanFallback != null && scanFallback.looseLookup()) {
       result.append("\n").append(spaces).append("  or by a full scan of ").append(scanFallback.typeName())
-          .append(" when a DOUBLE or FLOAT is looked up: a hash index cannot find every DECIMAL it equals");
+          .append(" when a DOUBLE or FLOAT is looked up: a hash index cannot find every key it equals");
       if (strategy != null)
         result.append("\n").append(spaces).append("  served by ").append(strategy == Strategy.SCAN ? "full scan" : "the index");
       if (scanStep != null)

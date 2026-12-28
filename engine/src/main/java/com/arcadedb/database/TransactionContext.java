@@ -509,6 +509,8 @@ public class TransactionContext implements Transaction {
   // writes into one bucket, the common case; it is reset wherever the map is (begin() and reset(), which a rollback reaches)
   private       LongLongHashMap                      bucketFirstWriteSequences;
   private       int                                  lastNotedBucket = -1;
+  // #16118: the types this commit was let through for with a record its partition key does not map to, to tell them when it ends
+  private       List<LocalDocumentType>              misplacedIn;
   // #8610: identifies the transaction a vertex was read in. Drawn from one JVM-wide sequence, not counted per context,
   // so that a nested transaction (a context of its own) can never share a value with the one it is nested in.
   private static final AtomicLong                    BEGIN_SEQUENCE        = new AtomicLong();
@@ -633,6 +635,12 @@ public class TransactionContext implements Transaction {
   // per commit
   private volatile boolean                           commitPointReached          = false;
   private       Map<String, Object>                  attachments                 = null;
+  // #15819: what the commit has to write in the linked databases, see LinkedCommit
+  private       List<LinkedCommit.Change>            linkedChanges               = null;
+  // #15819: the commit that writes them drives the phases of this transaction
+  private       boolean                              linkedChangesCoordinated    = false;
+  // #15819: this transaction writes the changes another database's one asked for
+  private       boolean                              applyingLinkedChanges       = false;
   // #10040: the client opened this transaction and ends it with its own COMMIT/ROLLBACK, see setClientManaged()
   private       boolean                              clientManaged               = false;
   // #11588: a server opened this transaction around one request, as its auto-commit, see setImplicit()
@@ -751,6 +759,47 @@ public class TransactionContext implements Transaction {
       resetAndFireCallbacks();
 
     return phase1 != null ? phase1.result : null;
+  }
+
+  /** The second phase for the commit of several databases (issue #15819), with the durability configured now, as {@link #commit()} does. */
+  void commit2ndPhaseAsConfigured(final TransactionPhase1 changes) {
+    refreshConfiguredDurability();
+    commit2ndPhase(changes);
+  }
+
+  /** The changes the commit owes to the linked databases (issue #15819), null when there is none. */
+  List<LinkedCommit.Change> getLinkedChanges() {
+    return linkedChanges;
+  }
+
+  void addLinkedChange(final LinkedCommit.Change change) {
+    if (linkedChanges == null)
+      linkedChanges = new ArrayList<>();
+    linkedChanges.add(change);
+  }
+
+  int getLinkedChangesCount() {
+    return linkedChanges == null ? 0 : linkedChanges.size();
+  }
+
+  /** Forgets the changes a statement that is taken back registered. */
+  void truncateLinkedChanges(final int size) {
+    if (size == 0)
+      linkedChanges = null;
+    else if (linkedChanges != null && linkedChanges.size() > size)
+      linkedChanges.subList(size, linkedChanges.size()).clear();
+  }
+
+  void setLinkedChangesCoordinated(final boolean linkedChangesCoordinated) {
+    this.linkedChangesCoordinated = linkedChangesCoordinated;
+  }
+
+  public boolean isApplyingLinkedChanges() {
+    return applyingLinkedChanges;
+  }
+
+  void setApplyingLinkedChanges(final boolean applyingLinkedChanges) {
+    this.applyingLinkedChanges = applyingLinkedChanges;
   }
 
   /**
@@ -1091,6 +1140,18 @@ public class TransactionContext implements Transaction {
       for (final RID rid : updatedRecords.keySet())
         target.add(rid);
     deletedRecordsInTx.forEach(target::add);
+  }
+
+  /**
+   * Adds to {@code target} every record that existed before this transaction and that it is about to write with a property assigned
+   * (issue #16084): the instances the commit writes, whose buffers hold the committed content after it. A record queued for its
+   * edge-list heads only is left out. Costs one pass over the updated records.
+   */
+  public void collectRecordsWithAssignedProperties(final List<Document> target) {
+    if (updatedRecords != null)
+      for (final Record record : updatedRecords.values())
+        if (record instanceof MutableDocument document && document.arePropertiesAssigned())
+          target.add(document);
   }
 
   /**
@@ -2191,6 +2252,12 @@ public class TransactionContext implements Transaction {
   public void transferToCurrentThread() {
     if (afterCompletionCallbacks != null)
       afterCompletionOwner = Thread.currentThread();
+  }
+
+  /** #15819: refuses a commit that would leave the other side of the edges into linked databases unwritten. */
+  private void checkLinkedChangesAreCoordinated() {
+    if (linkedChanges != null && !linkedChangesCoordinated)
+      throw new TransactionException("The transaction changed edges into a linked database: it has to be committed through the database");
   }
 
   /**
@@ -5370,6 +5437,7 @@ public class TransactionContext implements Transaction {
     if (statement != null && statement.getNestedFailure() != null)
       throw new TransactionException("Transaction cannot be committed: an operation of the running statement failed after a part of it "
           + "was written (" + statement.getNestedFailure().getClass().getSimpleName() + "). Roll it back and retry");
+    checkLinkedChangesAreCoordinated();
 
     // Issue #9680: a statement terminated on request does not publish what it wrote, even when it reached its commit
     // without passing a check on the way. Same placement as the refusal above and for the same reason: the status has
@@ -5390,11 +5458,21 @@ public class TransactionContext implements Transaction {
           + "began (" + begunUnderWriteRefusal + "). Retry it");
     }
 
+    // Before any lock is taken: the pages could not be published until the read this commit was asked from is over. A before-commit
+    // callback may write too
+    if ((updatedRecords != null || beforeCommitCallbacks != null || hasChanges()) && database.getPageManager().isHoldingPublications())
+      throw new TransactionException("Transaction cannot be committed from inside a read that keeps the commits out until it is over");
+
     // Issue #15582: before the before-commit callbacks, which read the changes a view's capture holds
     reconcileMaterializedViewsRegisteredSinceBegin();
 
     // Issue #11937: still BEGUN, so a callback reads the records as the commit is about to write them
     fireBeforeCommitCallbacks();
+    // A CALLBACK CAN HAVE CHANGED THE FIRST ONE
+    checkLinkedChangesAreCoordinated();
+
+    // Issue #16118: before any entry is queued for a transaction it refuses
+    refuseRecordsMisplacedByAPartitioningChange();
 
     // Issue #10588: while the transaction is still BEGUN, the one state an index queues an entry instead of writing it
     reconcileIndexesRegisteredSinceBegin();
@@ -6456,6 +6534,9 @@ public class TransactionContext implements Transaction {
       statement = null;
       ended.end();
     }
+    linkedChanges = null;
+    linkedChangesCoordinated = false;
+    applyingLinkedChanges = false;
     unidirectionalEdgeTargets = null;
     unidirectionalScanEpoch = -1L;
     scannedBuckets = null;
@@ -6552,6 +6633,12 @@ public class TransactionContext implements Transaction {
     useWALOverride = null;
     appendOnlyInserts = false;
     txId = -1;
+    // The records are published, or never will be: a repartition of their types that waited for them can scan (#16118)
+    if (misplacedIn != null) {
+      for (final LocalDocumentType type : misplacedIn)
+        type.misplacedCommitEnded();
+      misplacedIn = null;
+    }
   }
 
   /**
@@ -7816,6 +7903,63 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * Refuses, retryably, a transaction that created a record in a bucket its partition key does not map to any more, because the
+   * partitioning of the type changed after the record was placed (issue #16118).
+   * <p>
+   * The change raises {@code needsRepartition} when it finds records of the type, and could not find the ones of this transaction,
+   * which only its own thread can read. Committed as they are, the lookups by key would be pruned to the bucket the key maps to and
+   * miss them, and the UNIQUE index would admit the key again. The retry places them by the partitioning the type has now. With the
+   * flag raised nothing is pruned, and the transaction commits, unless a rebuild that is going to lower it runs: its scan can have
+   * passed the bucket already.
+   * <p>
+   * Asked while the database read lock is held, which a schema change excludes: a commit that passes is published before the next
+   * change looks for records. Costs one volatile read more than {@link #reconcileIndexesRegisteredSinceBegin} to a transaction an
+   * index was created under, and nothing to the others.
+   */
+  private void refuseRecordsMisplacedByAPartitioningChange() {
+    final TransactionManager transactionManager = database.getTransactionManager();
+    if (newRecords.isEmpty() || transactionManager.getIndexRegistrationSequence() == indexRegistrationSequenceAtBegin
+        || transactionManager.getLastPartitioningChange() <= indexRegistrationSequenceAtBegin)
+      return;
+
+    try {
+      final LocalSchema schema = database.getSchema().getEmbedded();
+      for (int i = 0; i < newRecords.size(); i++) {
+        final RID rid = newRecords.getIdentity(i);
+        if (rid == null || rid.getPosition() < 0 || isDeletedInTransaction(rid))
+          continue;
+
+        final DocumentType owner = schema.getTypeByBucketId(rid.getBucketId());
+        // A bucket detached from its type has no owner: the record knows the type it was created in
+        final DocumentType type = owner != null ? owner : newRecords.get(i) instanceof Document document ? document.getType() : null;
+        if (!(type instanceof LocalDocumentType localType)
+            || !wroteToBucketBefore(rid.getBucketId(), localType.getPartitioningChangeSequence())
+            || misplacedIn != null && misplacedIn.contains(localType))
+          continue;
+
+        // From underneath another transaction the pages of this one cannot be read, and the record is taken as misplaced
+        final Document queued = updatedRecords != null && updatedRecords.get(rid) instanceof Document document ? document : null;
+        if ((queued != null || database.getTransactionIfExists() == this) && localType.isInItsBucket(rid, queued))
+          continue;
+
+        // A bucket that left the type takes its records with it: no rebuild of the type finds them
+        if (owner == null || !localType.admitMisplacedCommit())
+          throw new ConcurrentModificationException("The partitioning of type '" + localType.getName()
+              + "' was changed while this transaction was creating records in it. Please retry the transaction");
+        if (misplacedIn == null)
+          misplacedIn = new ArrayList<>(1);
+        misplacedIn.add(localType);
+      }
+    } catch (final NeedRetryException | TransactionException e) {
+      rollback();
+      throw e;
+    } catch (final Exception e) {
+      rollback();
+      throw new TransactionException("Transaction error on commit", e);
+    }
+  }
+
+  /**
    * Hands the materialized views whose listeners were registered on a source type after this transaction wrote to it the pass that
    * reads what it wrote (issue #15582).
    * <p>
@@ -8235,8 +8379,13 @@ public class TransactionContext implements Transaction {
    * vertex created since, and the commit would join the relationship to it. Checked under the commit lock, with the deletes
    * {@code mergeEdgeListHeads} checks, so a delete committed between the read and the commit is seen too. The commit locks the
    * bucket of the vertex for the check (#15359), so a delete that is published but not yet recorded is waited for.
+   * <p>
+   * A vertex of a linked database (#15819) is not checked, its bucket is not a file of this one: its delete also removes the relationship
+   * here, from pages the caller holds.
    */
   public void requireVertexNotDeletedSinceBegin(final RID rid) {
+    if (RID.linkOf(rid.getBucketId()) != 0)
+      return;
     if (verticesReadByRid == null)
       verticesReadByRid = new RidHashSet(16);
     if (verticesReadByRid.add(rid) && statement != null)
