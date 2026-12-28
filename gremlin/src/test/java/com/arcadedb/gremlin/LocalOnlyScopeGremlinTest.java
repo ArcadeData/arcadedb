@@ -60,7 +60,7 @@ class LocalOnlyScopeGremlinTest {
 
     final boolean outer = LocalOnlyScope.enter();
     try {
-      assertThatThrownBy(() -> drain(graph.getDatabase().query("gremlin", statement))).hasStackTraceContaining(
+      assertThatThrownBy(() -> drain(graph.getDatabase().command("gremlin", statement))).hasStackTraceContaining(
           "send the statement with POST");
       assertThat(target).doesNotExist();
 
@@ -70,7 +70,7 @@ class LocalOnlyScopeGremlinTest {
       LocalOnlyScope.exit(outer);
     }
 
-    drain(graph.getDatabase().query("gremlin", statement));
+    drain(graph.getDatabase().command("gremlin", statement));
     assertThat(target).exists();
   }
 
