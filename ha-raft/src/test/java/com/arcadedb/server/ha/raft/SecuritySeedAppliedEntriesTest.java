@@ -131,6 +131,22 @@ class SecuritySeedAppliedEntriesTest {
   }
 
   @Test
+  void aSeedWaitsForTheLeaderToBeReady() {
+    raft.quorumTimeout(30_000L).leaderReady(false, false, true);
+
+    assertThat(seed()).isEmpty();
+    assertThat(plugin.users).hasSize(1);
+  }
+
+  @Test
+  void aSeedReportsEveryDocumentAsFailedWhenTheCommitIndexCannotBeRead() {
+    raft.commitIndex(-1L);
+
+    assertThat(seed()).containsExactly("users", "groups", "API tokens");
+    assertNothingSubmitted();
+  }
+
+  @Test
   void aSeedIsNotRunOnANodeThatNoLongerLeads() {
     raft.leader(false);
 
@@ -163,6 +179,29 @@ class SecuritySeedAppliedEntriesTest {
     assertThat(response.getCode()).isEqualTo(200);
     assertThat(new JSONObject(response.getResponse()).getBoolean("upToDate", false)).isTrue();
     assertNothingSubmitted();
+  }
+
+  /** The state machine can be replaced while the route waits: the answer depends on the one in force at the end. */
+  @Test
+  void theRouteReadsTheStateMachineInForceAfterTheWait() throws IOException {
+    raft.quorumTimeout(30_000L);
+    final ArcadeStateMachine replacement = new ArcadeStateMachine();
+    try {
+      replacement.setServer(server);
+      replacement.setRaftHAServer(raft);
+      replacement.getSecurityCatchUp().afterSnapshotInstall(null, null);
+      final AtomicInteger seen = new AtomicInteger();
+      raft.on("getTrustedAppliedIndex", args -> {
+        if (seen.incrementAndGet() < 3)
+          return COMMITTED - 1;
+        raft.stateMachine(replacement);
+        return COMMITTED;
+      });
+
+      assertRetryable(request(BOTH_USERS));
+    } finally {
+      replacement.close();
+    }
   }
 
   // -- helpers ----------------------------------------------------------------------------------------------------

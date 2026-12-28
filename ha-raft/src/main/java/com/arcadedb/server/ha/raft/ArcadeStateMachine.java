@@ -394,7 +394,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
    */
   private volatile MembershipSecuritySeeder membershipSecuritySeeder = new MembershipSecuritySeeder(
       this::isLocalNodeRaftLeader, this::securitySeedRetryBudgetMs, this::seedSecurityStateClusterWide,
-      this::peersWithholdingSecurityEntries, this::securitySeedRefusal);
+      this::peersWithholdingSecurityEntries, this::securitySeedRefusal, this::securitySeedRefusalOnceReady);
 
   /**
    * Records whether this node was added to the Raft configuration while running, which is what arms the
@@ -2891,6 +2891,26 @@ public class ArcadeStateMachine extends BaseStateMachine {
   }
 
   /**
+   * {@link #securitySeedRefusal()} for a caller that can wait: a leader that is not ready yet is given the quorum timeout
+   * to become so. A node that does not lead, or whose documents are not confirmed, is refused at once.
+   */
+  String securitySeedRefusalOnceReady() {
+    final RaftHAServer raftHA = this.raftHAServer;
+    if (raftHA == null || securityCatchUp.isUnconfirmedSinceInstall())
+      return securitySeedRefusal();
+    try {
+      raftHA.awaitApplied(() -> {
+        final RaftHAServer.LeadershipState leadership = raftHA.getLeadershipState();
+        return !leadership.leader() || leadership.leaderReady();
+      }, raftHA.getQuorumTimeout());
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return "interrupted while waiting for this node to be ready to serve";
+    }
+    return securitySeedRefusal();
+  }
+
+  /**
    * {@link #securitySeedRefusal()} for a caller about to read the security documents: waits, for the quorum timeout at
    * most, until this leader is ready and has applied everything committed when it was asked, so the documents read next
    * include every change committed by then.
@@ -2901,20 +2921,14 @@ public class ArcadeStateMachine extends BaseStateMachine {
    */
   String awaitSecuritySeedAllowed() {
     final RaftHAServer raftHA = this.raftHAServer;
-    if (raftHA == null || securityCatchUp.isUnconfirmedSinceInstall())
+    if (raftHA == null)
       return securitySeedRefusal();
 
     final long deadline = System.currentTimeMillis() + raftHA.getQuorumTimeout();
+    final String refusal = securitySeedRefusalOnceReady();
+    if (refusal != null)
+      return refusal;
     try {
-      // Only a node that leads can become ready: one that does not is refused at once
-      raftHA.awaitApplied(() -> {
-        final RaftHAServer.LeadershipState leadership = raftHA.getLeadershipState();
-        return !leadership.leader() || leadership.leaderReady();
-      }, raftHA.getQuorumTimeout());
-      final String refusal = securitySeedRefusal();
-      if (refusal != null)
-        return refusal;
-
       final long committed = raftHA.getCommitIndex();
       if (committed < 0 || !raftHA.awaitApplied(() -> raftHA.getTrustedAppliedIndex() >= committed,
           deadline - System.currentTimeMillis()))
@@ -2924,8 +2938,9 @@ public class ArcadeStateMachine extends BaseStateMachine {
       Thread.currentThread().interrupt();
       return "interrupted while waiting for this node to apply the committed entries";
     }
-    // Both conditions can change during the wait
-    return securitySeedRefusal();
+    // Both conditions can change during the wait, and so can the state machine that holds the first one
+    final ArcadeStateMachine current = raftHA.getStateMachine();
+    return (current != null ? current : this).securitySeedRefusal();
   }
 
   /** Installs the detector {@link RaftHAServer} owns, so it outlives this state machine (issue #7819). */
