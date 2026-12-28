@@ -269,9 +269,10 @@ public abstract class AbstractImporter {
           type.createProperty(propName, propValue.getType());
         }
 
-        for (final String sample : propValue.getContents()) {
-          dictionary.getIdByName(sample, true);
-        }
+        // THE SAMPLES ONLY MAKE THE RECORDS SMALLER: THEY ARE LEFT OUT WHEN THE DICTIONARY HAS NO ROOM FOR THEM
+        for (final String sample : propValue.getContents())
+          if (dictionary.hasRoomForRecordName(sample))
+            dictionary.getIdByNameForRecord(sample);
       }
     }
 

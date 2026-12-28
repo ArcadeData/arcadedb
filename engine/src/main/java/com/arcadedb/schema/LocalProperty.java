@@ -89,8 +89,33 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
           + "' because the property is no longer declared in the type");
   }
 
+  /** Whoever sets a default is its creator, also when the value does not change: see {@link DefaultValue#creator}. */
   @Override
   public Property setDefaultValue(final Object defaultValue) {
+    return setDefaultValue(defaultValue, CreatorScope.current(owner.getSchema().getEmbedded().getDatabase()), false);
+  }
+
+  /**
+   * Sets the default of a property created again from the declaration {@code declared} (a change of its type): it keeps the creator it
+   * has there, none included, whoever runs the statement.
+   */
+  public Property setDefaultValueOf(final Property declared, final Object defaultValue) {
+    return setDefaultValue(defaultValue, declared.toJSON().getString(DEFAULT_CREATOR, null), false);
+  }
+
+  /** Sets the default the schema file holds, with the creator it holds. */
+  Property restoreDefaultValue(final Object defaultValue, final String creator) {
+    return setDefaultValue(defaultValue, creator, true);
+  }
+
+  /** Whether the default runs with the permissions of a creator (see {@link DefaultValue#runsAsCreator}) and none is recorded. */
+  boolean isDefaultWithoutCreator() {
+    final DefaultValue current = defaultValue;
+    return current.runsAsCreator() && !CreatorScope.isRecorded(current.creator());
+  }
+
+  /** @param restored whether the schema file is read: the creator is kept as it is there, even for a default that needs none */
+  private Property setDefaultValue(final Object defaultValue, final String creator, final boolean restored) {
     checkForSchemaMutation();
     final LocalDocumentType ownerType = (LocalDocumentType) owner;
 
@@ -130,11 +155,14 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     // by an earlier release is loaded without validation, so re-setting one to the same invalid text is the one case
     // where new == old and the caller still has to be told it is invalid.
     final Expression compiled = compileDefaultValue(convertedValue, database);
-    final DefaultValue candidate = new DefaultValue(convertedValue, compiled);
+    final boolean runsCode = runsCode(compiled);
+    final DefaultValue candidate = new DefaultValue(convertedValue, compiled, runsCode, runsCode || restored ? creator : null);
     // fails fast, before the write lock is taken and whether or not the value changed; the check that counts is repeated under it
     requireDefaultWithin(candidate, min, max, usableRegexp());
 
-    if (!Objects.equals(this.defaultValue.value(), convertedValue)) {
+    // One set again as it is by another user has a new creator, which is how a default whose creator was dropped is put right
+    final DefaultValue previous = this.defaultValue;
+    if (!Objects.equals(previous.value(), convertedValue) || !Objects.equals(previous.creator(), candidate.creator())) {
       // The property's own default and the owner type's default-property cache are two views of one fact, and the
       // other statement that changes them, DROP PROPERTY, mutates both under the schema write lock (recordFileChanges).
       // Publishing them outside that lock let a concurrent DROP PROPERTY on the same type interleave between the two
@@ -707,8 +735,12 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
   public JSONObject toJSON() {
     final JSONObject json = super.toJSON();
     final JSONObject unrestored = unrestoredAttributes;
-    if (unrestored != null)
+    if (unrestored != null) {
+      final boolean defaultSetAgain = json.has("default");
       for (final String key : unrestored.keySet()) {
+        if (defaultSetAgain && DEFAULT_CREATOR.equals(key))
+          // of the default not restored, not of the one set since
+          continue;
         if (CUSTOM_KEY.equals(key)) {
           final JSONObject customJSON = json.getJSONObject(CUSTOM_KEY, null);
           final JSONObject kept = unrestored.getJSONObject(CUSTOM_KEY);
@@ -718,6 +750,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
         } else if (!json.has(key))
           json.put(key, unrestored.get(key));
       }
+    }
     return json;
   }
 
@@ -731,6 +764,8 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
       return;
     final JSONObject remaining = unrestored.copy();
     remaining.remove(attribute);
+    if ("default".equals(attribute))
+      remaining.remove(DEFAULT_CREATOR);
     unrestoredAttributes = remaining.isEmpty() ? null : remaining;
     publish(() -> {
     });

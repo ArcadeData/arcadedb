@@ -109,7 +109,7 @@ public class ImportSecurityValidator {
    */
   public static HttpURLConnection openRemoteConnection(final String url, final boolean blockLocalNetworks,
       final ContextConfiguration configuration) throws IOException {
-    return SafeHttpFetcher.open(url, address -> blockLocalNetworks && isBlockedAddress(address), "IMPORT DATABASE",
+    return SafeHttpFetcher.open(url, blockLocalNetworks ? ImportSecurityValidator::isBlockedAddress : null, "IMPORT DATABASE",
         configuration);
   }
 

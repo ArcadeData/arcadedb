@@ -137,6 +137,10 @@ public class MCPHttpHandler extends AbstractServerHttpHandler {
     if (batch.isEmpty())
       return new ExecutionResponse(200, MCPDispatcher.errorObject(null, -32600, "Invalid Request: empty batch").toString());
 
+    final MCPResponse refusal = dispatcher.refuseBatch(batch, user);
+    if (refusal != null)
+      return new ExecutionResponse(refusal.httpStatus(), refusal.json().toString());
+
     try (final ResponseHeap heap = new ResponseHeap(MCPDispatcher.HEAP_OPERATION)) {
       final JSONArray responses = dispatcher.dispatchBatch(batch, user, client, heap);
 
