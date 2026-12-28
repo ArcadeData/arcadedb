@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseRID;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.DocumentIndexer;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.IndexMaintenanceReads;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
@@ -38,6 +39,7 @@ import com.arcadedb.index.IndexCursorEntry;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexFactoryHandler;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.InvalidIndexDefinitionException;
 import com.arcadedb.index.TempIndexCursor;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndex;
@@ -70,6 +72,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -167,8 +170,21 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
             base.associatedBucketId);
       }
 
-      return new LSMTreeFullTextIndex(builder.getDatabase(), builder.getIndexName(), builder.getFilePath(),
-          ComponentFile.MODE.READ_WRITE, builder.getPageSize(), builder.getNullStrategy(), ftMetadata);
+      try {
+        return new LSMTreeFullTextIndex(builder.getDatabase(), builder.getIndexName(), builder.getFilePath(),
+            ComponentFile.MODE.READ_WRITE, builder.getPageSize(), builder.getNullStrategy(), ftMetadata);
+      } catch (final AnalyzerNotInstantiableException e) {
+        // the definition names a class that is no analyzer: the caller's to correct. Opening an index whose metadata names one is a
+        // failure of the database instead, and keeps the IndexException
+        throw new InvalidIndexDefinitionException(e.getMessage(), e);
+      }
+    }
+  }
+
+  /** The analyzer class a definition or a stored metadata names cannot be instantiated: absent, not a Lucene analyzer, or failing. */
+  private static final class AnalyzerNotInstantiableException extends IndexException {
+    AnalyzerNotInstantiableException(final String message, final Throwable cause) {
+      super(message, cause);
     }
   }
 
@@ -347,6 +363,32 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
       }
     }
     return result;
+  }
+
+  /**
+   * The postings {@link #get(Object[])} looks up for {@code keys}, as stored keys: a document matches when it has at least one of every
+   * set.
+   */
+  List<Set<Object>> lookupPostings(final Object[] keys) {
+    final List<Object[]> perProperty = splitPositionalKey(getPropertyNames(), keys);
+    if (perProperty == null)
+      return List.of(storedPostings(keys));
+    final List<Set<Object>> postings = new ArrayList<>(perProperty.size());
+    for (final Object[] key : perProperty)
+      postings.add(storedPostings(key));
+    return postings;
+  }
+
+  private Set<Object> storedPostings(final Object[] keys) {
+    final Set<Object> postings = new HashSet<>();
+    for (final String posting : getSimpleQueryTokenBoosts(keys).keySet())
+      postings.add(storedPosting(posting));
+    return postings;
+  }
+
+  /** The key the index holds for a posting: a property with {@code COLLATE CI} folds its case. */
+  Object storedPosting(final Object posting) {
+    return underlyingIndex.convertLookupKeys(new Object[] { posting })[0];
   }
 
   /**
@@ -578,9 +620,10 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
     int ticks = 0;
     ensureCounters();
     final long totalDocs = scoringContext != null ? scoringContext.totalDocs() : resolveTotalDocs();
-    final double avgdl = scoringContext != null ? scoringContext.avgDocLength() : resolveAvgDocLength();
+    final boolean wholeCorpus = scoringContext != null || isCorpusReadable();
+    final double avgdl = scoringContext != null ? scoringContext.avgDocLength() : wholeCorpus ? resolveAvgDocLength() : 1.0;
     final double k1 = ftMetadata.getBm25K1();
-    final double b = ftMetadata.getBm25B();
+    final double b = scoringContext != null ? scoringContext.b() : resolveLengthNormalization(wholeCorpus);
 
     // Accumulate in a per-RID double[1] cell rather than a boxed Double: a document matched by T query terms is updated T times,
     // and Map.merge(..., Double::sum) would box on every one of those updates. The cell is allocated once per unique document
@@ -844,8 +887,17 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
     ensureCounters();
   }
 
+  /**
+   * The type-wide document count, inside a transaction including the documents it indexed or removed and has not committed yet: the
+   * counters move only at commit, while the document frequencies count the transaction's postings, and an N below df turns the idf
+   * negative (issue #14746).
+   */
   long getTypeWideDocumentCount() {
-    return ftMetadata != null ? ftMetadata.getTotalDocs() : 0L;
+    if (ftMetadata == null)
+      return 0L;
+    final FullTextCorpusDeltas pending = pendingCorpusDeltas();
+    final long docs = ftMetadata.getTotalDocs();
+    return pending != null ? Math.max(0L, docs + pending.pendingDocs(ftMetadata)) : docs;
   }
 
   double getTypeWideAverageDocumentLength() {
@@ -858,14 +910,28 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    */
   BM25ScoringContext bucketScoringContext(final Map<String, Long> documentFrequencies) {
     ensureCounters();
-    return new BM25ScoringContext(resolveTotalDocs(), resolveAvgDocLength(), documentFrequencies);
+    final boolean wholeCorpus = isCorpusReadable();
+    return new BM25ScoringContext(resolveTotalDocs(), wholeCorpus ? resolveAvgDocLength() : 1.0,
+        resolveLengthNormalization(wholeCorpus), documentFrequencies);
+  }
+
+  /**
+   * The BM25 length normalization parameter {@code b} a query is scored with: the configured one, or 0 (documents are not
+   * normalized by length) for a user who may not read the whole corpus. The average length covers every bucket of the corpus and no
+   * counter keeps the lengths of one bucket, so there is no average of the readable buckets to normalize by.
+   *
+   * @param wholeCorpus what {@link #isCorpusReadable()} answers, resolved once per query
+   */
+  float resolveLengthNormalization(final boolean wholeCorpus) {
+    return wholeCorpus ? ftMetadata.getBm25B() : 0F;
   }
 
   /**
    * Builds the query-level BM25 scoring explanation surfaced by {@code EXPLAIN}/{@code PROFILE}: the similarity mode, the BM25
    * parameters (k1, b), the corpus statistics (N, avgdl) and, for each scoring token, its document frequency, IDF and applied
    * boost. This is the "why are the scores what they are" view; per-document contributions are intentionally not included since a
-   * plan describes the query, not individual rows.
+   * plan describes the query, not individual rows. A user who may not read the whole corpus is scored with no length normalization,
+   * so {@code b} is 0 and there is no average length to report.
    *
    * @param tokenBoosts the scoring tokens (stored-key form) mapped to their field boost
    */
@@ -878,12 +944,13 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
 
     ensureCounters();
     final long totalDocs = resolveTotalDocs();
-    final double avgdl = resolveAvgDocLength();
+    final boolean wholeCorpus = isCorpusReadable();
     json.put("similarity", FullTextIndexMetadata.SIMILARITY_BM25);
     json.put("k1", ftMetadata.getBm25K1());
-    json.put("b", ftMetadata.getBm25B());
+    json.put("b", resolveLengthNormalization(wholeCorpus));
     json.put("totalDocs", totalDocs);
-    json.put("avgDocLength", avgdl);
+    if (wholeCorpus)
+      json.put("avgDocLength", resolveAvgDocLength());
     // This leaf-index explanation is bucket-local. SQL EXPLAIN/PROFILE routes through FullTextSearch and reports type-wide
     // statistics; retain the local scope here for callers deliberately addressing a bucket index directly.
     final Bucket bucket = associatedBucket();
@@ -923,7 +990,7 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
   /**
    * Returns N for a bucket-level lookup. The logical {@link TypeIndex}/{@link FullTextSearch} path supplies type-wide N and df
    * through {@link BM25ScoringContext}; a caller deliberately addressing this leaf index instead keeps both values scoped to this
-   * bucket. The shared type-wide counters still provide the average document length.
+   * bucket. The shared type-wide counters still provide the average document length to a user who may read the whole corpus.
    */
   private long resolveTotalDocs() {
     final long count = associatedBucketCount();
@@ -935,11 +1002,27 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * or the corpus is empty (no documents means no meaningful average; 1.0 makes the length-normalization term a no-op).
    */
   private double resolveAvgDocLength() {
-    if (ftMetadata != null && ftMetadata.getTotalDocs() > 0)
+    if (ftMetadata == null)
+      return 1.0;
+    final FullTextCorpusDeltas pending = pendingCorpusDeltas();
+    if (pending == null)
       // A count with no length (every document analyzes to no token, or a pair torn by a clamp) averages 0.0, which the scorer
       // replaces with the neutral 1.0: answer what it normalizes by, so EXPLAIN does not report a divisor nothing uses
-      return BM25Scorer.lengthNormalizer(ftMetadata.avgDocLength());
-    return 1.0;
+      return ftMetadata.getTotalDocs() > 0 ? BM25Scorer.lengthNormalizer(ftMetadata.avgDocLength()) : 1.0;
+
+    // Inside a transaction the average is the one its commit leaves, as the document frequencies are (issue #14746)
+    final long docs = ftMetadata.getTotalDocs() + pending.pendingDocs(ftMetadata);
+    final long length = ftMetadata.getSumDocLength() + pending.pendingLength(ftMetadata);
+    return docs > 0 ? BM25Scorer.lengthNormalizer((double) length / docs) : 1.0;
+  }
+
+  /**
+   * What the transaction of this thread did to the corpus counters and has not committed, or null outside a transaction or when it
+   * wrote no full-text index. Only while the transaction is BEGUN: from the publish of its pages the effect is in the counters.
+   */
+  private FullTextCorpusDeltas pendingCorpusDeltas() {
+    final TransactionContext tx = underlyingIndex.getMutableIndex().getDatabase().getTransactionIfExists();
+    return tx != null && tx.getStatus() == TransactionContext.STATUS.BEGUN ? FullTextCorpusDeltas.peek(tx) : null;
   }
 
   /**
@@ -1220,6 +1303,10 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * passes false to avoid saving the schema during a query.
    */
   private void computeCorpusCounters(final boolean persist) {
+    IndexMaintenanceReads.run(underlyingIndex.getMutableIndex().getDatabase(), () -> scanCorpusCounters(persist));
+  }
+
+  private void scanCorpusCounters(final boolean persist) {
     if (ftMetadata == null)
       return;
     final DatabaseInternal db = underlyingIndex.getMutableIndex().getDatabase();
@@ -1550,8 +1637,10 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * <p>
    * Inside a transaction the effect is only accumulated, and applied once the transaction commits (see
    * {@link FullTextCorpusDeltas}): a rolled-back insert, or one retried after a {@code ConcurrentModificationException}, never
-   * touches the counters, and a BM25 query issued later in the SAME open transaction scores with the committed statistics. Without
-   * a transaction the index write is immediate, and so is the count.
+   * touches the counters. A BM25 query issued later in the SAME open transaction adds the accumulated effect to the committed
+   * counters (see {@link #getTypeWideDocumentCount}), so it scores with the statistics its commit will leave, as its document
+   * frequencies already count its own postings (issue #14746). Without a transaction the index write is immediate, and so is the
+   * count.
    */
   private void countDocuments(final int numDocs, final int docLen) {
     // Counted at once only when the transaction is not in BEGUN, which is exactly when LSMTreeIndex.put() writes the postings at
@@ -2076,7 +2165,7 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
         throw new ClassCastException("The class is not a Lucene Analyzer");
       return (Analyzer) clazz.getDeclaredConstructor().newInstance();
     } catch (final Exception e) {
-      throw new IndexException("Cannot instantiate analyzer: " + analyzerClass, e);
+      throw new AnalyzerNotInstantiableException("Cannot instantiate analyzer: " + analyzerClass, e);
     }
   }
 
@@ -2281,10 +2370,27 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
 
   /**
    * {@link #searchMoreLikeThis(Set, MoreLikeThisConfig)} stopping through {@code guard} while it walks the postings of the
-   * selected terms, when the statement it runs for is terminated or past its deadline (issue #9894).
+   * selected terms, when the statement it runs for is terminated or past its deadline (issue #9894). This answers for this bucket
+   * alone, its terms selected from this bucket's document frequencies and document count, as {@link #resolveTotalDocs()} does for
+   * a bucket-level lookup: the logical index is searched through {@link FullTextSearch#searchMoreLikeThis}.
    */
   public IndexCursor searchMoreLikeThis(final Set<RID> sourceRids, final MoreLikeThisConfig config, final WorkGuard guard) {
-    // Once per bucket on entry, then every 1024 postings: a bucket's walk can be shorter than the interval
+    // A bucket the caller may not read answers nothing: its matches are not the caller's, and its size is not either
+    return searchMoreLikeThis(isBucketReadable() ? List.of(this) : List.of(), sourceRids, config, guard, null);
+  }
+
+  /**
+   * More Like This over the bucket indexes of one logical index. The terms are selected once, from each term's document frequency
+   * summed over every bucket and from the documents of every bucket, and then matched in each bucket (issue #14748): selecting them
+   * per bucket made minDocFreq, maxDocFreqPercent, the TF-IDF ranking and maxQueryTerms depend on how the records are spread over
+   * the buckets, as the BM25 statistics did before #5267 and the fuzzy expansions before #12478. The caller hands only the buckets
+   * the user may read, so both counts are those of the documents the user may read.
+   *
+   * @param check told the terms selected, to hold a record read after the search to them (issue #16121), or null
+   */
+  static IndexCursor searchMoreLikeThis(final List<LSMTreeFullTextIndex> bucketIndexes, final Set<RID> sourceRids,
+      final MoreLikeThisConfig config, final WorkGuard guard, final MoreLikeThisRecordCheck check) {
+    // Once on entry and once per term and bucket looked up, then every 1024 postings: a walk can be shorter than the interval
     guard.check();
     if (sourceRids == null)
       throw new IllegalArgumentException("sourceRids cannot be null");
@@ -2294,69 +2400,63 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
       throw new IllegalArgumentException(
           "Number of source documents (" + sourceRids.size() + ") exceeds maxSourceDocs (" + config.getMaxSourceDocs() + ")");
 
-    // A bucket the caller may not read answers nothing: its matches are not the caller's, and its size is not either
-    if (!isBucketReadable())
+    if (bucketIndexes.isEmpty())
       return new TempIndexCursor(Collections.emptyList());
 
-    // Step 1 & 2: Extract terms from source documents and count term frequencies
-    final Map<String, Integer> termFreqs = new HashMap<>();
-    final List<String> propertyNames = getPropertyNames();
-
-    if (propertyNames != null && !propertyNames.isEmpty()) {
-      final DatabaseInternal db = underlyingIndex.getComponent().getDatabase();
-      for (final RID sourceRid : sourceRids) {
-        final Identifiable identifiable = db.lookupByRID(sourceRid, true);
-        if (identifiable == null)
-          continue;
-
-        // The terms the index holds for the document, from the keys the writers put: a BY ITEM property is read from its list,
-        // not as a property called "tags by item" that no document has (issue #10209)
-        db.getIndexer().forEachIndexKey(this, (Document) identifiable, keys -> {
-          for (final String token : analyzeText(indexAnalyzer, keys))
-            if (token != null)
-              termFreqs.merge(token, 1, Integer::sum);
-        });
-      }
-    }
-
+    // Step 1 & 2: Extract terms from source documents and count term frequencies. Every bucket index of a logical index shares its
+    // properties and analyzers, so any of them reads the terms of a source the same way
+    final LSMTreeFullTextIndex first = bucketIndexes.getFirst();
+    final Map<String, Integer> termFreqs = first.sourceTermFrequencies(sourceRids);
     if (termFreqs.isEmpty())
       return new TempIndexCursor(Collections.emptyList());
 
-    // Step 3: Get document frequencies for each term
+    final List<String> propertyNames = first.getPropertyNames();
+
+    // Step 3: Get the document frequency of each term over every bucket
     final Map<String, Integer> docFreqs = new HashMap<>();
     int ticks = 0;
     for (final String term : termFreqs.keySet()) {
+      final String key = FullTextKeys.unqualifiedKey(propertyNames, term);
       int docCount = 0;
-      try (final IndexCursor termCursor = underlyingIndex.get(new String[] { FullTextKeys.unqualifiedKey(propertyNames, term) })) {
-        while (termCursor.hasNext()) {
-          guard.checkPeriodically(++ticks);
-          termCursor.next();
-          docCount++;
+      for (final LSMTreeFullTextIndex ftIndex : bucketIndexes) {
+        // Once per lookup: a term no bucket holds has no posting to tick on, and the sources can hold many of them
+        guard.check();
+        try (final IndexCursor termCursor = ftIndex.getPostings(key)) {
+          while (termCursor.hasNext()) {
+            guard.checkPeriodically(++ticks);
+            // a deletion marker carries a negative bucket id: it is not a live document
+            if (termCursor.next().getIdentity().getBucketId() >= 0)
+              docCount++;
+          }
         }
       }
       docFreqs.put(term, docCount);
     }
 
-    // Total documents in this bucket, consistent with the per-bucket document frequencies above. The live bucket record count is
-    // exact and always >= any term's df, unlike the previous max-df proxy which understated IDF for terms shared by many
-    // documents (the most common term defined totalDocs, forcing its IDF toward zero and skewing term selection).
-    final int totalDocs = (int) Math.min(Integer.MAX_VALUE, resolveTotalDocs());
+    // The documents of the same buckets the frequencies above count, so every df is at most N. The live record count is exact,
+    // unlike the max-df proxy used once, which understated the IDF of a term shared by many documents
+    final int totalDocs = (int) Math.min(Integer.MAX_VALUE, Math.max(1L, FullTextSearch.documentsOf(bucketIndexes)));
 
     // Step 4: Select top terms using MoreLikeThisQueryBuilder
-    final MoreLikeThisQueryBuilder queryBuilder = new MoreLikeThisQueryBuilder(config);
-    final List<String> topTerms = queryBuilder.selectTopTerms(termFreqs, docFreqs, totalDocs);
-
+    final List<String> topTerms = new MoreLikeThisQueryBuilder(config).selectTopTerms(termFreqs, docFreqs, totalDocs);
     if (topTerms.isEmpty())
       return new TempIndexCursor(Collections.emptyList());
+    if (check != null)
+      check.add(bucketIndexes, topTerms);
 
-    // Step 5: Execute OR query and accumulate scores
+    // Step 5: Execute OR query in every bucket and accumulate scores
     final Map<RID, Integer> scoreMap = new HashMap<>();
     for (final String term : topTerms) {
-      try (final IndexCursor termCursor = underlyingIndex.get(new String[] { FullTextKeys.unqualifiedKey(propertyNames, term) })) {
-        while (termCursor.hasNext()) {
-          guard.checkPeriodically(++ticks);
-          final RID rid = termCursor.next().getIdentity();
-          scoreMap.merge(rid, 1, Integer::sum);
+      final String key = FullTextKeys.unqualifiedKey(propertyNames, term);
+      for (final LSMTreeFullTextIndex ftIndex : bucketIndexes) {
+        guard.check();
+        try (final IndexCursor termCursor = ftIndex.getPostings(key)) {
+          while (termCursor.hasNext()) {
+            guard.checkPeriodically(++ticks);
+            final RID rid = termCursor.next().getIdentity();
+            if (rid.getBucketId() >= 0)
+              scoreMap.merge(rid, 1, Integer::sum);
+          }
         }
       }
     }
@@ -2383,5 +2483,31 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
     }
 
     return new TempIndexCursor(results);
+  }
+
+  /**
+   * The terms the index holds for the source documents, each with the number of times the sources hold it, from the keys the
+   * writers put: a BY ITEM property is read from its list, not as a property called "tags by item" that no document has (issue
+   * #10209).
+   */
+  private Map<String, Integer> sourceTermFrequencies(final Set<RID> sourceRids) {
+    final Map<String, Integer> termFreqs = new HashMap<>();
+    final List<String> propertyNames = getPropertyNames();
+    if (propertyNames == null || propertyNames.isEmpty())
+      return termFreqs;
+
+    final DatabaseInternal db = underlyingIndex.getComponent().getDatabase();
+    for (final RID sourceRid : sourceRids) {
+      final Identifiable identifiable = db.lookupByRID(sourceRid, true);
+      if (identifiable == null)
+        continue;
+
+      db.getIndexer().forEachIndexKey(this, (Document) identifiable, keys -> {
+        for (final String token : analyzeText(indexAnalyzer, keys))
+          if (token != null)
+            termFreqs.merge(token, 1, Integer::sum);
+      });
+    }
+    return termFreqs;
   }
 }

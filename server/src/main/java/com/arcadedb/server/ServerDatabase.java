@@ -25,6 +25,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DocumentCallback;
 import com.arcadedb.database.DocumentIndexer;
 import com.arcadedb.database.EmbeddedModifier;
+import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.MutableEmbeddedDocument;
@@ -56,8 +57,10 @@ import com.arcadedb.graph.GraphEngine;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.columnar.ColumnarIndexManager;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.opencypher.optimizer.statistics.GraphStatisticsCache;
+import com.arcadedb.query.opencypher.procedures.dbms.DbmsInfo;
 import com.arcadedb.query.opencypher.query.CypherPlanCache;
 import com.arcadedb.query.opencypher.query.CypherStatementCache;
 import com.arcadedb.query.select.Select;
@@ -124,6 +127,10 @@ public class ServerDatabase implements DatabaseInternal {
           return new ServerControlPlane(server).pruneBackups(Path.of(backupDirectory), databaseName);
         }
       });
+      // AND THE NAME OF THE SERVER (issue #13719), which the Cypher procedure dbms.info() answers and the engine cannot read
+      // from the database configuration: SERVER_NAME is server-scoped and the databases are opened without the server's own
+      // configuration, so that lookup answers the static default
+      wrapped.setWrapper(DbmsInfo.SERVER_NAME_WRAPPER, server.getServerName());
     }
   }
 
@@ -217,6 +224,21 @@ public class ServerDatabase implements DatabaseInternal {
   }
 
   @Override
+  public LinkedCommit.Replication getLinkedCommitReplication() {
+    return current().getLinkedCommitReplication();
+  }
+
+  @Override
+  public void checkDatabaseLinksCanBeCreated() {
+    current().checkDatabaseLinksCanBeCreated();
+  }
+
+  @Override
+  public boolean canWriteDownsampledGranularity() {
+    return current().canWriteDownsampledGranularity();
+  }
+
+  @Override
   public boolean isReplicated() {
     return current().isReplicated();
   }
@@ -240,6 +262,18 @@ public class ServerDatabase implements DatabaseInternal {
   @Override
   public boolean isLeader() {
     return current().isLeader();
+  }
+
+  /** Delegated with {@link #isLeader()}, for the same reason (issue #14339). */
+  @Override
+  public long getLeadershipTerm() {
+    return current().getLeadershipTerm();
+  }
+
+  /** Delegated with {@link #getLeadershipTerm()} (issue #14339). */
+  @Override
+  public void pendingIndexRebuildsLeftByATruncate() {
+    current().pendingIndexRebuildsLeftByATruncate();
   }
 
   @Override
@@ -407,6 +441,11 @@ public class ServerDatabase implements DatabaseInternal {
 
   public TransactionManager getTransactionManager() {
     return current().getTransactionManager();
+  }
+
+  @Override
+  public ColumnarIndexManager getColumnarIndexManager() {
+    return current().getColumnarIndexManager();
   }
 
   @Override
@@ -810,6 +849,11 @@ public class ServerDatabase implements DatabaseInternal {
   @Override
   public void checkFileRenamesCanBePublished() {
     current().checkFileRenamesCanBePublished();
+  }
+
+  @Override
+  public void runFileRenames(final Runnable renames) {
+    current().runFileRenames(renames);
   }
 
   @Override

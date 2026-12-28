@@ -28,6 +28,7 @@ import com.arcadedb.utility.DedicatedThreadPool.PoolStats;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
+import java.util.HashSet;
 import java.util.Set;
 import java.util.function.Predicate;
 
@@ -155,6 +156,97 @@ class HaMixedVersionThreeNodeIT extends BaseRaftHATest {
       assertThat(groupsOn(i).has("reader"))
           .as("once the cluster is uniform the change goes through and reaches node %d", i)
           .isTrue();
+  }
+
+  /**
+   * Issue #11334: a group that grants {@code backupDatabase} is refused while one node does not know the permission, a group that
+   * does not grant it still goes through, and the refused one is accepted once that node is upgraded.
+   */
+  @Test
+  void aGroupGrantingTheBackupPermissionWaitsForEveryNodeToKnowIt() throws InterruptedException {
+    final int leaderIndex = findLeaderIndex();
+    assertThat(leaderIndex).as("A Raft leader must be elected").isGreaterThanOrEqualTo(0);
+    final int laggingIndex = (leaderIndex + 1) % getServerCount();
+    final String laggingPeerId = peerIdForIndex(laggingIndex);
+    final JSONObject operators = readerGroup().put("access", new JSONArray().put("backupDatabase"));
+
+    final Set<String> withoutThePermission = new HashSet<>(PeerCapabilities.LOCAL);
+    withoutThePermission.remove(PeerCapabilities.SECURITY_BACKUP_PERMISSION);
+    raftServerOf(laggingIndex).setAdvertisedCapabilities(withoutThePermission);
+    awaitObserved(leaderIndex, laggingPeerId,
+        capabilities -> capabilities != null && !capabilities.contains(PeerCapabilities.SECURITY_BACKUP_PERMISSION),
+        "the leader must be told peer '" + laggingPeerId + "' does not know the permission");
+
+    assertThatThrownBy(() -> controlPlaneOn(leaderIndex).saveGroup("*", "operators", operators))
+        .isInstanceOf(ClusterCapabilityNotReadyException.class).hasMessageContaining(laggingPeerId)
+        .hasMessageContaining("backupDatabase");
+    for (int i = 0; i < getServerCount(); i++)
+      assertThat(groupsOn(i).has("operators")).as("node %d", i).isFalse();
+
+    controlPlaneOn(leaderIndex).saveGroup("*", "plain", readerGroup());
+
+    raftServerOf(laggingIndex).setAdvertisedCapabilities(PeerCapabilities.LOCAL);
+    awaitObserved(leaderIndex, laggingPeerId,
+        capabilities -> capabilities != null && capabilities.contains(PeerCapabilities.SECURITY_BACKUP_PERMISSION),
+        "the leader must be told peer '" + laggingPeerId + "' now knows the permission");
+
+    controlPlaneOn(leaderIndex).saveGroup("*", "operators", operators);
+    for (int i = 0; i < getServerCount(); i++)
+      assertThat(groupsOn(i).getJSONObject("operators").getJSONArray("access").getString(0)).as("node %d", i)
+          .isEqualTo("backupDatabase");
+  }
+
+  /**
+   * Issue #15977: a {@code backupDatabase} grant made while every node knew the permission does not stop the changes that add
+   * none once a node that does not know it is there. The documents are replicated whole, so the grant is in each of them:
+   * access is removed from another group, a token is revoked and the grant itself is removed, while a second grant is refused.
+   */
+  @Test
+  void anExistingBackupGrantDoesNotBlockUnrelatedChangesWhileANodeDoesNotKnowThePermission() throws InterruptedException {
+    final int leaderIndex = findLeaderIndex();
+    assertThat(leaderIndex).as("A Raft leader must be elected").isGreaterThanOrEqualTo(0);
+    final int laggingIndex = (leaderIndex + 1) % getServerCount();
+    final String laggingPeerId = peerIdForIndex(laggingIndex);
+    final JSONObject backupAccess = new JSONObject().put("database", new JSONArray().put("backupDatabase"));
+
+    // Every node knows the permission: a group and a token are granted it, next to a group and a token that are not
+    controlPlaneOn(leaderIndex).saveGroup("*", "operators", readerGroup().put("access", new JSONArray().put("backupDatabase")));
+    controlPlaneOn(leaderIndex).saveGroup("*", "writers", readerGroup().put("access", new JSONArray().put("updateSchema")));
+    controlPlaneOn(leaderIndex).createApiToken("nightly-backup", "*", 0, backupAccess);
+    final String leaked = controlPlaneOn(leaderIndex).createApiToken("leaked", "*", 0, new JSONObject()).getString("token");
+    final String leakedHash = tokenOn(leaderIndex, leaked).getString("tokenHash");
+
+    final Set<String> withoutThePermission = new HashSet<>(PeerCapabilities.LOCAL);
+    withoutThePermission.remove(PeerCapabilities.SECURITY_BACKUP_PERMISSION);
+    raftServerOf(laggingIndex).setAdvertisedCapabilities(withoutThePermission);
+    awaitObserved(leaderIndex, laggingPeerId,
+        capabilities -> capabilities != null && !capabilities.contains(PeerCapabilities.SECURITY_BACKUP_PERMISSION),
+        "the leader must be told peer '" + laggingPeerId + "' does not know the permission");
+
+    // Access removed from another group
+    controlPlaneOn(leaderIndex).saveGroup("*", "writers", readerGroup());
+    // A token revoked while another one holds the grant
+    controlPlaneOn(leaderIndex).deleteApiToken(leakedHash);
+    for (int i = 0; i < getServerCount(); i++) {
+      assertThat(groupsOn(i).getJSONObject("writers").getJSONArray("access").length()).as("node %d", i).isZero();
+      assertThat(tokenOn(i, leaked)).as("the revoked token on node %d", i).isNull();
+      assertThat(groupsOn(i).getJSONObject("operators").getJSONArray("access").getString(0)).as("node %d", i)
+          .isEqualTo("backupDatabase");
+    }
+
+    // A grant the documents do not hold yet still waits for the node
+    assertThatThrownBy(() -> controlPlaneOn(leaderIndex).saveGroup("*", "writers",
+        readerGroup().put("access", new JSONArray().put("backupDatabase"))))
+        .isInstanceOf(ClusterCapabilityNotReadyException.class).hasMessageContaining(laggingPeerId).hasMessageContaining("writers");
+    assertThatThrownBy(() -> controlPlaneOn(leaderIndex).createApiToken("second-backup", "*", 0, backupAccess))
+        .isInstanceOf(ClusterCapabilityNotReadyException.class).hasMessageContaining(laggingPeerId);
+    for (int i = 0; i < getServerCount(); i++)
+      assertThat(groupsOn(i).getJSONObject("writers").getJSONArray("access").length()).as("node %d", i).isZero();
+
+    // And the grant can be taken away
+    controlPlaneOn(leaderIndex).deleteGroup("*", "operators");
+    for (int i = 0; i < getServerCount(); i++)
+      assertThat(groupsOn(i).has("operators")).as("node %d", i).isFalse();
   }
 
   /**

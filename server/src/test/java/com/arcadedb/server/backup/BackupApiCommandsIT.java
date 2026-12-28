@@ -21,6 +21,7 @@ package com.arcadedb.server.backup;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
+import com.arcadedb.server.ServerControlPlane;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -30,7 +31,10 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.security.MessageDigest;
 import java.util.Base64;
+import java.util.HexFormat;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -253,5 +257,38 @@ class BackupApiCommandsIT extends BaseGraphServerTest {
     // - 500 if plugin is not enabled (which happens when no backup.json existed at server startup)
     // Both are valid outcomes for this test
     assertThat(triggerResponse.statusCode()).isIn(200, 500);
+  }
+
+  /**
+   * Issue #15629: the answer of {@code trigger backup} names the archive, its size and digest and the node that wrote it, so a
+   * client can download it from that node and verify it. {@code result} and {@code backupFile} keep their meaning.
+   */
+  @Test
+  void triggerBackupNamesTheArchiveItsSizeDigestAndServer() throws Exception {
+    final HttpRequest request = HttpRequest.newBuilder()
+        .uri(new URI(getServerHttpUrl("/api/v1/server")))
+        .header("Authorization", "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes()))
+        .header("Content-Type", "application/json")
+        .POST(HttpRequest.BodyPublishers.ofString(new JSONObject().put("command", "trigger backup " + getDatabaseName()).toString()))
+        .build();
+
+    final HttpResponse<String> response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+
+    final JSONObject answer = new JSONObject(response.body());
+    assertThat(answer.getString("result")).isEqualTo("ok");
+
+    // backupFile keeps its value: the name the backup returned, which is no directory
+    final String fileName = answer.getString("fileName");
+    assertThat(answer.getString("backupFile")).endsWith(fileName);
+    final File archive = new ServerControlPlane(getServer(0)).resolveBackupDirectory().resolve(getDatabaseName()).resolve(fileName)
+        .toFile();
+    assertThat(archive).isFile();
+    assertThat(answer.getLong("size")).isEqualTo(archive.length()).isPositive();
+    assertThat(answer.getString("server")).isEqualTo(getServer(0).getServerName());
+
+    final MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
+    final String expected = HexFormat.of().formatHex(sha256.digest(Files.readAllBytes(archive.toPath())));
+    assertThat(answer.getString("sha256")).isEqualTo(expected);
   }
 }

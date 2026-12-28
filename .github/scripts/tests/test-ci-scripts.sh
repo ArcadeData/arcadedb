@@ -658,6 +658,74 @@ sed -i.bak 's/org.opentest4j.TestAbortedException/org.junit.AssumptionViolatedEx
 expect "rejects a suite whose every test failed a JUnit 4 assumption" 1 "every one of its 1 test(s) aborted" \
     "$RESULTS" failsafe-reports --root "$junit4"
 
+# Writes failsafe-summary.xml, the one report of a run whose test JVM died: the class that was running leaves no TEST*.xml.
+# The shape is copied from the run of #16106. A plain run has the same file with an empty failureMessage.
+failsafe_summary() {
+    local path="$1" timeout="$2" message="$3"
+    mkdir -p "$(dirname "$path")"
+    cat >"$path" <<XML
+<?xml version="1.0" encoding="UTF-8"?>
+<failsafe-summary xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" result="254" timeout="$timeout">
+    <completed>0</completed>
+    <errors>0</errors>
+    <failures>0</failures>
+    <skipped>0</skipped>
+    <flakes>0</flakes>
+    <failureMessage>$message</failureMessage>
+</failsafe-summary>
+XML
+}
+
+forkCrash="org.apache.maven.surefire.booter.SurefireBooterForkException: There was an error in the forked process
+java.lang.OutOfMemoryError: UTF16 String size is 1266063924, should be less than 1073741823
+	at org.testcontainers.containers.ContainerState.getLogs(ContainerState.java:218)"
+
+# #16106: the test JVM died in the third class. The two before it passed, and their reports were all the verdict read.
+crashed="$work/results/crashed"
+suite_report "$crashed/e2e-ha/target/failsafe-reports/TEST-com.arcadedb.GreenIT.xml" com.arcadedb.GreenIT 2 0 0
+failsafe_summary "$crashed/e2e-ha/target/failsafe-reports/failsafe-summary.xml" false "$forkCrash"
+expect "rejects a run whose test JVM crashed after some classes passed" 1 \
+    "e2e-ha/target/failsafe-reports/failsafe-summary.xml: the test run did not complete" \
+    "$RESULTS" failsafe-reports --root "$crashed"
+expect "says why the test JVM crashed" 1 "java.lang.OutOfMemoryError: UTF16 String size is 1266063924" \
+    "$RESULTS" failsafe-reports --root "$crashed"
+
+# The same crash in the first class leaves no TEST*.xml at all: the reason is still in the summary.
+crashedFirst="$work/results/crashed-first"
+failsafe_summary "$crashedFirst/e2e-ha/target/failsafe-reports/failsafe-summary.xml" false "$forkCrash"
+expect "says why when the first class already crashed" 1 "java.lang.OutOfMemoryError: UTF16 String size is 1266063924" \
+    "$RESULTS" failsafe-reports --root "$crashedFirst"
+
+timedOut="$work/results/timed-out"
+suite_report "$timedOut/e2e-ha/target/failsafe-reports/TEST-com.arcadedb.GreenIT.xml" com.arcadedb.GreenIT 2 0 0
+failsafe_summary "$timedOut/e2e-ha/target/failsafe-reports/failsafe-summary.xml" true ""
+expect "rejects a run failsafe stopped on its timeout" 1 "failsafe stopped it on its timeout" \
+    "$RESULTS" failsafe-reports --root "$timedOut"
+
+cutSummary="$work/results/cut-summary"
+suite_report "$cutSummary/e2e-ha/target/failsafe-reports/TEST-com.arcadedb.GreenIT.xml" com.arcadedb.GreenIT 2 0 0
+printf '<failsafe-summary result="254"' >"$cutSummary/e2e-ha/target/failsafe-reports/failsafe-summary.xml"
+expect "rejects a failsafe summary it cannot parse" 1 "failsafe-summary.xml: the test run did not complete: the summary is unreadable" \
+    "$RESULTS" failsafe-reports --root "$cutSummary"
+
+complete="$work/results/complete"
+suite_report "$complete/e2e-ha/target/failsafe-reports/TEST-com.arcadedb.GreenIT.xml" com.arcadedb.GreenIT 2 0 0
+failsafe_summary "$complete/e2e-ha/target/failsafe-reports/failsafe-summary.xml" false ""
+expect "accepts a run whose failsafe summary records no crash" 0 "2 test(s)" \
+    "$RESULTS" failsafe-reports --root "$complete"
+
+# The crash of the integration tests is not the verdict on the unit tests.
+suite_report "$crashed/e2e-ha/target/surefire-reports/TEST-com.arcadedb.GreenTest.xml" com.arcadedb.GreenTest 3 0 0
+expect "does not read the failsafe summary for the unit tests" 0 "3 test(s)" \
+    "$RESULTS" surefire-reports --root "$crashed"
+
+# #16106: the nightlies run Maven with --fail-never, so without this step only the reporter can fail them, and it reads
+# TEST*.xml alone. The guard below asks for a verdict step only where the reporter is exempt.
+for lane in ha-resilience-tests load-tests ha-integration-tests; do
+    expect "$lane.yml takes its verdict from check-test-results.py" 0 "check-test-results.py failsafe-reports" \
+        grep -E '^ +run: \./\.github/scripts/check-test-results\.py failsafe-reports$' ".github/workflows/$lane.yml"
+done
+
 echo
 echo "check-test-reporter-guards.py"
 

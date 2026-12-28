@@ -1158,4 +1158,98 @@ class CypherEagerWriteRegressionTest {
       }
     }
   }
+
+  /** A write of a property the MERGE before it matches on waits for the MERGE of every row. */
+  @Nested
+  class MergeThenWriteOfMergeKey extends TestHelper {
+    // Regression: #10889
+    // Cypher clause-at-a-time semantics (Neo4j inserts an Eager barrier between a MERGE and a following SET that
+    // writes a property the MERGE pattern reads), so both forms see the MERGE of every row before any SET and produce
+    // the same graph: one node.
+    @Test
+    void mergeFollowedBySetOfMergeKeyIsIndependentOfWithProjections() {
+      final List<Result> a = command("UNWIND [1, 2] AS x MERGE (n:Item:Tagged {id: 1, key: 'value'}) SET n.key = null RETURN x, n");
+      assertThat(a).hasSize(2);
+      final long nodesA = countNodes("Item");
+
+      command("MATCH (n) DETACH DELETE n");
+
+      final List<Result> b = command(
+          "UNWIND [1, 2] AS x WITH x MERGE (n:Item:Tagged {id: 1, key: 'value'}) WITH x, n SET n.key = null WITH x, n RETURN x, n");
+      assertThat(b).hasSize(2);
+      final long nodesB = countNodes("Item");
+
+      assertThat(nodesA).isEqualTo(nodesB);
+      assertThat(nodesA).isEqualTo(1L);
+    }
+
+    // Regression: #10889
+    // the WITH form gave one node only while the input fit one pull batch of 100 rows
+    @Test
+    void mergeFollowedBySetOfMergeKeyDoesNotDependOnTheBatchSize() {
+      final List<Result> rows = command(
+          "UNWIND range(1, 250) AS x WITH x MERGE (n:Item {id: 1, key: 'value'}) WITH x, n SET n.key = null RETURN x, n");
+      assertThat(rows).hasSize(250);
+      assertThat(countNodes("Item")).isEqualTo(1L);
+    }
+
+    // Regression: #10889
+    // the same conflict through REMOVE, a FOREACH body and a later MERGE's ON MATCH SET
+    @Test
+    void mergeFollowedByOtherWritesOfMergeKey() {
+      command("UNWIND range(1, 3) AS x MERGE (n:Item {id: 1, key: 'value'}) REMOVE n.key");
+      assertThat(countNodes("Item")).isEqualTo(1L);
+      command("MATCH (n) DETACH DELETE n");
+
+      command("UNWIND range(1, 3) AS x MERGE (n:Item {id: 1, key: 'value'}) FOREACH (i IN [1] | SET n.key = null)");
+      assertThat(countNodes("Item")).isEqualTo(1L);
+      command("MATCH (n) DETACH DELETE n");
+
+      command("UNWIND range(1, 3) AS x MERGE (n:Item {id: 1, key: 'value'}) SET n += {key: 'other'}");
+      assertThat(countNodes("Item")).isEqualTo(1L);
+      command("MATCH (n) DETACH DELETE n");
+
+      command("UNWIND range(1, 3) AS x MERGE (n:Item {id: 1, key: 'value'}) MERGE (m:Other {id: x}) ON CREATE SET n.key = 'gone'");
+      assertThat(countNodes("Item")).isEqualTo(1L);
+    }
+
+    // Regression: #10889
+    // a write the MERGE does not match on, and a MERGE that starts the statement, keep streaming
+    @Test
+    void mergeFollowedByNonConflictingSetPlansNoBarrier() {
+      final String nonConflicting = "UNWIND range(1, 3) AS x MERGE (n:Item {id: x}) SET n.name = 'a'";
+      assertThat(explain(nonConflicting)).doesNotContain("EAGER");
+      command(nonConflicting);
+      assertThat(countNodes("Item")).isEqualTo(3L);
+
+      final String standalone = "MERGE (n:Single {id: 1, key: 'value'}) SET n.key = null";
+      assertThat(explain(standalone)).doesNotContain("EAGER");
+      command(standalone);
+      assertThat(countNodes("Single")).isEqualTo(1L);
+
+      assertThat(explain("UNWIND range(1, 3) AS x MERGE (n:Item {id: 1, key: 'value'}) SET n.key = null")).contains("EAGER");
+    }
+
+    private List<Result> command(final String query) {
+      final List<Result> rows = new ArrayList<>();
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", query)) {
+          while (rs.hasNext())
+            rows.add(rs.next());
+        }
+      });
+      return rows;
+    }
+
+    private long countNodes(final String label) {
+      final List<Result> rows = command("MATCH (n:" + label + ") RETURN count(n) AS nodes");
+      return ((Number) rows.getFirst().getProperty("nodes")).longValue();
+    }
+
+    private String explain(final String query) {
+      try (final ResultSet rs = database.command("opencypher", "EXPLAIN " + query)) {
+        return rs.getExecutionPlan().get().prettyPrint(0, 2);
+      }
+    }
+  }
 }

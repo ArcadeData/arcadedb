@@ -97,25 +97,14 @@ public class AutoBackupConfig {
    * settings with server-level defaults.
    */
   public DatabaseBackupConfig getEffectiveConfig(final String databaseName) {
-    DatabaseBackupConfig dbConfig = databases.get(databaseName);
+    final DatabaseBackupConfig stored = databases.get(databaseName);
 
-    if (dbConfig == null) {
-      // No database-specific config, use defaults
-      dbConfig = new DatabaseBackupConfig(databaseName);
-      if (defaults != null) {
-        dbConfig.setEnabled(defaults.isEnabled());
-        dbConfig.setRunOnServer(defaults.getRunOnServer());
-        dbConfig.setSchedule(defaults.getSchedule());
-        dbConfig.setRetention(defaults.getRetention());
-        dbConfig.setCompressionLevel(defaults.getCompressionLevel());
-        dbConfig.setCompressionThreads(defaults.getCompressionThreads());
-        dbConfig.setMaxMBPerSecond(defaults.getMaxMBPerSecond());
-      }
-    } else {
-      // Merge database-specific config with defaults
-      dbConfig.mergeWithDefaults(defaults);
-    }
-
+    // MERGED INTO A COPY: MERGING INTO THE STORED ENTRY WROTE THE INHERITED VALUES INTO IT, SO 'get backup config' REPORTED THEM
+    // AS THE OPERATOR'S OWN AND A 'set backup config' OF THAT ANSWER FROZE THEM THERE (ISSUE #14626). IT ALSO WROTE INTO AN
+    // OBJECT THAT OTHER THREADS READ WITHOUT A LOCK. A DATABASE WITHOUT AN ENTRY GOES THROUGH THE SAME MERGE FROM AN EMPTY ONE,
+    // SO THE TWO CASES CANNOT RESOLVE THE DEFAULTS DIFFERENTLY
+    final DatabaseBackupConfig dbConfig = stored != null ? stored.copy() : new DatabaseBackupConfig(databaseName);
+    dbConfig.mergeWithDefaults(defaults);
     return dbConfig;
   }
 

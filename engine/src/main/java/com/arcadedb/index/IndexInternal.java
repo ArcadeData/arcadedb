@@ -26,6 +26,7 @@ import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.Component;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -33,6 +34,7 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.ExcludeFromJacocoGeneratedReport;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -128,6 +130,26 @@ public interface IndexInternal extends Index {
         return document;
     }
     return (Document) scanned;
+  }
+
+  /**
+   * The refusal of a build over a record whose indexed value the declared key type cannot read, a STRING 'abc' under an INTEGER
+   * property (issue #15035): a refusal over the stored data, answered as the caller's request like the other DDL refusals of that
+   * kind (issue #12037), naming the record, not a raw NumberFormatException answered as a server fault.
+   * <p>
+   * One wording for every path of a build: the record-at-a-time scan of an LSM_TREE and of a HASH index, the sorted and the in-place
+   * bulk loader, the shadow file of a HASH rebuild and the records the caller's own transaction wrote. Only a build raises it: an
+   * ordinary write, a removal and a lookup keep the conversion they have.
+   *
+   * @param index the index being built
+   * @param rid   the record that holds the value
+   * @param e     what the key conversion raised
+   */
+  static ValidationException unreadableStoredKey(final IndexInternal index, final RID rid, final IllegalArgumentException e) {
+    return new ValidationException(ValidationException.Kind.TYPE,
+        "Cannot index record " + rid + " in '" + index.getTypeName() + index.getPropertyNames()
+            + "': a stored value cannot be read as the declared key type " + Arrays.toString(index.getKeyTypes()) + ", "
+            + e.getMessage() + ". Fix or delete the non-conforming records first", e);
   }
 
   boolean compact() throws IOException, InterruptedException;
@@ -429,6 +451,29 @@ public interface IndexInternal extends Index {
    */
   default boolean isTransactionKeyOrderRequired() {
     return true;
+  }
+
+  /**
+   * Whether the commit replays a transaction's changes of this index in one {@link #replayRemovalsAndBatch} call instead of one
+   * {@link #removeReplay} and {@link #putReplay} call per key. For an index that keeps a single live entry per record: the commit
+   * keeps only the last write of each RID, so an index holding several keys per record must leave this {@code false}.
+   * <p>
+   * Concerns the key-ordered lane only, see {@link #isTransactionKeyOrderRequired()}.
+   */
+  default boolean isReplayedAsBatch() {
+    return false;
+  }
+
+  /**
+   * Commit replay of one transaction's changes of this index, called only when {@link #isReplayedAsBatch()}. The removals go first,
+   * and a concurrent reader must see them and the additions as a single step (issue #13229).
+   *
+   * @param removedRids the RIDs whose entries the transaction retires, possibly repeated
+   * @param keysList    the keys to add, at most one per RID
+   * @param ridsList    the RIDs to add, parallel to {@code keysList}
+   */
+  default void replayRemovalsAndBatch(final List<RID> removedRids, final List<Object[]> keysList, final List<RID> ridsList) {
+    throw new UnsupportedOperationException("Index '" + getName() + "' does not replay its changes as a batch");
   }
 
   /**

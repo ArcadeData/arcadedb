@@ -298,7 +298,8 @@ final class SnapshotResync {
    * (issue #8589): the leader may have closed a database the cluster still has, and this copy may be behind the
    * committed log, so a follower must not reopen it for the next request that names it. The mark is per database, so it
    * does not touch the node's readiness, and it goes with the install that replaces the copy or the drop that removes
-   * it. A registered copy is never marked: it is being served, and nothing reopens it.
+   * it. A registered copy is never marked: it is being served, and nothing reopens it. Nor is one this node closed because
+   * nobody used it (issue #15621): it is a registered copy in every other respect, every entry for it having reopened it.
    *
    * @throws IOException when the mark of a closed copy cannot be written: nothing else has been changed, and the caller
    *                     keeps the copy quarantined rather than leave it reopenable
@@ -591,7 +592,7 @@ final class SnapshotResync {
       if (recordAppliedPositions) {
         sm.appliedIndexes.globalAppliedIndex = snapshotIndex;
         if (sm.server != null)
-          for (final String dbName : sm.server.getDatabaseNames())
+          for (final String dbName : sm.server.getOpenOrIdleDatabaseNames())
             if (!notInstalled.contains(dbName) && !notRefreshed.contains(dbName))
               sm.appliedIndexes.appliedIndexByDb.put(dbName, snapshotIndex);
       }
@@ -724,7 +725,7 @@ final class SnapshotResync {
         try {
           sm.appliedIndexes.globalAppliedIndex = accepted;
           if (sm.server != null)
-            for (final String dbName : sm.server.getDatabaseNames())
+            for (final String dbName : sm.server.getOpenOrIdleDatabaseNames())
               if (!sm.divergedDatabases.containsKey(dbName) && !sm.staleDatabaseAppliedFloors.containsKey(dbName)) {
                 final Long previousPosition = sm.appliedIndexes.appliedIndexByDb.get(dbName);
                 if (previousPosition == null || previousPosition < accepted) {

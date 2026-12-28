@@ -21,6 +21,7 @@ package com.arcadedb.engine.timeseries;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.Component;
+import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.OwnTransaction;
 import com.arcadedb.engine.codec.DeltaOfDeltaCodec;
 import com.arcadedb.engine.codec.DictionaryCodec;
@@ -121,11 +122,14 @@ public class TimeSeriesShard implements AutoCloseable {
   // two of them overlapping corrupt each other's temp file or silently undo each other's result (a retention pass inside a
   // compaction's window put the retired blocks back). compactionLock is NOT this lock: compaction deliberately does not hold
   // it for the long part of its work. Lock order: compactionMutex first, then compactionLock.
-  // The HA replication session (runWithCompactionReplication) is not a lock in this order: compact(), mergeSmallBlocks() and
-  // downsample() take the mutex and then open the session, retention and delete open one session for all shards and take each
-  // shard's mutex inside it. That cannot invert into a deadlock because opening a session never waits: FileManager.startRecordingChanges()
-  // answers false when one is already active and the wrapper then returns false without running the work (a deferred pass). A
-  // thread holding a session and waiting for the mutex is waited for by nobody who holds the mutex and wants a session.
+  // The HA replication session (runWithCompactionReplication) comes AFTER the mutex, for every rewrite (issue #13344): compact(),
+  // mergeSmallBlocks() and downsample() take the mutex and then open the session, and retention and delete (one session for all
+  // shards) take the mutex of every shard, in shard order, with acquireRewriteOwnership() and only then open the session; their
+  // runSealedRewrite() finds the mutex already theirs. Opening a session never waits (FileManager.startRecordingChanges() answers
+  // false when one is already active and the wrapper then returns false without running the work, a deferred pass), so the mutex is
+  // the only lock a rewrite waits for, and it must be waited for with NO session open: on an HA leader every commit of the database
+  // waits for a session in progress, so a session parked on a mutex that a compaction or a downsample holds for its lock-free phases
+  // stalls every append of the database until that ends (up to arcadedb.ha.quorumTimeout, then the commit gives up waiting).
   // runSealedRewrite() and downsample() must not be called while holding compactionLock (a read lock cannot be upgraded); their
   // callers in TimeSeriesEngine hold none.
   private final ReentrantLock          compactionMutex = new ReentrantLock();
@@ -312,11 +316,16 @@ public class TimeSeriesShard implements AutoCloseable {
     // registered: retrying initEngine() after the sealed file is repaired reuses this very component and produced
     // a type reporting isEngineAvailable() == true whose every read threw FileNotFoundException (issue #6839).
     // The failure at initHeaderPage() a few lines above already propagates without closing, for the same reason.
+    final boolean readOnly = database.getMode() == ComponentFile.MODE.READ_ONLY;
     this.sealedStore = new TimeSeriesSealedStore(shardPath, columns,
-        GlobalConfiguration.decodedBlockCacheBytes(database.getConfiguration()), TimeSeriesSealedStore.shardOwner(typeOwner, shardIndex));
+        GlobalConfiguration.decodedBlockCacheBytes(database.getConfiguration()), TimeSeriesSealedStore.shardOwner(typeOwner, shardIndex),
+        readOnly);
+    this.sealedStore.setDownsampledGranularityWritable(
+        () -> database.getWrappedDatabaseInstance().canWriteDownsampledGranularity());
     mutableBucket.setSealedStore(sealedStore);
 
-    // Crash recovery: if a compaction was interrupted, truncate any partial sealed blocks.
+    // Crash recovery: if a compaction was interrupted, truncate any partial sealed blocks. A READ_ONLY database only hides
+    // them from its reads and leaves the file and the flag to the next READ_WRITE open (issue #15516).
     //
     // On `database` and not on getWrappedDatabaseInstance(), unlike the header-page write above: this is a LOCAL
     // repair of this node's own files. The sealed file is truncated on disk, which no WAL entry can carry, so
@@ -331,8 +340,12 @@ public class TimeSeriesShard implements AutoCloseable {
       if (mutableBucket.isCompactionInProgress()) {
         final long watermark = mutableBucket.getCompactionWatermark();
         sealedStore.truncateToBlockCount(watermark);
-        mutableBucket.setCompactionInProgress(false);
-        recovery.commit();
+        if (readOnly)
+          recovery.rollbackIfMine();
+        else {
+          mutableBucket.setCompactionInProgress(false);
+          recovery.commit();
+        }
       } else {
         // Nothing to repair: the transaction opened to ask the question is closed with the question.
         recovery.rollbackIfMine();
@@ -1275,6 +1288,10 @@ public class TimeSeriesShard implements AutoCloseable {
    * such rewrite needs (issue #9771): the {@link #compactionMutex} that keeps it off a compaction or a merge that is between
    * its snapshot and its swap, then the compaction write lock that keeps readers off the files while they are swapped.
    * <p>
+   * A caller that runs it inside a replication session has taken the mutex before the session was opened
+   * ({@link #acquireRewriteOwnership()}, issue #13344): the mutex is reentrant, so it is taken again here at no cost. A caller that
+   * took none waits for it here, which is only right when that caller has no session open.
+   * <p>
    * The shard owns the question of what a rewrite must exclude, so a caller (the engine) hands it the work and does not decide
    * which lock to take: before this, retention took the write lock alone, which compaction does not hold for Phases 3 and 4b,
    * and could run from beginning to end inside a compaction's window.
@@ -1301,10 +1318,42 @@ public class TimeSeriesShard implements AutoCloseable {
   }
 
   /**
+   * Takes the ownership of every rewrite of this shard's sealed file ({@link #compactionMutex}) and keeps it until
+   * {@link #releaseRewriteOwnership()}, without taking the compaction write lock (issue #13344). For a caller that rewrites
+   * several shards inside ONE replication session ({@code TimeSeriesEngine.deleteSamples}, retention): it takes the ownership of
+   * every shard, in shard order, BEFORE the session is opened, and then runs each shard's {@link #runSealedRewrite}, which finds the
+   * mutex already its own.
+   * <p>
+   * Opening the session first and waiting for the mutex inside it left an open session that did nothing for as long as a compaction
+   * or a downsample of a shard held that mutex. On an HA leader every commit of the database waits for a session in progress, so every
+   * append waited behind it, up to {@code arcadedb.ha.quorumTimeout}. The mutex is the lock that can be waited for and the session is
+   * the one that never is, so the order that cannot stall anybody is the one {@link #compact()}, {@link #mergeSmallBlocks} and
+   * {@link #downsample} already follow: the mutex, then the session. Taken in shard order by every caller, two such callers cannot
+   * wait for each other; and a compaction, a merge or a downsample holds the mutex of one shard and waits for no other mutex, so none
+   * of them waits for a mutex a caller holds while that caller waits for theirs.
+   * <p>
+   * Refused, like {@link #runSealedRewrite}, on a thread that holds the compaction read lock of this shard.
+   */
+  void acquireRewriteOwnership() {
+    refuseRewriteUnderCompactionReadLock();
+    compactionMutex.lock();
+  }
+
+  /** Gives back one ownership taken by {@link #acquireRewriteOwnership()}. */
+  void releaseRewriteOwnership() {
+    compactionMutex.unlock();
+  }
+
+  /** Whether the calling thread owns the rewrite of this shard's sealed file. For the tests that prove the order of the locks. */
+  boolean isRewriteOwnedByCurrentThread() {
+    return compactionMutex.isHeldByCurrentThread();
+  }
+
+  /**
    * A read lock cannot be upgraded: taking the compaction write lock while this thread holds the read lock would wait for itself
    * forever. Said out loud, before the mutex is taken, instead of as a hung maintenance thread.
    */
-  private void refuseRewriteUnderCompactionReadLock() {
+  void refuseRewriteUnderCompactionReadLock() {
     if (compactionLock.getReadHoldCount() > 0)
       throw new IllegalStateException("A rewrite of the sealed file of shard " + shardIndex + " of type '" + typeName
           + "' was started while holding the compaction read lock, which would wait for itself to release it");
@@ -1351,11 +1400,17 @@ public class TimeSeriesShard implements AutoCloseable {
 
         final boolean[] installed = new boolean[1];
         try {
+          // Asked before the session too: a peer never asked before is probed here, and not while the commits of the database wait
+          if (!sealedStore.isReadByEveryPeer(plan.newDirectory()))
+            return false;
+
           db.runWithCompactionReplication(() -> {
             // As retention and the merge do: the local swap lands first and the replication record follows it, so a failure between
             // the two is repaired by the next sealed change shipped for this shard. Only a pass that rewrote the file ships it: a
             // downsample only rewrites blocks that hold two samples of one (tag values, bucket), so a steady-state pass, which finds
             // nothing to fold, never opens a session at all (issue #11984)
+            if (!sealedStore.isReadByEveryPeer(plan.newDirectory()))
+              return false;
             compactionLock.writeLock().lock();
             try {
               if (!sealedStore.commitDownsample(plan))
@@ -1489,6 +1544,10 @@ public class TimeSeriesShard implements AutoCloseable {
         minBlocksSaved);
     if (plan == null)
       return false;
+    if (!sealedStore.isReadByEveryPeer(plan.newDirectory())) {
+      sealedStore.deleteMergeTempFileIfExists();
+      return false;
+    }
 
     final DatabaseInternal db = database.getWrappedDatabaseInstance();
     // As retention and downsampling do: the local swap lands first and the replication record follows it, so a failure
@@ -1666,6 +1725,15 @@ public class TimeSeriesShard implements AutoCloseable {
         prePhase4bHook.run();
       if (phase4aPageCount - 1 > lastFullPage)
         spill = compactFullPages(db, lastFullPage + 1, phase4aPageCount - 1, spill, newBlockDirectory);
+
+      if (!sealedStore.isReadByEveryPeer(newBlockDirectory)) {
+        // Not a failure: Phase 0 committed the crash-recovery flag into the replication session, and a session that throws over a
+        // buffered commit quarantines the database. The finally below clears the flag, and the session ships the two commits
+        LogManager.instance().log(this, Level.WARNING,
+            "Compaction of shard %d of type '%s' dropped: a server of the cluster no longer confirms that it can read the file it "
+                + "wrote. The next compaction writes the format every server reads", shardIndex, typeName);
+        return;
+      }
 
       readyForPhase4c = true;
     } finally {
@@ -2360,7 +2428,7 @@ public class TimeSeriesShard implements AutoCloseable {
     schema.removeFile(fileId);
 
     // Drop the sealed store file from disk
-    sealedStore.drop();
+    sealedStore.drop(database.getFileManager());
   }
 
   // --- Private helpers ---

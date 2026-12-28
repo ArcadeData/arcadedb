@@ -22,10 +22,12 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Document;
 import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.engine.ScanReadAheadBudget;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -35,8 +37,11 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.Interruptions;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -65,7 +70,9 @@ import java.util.logging.Level;
  * would: every unit has its own bounded channel and the consumer drains them unit after unit. So parallelism changes
  * neither which rows a LIMIT keeps nor the order an unordered query returns. It cannot wedge: the unit the consumer
  * waits on was taken before every later one, so the worker that holds it is running and never waits on a channel the
- * consumer has not reached.
+ * consumer has not reached. The rows queued across all the channels are bounded together, with those of every other scan of
+ * the JVM, by the read-ahead pool ({@link ScanReadAheadBudget}, #15491); the producer of the unit the consumer waits on is
+ * always admitted by a full pool, so the pool cannot wedge it either.
  * <p>
  * <b>Progress under a saturated pool (#8594).</b> The producer pool is JVM-wide, and the producers of a result set
  * read in part and left open stay parked on their full channels until it is closed or abandoned. A query must not wait
@@ -90,7 +97,8 @@ final class ParallelTypeScan {
   // Small enough to keep DDL/close waits bounded, large enough to amortize the uncontended read lock to noise; and
   // batches, not single rows (#8265): one hand-off per batch instead of one per row.
   static final         int SCAN_BATCH_SIZE    = 256;
-  // Channel capacity in batches per unit: the 4096-row look-ahead the single queue of the unordered scan used to have.
+  // Channel capacity in batches per unit: the 4096-row look-ahead the single queue of the unordered scan used to have. Per
+  // unit, so not a bound of the scan: the bytes of all the channels are bounded by the read-ahead pool (#15491).
   private static final int UNIT_QUEUE_BATCHES = (4096 + SCAN_BATCH_SIZE - 1) / SCAN_BATCH_SIZE;
   // Units per worker a large type is cut in: more than one, so a worker that drew a slow range does not leave the
   // others idle at the end, not so many that the per-unit set-up shows.
@@ -99,8 +107,15 @@ final class ParallelTypeScan {
   // holds at least 1024 of them. Loading a record by its address costs more than reading it in a page scan, so a unit
   // of entries is smaller than the records of a unit of pages.
   private static final int ENTRIES_PER_UNIT_PAGE = 32;
-  // A LIST OF ITS OWN, COMPARED BY IDENTITY: List.of() IS A SHARED SINGLETON
-  private static final List<Result> END_OF_UNIT = new ArrayList<>(0);
+  // THE BATCHES ALL THE PRODUCERS OF THE JVM MAY QUEUE PAST A FULL READ-AHEAD POOL (THE ROOM IS CHECKED BEFORE A BATCH IS LOADED,
+  // THE BYTES ARE TAKEN AFTER) ARE HELD TOGETHER TO THIS FRACTION OF IT, WITH A FLOOR OF A FEW PAGES PER BATCH (#15315)
+  private static final int  POOL_OVERSHOOT_SHARE = 4;
+  private static final long MIN_POOL_BATCH_BYTES = 512L * 1024;
+  // A BATCH OF ITS OWN, COMPARED BY IDENTITY
+  private static final QueuedBatch END_OF_UNIT = new QueuedBatch(new ArrayList<>(0), 0L);
+  // HOW LONG A PRODUCER WAITING FOR ROOM IN THE READ-AHEAD POOL SLEEPS AT MOST BEFORE IT LOOKS AGAIN: ROOM ANOTHER SCAN GIVES BACK
+  // WAKES NOBODY HERE
+  private static final long ROOM_WAIT_MS = 10;
 
   private final DatabaseInternal     database;
   private final String               typeName;
@@ -122,7 +137,15 @@ final class ParallelTypeScan {
   // result set and free their pool thread instead of parking on a full channel forever. Starts at submission: under a
   // saturated pool a consumer slow to reach its first poll is already on the clock.
   private volatile long                    lastConsumed;
-  private          int                     consumerUnit;
+  // VOLATILE: THE PRODUCERS READ IT TO KNOW WHICH OF THEM THE CONSUMER WAITS ON, THE ONE ALWAYS ADMITTED BY A FULL POOL
+  private volatile int                     consumerUnit;
+  // THE LIMIT OF THE JVM-WIDE READ-AHEAD POOL, 0 WHEN DISABLED: READ ONCE PER SCAN, SO THE ROOM A PRODUCER WAITS FOR AND THE SIZE OF
+  // ITS BATCHES FOLLOW THE SAME VALUE
+  private final    long                    readAheadLimit = ScanReadAheadBudget.getLimitBytes();
+  // WHAT THE BATCHES QUEUED IN THE CHANNELS HOLD OF THE POOL (#15491)
+  private          ScanReadAheadBudget.Reservation readAhead;
+  private final    Object                  roomMonitor = new Object();
+  private final    AtomicInteger           roomWaiters = new AtomicInteger();
   private          List<Result>            consumerBatch;
   private          int                     consumerBatchIndex;
   // THE UNIT THE CONSUMER SCANS ITSELF, BECAUSE NO WORKER HAD TAKEN IT WHEN IT GOT THERE (#8594), OR NULL
@@ -388,8 +411,15 @@ final class ParallelTypeScan {
    */
   private List<Result> fetchBatch(final AbstractExecutionStep step, final CommandContext workerContext, final ResultSet[] cursor,
       final long maxBatchBytes) {
+    return fetchBatch(step, workerContext, cursor, maxBatchBytes, new long[1]);
+  }
+
+  /** @param batchBytes where the bytes the batch keeps in the heap are written, in its first element */
+  private List<Result> fetchBatch(final AbstractExecutionStep step, final CommandContext workerContext, final ResultSet[] cursor,
+      final long maxBatchBytes, final long[] batchBytes) {
     final List<Result> batch = new ArrayList<>(SCAN_BATCH_SIZE);
-    final long[] batchBytes = new long[1];
+    final RetainedArrays arrays = new RetainedArrays();
+    batchBytes[0] = 0L;
     final boolean more = database.executeInReadLock(() -> {
       ResultSet rs = cursor[0];
       if (rs == null)
@@ -408,7 +438,7 @@ final class ParallelTypeScan {
         ++examined;
         if (loadContent(r)) {
           batch.add(r);
-          batchBytes[0] += loadedContentBytes(r);
+          batchBytes[0] += retainedBytes(r, arrays);
         }
       }
       return true;
@@ -419,7 +449,21 @@ final class ParallelTypeScan {
   private long maxBatchBytes() {
     // 0 OR NEGATIVE DISABLES THE BYTE BOUND (ROW COUNT ONLY): TAKEN AS A LIMIT IT WOULD NEVER ADMIT A ROW
     final long configured = database.getConfiguration().getValueAsLong(GlobalConfiguration.QUERY_PARALLEL_SCAN_MAX_BATCH_BYTES);
-    return configured > 0 ? configured : Long.MAX_VALUE;
+    return maxBatchBytes(configured, readAheadLimit, ParallelScanProducerPool.getInstance().getMaxParallelism());
+  }
+
+  /**
+   * The bytes a batch may hold: the configured bound, and no more than its share of the read-ahead pool, because every producer
+   * running may take the pool past its limit by the batch it loads. With the configured 16 MB alone, twenty of them could hold
+   * more than the whole pool on top of it (#15315).
+   *
+   * @param poolLimit the read-ahead pool in bytes, 0 when it is disabled
+   */
+  static long maxBatchBytes(final long configured, final long poolLimit, final int producers) {
+    final long bound = configured > 0 ? configured : Long.MAX_VALUE;
+    return poolLimit > 0 ?
+        Math.min(bound, Math.max(MIN_POOL_BATCH_BYTES, poolLimit / ((long) producers * POOL_OVERSHOOT_SHARE))) :
+        bound;
   }
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -432,7 +476,11 @@ final class ParallelTypeScan {
    * and a scan whose filter keeps few rows ends most of its units with nothing else to deliver.
    */
   private static final class UnitChannel {
-    final LinkedBlockingQueue<List<Result>> queue = new LinkedBlockingQueue<>(UNIT_QUEUE_BATCHES);
+    final LinkedBlockingQueue<QueuedBatch> queue = new LinkedBlockingQueue<>(UNIT_QUEUE_BATCHES);
+  }
+
+  /** A batch in a channel, with the bytes it holds of the read-ahead pool, given back when the consumer takes it. */
+  private record QueuedBatch(List<Result> rows, long bytes) {
   }
 
 
@@ -477,6 +525,7 @@ final class ParallelTypeScan {
             // EVERY UNIT IS OVER: A PRODUCER STILL QUEUED HAS NOTHING LEFT TO SCAN, AND WOULD PIN THIS SCAN AND ITS
             // CONTEXT UNTIL THE POOL GETS TO IT, ALSO FOR A RESULT SET ITS CALLER THEN ABANDONS (#8591)
             dropQueuedProducers();
+            readAhead.release();
             return false;
           }
 
@@ -492,6 +541,8 @@ final class ParallelTypeScan {
               consumerStep = null;
               consumerCursor = null;
               ++consumerUnit;
+              // THE PRODUCER OF THE NEXT UNIT MAY BE WAITING FOR ROOM: IT IS NOW THE ONE A FULL POOL ADMITS
+              wakeProducers();
             }
             continue;
           }
@@ -510,7 +561,7 @@ final class ParallelTypeScan {
 
           final UnitChannel channel = channels[consumerUnit];
           lastConsumed = System.currentTimeMillis();
-          final List<Result> polled;
+          final QueuedBatch polled;
           try {
             polled = channel.queue.poll(10, TimeUnit.MILLISECONDS);
           } catch (final InterruptedException e) {
@@ -522,8 +573,12 @@ final class ParallelTypeScan {
           if (polled == END_OF_UNIT) {
             channels[consumerUnit] = null;
             ++consumerUnit;
+            wakeProducers();
           } else if (polled != null) {
-            consumerBatch = polled;
+            // THE ROWS ARE THE QUERY'S NOW, NO LONGER READ AHEAD OF IT
+            readAhead.release(polled.bytes());
+            wakeProducers();
+            consumerBatch = polled.rows();
             consumerBatchIndex = 0;
           }
         }
@@ -567,6 +622,8 @@ final class ParallelTypeScan {
     channels = new UnitChannel[units.size()];
     for (int i = 0; i < channels.length; i++)
       channels[i] = new UnitChannel();
+    // GIVEN BACK BY close(), OR BY THE GARBAGE COLLECTOR FOR A RESULT SET NEVER CLOSED
+    readAhead = ScanReadAheadBudget.newReservation(this);
     lastConsumed = System.currentTimeMillis();
 
     final long abandonedTimeoutMs = database.getConfiguration().getValueAsLong(GlobalConfiguration.PARALLEL_SCAN_ABANDONED_TIMEOUT);
@@ -586,10 +643,12 @@ final class ParallelTypeScan {
             final Unit unit = units.get(unitIndex);
             final AbstractExecutionStep step = stepFor(unit, workerContext);
             try {
-              if (!produceUnit(step, workerContext, channels[unitIndex], maxBatchBytes, abandonedTimeoutMs))
+              if (!produceUnit(unitIndex, step, workerContext, channels[unitIndex], maxBatchBytes, abandonedTimeoutMs))
                 return;
             } finally {
               chargeProfile(unit, step, workerContext);
+              // A CANCELLED UNIT GIVES THE READ-AHEAD OF ITS BUCKET SCAN BACK NOW, FROM THE THREAD THAT READ IT
+              step.close();
             }
           }
         } catch (final Throwable e) {
@@ -609,20 +668,28 @@ final class ParallelTypeScan {
   }
 
   /** @return {@code false} when the producer must stop: cancelled, or its consumer is gone */
-  private boolean produceUnit(final AbstractExecutionStep step, final CommandContext workerContext, final UnitChannel channel,
-      final long maxBatchBytes, final long abandonedTimeoutMs) {
+  private boolean produceUnit(final int unitIndex, final AbstractExecutionStep step, final CommandContext workerContext,
+      final UnitChannel channel, final long maxBatchBytes, final long abandonedTimeoutMs) {
     final ResultSet[] cursor = new ResultSet[1];
+    final long[] fetchedBytes = new long[1];
     while (true) {
       // CANCELLATION IS SEEN HERE TOO, NOT ONLY IN THE BLOCKING offer(): A UNIT WHOSE ROWS ARE ALL FILTERED AWAY NEVER
       // OFFERS ANYTHING
       if (Thread.currentThread().isInterrupted())
         return false;
 
-      final List<Result> fetched = fetchBatch(step, workerContext, cursor, maxBatchBytes);
+      // ROOM IS ASKED BEFORE THE BATCH IS LOADED, NOT AFTER: A PRODUCER WAITING FOR IT HOLDS NO ROW BUT THOSE
+      // ITS BUCKET SCAN READ AHEAD, WHICH THE SCAN CHARGES TO THE POOL ITSELF (#15491, #15811)
+      if (!awaitReadAheadRoom(unitIndex, channel, abandonedTimeoutMs))
+        return false;
+
+      final List<Result> fetched = fetchBatch(step, workerContext, cursor, maxBatchBytes, fetchedBytes);
       if (fetched != null && fetched.isEmpty())
         continue;
       // THE UNIT IS OVER: THE MARKER GOES THROUGH THE SAME BOUNDED OFFER AS A BATCH
-      final List<Result> batch = fetched != null ? fetched : END_OF_UNIT;
+      final QueuedBatch batch = fetched != null ? new QueuedBatch(fetched, fetchedBytes[0]) : END_OF_UNIT;
+      // CHARGED FROM BEFORE THE OFFER, SO THE CONSUMER NEVER GIVES BACK BYTES NOT YET TAKEN
+      readAhead.reserve(batch.bytes());
 
       // A BOUNDED OFFER, NOT A put(): A RESULT SET OPENED BUT NEVER DRAINED NOR CLOSED WOULD OTHERWISE PARK THIS
       // PRODUCER, AND ITS POOL THREAD, FOR EVER
@@ -632,33 +699,92 @@ final class ParallelTypeScan {
             break;
         } catch (final InterruptedException e) {
           // CANCELLATION BY close(): EXPECTED
+          readAhead.release(batch.bytes());
           Thread.currentThread().interrupt();
           return false;
         }
-        if (!database.isOpen()) {
-          // THE DATABASE WAS CLOSED (OR DROPPED) UNDER A RESULT SET LEFT OPEN: NOBODY CAN CONSUME THIS SCAN ANY MORE, AND
-          // WAITING FOR THE ABANDONMENT TIMEOUT WOULD KEEP A THREAD OF THE JVM-WIDE POOL FROM EVERY OTHER DATABASE FOR IT.
-          // A CONSUMER THAT COMES BACK FAILS INSTEAD OF WAITING FOR THE ROWS OF A PRODUCER THAT IS GONE
-          if (failure == null)
-            failure = DatabaseIsClosedException.of(database.getName());
-          LogManager.instance()
-              .log(this, Level.FINE, "Parallel scan of type '%s' left open on a closed database: releasing the producer thread", null,
-                  typeName);
-          return false;
-        }
-        if (abandonedTimeoutMs > 0 && System.currentTimeMillis() - lastConsumed > abandonedTimeoutMs) {
-          recordFailure(new CommandExecutionException(
-              "Parallel scan abandoned: the result set was not consumed nor closed for more than " + abandonedTimeoutMs + " ms (see "
-                  + GlobalConfiguration.PARALLEL_SCAN_ABANDONED_TIMEOUT.getKey() + ", 0 disables the timeout)"));
-          LogManager.instance()
-              .log(this, Level.WARNING, "Parallel scan of type '%s' abandoned by its consumer: releasing the producer thread", null,
-                  typeName);
+        if (mustStopWaiting(abandonedTimeoutMs)) {
+          readAhead.release(batch.bytes());
           return false;
         }
       }
       if (batch == END_OF_UNIT)
         return true;
     }
+  }
+
+  /**
+   * Waits until the JVM-wide read-ahead pool ({@link GlobalConfiguration#QUERY_SCAN_READ_AHEAD_MAX_RAM}) has room for a batch
+   * of this scan. Every unit has a channel of its own and the workers run ahead of the consumer, so without the pool the
+   * rows a scan holds grew with its units, not with its workers nor the heap: a scan of wide records left open, or consumed
+   * slower than it is produced, held about the whole type (#15491).
+   * <p>
+   * The producer of the unit the consumer waits on is admitted with a full pool whenever its channel is empty, so a full
+   * pool - this scan's own batches of later units, or those of other scans - slows a scan down to one batch at a time and
+   * never wedges it: the consumer drains no channel but that one.
+   *
+   * @return {@code false} when the producer must stop: cancelled, its database closed or its consumer gone
+   */
+  private boolean awaitReadAheadRoom(final int unitIndex, final UnitChannel channel, final long abandonedTimeoutMs) {
+    while (!hasReadAheadRoom(unitIndex, channel)) {
+      roomWaiters.incrementAndGet();
+      try {
+        synchronized (roomMonitor) {
+          if (!hasReadAheadRoom(unitIndex, channel))
+            roomMonitor.wait(ROOM_WAIT_MS);
+        }
+      } catch (final InterruptedException e) {
+        // CANCELLATION BY close(): EXPECTED
+        Thread.currentThread().interrupt();
+        return false;
+      } finally {
+        roomWaiters.decrementAndGet();
+      }
+      if (mustStopWaiting(abandonedTimeoutMs))
+        return false;
+    }
+    return true;
+  }
+
+  private boolean hasReadAheadRoom(final int unitIndex, final UnitChannel channel) {
+    return readAheadLimit <= 0 || ScanReadAheadBudget.getReservedBytes() < readAheadLimit || (unitIndex == consumerUnit
+        && channel.queue.isEmpty());
+  }
+
+  /** Wakes the producers waiting for room, when there is any: the consumer took a batch or moved to the next unit. */
+  private void wakeProducers() {
+    if (roomWaiters.get() > 0)
+      synchronized (roomMonitor) {
+        roomMonitor.notifyAll();
+      }
+  }
+
+  /**
+   * Whether a producer that has been waiting - on a full channel or a full pool - must give up: its database was closed or its
+   * consumer is gone. Records the failure the consumer then sees, if it ever comes back.
+   */
+  private boolean mustStopWaiting(final long abandonedTimeoutMs) {
+    if (!database.isOpen()) {
+      // THE DATABASE WAS CLOSED (OR DROPPED) UNDER A RESULT SET LEFT OPEN: NOBODY CAN CONSUME THIS SCAN ANY MORE, AND
+      // WAITING FOR THE ABANDONMENT TIMEOUT WOULD KEEP A THREAD OF THE JVM-WIDE POOL FROM EVERY OTHER DATABASE FOR IT.
+      // A CONSUMER THAT COMES BACK FAILS INSTEAD OF WAITING FOR THE ROWS OF A PRODUCER THAT IS GONE
+      if (failure == null)
+        failure = DatabaseIsClosedException.of(database.getName());
+      LogManager.instance()
+          .log(this, Level.FINE, "Parallel scan of type '%s' left open on a closed database: releasing the producer thread", null,
+              typeName);
+      return true;
+    }
+    if (abandonedTimeoutMs > 0 && System.currentTimeMillis() - lastConsumed > abandonedTimeoutMs) {
+      recordFailure(new CommandExecutionException(
+          "Parallel scan abandoned: the result set was not consumed nor closed for more than " + abandonedTimeoutMs + " ms (see "
+              + GlobalConfiguration.PARALLEL_SCAN_ABANDONED_TIMEOUT.getKey() + ", 0 disables the timeout)"));
+      LogManager.instance()
+          .log(this, Level.WARNING, "Parallel scan of type '%s' abandoned by its consumer: releasing the producer thread", null,
+              typeName);
+      return true;
+    }
+    return false;
   }
 
   private void recordFailure(final Throwable e) {
@@ -683,10 +809,15 @@ final class ParallelTypeScan {
       for (final Future<?> f : futures)
         f.cancel(true);
     }
+    // THE BATCHES STILL QUEUED ARE NOBODY'S ANY MORE: GIVE THEIR BYTES BACK NOW RATHER THAN WHEN THE SCAN IS COLLECTED. A
+    // PRODUCER INTERRUPTED BEFORE ITS OFFER GIVES BACK ITS OWN, NEVER MORE THAN THE RESERVATION STILL HOLDS
+    if (readAhead != null)
+      readAhead.release();
 
-    // A UNIT THE CONSUMER WAS SCANNING ITSELF: A COPY IS THIS SCAN'S TO CLOSE, A WHOLE TEMPLATE IS ITS OWNING STEP'S
+    // A UNIT THE CONSUMER WAS SCANNING ITSELF, A WHOLE TEMPLATE TOO: NOT EVERY TEMPLATE HAS A STEP THAT CLOSES IT (A SLICE OF AN INDEX
+    // RANGE, A BUCKET OF A ParallelRecordScan), AND THE ONES THAT HAVE ARE CLOSED TWICE WITH NO HARM (#15811)
     final AbstractExecutionStep step = consumerStep;
-    if (step != null && step != units.get(consumerUnit).template())
+    if (step != null)
       step.close();
     consumerStep = null;
     consumerCursor = null;
@@ -741,6 +872,7 @@ final class ParallelTypeScan {
           }
         } finally {
           chargeProfile(unit, step, workerContext);
+          step.close();
         }
       }
     }, onWait);
@@ -885,15 +1017,40 @@ final class ParallelTypeScan {
   }
 
   /**
-   * The size {@link #loadContent(Result)} just brought into memory, for the byte half of the batch bound: a row count
-   * alone does not cap what a batch retains once the content is loaded eagerly.
+   * The heap a queued row keeps on its own, for the byte bound of a batch and for the read-ahead pool: the whole array behind the
+   * content of its records, not the size of the records. A record that fits in its page is a view of the page image, so its row
+   * keeps the whole page once the page cache has let it go (issue #15315). An openCypher row binds its records to variables
+   * instead of being backed by one.
    */
-  private static long loadedContentBytes(final Result result) {
-    if (result instanceof ResultInternal internal && internal.element instanceof ImmutableDocument document) {
-      final Binary buffer = document.getBuffer();
-      if (buffer != null)
-        return buffer.size();
+  private static long retainedBytes(final Result result, final RetainedArrays arrays) {
+    if (!(result instanceof ResultInternal internal))
+      return 0L;
+    if (internal.element != null)
+      return arrays.add(internal.element);
+    long bytes = 0L;
+    if (internal.content != null)
+      for (final Object value : internal.content.values())
+        if (value instanceof Document document)
+          bytes += arrays.add(document);
+    return bytes;
+  }
+
+  /** The arrays the rows of one batch keep, each one counted once: the rows read from one page are views of the same array. */
+  private static final class RetainedArrays {
+    private final Set<byte[]> arrays = Collections.newSetFromMap(new IdentityHashMap<>());
+
+    /** @return the bytes the record adds to what the batch already keeps */
+    long add(final Document document) {
+      if (!(document instanceof ImmutableDocument record))
+        return 0L;
+      final Binary buffer = record.getBuffer();
+      // THE CONTENT AN AFTER-READ LISTENER REWROTE KEEPS THE STORED IMAGE TOO. FOR ANY OTHER RECORD IT IS THE SAME ARRAY
+      return buffer == null ? 0L : add(buffer) + add(record.getStoredBuffer());
     }
-    return 0L;
+
+    private long add(final Binary buffer) {
+      final byte[] array = buffer.getContent();
+      return arrays.add(array) ? array.length : 0L;
+    }
   }
 }

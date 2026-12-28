@@ -1273,4 +1273,103 @@ class CypherLabelWriteRebindRegressionTest extends TestHelper {
     });
     return out;
   }
+
+  /*
+   * Issue #13881: a CREATE that follows a label write used a node as the end of the relationship it created through the record the row
+   * read, which the label write of a LATER row had already replaced, so the statement failed with "source vertex ... was deleted".
+   * The MERGE, SET, REMOVE, FOREACH, DELETE and RETURN steps followed a replaced record to its live copy; the CREATE step did not.
+   */
+  // Regression: #13881
+  /** The first row creates the node, the second one matches it and relabels it: the first row's node is replaced after the fact. */
+  @Test
+  void mergeOnMatchLabelThenCreateRelationshipFromTheNode() {
+    final long created = countInTransaction(
+        "UNWIND [0, 0] AS i MERGE (m:C {id: i}) ON MATCH SET m:B CREATE (m)-[:R]->(:X) RETURN count(*) AS c");
+
+    assertThat(created).isEqualTo(2);
+    assertThat(labelsOf("MATCH (m {id: 0}) RETURN labels(m) AS l")).containsExactly("B", "C");
+    assertThat(countInTransaction("MATCH (m:C {id: 0})-[:R]->(:X) RETURN count(*) AS c")).isEqualTo(2);
+    assertThat(countInTransaction("MATCH (n:C) RETURN count(*) AS c")).isEqualTo(1);
+    assertThat(countInTransaction("MATCH (n:X) RETURN count(*) AS c")).isEqualTo(2);
+  }
+
+  // Regression: #13881
+  @Test
+  void mergeOnMatchLabelThenCreateRelationshipToTheNode() {
+    final long created = countInTransaction(
+        "UNWIND [0, 0] AS i MERGE (m:C {id: i}) ON MATCH SET m:B CREATE (:X)-[:R]->(m) RETURN count(*) AS c");
+
+    assertThat(created).isEqualTo(2);
+    assertThat(countInTransaction("MATCH (:X)-[:R]->(m:B:C {id: 0}) RETURN count(*) AS c")).isEqualTo(2);
+    assertThat(countInTransaction("MATCH (n:C) RETURN count(*) AS c")).isEqualTo(1);
+  }
+
+  // Regression: #13881
+  @Test
+  void mergeOnMatchLabelThenCreateRelationshipWithoutAReturn() {
+    database.transaction(() -> database.command("opencypher",
+        "UNWIND [0, 0] AS i MERGE (m:C {id: i}) ON MATCH SET m:B CREATE (m)-[:R]->(:X)").close());
+
+    assertThat(countInTransaction("MATCH (m:B:C {id: 0})-[:R]->(:X) RETURN count(*) AS c")).isEqualTo(2);
+  }
+
+  // Regression: #13881
+  /** The node is relabelled by the second row only: a SET with a dynamic label that does not write for the first row. */
+  @Test
+  void setLabelOfTheSecondRowOnlyThenCreateRelationship() {
+    database.transaction(() -> database.command("opencypher", "CREATE (:C {id: 9})").close());
+
+    final long created = countInTransaction("UNWIND [0, 1] AS i MATCH (m:C {id: 9}) SET m:$(CASE WHEN i = 1 THEN 'B' ELSE 'C' END) "
+        + "CREATE (m)-[:R]->(:X) RETURN count(*) AS c");
+
+    assertThat(created).isEqualTo(2);
+    assertThat(labelsOf("MATCH (m {id: 9}) RETURN labels(m) AS l")).containsExactly("B", "C");
+    assertThat(countInTransaction("MATCH (m:B:C {id: 9})-[:R]->(:X) RETURN count(*) AS c")).isEqualTo(2);
+  }
+
+  // Regression: #13881
+  @Test
+  void setLabelOfTheSecondRowOnlyThenWithThenCreateRelationship() {
+    database.transaction(() -> database.command("opencypher", "CREATE (:C {id: 9})").close());
+
+    final long created = countInTransaction("UNWIND [0, 1] AS i MATCH (m:C {id: 9}) SET m:$(CASE WHEN i = 1 THEN 'B' ELSE 'C' END) "
+        + "WITH m CREATE (m)-[:R]->(:X) RETURN count(*) AS c");
+
+    assertThat(created).isEqualTo(2);
+    assertThat(countInTransaction("MATCH (m:B:C {id: 9})-[:R]->(:X) RETURN count(*) AS c")).isEqualTo(2);
+  }
+
+  // Regression: #13881
+  /** Control: a node that no later row relabels, and a label every row writes, were never a problem. */
+  @Test
+  void relabelledByEveryRowThenCreateRelationship() {
+    database.transaction(() -> database.command("opencypher", "CREATE (:C {id: 9})").close());
+
+    final long created = countInTransaction("UNWIND [0, 1] AS i MATCH (m:C {id: 9}) SET m:B CREATE (m)-[:R]->(:X) RETURN count(*) AS c");
+
+    assertThat(created).isEqualTo(2);
+    assertThat(countInTransaction("MATCH (m:B:C {id: 9})-[:R]->(:X) RETURN count(*) AS c")).isEqualTo(2);
+  }
+
+  private long countInTransaction(final String query) {
+    final List<Long> counts = new ArrayList<>();
+    database.transaction(() -> {
+      try (final ResultSet rs = database.command("opencypher", query)) {
+        while (rs.hasNext())
+          counts.add(((Number) rs.next().getProperty("c")).longValue());
+      }
+    });
+    return counts.isEmpty() ? 0 : counts.getFirst();
+  }
+
+  private List<String> labelsOf(final String query) {
+    final List<String> labels = new ArrayList<>();
+    try (final ResultSet rs = database.query("opencypher", query)) {
+      final Result row = rs.next();
+      for (final Object label : (List<?>) row.getProperty("l"))
+        labels.add(label.toString());
+    }
+    labels.sort(String::compareTo);
+    return labels;
+  }
 }

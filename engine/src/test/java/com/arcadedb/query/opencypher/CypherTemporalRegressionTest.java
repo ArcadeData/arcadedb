@@ -18,9 +18,12 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.ArithmeticErrorException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Nested;
@@ -32,7 +35,12 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -560,6 +568,230 @@ class CypherTemporalRegressionTest {
 
     private String cypher(final String expression) {
       try (final ResultSet rs = database.query("opencypher", "RETURN toString(" + expression + ") AS v")) {
+        return rs.next().getProperty("v");
+      }
+    }
+  }
+
+  // Regression: #13811
+  /**
+   * Issue #13811: a property access on a temporal value answered null where Neo4j 5.26 raises a type error. A temporal value has a
+   * fixed set of fields, and a name that is not one of them is a type error there, the same way a property access on a number or a
+   * string is refused here.
+   */
+  @Nested
+  class TemporalPropertyAccess extends TestHelper {
+    @Test
+    void anUnknownFieldOfADateTimeIsATypeError() {
+      assertThatThrownBy(() -> single("RETURN datetime('2020-01-01T00:00:00').name AS v"))
+          .isInstanceOf(TypeMismatchException.class)
+          .hasMessageContaining("No such field: name");
+    }
+
+    @Test
+    void anUnknownFieldOfEveryTemporalTypeIsATypeError() {
+      for (final String temporal : new String[] { "date('2020-01-01')", "time('10:00:00')", "localdatetime('2020-01-01T00:00:00')",
+          "localtime('10:00:00')", "duration('PT1H')" })
+        assertThatThrownBy(() -> single("RETURN " + temporal + ".name AS v"))
+            .as("%s.name", temporal)
+            .isInstanceOf(TypeMismatchException.class)
+            .hasMessageContaining("No such field: name");
+    }
+
+    @Test
+    void anUnknownFieldOfAStoredTemporalIsATypeError() {
+      database.command("opencypher", "CREATE (:Issue13811 {t: datetime('2020-01-01T00:00:00'), d: date('2020-01-01')})");
+
+      assertThatThrownBy(() -> single("MATCH (n:Issue13811) RETURN n.t.name AS v"))
+          .isInstanceOf(TypeMismatchException.class)
+          .hasMessageContaining("No such field: name");
+      assertThatThrownBy(() -> single("MATCH (n:Issue13811) RETURN n.d.name AS v"))
+          .isInstanceOf(TypeMismatchException.class)
+          .hasMessageContaining("No such field: name");
+    }
+
+    @Test
+    void theFieldsOfATemporalKeepAnswering() {
+      assertThat(single("RETURN datetime('2020-01-01T00:00:00').year AS v")).isEqualTo(2020L);
+      assertThat(single("RETURN date('2020-01-01').year AS v")).isEqualTo(2020L);
+      assertThat(single("RETURN time('10:30:00').hour AS v")).isEqualTo(10L);
+      assertThat(single("RETURN localdatetime('2020-01-01T00:00:00').year AS v")).isEqualTo(2020L);
+      assertThat(single("RETURN localtime('10:30:00').hour AS v")).isEqualTo(10L);
+      assertThat(single("RETURN duration('P1Y2M3DT4H').months AS v")).isEqualTo(14L);
+    }
+
+    @Test
+    void anUnknownFieldThroughASubscriptIsATypeError() {
+      assertThatThrownBy(() -> single("RETURN datetime('2020-01-01T00:00:00')['name'] AS v"))
+          .isInstanceOf(TypeMismatchException.class)
+          .hasMessageContaining("No such field: name");
+      assertThatThrownBy(() -> single("RETURN duration('PT1H')['name'] AS v"))
+          .isInstanceOf(TypeMismatchException.class)
+          .hasMessageContaining("No such field: name");
+    }
+
+    @Test
+    void aKnownFieldThroughASubscriptAnswersTheField() {
+      assertThat(single("RETURN datetime('2020-01-01T00:00:00')['year'] AS v")).isEqualTo(2020L);
+      assertThat(single("RETURN date('2020-03-01')['month'] AS v")).isEqualTo(3L);
+      assertThat(single("RETURN duration('P1Y2M')['months'] AS v")).isEqualTo(14L);
+    }
+
+    @Test
+    void anUnknownFieldOfATemporalParameterIsATypeError() {
+      final Map<String, Object> params = Map.of("p", LocalDateTime.of(2020, 1, 1, 0, 0), "z",
+          ZonedDateTime.of(2020, 1, 1, 0, 0, 0, 0, ZoneId.of("UTC")), "d", LocalDate.of(2020, 1, 1));
+
+      for (final String query : new String[] { "RETURN $p.name AS v", "RETURN $z.name AS v", "RETURN $d.name AS v",
+          "RETURN $p['name'] AS v" })
+        assertThatThrownBy(() -> single(query, params))
+            .as(query)
+            .isInstanceOf(TypeMismatchException.class)
+            .hasMessageContaining("No such field: name");
+    }
+
+    @Test
+    void aKnownFieldOfATemporalParameterAnswersTheField() {
+      final Map<String, Object> params = Map.of("p", LocalDateTime.of(2020, 1, 1, 0, 0), "z",
+          ZonedDateTime.of(2020, 1, 1, 0, 0, 0, 0, ZoneId.of("UTC")), "d", LocalDate.of(2020, 1, 1));
+
+      assertThat(single("RETURN $p.year AS v", params)).isEqualTo(2020L);
+      assertThat(single("RETURN $z.year AS v", params)).isEqualTo(2020L);
+      assertThat(single("RETURN $d.year AS v", params)).isEqualTo(2020L);
+      assertThat(single("RETURN $p['year'] AS v", params)).isEqualTo(2020L);
+    }
+
+    @Test
+    void aTemporalWithoutTheFieldAskedForKeepsItsOwnError() {
+      // date() built from a time reads the year of a value that has none: the error is the one of date(), not one about a field.
+      assertThatThrownBy(() -> single("RETURN date(time('10:00:00')) AS v"))
+          .isNotInstanceOf(TypeMismatchException.class);
+    }
+
+    private Object single(final String query) {
+      try (final ResultSet rs = database.command("opencypher", query)) {
+        return rs.next().getProperty("v");
+      }
+    }
+
+    private Object single(final String query, final Map<String, Object> params) {
+      try (final ResultSet rs = database.command("opencypher", query, params)) {
+        return rs.next().getProperty("v");
+      }
+    }
+  }
+
+  // Regression: #13816, #15494
+  /**
+   * A localdatetime and a datetime of the query are two types, as in Neo4j. A property nothing declares is different: a
+   * localdatetime, an OffsetDateTime and a DATETIME value are all stored as the same zoneless LocalDateTime, so a stored one
+   * compares with a zoned datetime by instant (read as UTC), a deliberate deviation from Neo4j (issue #15494).
+   */
+  @Nested
+  class LocalDateTimeVsZonedDateTime {
+    private static final String LOCAL = "localdatetime('2024-01-15T12:30:45')";
+    private static final String ZONED = "datetime('2024-01-15T12:30:45')";
+
+    /** The query helpers every nested class below uses. */
+    abstract static class Queries extends TestHelper {
+      protected Object single(final String query) {
+        try (final ResultSet rs = database.query("opencypher", query)) {
+          final Result r = rs.next();
+          return r.getProperty("v");
+        }
+      }
+
+      protected long count(final String query) {
+        try (final ResultSet rs = database.query("opencypher", query)) {
+          final Result r = rs.next();
+          return ((Number) r.getProperty("c")).longValue();
+        }
+      }
+
+      protected List<String> names(final String query) {
+        final List<String> names = new ArrayList<>();
+        try (final ResultSet rs = database.query("opencypher", query)) {
+          while (rs.hasNext()) {
+            final Result r = rs.next();
+            names.add(r.getProperty("name"));
+          }
+        }
+        return names;
+      }
+    }
+
+    @Nested
+    class StoredValues extends Queries {
+
+      @Test
+      void aSchemalessStoredLocalDateTimeEqualsTheZonedDateTimeOfTheSameInstant() {
+        database.getSchema().createVertexType("Event");
+        database.transaction(() -> {
+          database.newVertex("Event").set("name", "local", "at", LocalDateTime.of(2024, 1, 15, 12, 30, 45)).save();
+          database.newVertex("Event").set("name", "offset", "at", OffsetDateTime.of(2024, 1, 15, 12, 30, 45, 0, ZoneOffset.UTC))
+              .save();
+        });
+
+        assertThat(names("MATCH (e:Event) WHERE e.at = " + ZONED + " RETURN e.name AS name")).containsExactlyInAnyOrder("local",
+            "offset");
+        assertThat(names("MATCH (e:Event) WHERE e.at = " + LOCAL + " RETURN e.name AS name")).containsExactlyInAnyOrder("local",
+            "offset");
+        assertThat(count("MATCH (e:Event) WHERE e.at < datetime('2024-01-16T12:30:45') RETURN count(e) AS c")).isEqualTo(2);
+      }
+
+      @Test
+      void aLocalDateTimeOfTheQueryStillNeverEqualsAZonedDateTime() {
+        assertThat(single("RETURN " + LOCAL + " = " + ZONED + " AS v")).isEqualTo(false);
+        assertThat(single("RETURN " + LOCAL + " <> " + ZONED + " AS v")).isEqualTo(true);
+        assertThat(single("RETURN " + LOCAL + " = " + LOCAL + " AS v")).isEqualTo(true);
+      }
+    }
+  }
+
+  /**
+   * A {@code truncate()} adjustment field outside its range and a {@code duration.*} of two values whose distance leaves the java.time range are the
+   * caller's error (as the temporal constructors and the temporal arithmetic answer), not a bare {@code DateTimeException} that every wire reports as an
+   * internal server error.
+   */
+  // Regression: #14322
+  @Nested
+  class TemporalFunctionRangeErrors extends TestHelper {
+    private static final String MIN_DATETIME = "datetime('-999999999-01-01T00:00Z')";
+    private static final String MAX_DATETIME = "datetime('+999999999-12-31T23:59:59.999999999-18:00')";
+
+    @Test
+    void aTruncateAdjustmentOutOfRangeIsACallerError() {
+      for (final String expression : new String[] { //
+          "date.truncate('day', date('2015-07-21'), {month: 13})", //
+          "date.truncate('day', date('2015-07-21'), {day: 32})", //
+          "localtime.truncate('hour', localtime('10:30:15'), {second: 61})", //
+          "time.truncate('day', time('10:30:15+01:00'), {hour: 25})", //
+          "localdatetime.truncate('hour', localdatetime('2015-07-21T10:30:15'), {minute: 60})", //
+          "datetime.truncate('year', datetime('2015-07-21T10:30:15+01:00'), {day: 32})" })
+        assertThatThrownBy(() -> value("RETURN " + expression + " AS v")).as(expression)//
+            .isInstanceOf(CommandSemanticException.class)//
+            .satisfies(e -> assertThat(ErrorCategory.of(e)).isNotEqualTo(ErrorCategory.SERVER));
+    }
+
+    @Test
+    void aDurationAcrossTheEndsOfTheYearRangeIsAnOverflow() {
+      for (final String function : new String[] { "duration.between", "duration.inDays", "duration.inMonths", "duration.inSeconds" }) {
+        final String expression = function + "(" + MIN_DATETIME + ", " + MAX_DATETIME + ")";
+        assertThatThrownBy(() -> value("RETURN " + expression + " AS v")).as(expression)//
+            .isInstanceOf(ArithmeticErrorException.class)//
+            .satisfies(e -> assertThat(ErrorCategory.of(e)).isNotEqualTo(ErrorCategory.SERVER));
+      }
+    }
+
+    @Test
+    void inRangeValuesAreStillAnswered() {
+      assertThat(value("RETURN toString(date.truncate('day', date('2015-07-21'), {month: 12})) AS v")).isEqualTo("2015-12-21");
+      assertThat(value("RETURN toString(localtime.truncate('hour', localtime('10:30:15'), {second: 59})) AS v")).isEqualTo("10:00:59");
+      assertThat(value("RETURN toString(duration.inDays(date('2015-07-21'), date('2015-07-31'))) AS v")).isEqualTo("P10D");
+    }
+
+    private Object value(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
         return rs.next().getProperty("v");
       }
     }

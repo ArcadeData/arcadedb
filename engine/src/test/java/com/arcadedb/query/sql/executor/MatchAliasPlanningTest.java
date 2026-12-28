@@ -20,7 +20,6 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import org.junit.jupiter.api.BeforeEach;
@@ -31,7 +30,6 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Regression tests for how the SQL MATCH planner handles an alias written more than once and the direction it walks a hop:
@@ -440,31 +438,30 @@ class MatchAliasPlanningTest {
           + "RETURN a0.id AS a0, a1.id AS a1, a2.id AS a2")).containsExactly("0,1,2", "0,1,3", "3,1,2", "3,1,3");
     }
 
-    // Regression: #12943
+    // Regression: #12943, #13415
     /**
      * a1 waits for a0 AND a2 through {@code $matched}: whichever end starts, its pass schedules nothing, and one root cannot bind
-     * both ends before a1 (the right answer, 0,1,3 and 3,1,3, needs a second root). Before the fix this answered no rows, the second
-     * end walked from unbound; it is refused now. Should the planner learn to bind a second root, assert those rows instead.
+     * both ends before a1. Before #12943 this answered no rows, the second end walked from unbound; #12943 refused it. Since #13415 the
+     * end whose pass scheduled nothing is bound by a second root, the other is joined to it, and the statement answers.
      */
     @Test
-    void aMiddleNodeReadingBothEndsIsRefusedNotAnsweredWrong() {
-      assertThatThrownBy(() -> rows("MATCH {type: V, as: a0}.out('A'){as: a1, where: ($matched.a0.c = c AND $matched.a2.c = c)}"
-          + ".in('A'){type: W, as: a2} RETURN a0.id AS a0, a1.id AS a1, a2.id AS a2"))//
-          .isInstanceOf(CommandExecutionException.class).hasMessageContaining("cannot be evaluated");
+    void aMiddleNodeReadingBothEndsIsAnsweredThroughASecondRoot() {
+      assertThat(rows("MATCH {type: V, as: a0}.out('A'){as: a1, where: ($matched.a0.c = c AND $matched.a2.c = c)}"
+          + ".in('A'){type: W, as: a2} RETURN a0.id AS a0, a1.id AS a1, a2.id AS a2")).containsExactly("0,1,3", "3,1,3");
     }
 
-    // Regression: #12943
+    // Regression: #12943, #13415
     /**
      * The undone start r (the cheapest root) is the only node that can walk its forward-only {@code while:} edge to n, and it is
-     * never a start candidate again. Putting it back among the starts would not bind it either: only the first scheduled edge gets a
-     * root step, so its edge would be walked from r unbound, which is the empty answer this statement gave before the fix. The right
-     * answer (0,1,2 / 0,1,3 / 3,1,2 / 3,1,3) needs r bound by a second root; until then the statement is refused, not answered wrong.
+     * never a start candidate again: only the first scheduled edge gets a root step, so its edge would be walked from r unbound, the
+     * empty answer this statement gave before #12943, which refused it. Since #13415 r is bound by a second root, joined to the rows
+     * matched before it, and walks its edge forward into the bound n.
      */
     @Test
-    void anUndoneStartThatOnlyItCouldWalkFromIsRefusedNotAnsweredWrong() {
-      assertThatThrownBy(() -> rows("MATCH {type: V, as: x}.out('A'){as: n, where: ($matched.x.c = c)}, "
-          + "{type: W, as: r}.out('A'){as: n, while: (c > 0), maxDepth: 1} RETURN x.id AS x, n.id AS n, r.id AS r"))//
-          .isInstanceOf(CommandExecutionException.class).hasMessageContaining("cannot be evaluated");
+    void anUndoneStartThatOnlyItCouldWalkFromIsAnsweredThroughASecondRoot() {
+      assertThat(rows("MATCH {type: V, as: x}.out('A'){as: n, where: ($matched.x.c = c)}, "
+          + "{type: W, as: r}.out('A'){as: n, while: (c > 0), maxDepth: 1} RETURN x.id AS x, n.id AS n, r.id AS r"))
+          .containsExactly("0,1,2", "0,1,3", "3,1,2", "3,1,3");
     }
 
     // Regression: #12943

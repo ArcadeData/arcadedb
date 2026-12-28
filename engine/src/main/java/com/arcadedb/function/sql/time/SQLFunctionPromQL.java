@@ -85,6 +85,8 @@ public class SQLFunctionPromQL extends SQLFunctionConfigurableAbstract {
     // budget from GlobalConfiguration in isolation instead of the command's single deadline every other per-row
     // SQL function shares - see PromQLEvaluator.setRegexDeadline().
     evaluator.setRegexDeadline(context.getRegexDeadline());
+    // what the evaluation holds in memory is charged to this query, like the buffers of the statement it runs in
+    evaluator.setCommandContext(context);
     final PromQLResult result = evaluator.evaluateInstant(new PromQLParser(expr).parse(), evalTimeMs);
     return toList(result);
   }

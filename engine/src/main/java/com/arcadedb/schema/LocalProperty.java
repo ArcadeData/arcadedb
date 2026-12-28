@@ -30,6 +30,7 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.*;
+import java.util.function.BiConsumer;
 import java.util.logging.Level;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
@@ -88,8 +89,33 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
           + "' because the property is no longer declared in the type");
   }
 
+  /** Whoever sets a default is its creator, also when the value does not change: see {@link DefaultValue#creator}. */
   @Override
   public Property setDefaultValue(final Object defaultValue) {
+    return setDefaultValue(defaultValue, CreatorScope.current(owner.getSchema().getEmbedded().getDatabase()), false);
+  }
+
+  /**
+   * Sets the default of a property created again from the declaration {@code declared} (a change of its type): it keeps the creator it
+   * has there, none included, whoever runs the statement.
+   */
+  public Property setDefaultValueOf(final Property declared, final Object defaultValue) {
+    return setDefaultValue(defaultValue, declared.toJSON().getString(DEFAULT_CREATOR, null), false);
+  }
+
+  /** Sets the default the schema file holds, with the creator it holds. */
+  Property restoreDefaultValue(final Object defaultValue, final String creator) {
+    return setDefaultValue(defaultValue, creator, true);
+  }
+
+  /** Whether the default runs with the permissions of a creator (see {@link DefaultValue#runsAsCreator}) and none is recorded. */
+  boolean isDefaultWithoutCreator() {
+    final DefaultValue current = defaultValue;
+    return current.runsAsCreator() && !CreatorScope.isRecorded(current.creator());
+  }
+
+  /** @param restored whether the schema file is read: the creator is kept as it is there, even for a default that needs none */
+  private Property setDefaultValue(final Object defaultValue, final String creator, final boolean restored) {
     checkForSchemaMutation();
     final LocalDocumentType ownerType = (LocalDocumentType) owner;
 
@@ -116,6 +142,10 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
               + "': " + e.getMessage(), e);
     }
 
+    // Not for the load: a value a schema file already holds is restored as it is, whatever its nesting
+    if (!owner.getSchema().getEmbedded().isReadingFromFile() && SchemaValueNesting.isTooDeep(convertedValue))
+      throw SchemaValueNesting.refusal("the default value of property '" + owner.getName() + "." + name + "'");
+
     if (convertedValue != DEFAULT_NOT_SET && Property.fillsInAValue(convertedValue))
       checkTimeSeriesAttributeHonoured("DEFAULT", "no write path of a TIMESERIES type fills in an absent column: the line protocol, "
           + "gRPC and Prometheus remote write store an absent value as null, and so does INSERT");
@@ -125,8 +155,14 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     // by an earlier release is loaded without validation, so re-setting one to the same invalid text is the one case
     // where new == old and the caller still has to be told it is invalid.
     final Expression compiled = compileDefaultValue(convertedValue, database);
+    final boolean runsCode = runsCode(compiled);
+    final DefaultValue candidate = new DefaultValue(convertedValue, compiled, runsCode, runsCode || restored ? creator : null);
+    // fails fast, before the write lock is taken and whether or not the value changed; the check that counts is repeated under it
+    requireDefaultWithin(candidate, min, max, usableRegexp());
 
-    if (!Objects.equals(this.defaultValue.value(), convertedValue)) {
+    // One set again as it is by another user has a new creator, which is how a default whose creator was dropped is put right
+    final DefaultValue previous = this.defaultValue;
+    if (!Objects.equals(previous.value(), convertedValue) || !Objects.equals(previous.creator(), candidate.creator())) {
       // The property's own default and the owner type's default-property cache are two views of one fact, and the
       // other statement that changes them, DROP PROPERTY, mutates both under the schema write lock (recordFileChanges).
       // Publishing them outside that lock let a concurrent DROP PROPERTY on the same type interleave between the two
@@ -147,14 +183,27 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
         if (convertedValue != DEFAULT_NOT_SET && Property.fillsInAValue(convertedValue))
           ownerType.checkNoLightweightEdgeTypeBelow(this, "default-valued");
 
+        // and again under the write lock, against the bounds and the pattern as they are now: a concurrent ALTER PROPERTY of
+        // one of them checked itself against the default this one replaces (#9976, #14482)
+        requireDefaultWithin(candidate, min, max, usableRegexp());
+
         // One publication, so no reader can see the new value with the old (or no) compiled expression.
-        this.defaultValue = new DefaultValue(convertedValue, compiled);
+        this.defaultValue = candidate;
         ownerType.setPropertyHasDefault(name, convertedValue != DEFAULT_NOT_SET);
         return null;
       });
     }
     forgetUnrestoredAttribute("default");
     return this;
+  }
+
+  /**
+   * The REGEXP a default can be checked against: none when the stored schema carries a pattern that does not compile, which
+   * every write of the property reports already.
+   */
+  private String usableRegexp() {
+    final Regexp current = regexp;
+    return current != null && current.compiled() != null ? current.source() : null;
   }
 
   @Override
@@ -377,9 +426,14 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     final boolean changed = !Objects.equals(this.max, max);
     if (changed) {
       checkBound(max, "Maximum");
+      // only the bound being set is asked: clearing it asks nothing, and a MIN an older release let disagree with the default
+      // does not stand in the way of changing the MAX (#14482)
+      requireDefaultWithin(defaultValue, null, max, null);
       publish(() -> {
-        // and again under the write lock: a concurrent change of the date formats the bound is read through (#9976)
+        // and again under the write lock: a concurrent change of the date formats the bound is read through (#9976), or of
+        // the default it is checked against
         checkBound(max, "Maximum");
+        requireDefaultWithin(defaultValue, null, max, null);
         this.max = max;
       });
     }
@@ -393,9 +447,13 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     final boolean changed = !Objects.equals(this.min, min);
     if (changed) {
       checkBound(min, "Minimum");
+      // only the bound being set is asked, as in setMax
+      requireDefaultWithin(defaultValue, min, null, null);
       publish(() -> {
-        // and again under the write lock: a concurrent change of the date formats the bound is read through (#9976)
+        // and again under the write lock: a concurrent change of the date formats the bound is read through (#9976), or of
+        // the default it is checked against
         checkBound(min, "Minimum");
+        requireDefaultWithin(defaultValue, min, null, null);
         this.min = min;
       });
     }
@@ -448,10 +506,16 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
       final Class<?> heldWhenChecked = type.getJavaImplementation(database);
       checkRegexp(regexp);
       final Regexp compiled = Regexp.of(regexp);
+      // only the pattern being set is asked, as in setMax, and only one that compiles: an invalid one is refused above, or
+      // warned about when it comes from the stored schema
+      final String usable = compiled != null && compiled.compiled() != null ? regexp : null;
+      requireDefaultWithin(defaultValue, null, null, usable);
       publish(() -> {
         // a concurrent ALTER DATABASE may have changed that class meanwhile, and only takes effect under this lock (#9976)
         if (type.getJavaImplementation(database) != heldWhenChecked)
           checkRegexp(regexp);
+        // and so may the default the pattern is checked against
+        requireDefaultWithin(defaultValue, null, null, usable);
         this.regexp = compiled;
       });
     }
@@ -558,6 +622,9 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
   public Object setCustomValue(final String key, final Object value) {
     checkForSchemaMutation();
     checkTimeSeriesRoleNotCustomised(key, value);
+    // Not for the load: a value a schema file already holds is restored as it is, whatever its nesting
+    if (!owner.getSchema().getEmbedded().isReadingFromFile() && SchemaValueNesting.isTooDeep(value))
+      throw SchemaValueNesting.refusal("the custom value '" + key + "' of property '" + owner.getName() + "." + name + "'");
 
     // An unchanged value is not a schema change: answered here, without a recording session (under HA, a Raft round
     // trip) for nothing
@@ -573,6 +640,89 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
   }
 
   /**
+   * Sets every custom value of {@code values}, a null value removing its key, as {@link #setCustomValue} called on each entry
+   * would, in one copy of the map and at most one schema frame: called per value, each call copies the whole map and opens a frame
+   * of its own, so n values cost n^2 / 2 map insertions, under the database write lock when a statement sets them (issue #14831).
+   * <p>
+   * Every value is checked before the first one is set. A value that is refused is handed to {@code onRefused} with its key and
+   * the refusal, and the others are set unless the handler throws; without a handler the refusal is thrown. A refusal that is
+   * thrown leaves the custom values as they were.
+   * <p>
+   * A refusal of the whole change (the schema permission, the schema frame that publishes it) is handed to {@code onRefused} for
+   * every key it takes, as {@link #setCustomValue} called on each entry would have refused each of them: the schema load restores
+   * every other attribute of the property and keeps these values as read (issue #11301), instead of losing the property.
+   *
+   * @param onRefused takes each refused value, or {@code null} to have the first refusal thrown
+   */
+  public void setCustomValues(final Map<String, Object> values, final BiConsumer<String, RuntimeException> onRefused) {
+    try {
+      checkForSchemaMutation();
+    } catch (final RuntimeException e) {
+      refuseAll(values.keySet(), e, onRefused);
+      return;
+    }
+    // Not for the load: a value a schema file already holds is restored as it is, whatever its nesting
+    final boolean checkNesting = !owner.getSchema().getEmbedded().isReadingFromFile();
+
+    Set<String> refused = null;
+    for (final Map.Entry<String, Object> entry : values.entrySet()) {
+      final String key = entry.getKey();
+      try {
+        checkTimeSeriesRoleNotCustomised(key, entry.getValue());
+        if (checkNesting && SchemaValueNesting.isTooDeep(entry.getValue()))
+          throw SchemaValueNesting.refusal("the custom value '" + key + "' of property '" + owner.getName() + "." + name + "'");
+      } catch (final RuntimeException e) {
+        if (onRefused == null)
+          throw e;
+        onRefused.accept(key, e);
+        if (refused == null)
+          refused = new HashSet<>();
+        refused.add(key);
+      }
+    }
+
+    final Map<String, Object> accepted;
+    if (refused == null)
+      accepted = values;
+    else {
+      accepted = new LinkedHashMap<>(values);
+      accepted.keySet().removeAll(refused);
+    }
+    if (accepted.isEmpty())
+      return;
+
+    // Unchanged values are not a schema change: answered without a recording session (under HA, a Raft round trip) for nothing
+    final Map<String, Object> current = custom;
+    boolean changed = false;
+    for (final Map.Entry<String, Object> entry : accepted.entrySet())
+      if (!Objects.equals(current.get(entry.getKey()), entry.getValue())) {
+        changed = true;
+        break;
+      }
+
+    if (changed)
+      try {
+        owner.getSchema().getEmbedded().recordFileChanges(() -> {
+          replaceCustomValues(accepted);
+          return null;
+        });
+      } catch (final RuntimeException e) {
+        refuseAll(accepted.keySet(), e, onRefused);
+        return;
+      }
+    forgetUnrestoredCustomValues(accepted.keySet());
+  }
+
+  /** Throws {@code refusal} without a handler, otherwise hands it to {@code onRefused} once per key of {@code keys}. */
+  private static void refuseAll(final Set<String> keys, final RuntimeException refusal,
+      final BiConsumer<String, RuntimeException> onRefused) {
+    if (onRefused == null)
+      throw refusal;
+    for (final String key : keys)
+      onRefused.accept(key, refusal);
+  }
+
+  /**
    * Keeps what the schema file declared for the attributes of this property that the load could not restore (issue #11301), in
    * the JSON form of {@link #toJSON()} (custom values under {@code "custom"}): they are not served, and they are written back as
    * read, so a save does not lose what the file declared, until the attribute is set again.
@@ -585,8 +735,12 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
   public JSONObject toJSON() {
     final JSONObject json = super.toJSON();
     final JSONObject unrestored = unrestoredAttributes;
-    if (unrestored != null)
+    if (unrestored != null) {
+      final boolean defaultSetAgain = json.has("default");
       for (final String key : unrestored.keySet()) {
+        if (defaultSetAgain && DEFAULT_CREATOR.equals(key))
+          // of the default not restored, not of the one set since
+          continue;
         if (CUSTOM_KEY.equals(key)) {
           final JSONObject customJSON = json.getJSONObject(CUSTOM_KEY, null);
           final JSONObject kept = unrestored.getJSONObject(CUSTOM_KEY);
@@ -596,6 +750,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
         } else if (!json.has(key))
           json.put(key, unrestored.get(key));
       }
+    }
     return json;
   }
 
@@ -609,6 +764,8 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
       return;
     final JSONObject remaining = unrestored.copy();
     remaining.remove(attribute);
+    if ("default".equals(attribute))
+      remaining.remove(DEFAULT_CREATOR);
     unrestoredAttributes = remaining.isEmpty() ? null : remaining;
     publish(() -> {
     });
@@ -621,6 +778,30 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     final JSONObject remaining = unrestored.copy();
     final JSONObject customKept = remaining.getJSONObject(CUSTOM_KEY).copy();
     customKept.remove(key);
+    if (customKept.isEmpty())
+      remaining.remove(CUSTOM_KEY);
+    else
+      remaining.put(CUSTOM_KEY, customKept);
+    unrestoredAttributes = remaining.isEmpty() ? null : remaining;
+    publish(() -> {
+    });
+  }
+
+  /** {@link #forgetUnrestoredCustomValue} for every key of {@code keys}, with one copy of the kept values and one save. */
+  private void forgetUnrestoredCustomValues(final Set<String> keys) {
+    final JSONObject unrestored = unrestoredAttributes;
+    if (unrestored == null || !unrestored.has(CUSTOM_KEY))
+      return;
+    JSONObject customKept = null;
+    for (final String key : unrestored.getJSONObject(CUSTOM_KEY).keySet())
+      if (keys.contains(key)) {
+        if (customKept == null)
+          customKept = unrestored.getJSONObject(CUSTOM_KEY).copy();
+        customKept.remove(key);
+      }
+    if (customKept == null)
+      return;
+    final JSONObject remaining = unrestored.copy();
     if (customKept.isEmpty())
       remaining.remove(CUSTOM_KEY);
     else

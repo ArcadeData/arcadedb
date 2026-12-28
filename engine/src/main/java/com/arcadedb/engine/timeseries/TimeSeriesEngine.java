@@ -18,6 +18,7 @@
  */
 package com.arcadedb.engine.timeseries;
 
+import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.timeseries.simd.TimeSeriesVectorOpsProvider;
 import com.arcadedb.exception.DatabaseOperationException;
@@ -40,8 +41,8 @@ import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -65,6 +66,8 @@ public class TimeSeriesEngine implements AutoCloseable {
   private static final long FLAT_WINDOW_PER_CEILING = 2L;
   // HOW MANY TIMES A DELETE ASKS FOR THE REPLICATION SESSION BEFORE GIVING UP: THE BACKOFF OF 20 TO 500 MS PER ATTEMPT WAITS A FEW SECONDS AT MOST
   private static final int  DELETE_SESSION_ATTEMPTS = 12;
+  // HOW LONG A SHARD THREAD WAITS FOR WORK BEFORE IT ENDS: A TYPE NOBODY USES HOLDS NO THREADS (ISSUE #15590)
+  private static final long SHARD_THREAD_IDLE_SECONDS = 60L;
 
   private final DatabaseInternal       database;
   // The name the type is published under: a rename moves the files first and changes this once it is published (issue #10749)
@@ -75,7 +78,7 @@ public class TimeSeriesEngine implements AutoCloseable {
   private final long                   compactionBucketIntervalMs;
   // Value-column kinds, resolved once so the boxed append path does not rebuild them per call.
   private final byte[]                 columnKinds;
-  private final ExecutorService        shardExecutor;
+  private final ThreadPoolExecutor     shardExecutor;
   private final AtomicLong             appendCounter = new AtomicLong();
   // Shared by every shard of this type, or null when no column is dictionary-encoded (issue #5519).
   private       TimeSeriesTagDictionary tagDictionary;
@@ -123,11 +126,20 @@ public class TimeSeriesEngine implements AutoCloseable {
     this.compactionBucketIntervalMs = compactionBucketIntervalMs;
     this.shards = new TimeSeriesShard[shardCount];
     final AtomicInteger threadCounter = new AtomicInteger(0);
-    this.shardExecutor = Executors.newFixedThreadPool(shardCount, r -> {
-      final Thread t = new Thread(r, "ArcadeDB-TS-Shard-" + typeName + "-" + threadCounter.getAndIncrement());
+    this.shardExecutor = new ThreadPoolExecutor(shardCount, shardCount, SHARD_THREAD_IDLE_SECONDS, TimeUnit.SECONDS,
+        new LinkedBlockingQueue<>(), r -> {
+      final Thread t = new Thread(() -> {
+        try {
+          r.run();
+        } finally {
+          // The thread ends, for idleness or with the pool: its contexts would stay until the next dead-thread sweep
+          DatabaseContext.INSTANCE.releaseCurrentThreadContextsIfIdle();
+        }
+      }, "ArcadeDB-TS-Shard-" + typeName + "-" + threadCounter.getAndIncrement());
       t.setDaemon(true);
       return t;
     });
+    this.shardExecutor.allowCoreThreadTimeOut(true);
 
     try {
       // One dictionary per type, resolved before the shards so every shard shares the same id space.
@@ -1366,7 +1378,9 @@ public class TimeSeriesEngine implements AutoCloseable {
    * Under HA it runs on the leader and ships, in one replication unit, the mutable pages it rewrote and the sealed bytes of every shard
    * it changed, as a compaction does. A node that is not the leader refuses at once with a {@link NeedRetryException} that is not
    * retryable on this node. A session another maintenance pass holds is waited for, a few seconds at most, then refused with a
-   * {@link NeedRetryException}: nothing was deleted by an attempt that did not run.
+   * {@link NeedRetryException}: nothing was deleted by an attempt that did not run. The sealed-file rewrite of every shard is owned
+   * before the session is opened, so a statement that has to wait for a compaction or a downsample of a shard waits with no session
+   * open, which would hold up every commit of an HA leader (issue #13344).
    * <p>
    * A shard that fails (a disk, a page conflict that outlasts its retries) stops the statement: the shards before it are done, and the
    * session ends normally and publishes them (their pages and sealed bytes), so the followers hold what this node holds; the failure is
@@ -1417,32 +1431,41 @@ public class TimeSeriesEngine implements AutoCloseable {
         failedShard[0] = -1;
         ioFailure[0] = null;
         runtimeFailure[0] = null;
-        // One session for all shards, like retention: the pages and the sealed bytes of the whole statement are one replication unit
-        ran = db.runWithCompactionReplication(() -> {
-          for (final TimeSeriesShard shard : shards) {
-            // Not thrown out of the session: the shards before this one have committed their pages into the session's buffer, and a
-            // session that ends in an exception is not published, so under HA the followers would keep samples this node deleted
-            // while the wrapper quarantined this database to resync it. The session ends normally, publishes what is done, and the
-            // failure is thrown below, once the followers hold what the leader holds.
-            try {
-              shard.runSealedRewrite(() -> deleted[0] += shard.deleteSamplesLocked(fromTs, toTs, tagFilter));
-            } catch (final IOException e) {
-              failedShard[0] = shard.getShardIndex();
-              ioFailure[0] = e;
-              break;
-            } catch (final RuntimeException e) {
-              failedShard[0] = shard.getShardIndex();
-              runtimeFailure[0] = e;
-              break;
+        // The rewrite of every shard is owned BEFORE the session is opened, and for this attempt only: a session open while the
+        // statement waits for the mutex of a shard a compaction or a downsample holds stalls every commit of an HA leader behind it
+        // (issue #13344), and the mutexes are not kept through the pause between two attempts, which would keep a compaction waiting
+        // for as long as the sessions of other passes are held
+        final int owned = ownRewriteOfEveryShard();
+        try {
+          // One session for all shards, like retention: the pages and the sealed bytes of the whole statement are one replication unit
+          ran = db.runWithCompactionReplication(() -> {
+            for (final TimeSeriesShard shard : shards) {
+              // Not thrown out of the session: the shards before this one have committed their pages into the session's buffer, and a
+              // session that ends in an exception is not published, so under HA the followers would keep samples this node deleted
+              // while the wrapper quarantined this database to resync it. The session ends normally, publishes what is done, and the
+              // failure is thrown below, once the followers hold what the leader holds.
+              try {
+                shard.runSealedRewrite(() -> deleted[0] += shard.deleteSamplesLocked(fromTs, toTs, tagFilter));
+              } catch (final IOException e) {
+                failedShard[0] = shard.getShardIndex();
+                ioFailure[0] = e;
+                break;
+              } catch (final RuntimeException e) {
+                failedShard[0] = shard.getShardIndex();
+                runtimeFailure[0] = e;
+                break;
+              }
             }
-          }
-          // Inside the session, so the schema it publishes carries the record: a follower that becomes the leader refreshes the
-          // aggregates with it. After the shards, so a delete that removed nothing leaves the aggregates alone; a shard that failed
-          // may have removed samples its count does not include
-          if (deleted[0] > 0L || failedShard[0] >= 0)
-            invalidateContinuousAggregates(fromTs, toTs);
-          return true;
-        });
+            // Inside the session, so the schema it publishes carries the record: a follower that becomes the leader refreshes the
+            // aggregates with it. After the shards, so a delete that removed nothing leaves the aggregates alone; a shard that failed
+            // may have removed samples its count does not include
+            if (deleted[0] > 0L || failedShard[0] >= 0)
+              invalidateContinuousAggregates(fromTs, toTs);
+            return true;
+          });
+        } finally {
+          releaseRewriteOfEveryShard(owned);
+        }
       }
     } catch (final InterruptedException e) {
       Thread.currentThread().interrupt();
@@ -1571,6 +1594,9 @@ public class TimeSeriesEngine implements AutoCloseable {
    */
   private void runSealedMaintenanceReplicated(final SealedMaintenance work) throws IOException {
     final DatabaseInternal db = database.getWrappedDatabaseInstance();
+    // The rewrite of every shard is owned BEFORE the session is opened (issue #13344), the order a compaction, a merge and a
+    // downsample follow: a session open while this waits for the mutex of a shard they hold stalls every commit of an HA leader
+    final int owned = ownRewriteOfEveryShard();
     try {
       db.runWithCompactionReplication(() -> {
         for (final TimeSeriesShard shard : shards) {
@@ -1592,7 +1618,63 @@ public class TimeSeriesEngine implements AutoCloseable {
     } catch (final InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new IOException("TimeSeries sealed maintenance interrupted for type " + typeName, e);
+    } finally {
+      releaseRewriteOfEveryShard(owned);
     }
+  }
+
+  /**
+   * Takes the ownership of the sealed-file rewrite of every shard, in shard order, and answers how many it took, for
+   * {@link #releaseRewriteOfEveryShard}. For the statements that rewrite all the shards inside one replication session (delete,
+   * truncate, retention): they own the shards first and open the session after, the order {@link TimeSeriesShard#compact()},
+   * {@link TimeSeriesShard#mergeSmallBlocks} and {@link TimeSeriesShard#downsample} follow (issue #13344).
+   * <p>
+   * The shard order is what makes it safe to hold several mutexes: two statements that take them all wait on the first shard the
+   * other holds and never on each other, and a compaction, a merge or a downsample holds the mutex of one shard and waits for no
+   * other mutex, so nobody holds a mutex this thread waits for while waiting for one it holds. A shard whose compaction read lock
+   * this thread holds refuses before any mutex is waited for, so a refused statement owns nothing and deletes nothing. Whatever
+   * waits for a mutex here waits with no session open, which is the point: a session in progress holds up every commit of an HA
+   * leader.
+   */
+  private int ownRewriteOfEveryShard() {
+    // Every shard says whether this thread holds its compaction read lock BEFORE the first mutex is waited for: a thread that holds
+    // the read lock of a later shard and waits for the mutex of an earlier one, which a statement owns while it waits for that read lock
+    // to be given back, would wait for it for ever. It is refused at once instead, with nothing owned and nothing deleted
+    for (final TimeSeriesShard shard : shards)
+      shard.refuseRewriteUnderCompactionReadLock();
+
+    int owned = 0;
+    try {
+      for (final TimeSeriesShard shard : shards) {
+        shard.acquireRewriteOwnership();
+        owned++;
+      }
+    } catch (final RuntimeException | Error e) {
+      releaseRewriteOfEveryShard(owned);
+      throw e;
+    }
+    return owned;
+  }
+
+  /**
+   * Runs {@code work} owning the sealed-file rewrite of every shard ({@link #ownRewriteOfEveryShard}), for a caller that rewrites or
+   * moves the files of every shard under a database lock it takes inside {@code work}: the rename of the type (issue #15037). Owned
+   * before that lock, as every rewrite of the sealed files does, so a compaction that holds a shard's mutex and waits for the database
+   * lock is waited for here, never while the lock is held.
+   */
+  public void runOwningEveryShardRewrite(final Runnable work) {
+    final int owned = ownRewriteOfEveryShard();
+    try {
+      work.run();
+    } finally {
+      releaseRewriteOfEveryShard(owned);
+    }
+  }
+
+  /** Gives back what {@link #ownRewriteOfEveryShard} took, last shard first. */
+  private void releaseRewriteOfEveryShard(final int owned) {
+    for (int s = owned - 1; s >= 0; s--)
+      shards[s].releaseRewriteOwnership();
   }
 
   @FunctionalInterface
@@ -1852,6 +1934,11 @@ public class TimeSeriesEngine implements AutoCloseable {
         LogManager.instance().log(this, Level.WARNING, "Error closing a sealed store of superseded TimeSeries engine '%s': %s", e,
             typeName, e.getMessage());
       }
+  }
+
+  /** Test hook: how long an idle shard thread lives, applied to the threads already running too. */
+  void setShardThreadIdleTimeout(final long timeout, final TimeUnit unit) {
+    shardExecutor.setKeepAliveTime(timeout, unit);
   }
 
   private void shutdownShardExecutor() {

@@ -41,6 +41,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
@@ -610,10 +612,12 @@ class CypherDetachDeleteRegressionTest {
     }
 
     // Regression: #12254
-    @Test
-    void detachDeleteAfterWithPassthroughDeletesEveryMatchedNode() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void detachDeleteAfterWithPassthroughDeletesEveryMatchedNode(final String clauseBefore) {
+      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
       createFan();
-      rowsOf("MATCH (a:V {k: 0})-[r]->(b) WITH a, b DETACH DELETE a, b");
+      rowsOf(clauseBefore + "MATCH (a:V {k: 0})-[r]->(b) WITH a, b DETACH DELETE a, b");
       assertThat(countVertices()).isZero();
     }
 
@@ -759,10 +763,12 @@ class CypherDetachDeleteRegressionTest {
      * The node deleted is bound by a node-only MATCH of a later segment, fed by the rows of the walk: it names none of the
      * variables of the relationship pattern, and its DETACH still removes the relationships the walk has not reached.
      */
-    @Test
-    void nodeOnlyMatchAfterAWithFedByTheWalkDeletesEveryNeighbour() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void nodeOnlyMatchAfterAWithFedByTheWalkDeletesEveryNeighbour(final String clauseBefore) {
+      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
       createFan();
-      rowsOf("MATCH (a:V {k: 0})-[r]->(b) WITH b MATCH (n:V) WHERE n.k = b.k DETACH DELETE n");
+      rowsOf(clauseBefore + "MATCH (a:V {k: 0})-[r]->(b) WITH b MATCH (n:V) WHERE n.k = b.k DETACH DELETE n");
       assertThat(countVertices()).isEqualTo(1);
     }
 
@@ -801,10 +807,13 @@ class CypherDetachDeleteRegressionTest {
      * for every row of the first: reading the rows first is what keeps all 50 x 50 of them (the streaming path answered 100).
      * A delete that names only the relationships of its own segment is streaming only while no earlier walk is open.
      */
-    @Test
-    void relationshipDeletedBehindAnEarlierOpenWalkKeepsEveryRow() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void relationshipDeletedBehindAnEarlierOpenWalkKeepsEveryRow(final String clauseBefore) {
+      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
       createFan(50);
-      assertThat(rowsOf("MATCH (a:V {k: 0})-[:F]->(b) WITH a MATCH (a)-[s:F]->(c) DETACH DELETE s RETURN 1 AS one")).isEqualTo(2500);
+      assertThat(rowsOf(clauseBefore + "MATCH (a:V {k: 0})-[:F]->(b) WITH a MATCH (a)-[s:F]->(c) DETACH DELETE s RETURN 1 AS one"))
+          .isEqualTo(2500);
       assertThat(countEdges()).isZero();
     }
 

@@ -25,6 +25,7 @@ import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.parser.WhereClause;
+import com.arcadedb.utility.ScanPressureReporter;
 
 import java.util.Iterator;
 import java.util.NoSuchElementException;
@@ -95,12 +96,10 @@ public class ScanWithFilterStep extends AbstractExecutionStep {
     final long begin = context.isProfiling() ? System.nanoTime() : 0;
     try {
       if (iterator == null) {
-        if (fromPage > -1)
-          iterator = ((LocalBucket) context.getDatabase().getSchema().getBucketById(bucketId)).iterator(fromPage, toPage);
-        else if (FetchFromClusterExecutionStep.ORDER_DESC == order)
-          iterator = context.getDatabase().getSchema().getBucketById(bucketId).inverseIterator();
-        else
-          iterator = context.getDatabase().getSchema().getBucketById(bucketId).iterator();
+        // The scan starts and ends at the pages the @rid bounds of the WHERE name (issue #14290)
+        iterator = RidPageRange.open(context.getDatabase().getSchema().getBucketById(bucketId),
+            RidPageRange.boundsOf(whereClause.getBaseExpression()), fromPage, toPage,
+            FetchFromClusterExecutionStep.ORDER_DESC == order, context);
       }
 
       return new ResultSet() {
@@ -189,6 +188,13 @@ public class ScanWithFilterStep extends AbstractExecutionStep {
           "Scan of bucket %d skipped %d record(s) that could not be read (corrupted or a broken multi-page chain); "
               + "the result may be incomplete, run CHECK DATABASE to investigate", bucketId, skipped);
     }
+  }
+
+  @Override
+  public void close() {
+    // A SCAN STOPPED BEFORE ITS END (A LIMIT, A FAILURE) GIVES ITS READ-AHEAD BACK TO THE POOL NOW, NOT WHEN IT IS COLLECTED
+    ScanPressureReporter.release(iterator);
+    super.close();
   }
 
   @Override

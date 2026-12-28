@@ -280,6 +280,8 @@ final class RatisInPlaceRestart {
             .setOption(startupOption)
             .build();
         ha.raftServer.start();
+        // Issue #15490: let the replay evict the closed segments the reopened log holds
+        RaftLogReplayCacheRelease.releaseClosedSegmentsLoadedOnOpen(ha.raftServer);
         if (ha.shutdownRequested) {
           // stop() may have read the old server before this one was published: close the new one here, a second close
           // from stop() is a no-op.

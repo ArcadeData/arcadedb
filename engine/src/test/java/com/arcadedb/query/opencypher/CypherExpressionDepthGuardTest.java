@@ -27,7 +27,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
-
+import java.util.concurrent.FutureTask;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -415,6 +415,23 @@ class CypherExpressionDepthGuardTest {
       // MATCH + 998 WITH + RETURN = 1000 clauses
       drain("MATCH (n:Person) " + "WITH n ".repeat(998) + "RETURN n");
       assertRejected("MATCH (n:Person) " + "WITH n ".repeat(999) + "RETURN n");
+    }
+
+    /** The longest chain the limit accepts must also run, and on a thread smaller than the 1 MB Linux gives one by default. */
+    @Test
+    void aChainOfWithAtTheClauseLimitRunsOnASmallStack() throws Exception {
+      database.getSchema().createVertexType("Person");
+      database.transaction(() -> database.newVertex("Person").save());
+      final FutureTask<Integer> task = new FutureTask<>(() -> {
+        int rows = 0;
+        try (final ResultSet rs = database.query("opencypher", "MATCH (n:Person) " + "WITH n ".repeat(998) + "RETURN n")) {
+          for (; rs.hasNext(); rs.next())
+            rows++;
+        }
+        return rows;
+      });
+      new Thread(null, task, "small-stack", 512 * 1024).start();
+      assertThat(task.get()).isEqualTo(1);
     }
 
     // Regression: #9051

@@ -21,8 +21,9 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Record;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 
 import java.util.ArrayList;
@@ -58,6 +59,7 @@ public class PCollection extends SimpleNode {
     for (final Expression exp : expressions) {
       result.add(exp.execute(currentRecord, context));
     }
+    ExpressionHeapLimit.checkLiteral(context, "list literal", result);
     return result;
   }
 
@@ -66,6 +68,7 @@ public class PCollection extends SimpleNode {
     for (final Expression exp : expressions) {
       result.add(exp.execute(currentRecord, context));
     }
+    ExpressionHeapLimit.checkLiteral(context, "list literal", result);
     return result;
   }
 
@@ -85,7 +88,7 @@ public class PCollection extends SimpleNode {
         if (exp.isAggregate(context) || exp.isEarlyCalculated(context)) {
           result.expressions.add(exp.splitForAggregation(aggregateProj, context));
         } else {
-          throw new CommandExecutionException("Cannot mix aggregate and non-aggregate operations in a collection: " + this);
+          throw new CommandSemanticException("Cannot mix aggregate and non-aggregate operations in a collection: " + this);
         }
       }
       return result;

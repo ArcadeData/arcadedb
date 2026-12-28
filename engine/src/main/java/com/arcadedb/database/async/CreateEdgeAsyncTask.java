@@ -46,7 +46,7 @@ public class CreateEdgeAsyncTask extends DatabaseAsyncAbstractTask {
 
   /**
    * @param outgoingOnly {@code true} wires only the OUT side of the edge, because the caller has the IN side connected afterwards by
-   *                     a {@link CreateIncomingEdgeAsyncTask} in the slot of the vertex the edge ends at: wiring it here too appended
+   *                     a {@link CreateIncomingEdgesAsyncTask} in the slot of the vertex the edge ends at: wiring it here too appended
    *                     the edge twice to the IN list of the destination (issue #12602). Meaningless for a unidirectional type,
    *                     which has no IN side.
    */
@@ -70,7 +70,11 @@ public class CreateEdgeAsyncTask extends DatabaseAsyncAbstractTask {
 
   protected void createEdge(final DatabaseInternal database, final Identifiable sourceVertex, final Identifiable destinationVertex,
       final boolean createdSourceVertex, final boolean createdDestinationVertex) {
+    report(newEdge(database, sourceVertex, destinationVertex), createdSourceVertex, createdDestinationVertex);
+  }
 
+  /** Creates the edge without telling the callback; {@code null} when a before-create listener vetoed it. */
+  protected Edge newEdge(final DatabaseInternal database, final Identifiable sourceVertex, final Identifiable destinationVertex) {
     final GraphEngine graphEngine = database.getGraphEngine();
     // READ INSIDE THIS WORKER'S TRANSACTION: THE VERTEX THE CALLER PASSED WAS READ ON ITS THREAD, BEFORE THE EARLIER TASKS OF THIS OPEN
     // BATCH REWROTE IT, AND ITS EDGE LIST HEAD IS NOT THE ONE THE TRANSACTION HOLDS ANY MORE (ConcurrentModificationException, WHOLE BATCH
@@ -88,6 +92,10 @@ public class CreateEdgeAsyncTask extends DatabaseAsyncAbstractTask {
           graphEngine.newOutgoingOnlyEdgeReportingVeto(source, edgeType, destination, edgeAttributes) :
           graphEngine.newEdgeReportingVeto(source, edgeType, destination, edgeAttributes);
 
+    return edge;
+  }
+
+  protected void report(final Edge edge, final boolean createdSourceVertex, final boolean createdDestinationVertex) {
     // AN EDGE A BeforeRecordCreateListener VETOED IS NOT AN ERROR AND CREATED NOTHING: NO CALLBACK, AS FOR A VETOED DOCUMENT (issue #10085)
     if (edge != null && callback != null)
       callback.call(edge, createdSourceVertex, createdDestinationVertex);

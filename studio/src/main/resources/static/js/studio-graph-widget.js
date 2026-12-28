@@ -607,14 +607,14 @@ function removeGraphElement(ele) {
 }
 
 /**
- * A RID as it can be embedded in a SQL statement, or null when it is not one.
+ * A RID as it can be embedded in a SQL statement, or null when it is not one. The one of a linked database has a third number (#15819).
  *
  * Every RID these builders receive comes from a Cytoscape node this Studio rendered from a server answer, so it
  * is already well formed - the check is here because the alternative to validating is concatenating whatever
  * reached the node data into a command, and a validated shape costs nothing on a path that runs once per click.
  */
 function sqlRid(rid) {
-  return typeof rid === "string" && /^#\d+:\d+$/.test(rid) ? rid : null;
+  return typeof rid === "string" && /^#\d+:\d+(:\d+)?$/.test(rid) ? rid : null;
 }
 
 /**
@@ -676,7 +676,7 @@ function loadNodeNeighbors(direction, rid, edgeTypes, limit) {
 
   const expansion = neighborExpansionCommand(direction, rid, edgeTypes, limit);
   if (expansion === null) {
-    globalNotify("Error", "Cannot expand '" + escapeHtml(String(rid)) + "': not a record id", "danger");
+    globalNotify("Error", "Cannot expand '" + String(rid) + "': not a record id", "danger");
     return;
   }
 
@@ -777,7 +777,7 @@ function loadNodeNeighbors(direction, rid, edgeTypes, limit) {
       updateGraphStatus(warning);
     })
     .fail(function (jqXHR, textStatus, errorThrown) {
-      globalNotify("Error", escapeHtml(jqXHR.responseText), "danger");
+      globalNotifyError(jqXHR.responseText);
     })
     .always(function (data) {
       $("#executeSpinner").hide();
@@ -841,7 +841,7 @@ function groupSelectedEdgeTypes(selected) {
 function expandNodePrompt(rid) {
   const safeRid = sqlRid(rid);
   if (safeRid === null) {
-    globalNotify("Error", "Cannot expand '" + escapeHtml(String(rid)) + "': not a record id", "danger");
+    globalNotify("Error", "Cannot expand '" + String(rid) + "': not a record id", "danger");
     return;
   }
 
@@ -886,13 +886,10 @@ function expandNodePrompt(rid) {
         // still a usable answer.
         counts[direction] = [];
         failed[direction] = true;
-        globalNotify(
-          "Error",
-          textStatus === "timeout"
-            ? "Counting the " + directionLabel(direction) + " relationships timed out"
-            : escapeHtml(jqXHR.responseText),
-          "danger"
-        );
+        if (textStatus === "timeout")
+          globalNotify("Error", "Counting the " + directionLabel(direction) + " relationships timed out", "danger");
+        else
+          globalNotifyError(jqXHR.responseText);
       })
       .always(function () {
         if (counts.out === null || counts.in === null) return;

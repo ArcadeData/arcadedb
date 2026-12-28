@@ -123,10 +123,10 @@ class PermissionsFollowSchemaChangesIT extends BaseGraphServerTest {
     withSchemaEditor(auth -> {
       final String sessionId = beginSession(auth);
       try {
+        assertThat(sessionCommand(auth, sessionId, "SELECT FROM bucket:loose_bucket")).as(this::lastResponse).isEqualTo(200);
         assertThat(sessionCommand(auth, sessionId, "ALTER TYPE Restricted BUCKET +loose_bucket"))
             .as(this::lastResponse).isEqualTo(200);
-        assertThat(sessionCommand(auth, sessionId, "INSERT INTO bucket:loose_bucket SET name = 'x'"))
-            .as(this::lastResponse).isEqualTo(403);
+        assertThat(sessionCommand(auth, sessionId, "SELECT FROM bucket:loose_bucket")).as(this::lastResponse).isEqualTo(403);
       } finally {
         endSession(auth, sessionId, "rollback");
       }
@@ -256,7 +256,8 @@ class PermissionsFollowSchemaChangesIT extends BaseGraphServerTest {
 
   /**
    * Runs {@code callback} as a user of a group with the same grants as {@link #createToken}: every access to
-   * {@code Granted}, nothing on any other type, and schema changes.
+   * {@code Granted}, nothing on any other type, and schema changes. On {@code Restricted} it also has the create grant alone,
+   * which attaching a bucket to the type asks for.
    */
   private void withSchemaEditor(final AuthCallback callback) throws Exception {
     final ServerSecurity security = getServer(0).getSecurity();
@@ -264,6 +265,7 @@ class PermissionsFollowSchemaChangesIT extends BaseGraphServerTest {
         .put("access", new JSONArray().put("updateSchema"))
         .put("types", new JSONObject()
             .put("Granted", new JSONObject().put("access", new JSONArray(ALL.split(","))))
+            .put("Restricted", new JSONObject().put("access", new JSONArray().put("createRecord")))
             .put("*", new JSONObject().put("access", new JSONArray()))));
     security.saveGroups();
     security.createUser(new JSONObject().put("name", EDITOR_USER).put("password", security.encodePassword(EDITOR_PASSWORD))

@@ -57,7 +57,12 @@ final class MongoResultHeap {
    * @param elements the number of documents the buffer holds, {@code document} included
    */
   static void add(final OperationHeapLimit heap, final long elements, final Document document) {
-    heap.add(elements, document, (int) Math.min(Integer.MAX_VALUE, binaryBytes(document)));
+    heap.add(elements, document, overheadOf(document));
+  }
+
+  /** The bytes of the binary values {@code value} holds, as the overhead the estimate of its size leaves out; at most 1 GB. */
+  static int overheadOf(final Object value) {
+    return (int) Math.min(1 << 30, binaryBytes(value));
   }
 
   /** The bytes of the binary values {@code value} holds, nested documents and arrays included. */

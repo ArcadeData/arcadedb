@@ -434,7 +434,7 @@ class VectorSearchConcurrencyTest {
       final Random random = new Random(11849);
       final LSMVectorIndex index = createIndexAndLoad(random, SMALL);
 
-      index.setAfterLiveSetReadForTest(() -> {
+      index.graphBuilder().setAfterLiveSetReadForTest(() -> {
         throw new CancellationException("build cancelled, the index is not dropped");
       });
       try {
@@ -442,7 +442,7 @@ class VectorSearchConcurrencyTest {
         assertThatThrownBy(() -> index.findNeighborsFromVector(query, 5, 64)).isInstanceOf(CancellationException.class);
         assertThat(index.isValid()).isTrue();
       } finally {
-        index.setAfterLiveSetReadForTest(null);
+        index.graphBuilder().setAfterLiveSetReadForTest(null);
       }
     }
 
@@ -458,7 +458,7 @@ class VectorSearchConcurrencyTest {
       // off to its own thread the drop interrupts that very thread, which ends the wait for the dropper below at once
       final AtomicReference<Thread> dropper = new AtomicReference<>();
       final AtomicBoolean dropped = new AtomicBoolean();
-      index.setAfterLiveSetReadForTest(() -> {
+      index.graphBuilder().setAfterLiveSetReadForTest(() -> {
         final Thread thread = new Thread(() -> {
           database.getSchema().dropIndex(indexName);
           dropped.set(true);

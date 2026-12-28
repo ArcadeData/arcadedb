@@ -46,7 +46,7 @@ import static org.assertj.core.api.Assertions.catchThrowableOfType;
  *   <li>a write in READ access mode (BEGIN or RUN with mode "r", what {@code session.executeRead} sends) is refused with
  *   {@code Neo.ClientError.Statement.AccessMode};</li>
  *   <li>{@code tx_timeout} bounds the transaction: a statement past it is stopped, and a COMMIT past it is refused with
- *   {@code Neo.ClientError.Transaction.TransactionTimedOut}, the transaction rolled back;</li>
+ *   {@code Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration} (issue #13717), the transaction rolled back;</li>
  *   <li>an index or a constraint equivalent to one under another name is a conflict on what exists, not an argument error:
  *   {@code Neo.ClientError.Schema.IndexAlreadyExists} / {@code ConstraintAlreadyExists}, as a live Neo4j 5.26 answers it
  *   (issue #13664).</li>

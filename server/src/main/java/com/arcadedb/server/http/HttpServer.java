@@ -25,6 +25,7 @@ import com.arcadedb.network.binary.SocketFactory;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ServerException;
 import com.arcadedb.server.ServerPlugin;
+import com.arcadedb.server.http.handler.BackupArchiveHandler;
 import com.arcadedb.server.http.handler.DeleteApiTokenHandler;
 import com.arcadedb.server.http.handler.DeleteGroupHandler;
 import com.arcadedb.server.http.handler.DeleteUserHandler;
@@ -143,6 +144,7 @@ public class HttpServer implements ServerPlugin {
   private final    ClusterAuthSessionResolver clusterAuthSessionResolver;
   private final    LeaderCommandForwarder leaderCommandForwarder;
   private final    WebSocketEventBus      webSocketEventBus;
+  private final    RequestOriginPolicy    requestOriginPolicy;
   private final    WebSocketInsertSessionManager  insertSessionManager;
   private final    WebSocketInsertProtocol        insertProtocol;
   private final    IdempotencyCache       idempotencyCache;
@@ -169,6 +171,7 @@ public class HttpServer implements ServerPlugin {
 
   public HttpServer(final ArcadeDBServer server) {
     this.server = server;
+    this.requestOriginPolicy = new RequestOriginPolicy(server.getConfiguration());
     this.sessionManager = new HttpSessionManager(
         server.getConfiguration().getValueAsInteger(GlobalConfiguration.SERVER_HTTP_SESSION_EXPIRE_TIMEOUT) * 1_000L);
     this.authSessionManager = new HttpAuthSessionManager(
@@ -379,7 +382,7 @@ public class HttpServer implements ServerPlugin {
   private PathHandler setupRoutes() {
     // A path that matches no prefix at all is answered with the same envelope as a route that refuses the request:
     // the error field and the correlation and replay-protection headers (issue #12410)
-    final PluginPathHandler routes = new PluginPathHandler(new NotFoundRouteHandler());
+    final PluginPathHandler routes = new PluginPathHandler(new NotFoundRouteHandler(), requestOriginPolicy);
     final RouteRecordingRoutingHandler basicRoutes = new RouteRecordingRoutingHandler();
 
     // Shared with the GET registrations below (issue #8133): container healthchecks such as
@@ -390,6 +393,8 @@ public class HttpServer implements ServerPlugin {
     // match what GET would have returned.
     final GetReadyHandler readyHandler = new GetReadyHandler(this);
     final GetHealthHandler healthHandler = new GetHealthHandler(this);
+
+    final BackupArchiveHandler backupArchiveHandler = new BackupArchiveHandler(this);
 
     routes.addPrefixPath("/ws", new WebSocketConnectionHandler(this, webSocketEventBus));
     routes.addPrefixPath("/api/v1", basicRoutes
@@ -425,6 +430,8 @@ public class HttpServer implements ServerPlugin {
         .post("/server/users", new PostUserHandler(this))
         .put("/server/users", new PutUserHandler(this))
         .delete("/server/users", new DeleteUserHandler(this))
+        .get("/server/backups/{database}/{archive}", backupArchiveHandler)
+        .delete("/server/backups/{database}/{archive}", backupArchiveHandler)
         .get("/server/support", new SupportHandler(this, SupportHandler.Action.STATUS))
         .post("/server/support/register", new SupportHandler(this, SupportHandler.Action.REGISTER))
         .delete("/server/support/register", new SupportHandler(this, SupportHandler.Action.UNREGISTER))
@@ -765,6 +772,10 @@ public class HttpServer implements ServerPlugin {
     }
 
     return new int[] { portFrom, portTo };
+  }
+
+  public RequestOriginPolicy getRequestOriginPolicy() {
+    return requestOriginPolicy;
   }
 
   public HttpSessionManager getSessionManager() {

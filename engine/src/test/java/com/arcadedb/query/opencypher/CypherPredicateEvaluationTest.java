@@ -31,10 +31,15 @@ import com.arcadedb.function.sql.SQLFunctionAbstract;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
+import com.arcadedb.query.opencypher.ast.CorrelatedSubqueryRewriter;
 import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
+import com.arcadedb.schema.VertexType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -1013,6 +1018,605 @@ class CypherPredicateEvaluationTest {
       calls.set(0);
       assertThat(count("UNWIND range(1, 100) AS j MATCH (a {k: " + CALL + "(j % 10)}) RETURN count(a) AS n")).isEqualTo(100L);
       assertThat(calls.get()).isEqualTo(100);
+    }
+  }
+
+  /** A parenthesized true/false/null literal in WHERE is not a node pattern. */
+  @Nested
+  class ParenthesizedBooleanLiteral extends TestHelper {
+    // Regression: #8994
+    @Test
+    void parenthesizedBooleanLiteralInWhere() {
+      database.transaction(() -> database.command("opencypher", "CREATE (:N {id: 1}), (:N {id: 2}), (:N {id: 3})"));
+      assertThat(column("WITH 1 AS x WHERE (true) RETURN x", "x")).containsExactly(1L);
+      assertThat(column("WITH 1 AS x WHERE NOT (true) RETURN x", "x")).isEmpty();
+      assertThat(column("WITH 1 AS x WHERE NOT (false) RETURN x", "x")).containsExactly(1L);
+      assertThat(column("MATCH (n:N) WITH n WHERE n.id > 1 AND (true) RETURN n.id AS id ORDER BY id", "id")).containsExactly(2, 3);
+      assertThat(column("MATCH (n:N) WHERE n.id > 1 AND (true) RETURN n.id AS id ORDER BY id", "id")).containsExactly(2, 3);
+      assertThat(column("MATCH (n:N) WHERE (n.id = 1) OR (false) RETURN n.id AS id ORDER BY id", "id")).containsExactly(1);
+      assertThat(column("MATCH (n:N) WHERE (null) RETURN n.id AS id", "id")).isEmpty();
+      assertThat(column("MATCH (n:N) WHERE (TRUE) RETURN n.id AS id ORDER BY id", "id")).containsExactly(1, 2, 3);
+      assertThat(column("MATCH (n:N) WHERE (Null) RETURN n.id AS id", "id")).isEmpty();
+    }
+
+    // Regression: #8994
+    @Test
+    void backtickQuotedKeywordIsAVariableNotALiteral() {
+      // (`true`) is the node pattern of a variable named true, so it is refused as a predicate just like (n)
+      assertThatThrownBy(() -> column("MATCH (`true`) WHERE (`true`) RETURN 1 AS v", "v")).isInstanceOf(CommandParsingException.class);
+    }
+
+    // Regression: #8994
+    @Test
+    void parenthesizedVariableStartingWithKeywordIsStillAPattern() {
+      assertThatThrownBy(() -> column("MATCH (trueish) WHERE (trueish) RETURN trueish", "trueish"))
+          .isInstanceOf(CommandParsingException.class);
+    }
+
+    private List<Object> column(final String query, final String column, final Object... params) {
+      final List<Object> out = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query, params)) {
+        while (rs.hasNext()) {
+          final Result r = rs.next();
+          out.add(r.getProperty(column));
+        }
+      }
+      return out;
+    }
+  }
+
+  // Regression: #14169
+  /**
+   * Issue #14169: a pattern predicate that names a bound relationship variable and is not answered by the one-hop edge walk (it has
+   * more than one hop, or does not start at a bound node) failed with VariableTypeConflict when it was evaluated: it was run as a
+   * text query that pins every outer variable with a node pattern. It now runs from the pattern itself, with the row as a seed, as
+   * the EXISTS { } it stands for does. Expected answers are Neo4j 5.26's.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class PatternPredicateBoundRelationship extends TestHelper {
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> database.command("opencypher",
+          "CREATE (:P {id: 1})-[:R {w: 1}]->(:P {id: 2})-[:R {w: 2}]->(:P {id: 3}), (:P {id: 4})"));
+    }
+
+    @Test
+    void aPredicateStartingAtAnAnonymousNodeMatchesTheBoundRelationship() {
+      assertThat(ids("MATCH (a:P)-[r:R]->(b:P) WHERE ()-[r]->() RETURN a.id AS v ORDER BY v")).containsExactly(1L, 2L);
+      assertThat(ids("MATCH (a:P)-[r:R]->(b:P) WHERE NOT ()-[r]->() RETURN a.id AS v ORDER BY v")).isEmpty();
+      assertThat(ids("MATCH (a:P)-[r:R]->(b:P) WHERE ()<-[r]-() RETURN a.id AS v ORDER BY v")).containsExactly(1L, 2L);
+      assertThat(ids("MATCH (a:P)-[r:R]->(b:P) WHERE ()-[r]-() RETURN a.id AS v ORDER BY v")).containsExactly(1L, 2L);
+      assertThat(ids("MATCH (a:P)-[r:R]->(b:P) WHERE ()-[r:R]->() RETURN a.id AS v ORDER BY v")).containsExactly(1L, 2L);
+      assertThat(ids("MATCH (a:P)-[r:R]->(b:P) WHERE ()-[r:R {w: 1}]->() RETURN a.id AS v ORDER BY v")).containsExactly(1L);
+      assertThat(ids("MATCH (a:P)-[r:R]->(b:P) WHERE (:P)-[r]->() RETURN a.id AS v ORDER BY v")).containsExactly(1L, 2L);
+      assertThat(ids("MATCH (a:P)-[r:R]->(b:P) WHERE ()-[r]->(b) RETURN a.id AS v ORDER BY v")).containsExactly(1L, 2L);
+      assertThat(ids("MATCH (a:P)-[r:R]->(b:P) WHERE ()-[r]->() AND a.id = 1 RETURN a.id AS v ORDER BY v")).containsExactly(1L);
+      // the relationship is the bound one: its other endpoint is not just any node
+      assertThat(ids("MATCH (a:P)-[r:R]->(b:P) WHERE ()-[r]->(a) RETURN a.id AS v ORDER BY v")).isEmpty();
+    }
+
+    @Test
+    void aMultiHopPredicateMatchesTheBoundRelationship() {
+      assertThat(ids("MATCH (a:P)-[r:R]->(b:P) WHERE (a)-[r]->(b)-[]->(:P) RETURN a.id AS v ORDER BY v")).containsExactly(1L);
+      assertThat(ids("MATCH (a:P)-[r:R]->(b:P) WHERE NOT (a)-[r]->(b)-->() RETURN a.id AS v ORDER BY v")).containsExactly(2L);
+    }
+
+    @Test
+    void theOtherPositionsOfAPatternPredicateMatchTheBoundRelationship() {
+      try (final ResultSet rs = database.query("opencypher",
+          "MATCH (a:P)-[r:R]->(b:P) RETURN a.id AS id, CASE WHEN ()-[r]->() THEN 1 ELSE 0 END AS f ORDER BY id")) {
+        assertThat(rs.stream().map(row -> List.of(row.<Number>getProperty("id").longValue(), row.<Number>getProperty("f").longValue())).toList())
+            .containsExactly(List.of(1L, 1L), List.of(2L, 1L));
+      }
+      assertThat(ids("MATCH (a:P)-[r:R]->(b:P) WITH r, a WHERE ()-[r]->() RETURN a.id AS v ORDER BY v")).containsExactly(1L, 2L);
+    }
+
+    @Test
+    void aPredicateOverNodesOnlyStillAnswersAsBefore() {
+      assertThat(ids("MATCH (n:P) WHERE ()-[:R]->(n) RETURN n.id AS v ORDER BY v")).containsExactly(2L, 3L);
+      assertThat(ids("MATCH (n:P) WHERE (n)-[:R]->()-[:R]->() RETURN n.id AS v ORDER BY v")).containsExactly(1L);
+      assertThat(ids("MATCH (n:P) WHERE NOT ()-[:R]->(n) RETURN n.id AS v ORDER BY v")).containsExactly(1L, 4L);
+      assertThat(ids("MATCH (n:P) WHERE ()-[:R {w: 2}]->(n) RETURN n.id AS v ORDER BY v")).containsExactly(3L);
+    }
+
+    private List<Long> ids(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query, Map.of())) {
+        return rs.stream().map(row -> row.<Number>getProperty("v").longValue()).toList();
+      }
+    }
+  }
+
+  // Regression: #13967 (#13930, #13931, #13932)
+  /**
+   * Issue #13967: a name that is in scope inside a pattern predicate or a pattern comprehension refers to the outer binding, and
+   * the answer does not depend on what an unrelated outer variable is called.
+   * <ul>
+   * <li>#13930: a relationship variable bound to one edge was not compared with the edge walked, so the pattern matched every
+   * edge of the right shape, and the comprehension rebound the variable to the walked edge (also when it was bound to null)</li>
+   * <li>#13931: an outer relationship whose name occurred in the text of the pattern (a property key, a type, a word of a string)
+   * was pinned as a node, so the predicate was false for every row</li>
+   * <li>#13932: an outer name that needs backticks was spliced bare into the text the predicate was run as, a syntax error</li>
+   * </ul>
+   * Expected answers are Neo4j's.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class PatternOuterBindings extends TestHelper {
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> {
+        database.command("opencypher", "CREATE (:P {n: 'A'})-[:K {w: 1}]->(:P {n: 'B'})");
+        database.command("opencypher", "CREATE (:P {n: 'C'})-[:K {w: 2}]->(:P {n: 'D'})");
+        database.command("opencypher",
+            "CREATE (:Q {n: 'A'})-[:J {w: 1}]->(:Q {n: 'B'})-[:J {w: 3}]->(:Q {n: 'E'})-[:J {w: 5}]->(:Q {n: 'F'})");
+      });
+    }
+
+    private static final String BOUND = "MATCH ()-[r:K {w: 1}]->() WITH r MATCH (x:P) ";
+    private static final String NULL  = "OPTIONAL MATCH (:P {n: 'A'})-[r:Nope]->() WITH r MATCH (x:P) ";
+
+    @Test
+    void aBoundRelationshipIsTheOnlyEdgeEveryFormOfThePatternAccepts() {
+      assertThat(names(BOUND + "WHERE (x)-[r]->() RETURN x.n AS v ORDER BY v")).containsExactly("A");
+      assertThat(names(BOUND + "WHERE exists((x)-[r]->()) RETURN x.n AS v ORDER BY v")).containsExactly("A");
+      assertThat(names(BOUND + "WHERE EXISTS { (x)-[r]->() } RETURN x.n AS v ORDER BY v")).containsExactly("A");
+      assertThat(names(BOUND + "WHERE NOT (x)-[r]->() RETURN x.n AS v ORDER BY v")).containsExactly("B", "C", "D");
+      assertThat(names(BOUND + "WHERE size([(x)-[r]->(y) | y]) > 0 RETURN x.n AS v ORDER BY v")).containsExactly("A");
+      assertThat(names(BOUND + "WHERE size([(x)-[r]->() | 1]) > 0 RETURN x.n AS v ORDER BY v")).containsExactly("A");
+      assertThat(names(BOUND + "WHERE count { (x)-[r]->() } > 0 RETURN x.n AS v ORDER BY v")).containsExactly("A");
+    }
+
+    @Test
+    void aBoundRelationshipIsHonouredInEveryDirectionAndWithItsOwnConstraints() {
+      assertThat(names(BOUND + "WHERE (x)<-[r]-() RETURN x.n AS v ORDER BY v")).containsExactly("B");
+      assertThat(names(BOUND + "WHERE (x)-[r]-() RETURN x.n AS v ORDER BY v")).containsExactly("A", "B");
+      assertThat(names(BOUND + "WHERE (x)-[r:K]->() RETURN x.n AS v ORDER BY v")).containsExactly("A");
+      assertThat(names(BOUND + "WHERE (x)-[r {w: 1}]->() RETURN x.n AS v ORDER BY v")).containsExactly("A");
+      assertThat(names(BOUND + "WHERE (x)-[r {w: 2}]->() RETURN x.n AS v ORDER BY v")).isEmpty();
+      assertThat(names(BOUND + "WHERE (x)-[r:J]->() RETURN x.n AS v ORDER BY v")).isEmpty();
+      assertThat(names(BOUND + "WHERE (x)-[r]->(:P {n: 'B'}) RETURN x.n AS v ORDER BY v")).containsExactly("A");
+      assertThat(names(BOUND + "WHERE (x)-[r]->(:P {n: 'D'}) RETURN x.n AS v ORDER BY v")).isEmpty();
+      assertThat(names(BOUND + ", (y:P) WHERE (x)-[r]->(y) RETURN x.n + y.n AS v ORDER BY v")).containsExactly("AB");
+      assertThat(names(BOUND + ", (y:P) WHERE (y)<-[r]-(x) RETURN x.n + y.n AS v ORDER BY v")).containsExactly("AB");
+      // the same clause chain, with no WITH between the two
+      assertThat(names("MATCH (:P {n: 'A'})-[r]->() MATCH (x:P) WHERE (x)-[r]->() RETURN x.n AS v ORDER BY v")).containsExactly("A");
+    }
+
+    @Test
+    void aComprehensionKeepsTheBoundRelationship() {
+      assertThat(lists(BOUND + "RETURN x.n AS k, [(x)-[r]->(y) | r.w] AS v ORDER BY k"))
+          .containsExactly(List.of(1), List.of(), List.of(), List.of());
+      assertThat(lists(BOUND + "RETURN x.n AS k, [(x)<-[r]-(y) | y.n] AS v ORDER BY k"))
+          .containsExactly(List.of(), List.of("A"), List.of(), List.of());
+      assertThat(lists(BOUND + "RETURN x.n AS k, [(x)-[r]-(y) | y.n] AS v ORDER BY k"))
+          .containsExactly(List.of("B"), List.of("A"), List.of(), List.of());
+      assertThat(lists(BOUND + "RETURN x.n AS k, [(x)-[r {w: 2}]->(y) | y.n] AS v ORDER BY k"))
+          .containsExactly(List.of(), List.of(), List.of(), List.of());
+      assertThat(lists(BOUND + "RETURN x.n AS k, [p = (x)-[r]->(y) | length(p)] AS v ORDER BY k"))
+          .containsExactly(List.of(1L), List.of(), List.of(), List.of());
+      // an uncorrelated start walks every candidate, and still takes the bound edge only
+      assertThat(lists("MATCH ()-[r:K {w: 1}]->() RETURN 1 AS k, [(s:P)-[r]->(y) | s.n + y.n] AS v")).containsExactly(List.of("AB"));
+    }
+
+    @Test
+    void aRelationshipBoundToNullMatchesNothing() {
+      assertThat(names(NULL + "WHERE (x)-[r]->() RETURN x.n AS v ORDER BY v")).isEmpty();
+      assertThat(names(NULL + "WHERE exists((x)-[r]->()) RETURN x.n AS v ORDER BY v")).isEmpty();
+      assertThat(names(NULL + "WHERE EXISTS { (x)-[r]->() } RETURN x.n AS v ORDER BY v")).isEmpty();
+      assertThat(names(NULL + "WHERE NOT (x)-[r]->() RETURN x.n AS v ORDER BY v")).containsExactly("A", "B", "C", "D");
+      assertThat(lists(NULL + "RETURN x.n AS k, [(x)-[r]->(y) | y.n] AS v ORDER BY k"))
+          .containsExactly(List.of(), List.of(), List.of(), List.of());
+      assertThat(lists(NULL + "RETURN x.n AS k, [(x)-[r]-(y) | y.n] AS v ORDER BY k"))
+          .containsExactly(List.of(), List.of(), List.of(), List.of());
+    }
+
+    @Test
+    void aFreshRelationshipNameStillMatchesEveryEdge() {
+      assertThat(lists(BOUND + "RETURN x.n AS k, [(x)-[s]->(y) | s.w] AS v ORDER BY k"))
+          .containsExactly(List.of(1), List.of(), List.of(2), List.of());
+      assertThat(names(BOUND + "WHERE (x)-->() RETURN x.n AS v ORDER BY v")).containsExactly("A", "C");
+      assertThat(names(BOUND + "WHERE EXISTS { (x)-[s]->() } RETURN x.n AS v ORDER BY v")).containsExactly("A", "C");
+    }
+
+    @Test
+    void theNameOfAnUnrelatedOuterRelationshipDoesNotChangeThePredicate() {
+      // an unused name, a property key of the pattern, its relationship types, a label, a word of a string literal, quoted names
+      for (final String name : List.of("e", "w", "K", "J", "P", "A", "n", "`a b`", "`a-b`", "`a.b`", "`a``b`", "`w v`")) {
+        final String outer = "MATCH ()-[" + name + ":K {w: 2}]->() WITH " + name + " ";
+        assertThat(names(outer + "MATCH (y:P) WHERE ()-[:K {w: 1}]->(y) RETURN y.n AS v ORDER BY v")).as(name).containsExactly("B");
+        assertThat(names(outer + "MATCH (y:P) WHERE NOT ()-[:K {w: 1}]->(y) RETURN y.n AS v ORDER BY v")).as(name)
+            .containsExactly("A", "C", "D");
+        assertThat(names(outer + "MATCH (y:P) WHERE ()-[:K]->(y) RETURN y.n AS v ORDER BY v")).as(name).containsExactly("B", "D");
+        assertThat(names(outer + "MATCH (y:P) WHERE (:P {n: 'A'})-[:K]->(y) RETURN y.n AS v ORDER BY v")).as(name).containsExactly("B");
+        assertThat(names(outer + "MATCH (x:Q) WHERE (x)-[:J {w: 1}]->()-[:J]->() RETURN x.n AS v ORDER BY v")).as(name)
+            .containsExactly("A");
+        assertThat(names(outer + "MATCH (x:Q) WHERE NOT (x)-[:J {w: 1}]->()-[:J]->() RETURN x.n AS v ORDER BY v")).as(name)
+            .containsExactly("B", "E", "F");
+        // with no WITH: the relationship variable of the MATCH itself
+        assertThat(names("MATCH (a:Q)-[" + name + ":J]->(b) WHERE NOT (b)-[:J {w: 3}]->()-[:J]->() RETURN a.n AS v, " + name
+            + ".w AS ww ORDER BY v")).as(name).containsExactly("B", "E");
+      }
+    }
+
+    @Test
+    void anOuterNameThatNeedsBackticksIsReadByThePredicate() {
+      for (final String name : List.of("y", "`y z`", "`y-z`", "`y.z`", "`y``z`")) {
+        assertThat(names("MATCH (" + name + ":P) WHERE ()-[:K]->(" + name + ") RETURN " + name + ".n AS v ORDER BY v")).as(name)
+            .containsExactly("B", "D");
+        assertThat(names("MATCH (" + name + ":P) WHERE (:P)-[:K]->(" + name + ") RETURN " + name + ".n AS v ORDER BY v")).as(name)
+            .containsExactly("B", "D");
+        assertThat(names("MATCH (" + name + ":Q) WHERE (" + name + ")-[:J]->()-[:J]->() RETURN " + name + ".n AS v ORDER BY v"))
+            .as(name).containsExactly("A", "B");
+        assertThat(names("WITH 1 AS " + name + " MATCH (a:Q) WHERE (a)-[:J {w: " + name + "}]->()-[:J]->() RETURN a.n AS v"))
+            .as(name).containsExactly("A");
+        assertThat(names("WITH 1 AS " + name + " MATCH (a:P) WHERE ()-[:K {w: " + name + "}]->(a) RETURN a.n AS v")).as(name)
+            .containsExactly("B");
+      }
+    }
+
+    /**
+     * The text correlation a subquery body with no parsed form still takes: a spliced name is quoted when it needs to be, a
+     * parameter is never named after a variable, and a relationship comes into scope as a value, never as a node pattern.
+     */
+    @Test
+    void theTextCorrelationQuotesNamesAndKeepsARelationshipARelationship() {
+      final Identifiable a = single("MATCH (x:P {n: 'A'}) RETURN x AS v");
+      final Identifiable b = single("MATCH (x:P {n: 'B'}) RETURN x AS v");
+      final Identifiable heavy = single("MATCH ()-[r:K {w: 2}]->() RETURN r AS v");
+      final Identifiable light = single("MATCH ()-[r:K {w: 1}]->() RETURN r AS v");
+
+      // a node under a name that needs backticks, one of them a backtick
+      for (final String name : List.of("x", "x y", "x`y")) {
+        final String quoted = "`" + name.replace("`", "``") + "`";
+        final String body = "MATCH (" + quoted + ")-[:K]->(t) RETURN t.n AS v";
+        assertThat(correlated(body, name, a)).as(name).containsExactly("B");
+        assertThat(correlated(body, name, b)).as(name).isEmpty();
+      }
+      // a scalar under such a name
+      assertThat(correlated("MATCH (s:P)-[:K {w: `w v`}]->() RETURN s.n AS v", "w v", 2)).containsExactly("C");
+      // a relationship whose name is only a property key, a type or a word of a string in the body
+      assertThat(correlated("MATCH (:P)-[:K {w: 1}]->(t) RETURN t.n AS v", "w", heavy)).containsExactly("B");
+      assertThat(correlated("MATCH (:P {n: 'A'})-[:K]->(t) RETURN t.n AS v", "K", heavy)).containsExactly("B");
+      assertThat(correlated("MATCH (:P {n: 'A'})-[:K]->(t) RETURN t.n AS v", "A", heavy)).containsExactly("B");
+      // a relationship the body reuses as a relationship
+      assertThat(correlated("MATCH (s:P)-[r]->() RETURN s.n AS v", "r", light)).containsExactly("A");
+      assertThat(correlated("MATCH (s:P)-[`r s`]->() RETURN s.n AS v", "r s", heavy)).containsExactly("C");
+    }
+
+    /** A generated parameter never takes the name of one the caller passes: the body reads the caller's value. */
+    @Test
+    void theTextCorrelationLeavesTheParametersOfTheCallerAlone() {
+      final ResultInternal row = new ResultInternal();
+      row.setProperty("x", 1);
+      final Map<String, Object> params = CorrelatedSubqueryRewriter.newParams(null);
+      params.put("__exists_0", 2);
+      final String rewritten = CorrelatedSubqueryRewriter.correlate("WITH x WHERE x = $__exists_0 RETURN 1 AS v", row, "__exists_", params,
+          (patterns, text) -> text);
+      assertThat(params).containsEntry("__exists_0", 2).containsEntry("__exists_1", 1);
+      try (final ResultSet rs = database.query("opencypher", rewritten, params)) {
+        assertThat(rs.hasNext()).isFalse();
+      }
+    }
+
+    /** The inline WHERE of a node filters it wherever the predicate starts from, and so does a label only the statement's run knows. */
+    @Test
+    void anInlineWhereOrADynamicLabelOfANodeFiltersThePredicate() {
+      for (final String pattern : List.of("(WHERE x.n = 'B')-[:K]->(x)", "(:P WHERE x.n = 'B')-[:K]->(x)", "(x)<-[:K]-(WHERE x.n = 'B')",
+          "(:$('P') WHERE x.n = 'B')-[:K]->(x)", "()-[:K]->(x WHERE x.n = 'B')"))
+        assertThat(names("MATCH (x:P) WHERE " + pattern + " RETURN x.n AS v ORDER BY v")).as(pattern).containsExactly("B");
+      for (final String pattern : List.of("(WHERE false)-[:K]->(x)", "(:$('Q'))-[:K]->(x)", "(:$('Q'))-[:K]->(x:P)", "(x)<-[:K]-(:$('Q'))",
+          "()-[:K]->(x WHERE x.n = 'Z')"))
+        assertThat(names("MATCH (x:P) WHERE " + pattern + " RETURN x.n AS v ORDER BY v")).as(pattern).isEmpty();
+      assertThat(names("MATCH (x:P) WHERE (:$('P'))-[:K]->(x) RETURN x.n AS v ORDER BY v")).containsExactly("B", "D");
+      assertThat(names("MATCH (x:Q) WHERE (:Q WHERE x.n = 'E')-[:J]->()-[:J]->(x) RETURN x.n AS v ORDER BY v")).containsExactly("E");
+      assertThat(names("MATCH (x:Q) WHERE (x)-[:J]->(WHERE x.n = 'A')-[:J]->() RETURN x.n AS v ORDER BY v")).containsExactly("A");
+      // a relationship the row binds takes the same path
+      assertThat(names(BOUND + "WHERE (x WHERE x.n = 'C')-[r]->() RETURN x.n AS v ORDER BY v")).isEmpty();
+      assertThat(names(BOUND + "WHERE (x)-[r]->(:$('Q')) RETURN x.n AS v ORDER BY v")).isEmpty();
+    }
+
+    /** Two lightweight edges between the same vertices have one RID and are two relationships: the hop takes the bound one only. */
+    @Test
+    void aComprehensionTellsTheBoundLightweightEdgeFromItsTwin() {
+      database.command("sql", "CREATE EDGE TYPE LT LIGHTWEIGHT");
+      for (int i = 0; i < 2; i++)
+        database.transaction(() -> database.command("opencypher", "MATCH (a:P {n: 'A'}), (b:P {n: 'B'}) CREATE (a)-[:LT]->(b)"));
+      assertThat(lists("MATCH (:P {n: 'A'})-[r:LT]->() WITH r MATCH (x:P {n: 'A'}) RETURN 1 AS k, [(x)-[r]->(y) | y.n] AS v"))
+          .containsExactly(List.of("B"), List.of("B"));
+    }
+
+    private List<String> correlated(final String body, final String name, final Object value) {
+      final ResultInternal row = new ResultInternal();
+      row.setProperty(name, value);
+      final Map<String, Object> params = CorrelatedSubqueryRewriter.newParams(null);
+      final String rewritten = CorrelatedSubqueryRewriter.correlate(body, row, "__exists_", params, (patterns, text) -> text);
+      try (final ResultSet rs = database.query("opencypher", rewritten, params)) {
+        return rs.stream().map(r -> r.<String>getProperty("v")).sorted().toList();
+      }
+    }
+
+    private Identifiable single(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query, Map.of())) {
+        return rs.next().<Identifiable>getProperty("v");
+      }
+    }
+
+    private List<String> names(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query, Map.of())) {
+        return rs.stream().map(row -> row.<String>getProperty("v")).toList();
+      }
+    }
+
+    private List<List<Object>> lists(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query, Map.of())) {
+        return rs.stream().map(row -> row.<List<Object>>getProperty("v")).toList();
+      }
+    }
+  }
+
+  // Regression: #15432
+  /**
+   * Issue #15432: a conjunct of the WHERE that is never true - the literal {@code false}, a {@code null}, a comparison of
+   * literals that fails - was kept as a filter above the whole join of two independent MATCH clauses, and the filter pulled
+   * the Cartesian product to its end before it could answer the empty result: every row of every scan was read, and the
+   * subquery expressions of the other MATCH were evaluated once per candidate row.
+   * <p>
+   * The work is asserted, not only the empty answer: {@code readRecord} of the database statistics counts the records the
+   * query read, and a statement that cannot match must read none. The statements that look like it but can match are
+   * checked to still answer their rows.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class ConstantFalsePredicate extends TestHelper {
+    private static final int SESSIONS  = 120;
+    private static final int RESOURCES = 40;
+
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> {
+        final VertexType session = database.getSchema().createVertexType("Session");
+        session.createProperty("state", Type.INTEGER);
+        session.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "state");
+        database.getSchema().createVertexType("Resource");
+        database.getSchema().createEdgeType("CONNECTS");
+        database.getSchema().createEdgeType("BELONGS");
+
+        final List<MutableVertex> resources = new ArrayList<>();
+        for (int i = 0; i < RESOURCES; i++)
+          resources.add(database.newVertex("Resource").set("id", i).save());
+
+        for (int i = 0; i < SESSIONS; i++) {
+          final MutableVertex s = database.newVertex("Session").set("id", i).set("state", i % 10).save();
+          s.newEdge("CONNECTS", resources.get(i % RESOURCES)).save();
+          resources.get(i % RESOURCES).newEdge("BELONGS", s).save();
+        }
+      });
+    }
+
+    /** The two independent MATCH clauses of the report, the second one carrying nested EXISTS and COUNT subqueries. */
+    private static final String EXPENSIVE_SECOND_MATCH = """
+        MATCH (w:Session)
+        WHERE EXISTS {
+          MATCH (w:Session)-[:CONNECTS]->(e1:Resource)
+          WHERE EXISTS {
+            MATCH (w:Session)-[:CONNECTS]->(e2:Resource)-[:BELONGS]->(e3:Session)
+            WHERE (COUNT { MATCH (e3:Session) WHERE (e3.id = -1) } = 0)
+          }
+        }
+        RETURN 0 AS c""";
+
+    @Test
+    void twoMatchesWithFalseReadNothing() {
+      assertReadsNothing("MATCH (a:Session) WHERE false MATCH (w:Session) WHERE (w.state < 5) RETURN 0 AS c");
+    }
+
+    @Test
+    void twoMatchesWithFalseDoNotEvaluateTheSubqueriesOfTheOtherMatch() {
+      assertReadsNothing("MATCH (a:Session) WHERE false\n" + EXPENSIVE_SECOND_MATCH);
+    }
+
+    @Test
+    void falseWrittenInTheSecondMatchReadsNothing() {
+      assertReadsNothing("MATCH (a:Session) MATCH (w:Session) WHERE false RETURN 0 AS c");
+    }
+
+    @Test
+    void singleMatchWithFalseReadsNothing() {
+      assertReadsNothing("MATCH (a:Session) WHERE false RETURN a");
+    }
+
+    @Test
+    void falseAmongOtherConjunctsReadsNothing() {
+      assertReadsNothing("MATCH (a:Session) WHERE a.state > 1 AND false MATCH (w:Session) RETURN 0 AS c");
+      assertReadsNothing("MATCH (a:Session) WHERE false AND a.state > 1 MATCH (w:Session) RETURN 0 AS c");
+    }
+
+    @Test
+    void relationshipPatternWithFalseReadsNothing() {
+      assertReadsNothing("MATCH (a:Session)-[:CONNECTS]->(r:Resource) WHERE false RETURN a");
+      assertReadsNothing("MATCH (a:Session)-[:CONNECTS]->(r:Resource) MATCH (w:Session) WHERE false RETURN 0 AS c");
+    }
+
+    @Test
+    void literalsThatAreNeverTrueReadNothing() {
+      assertReadsNothing("MATCH (a:Session) WHERE null MATCH (w:Session) RETURN 0 AS c");
+      assertReadsNothing("MATCH (a:Session) WHERE 1 = 2 MATCH (w:Session) RETURN 0 AS c");
+      assertReadsNothing("MATCH (a:Session) WHERE NOT true MATCH (w:Session) RETURN 0 AS c");
+      assertReadsNothing("MATCH (a:Session) WHERE 1 < 0 OR 2 < 1 MATCH (w:Session) RETURN 0 AS c");
+      assertReadsNothing("MATCH (a:Session) WHERE toLower('A') = 'b' MATCH (w:Session) RETURN 0 AS c");
+    }
+
+    @Test
+    void parameterThatIsFalseReadsNothingAndTheSamePlanAnswersTheTrueOne() {
+      final String query = "MATCH (a:Session) WHERE $on MATCH (w:Session) WHERE w.id < 3 RETURN count(*) AS c";
+
+      final long before = readRecords();
+      assertThat(count(query, Map.of("on", false))).isZero();
+      assertThat(readRecords() - before).as("records read for a parameter that is false").isZero();
+
+      // The plan is cached by the text of the statement: the next value of the parameter must be answered on its own
+      assertThat(count(query, Map.of("on", true))).isEqualTo((long) SESSIONS * 3);
+      assertThat(count(query, Map.of("on", false))).isZero();
+      assertThat(count(query, Map.of("on", true))).isEqualTo((long) SESSIONS * 3);
+    }
+
+    @Test
+    void aParameterThatIsNotABooleanIsDecidedAsItIsForEveryRow() {
+      // The predicate that reads no row takes the truth rule of the one that does: a text or a number is a type error, a list is true
+      // when it holds an item, so deciding it once changes neither the error nor the answer
+      for (final Object value : new Object[] { "a", 1 }) {
+        assertThatThrownBy(() -> count("MATCH (a:Session) WHERE $p MATCH (w:Session) RETURN count(*) AS c", Map.of("p", value)))
+            .as("row independent, " + value).isInstanceOf(TypeMismatchException.class).hasMessageContaining("expected Boolean");
+        assertThatThrownBy(() -> count("MATCH (a:Session) WHERE $p AND a.id >= 0 MATCH (w:Session) RETURN count(*) AS c", Map.of("p", value)))
+            .as("row dependent, " + value).isInstanceOf(TypeMismatchException.class).hasMessageContaining("expected Boolean");
+      }
+      assertThat(count("MATCH (a:Session) WHERE $p MATCH (w:Session) RETURN count(*) AS c", Map.of("p", List.of(1))))
+          .isEqualTo((long) SESSIONS * SESSIONS);
+      assertThat(count("MATCH (a:Session) WHERE $p MATCH (w:Session) RETURN count(*) AS c", Map.of("p", List.of()))).isZero();
+
+      // An input with no row never evaluates it, so it does not raise
+      database.getSchema().createVertexType("Nobody");
+      assertThat(count("MATCH (a:Nobody) WHERE $p MATCH (w:Session) RETURN count(*) AS c", Map.of("p", "a"))).isZero();
+    }
+
+    @Test
+    void aggregationOverAnEmptyMatchStillAnswersItsRow() {
+      final String query = "MATCH (a:Session) WHERE false MATCH (w:Session) RETURN count(*) AS c, collect(w.id) AS ids";
+      final long before = readRecords();
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        assertThat(rs.hasNext()).isTrue();
+        final Result row = rs.next();
+        assertThat(((Number) row.getProperty("c")).longValue()).isZero();
+        assertThat((List<?>) row.getProperty("ids")).isEmpty();
+        assertThat(rs.hasNext()).isFalse();
+      }
+      assertThat(readRecords() - before).isZero();
+    }
+
+    @Test
+    void countOverASingleEmptyMatchAnswersZero() {
+      final long before = readRecords();
+      assertThat(count("MATCH (a:Session) WHERE false RETURN count(*) AS c")).isZero();
+      assertThat(count("MATCH (a:Session) WHERE false RETURN count(a) AS c")).isZero();
+      assertThat(count("MATCH (a:Session)-[:CONNECTS]->(r:Resource) WHERE false RETURN count(*) AS c")).isZero();
+      assertThat(readRecords() - before).isZero();
+    }
+
+    @Test
+    void writeAfterAnEmptyMatchWritesNothing() {
+      final long vertices = count("MATCH (n) RETURN count(n) AS c");
+      database.command("opencypher", "MATCH (a:Session) WHERE false MATCH (w:Session) CREATE (:Marker {id: w.id})");
+      assertThat(count("MATCH (n) RETURN count(n) AS c")).isEqualTo(vertices);
+    }
+
+    @Test
+    void optionalMatchWithFalseStillAnswersOneRowOfNulls() {
+      final long before = readRecords();
+      try (final ResultSet rs = database.query("opencypher", "OPTIONAL MATCH (a:Session) WHERE false RETURN a")) {
+        assertThat(rs.hasNext()).isTrue();
+        assertThat((Object) rs.next().getProperty("a")).isNull();
+        assertThat(rs.hasNext()).isFalse();
+      }
+      assertThat(readRecords() - before).isZero();
+
+      try (final ResultSet rs = database.query("opencypher", "UNWIND [1, 2] AS i OPTIONAL MATCH (a:Session) WHERE 1 = 2 RETURN i, a")) {
+        for (int i = 1; i <= 2; i++) {
+          final Result row = rs.next();
+          assertThat(row.<Number>getProperty("i").intValue()).isEqualTo(i);
+          assertThat((Object) row.getProperty("a")).isNull();
+        }
+        assertThat(rs.hasNext()).isFalse();
+      }
+    }
+
+    /** The statements the cost-based planner declines are planned by the steps of the ordinary pipeline, which read nothing either. */
+    @Test
+    void statementsOfTheOrdinaryPipelineReadNothing() {
+      // an unlabelled node is scanned across every vertex type
+      assertReadsNothing("MATCH (a) WHERE false RETURN a");
+      assertReadsNothing("MATCH (a) WHERE a.id = 1 AND false RETURN a");
+      // a clause after another one that is not a MATCH
+      assertReadsNothing("UNWIND range(1, 50) AS i MATCH (a:Session) WHERE false RETURN i");
+      assertReadsNothing("WITH 1 AS one MATCH (a:Session)-[:CONNECTS]->(r:Resource) WHERE 1 > 2 RETURN one");
+    }
+
+    @Test
+    void aClauseBeforeTheEmptyMatchStillRunsOnEveryRow() {
+      // The CREATE runs once per row it hands on, whether or not the MATCH after it answers: the input is read to its end
+      database.command("opencypher", "UNWIND [1, 2, 3] AS i CREATE (:Marker {i: i}) WITH i MATCH (a:Session) WHERE false RETURN a");
+      assertThat(count("MATCH (m:Marker) RETURN count(m) AS c")).isEqualTo(3);
+    }
+
+    @Test
+    void aFalseWhereOfALaterClauseDoesNotHideTheRowsOfTheEarlierOnes() {
+      // The WHERE of a WITH belongs to the WITH: the MATCH before it still matches, and its rows are filtered there
+      assertThat(count("MATCH (a:Session) WITH a WHERE false RETURN count(*) AS c")).isZero();
+      assertThat(count("MATCH (a:Session) WITH a WHERE a.id < 4 RETURN count(*) AS c")).isEqualTo(4);
+    }
+
+    @Test
+    void predicatesThatCanHoldStillAnswerTheirRows() {
+      assertThat(count("MATCH (a:Session) WHERE true RETURN count(*) AS c")).isEqualTo(SESSIONS);
+      assertThat(count("MATCH (a:Session) WHERE true MATCH (w:Session) WHERE w.id < 2 RETURN count(*) AS c"))
+          .isEqualTo((long) SESSIONS * 2);
+      assertThat(count("MATCH (a:Session) WHERE false OR a.state = 3 RETURN count(*) AS c")).isEqualTo(SESSIONS / 10);
+      assertThat(count("MATCH (a:Session) WHERE a.state < 5 AND true MATCH (w:Session) WHERE w.id < 2 RETURN count(*) AS c"))
+          .isEqualTo((long) SESSIONS / 2 * 2);
+      // Not constant: evaluated for every row, and true for all of them
+      assertThat(count("MATCH (a:Session) WHERE rand() < 2 RETURN count(*) AS c")).isEqualTo(SESSIONS);
+      assertThat(count("MATCH (a:Session) WHERE a.id = 5 AND 1 = 1 RETURN count(*) AS c")).isEqualTo(1);
+    }
+
+    @Test
+    void anExpressionThatRaisesIsNotFoldedAway() {
+      // 1 / 0 raises when it is evaluated: a type with no row never evaluates it, so the statement must keep answering
+      database.getSchema().createVertexType("Nobody");
+      assertThat(count("MATCH (a:Nobody) WHERE 1 / 0 = 1 RETURN count(*) AS c")).isZero();
+    }
+
+    @Test
+    void anUnknownLabelWithFalseAnswersEmptyAsItDoesWithoutTheConstant() {
+      // A label the schema does not have matches nothing, with or without the constant: the plan neither raises nor invents a type
+      assertThat(count("MATCH (a:NoSuchLabel) RETURN count(*) AS c")).isZero();
+      assertThat(count("MATCH (a:NoSuchLabel) WHERE false RETURN count(*) AS c")).isZero();
+      assertThat(count("MATCH (a:NoSuchLabel) WHERE false MATCH (w:Session) RETURN count(*) AS c")).isZero();
+      assertThat(count("UNWIND [1, 2] AS i MATCH (a:NoSuchLabel) WHERE 1 = 2 RETURN count(*) AS c")).isZero();
+    }
+
+    @Test
+    void explainShowsThatNothingIsScanned() {
+      try (final ResultSet rs = database.query("opencypher",
+          "EXPLAIN MATCH (a:Session) WHERE false MATCH (w:Session) WHERE (w.state < 5) RETURN 0 AS c")) {
+        final String plan = rs.getExecutionPlan().map(p -> p.prettyPrint(0, 2)).orElse("");
+        assertThat(plan).contains("NoRows");
+        assertThat(plan).doesNotContain("CartesianProduct").doesNotContain("NodeByLabelScan");
+      }
+    }
+
+    private void assertReadsNothing(final String query) {
+      final long before = readRecords();
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        assertThat(rs.hasNext()).as(query).isFalse();
+      }
+      assertThat(readRecords() - before).as("records read by: " + query).isZero();
+    }
+
+    private long count(final String query) {
+      return count(query, Map.of());
+    }
+
+    private long count(final String query, final Map<String, Object> parameters) {
+      try (final ResultSet rs = database.query("opencypher", query, parameters)) {
+        return ((Number) rs.next().getProperty("c")).longValue();
+      }
+    }
+
+    private long readRecords() {
+      return ((Number) database.getStats().get("readRecord")).longValue();
     }
   }
 }

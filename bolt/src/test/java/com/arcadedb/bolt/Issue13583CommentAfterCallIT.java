@@ -29,13 +29,11 @@ import org.neo4j.driver.Record;
 import org.neo4j.driver.Result;
 import org.neo4j.driver.Session;
 import org.neo4j.driver.SessionConfig;
-import org.neo4j.driver.exceptions.ClientException;
 
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #13583: the statements of the report, through the Neo4j driver. A comment between {@code CALL} and the name of a
@@ -109,14 +107,16 @@ public class Issue13583CommentAfterCallIT extends BaseBoltServerTest {
     }
   }
 
-  /** The interception must not swallow a write: a hinted call that goes on writing is the engine's, which refuses it. */
+  /**
+   * The interception must not swallow a write: a hinted call that goes on writing is the engine's. It used to be refused there as
+   * an unknown procedure; dbms.components is a registry procedure now (issue #13719), so the engine runs the write.
+   */
   @Test
   void aWriteAfterAHintedCallIsNotSwallowed() {
     try (final Driver driver = driver(); final Session session = session(driver)) {
-      assertThatThrownBy(
-          () -> session.run("CALL /*+ OGM READ_ONLY */ dbms.components() YIELD name CREATE (:Issue13583Written {n: name})").consume())
-          .isInstanceOf(ClientException.class);
-      assertThat(session.run("MATCH (n:Issue13583Written) RETURN count(n) AS c").single().get("c").asLong()).isZero();
+      session.run("CALL /*+ OGM READ_ONLY */ dbms.components() YIELD name CREATE (:Issue13583Written {n: name})").consume();
+      assertThat(session.run("MATCH (n:Issue13583Written) RETURN n.n AS n").list(r -> r.get("n").asString()))
+          .containsExactly("Neo4j Kernel");
     }
   }
 

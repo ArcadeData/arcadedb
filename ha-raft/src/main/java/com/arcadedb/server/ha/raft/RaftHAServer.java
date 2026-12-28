@@ -50,6 +50,7 @@ import org.apache.ratis.proto.RaftProtos;
 import org.apache.ratis.proto.RaftProtos.RequestVoteReplyProto;
 import org.apache.ratis.proto.RaftProtos.RequestVoteRequestProto;
 import org.apache.ratis.protocol.ClientId;
+import org.apache.ratis.protocol.GroupInfoReply;
 import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
 import org.apache.ratis.protocol.RaftClientReply;
 import org.apache.ratis.protocol.RaftGroup;
@@ -276,6 +277,15 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   private          int                       leaderCommitProbeFailures;
   private          int                       leaderCommitProbeSkipTicks;
   private          RaftPeerId                leaderCommitProbeLastLeader;
+  // Issue #15393: whether the leader's last answer showed the commit infos of its Ratis cache ahead of what its log has
+  // committed. A cache that never decreases keeps such a figure until every node restarts together, and it also inflates
+  // the ReadIndex of that leader, which is only worth a second look while this holds (see boundReadIndex). Written by the
+  // health-monitor thread, and by a read that checked the leader itself.
+  private volatile boolean                   leaderCommitCacheAhead;
+  private volatile long                      leaderCommitCacheWarnedAtMs;
+  // Only the build or replacement of the probe client holds it, never the call made through it nor the closing of a
+  // retired client; stop() never takes it.
+  private final    Object                    leaderCommitProbeClientLock = new Object();
   // Issue #8342: this follower's own view of a zero-progress stall behind its leader, measured against
   // leaderReportedCommitIndex above. Written by the health-monitor thread (trackFollowerStall), read by
   // GET /api/v1/cluster. The clock is a field so a unit test can move time without sleeping.
@@ -308,6 +318,10 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   // catches the RejectedExecutionException and decides what a drop means for it) instead of running on the caller,
   // so it can never stall replica classification - the invariant the off-thread move buys.
   final ThreadPoolExecutor        channelRecoveryExecutor = createChannelRecoveryExecutor();
+  /** Which outbound channels point at an address their peer no longer has (issue #15637). */
+  private final StalePeerChannelDetector stalePeerChannels = new StalePeerChannelDetector();
+  /** Whether a look at the outbound channels is queued or running on {@link #channelRecoveryExecutor}. */
+  private final AtomicBoolean            outboundChannelRefreshInFlight = new AtomicBoolean();
   // Issue #10299: runs the self-dial probes. Deliberately NOT the channel-recovery worker: a probe blocks for up to the Raft
   // request timeout (10 s) when the member does not answer, and any sender can cause one per member and interval by
   // writing this node's id, so on the shared worker a black-holed member plus a flood of claims would hold back every
@@ -396,8 +410,9 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   // isCrashLoopEscalated() (issue #7622), same reasoning as raftServer above.
   private volatile HealthMonitor             healthMonitor;
   // Periodic Raft snapshot/log-purge trigger (issue #5345). Runs on every node, leader and follower
-  // alike, because each Ratis server purges its own log against its own snapshot index.
-  private          RaftLogCompactionScheduler logCompactionScheduler;
+  // alike, because each Ratis server purges its own log against its own snapshot index. Volatile: the apply thread reads it
+  // to ask for an early checkpoint (issue #12587)
+  private volatile RaftLogCompactionScheduler logCompactionScheduler;
   // Client identity and call-id sequence for the local snapshot-management requests the compaction
   // scheduler issues. A stable ClientId keeps the requests distinguishable in Ratis's logs.
   private final    ClientId                  snapshotClientId      = ClientId.randomId();
@@ -1126,12 +1141,18 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
         .build();
 
     raftServer.start();
+    // Issue #15490: the closed segments the log was just opened with are past the eviction index Ratis seeds, so the
+    // replay would keep every one of them decoded on the heap
+    RaftLogReplayCacheRelease.releaseClosedSegmentsLoadedOnOpen(raftServer);
 
     this.raftProperties = properties;
 
     // A database whose crash recovery stopped short is quarantined before this node can serve it or lead with it, and is
     // re-installed from the cluster (issue #11250)
     stateMachine.quarantineDatabasesWithIncompleteRecovery();
+    // So is one the previous run left the marker of a schema session for (issue #14592): its copy may hold a change no entry
+    // accounts for, or lack one the log commits
+    stateMachine.quarantineDatabasesWithAnOpenSchemaSession();
 
     raftClient = buildRaftClient(raftGroup, properties, parameters);
 
@@ -1977,7 +1998,21 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     sm.setRuntimeJoinDetector(runtimeJoinDetector);
     sm.setLocalDropVerbs(localDropVerbs);
     sm.shareRestoreHolds(databasesHeldForRestore);
+    // The entry-count checkpoints are taken on the compaction scheduler's thread, early pass first, ahead of the Ratis
+    // auto-trigger that would take them on the apply thread (issue #12587)
+    sm.setEarlyCheckpointWake(configuration.getValueAsLong(GlobalConfiguration.HA_SNAPSHOT_THRESHOLD), this::requestEarlyCheckpoint);
     return sm;
+  }
+
+  /**
+   * Hands an early checkpoint the apply path asked for to the compaction scheduler (issue #12587).
+   *
+   * @return false while the scheduler is not running (the startup replay, a shutdown), so the apply path asks again with
+   * the next entry
+   */
+  private boolean requestEarlyCheckpoint(final long creationGap) {
+    final RaftLogCompactionScheduler scheduler = logCompactionScheduler;
+    return scheduler != null && scheduler.requestEarlyCheckpoint(creationGap);
   }
 
   /**
@@ -2097,12 +2132,11 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    * change to any of them would otherwise reopen without a test noticing.
    */
   public void stop() {
-    shutdownRequested = true;
     // First, while every monitor, the Raft client and the follower links are still up (issue #12240): the hand-off
     // ranks its candidates on the lag and reachability those keep current, and sends the transfer through the client.
-    // After shutdownRequested is raised, so no channel recovery or in-place restart starts while it runs.
-    CodeUtils.executeIgnoringExceptions(this::handOffLeadershipOnShutdown,
-        "Error on handing off the leadership before shutdown", true);
+    // After shutdownRequested is raised, so no channel recovery or in-place restart starts while it runs. A server
+    // shutdown has done it already (issue #15238): this is then a no-op that keeps that hand-off's outcome.
+    prepareForShutdown();
     final ApplyBackPressure backPressure = applyBackPressure;
     if (backPressure != null) {
       ApplyBackPressure.unregister(localPeerId.toString(), backPressure);
@@ -2235,9 +2269,63 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
 
   private volatile ShutdownHandOff shutdownHandOff;
 
+  /** Serialises {@link #prepareForShutdown()}: a second caller waits for the hand-off the first one runs, then finds it done. */
+  private final Object shutdownPreparationLock = new Object();
+  private       boolean shutdownPrepared;
+  /**
+   * Whether the last shutdown hand-off had a follower to transfer to, so a failure of it cost (part of) the budget. Written by
+   * the hand-off thread, and at worst by one that was abandoned at its bound: that costs a skipped second attempt, no more.
+   */
+  private volatile boolean shutdownHandOffTried;
+
+  /**
+   * How long the shutdown hand-off waits for a follower to become eligible, when none is yet because this node has just
+   * been elected (issue #15802). Many round trips, and well under the election timeout the hand-off saves; at most half of
+   * a shorter budget.
+   */
+  static final long SHUTDOWN_HAND_OFF_TARGET_GRACE_MS = 2_000L;
+
+  /**
+   * How long the shutdown hand-off waits for the index this leader is creating again after a truncate (issue #15797), so its schema
+   * entry is published while this node still leads. Taken out of the hand-off budget, at most a quarter of it.
+   */
+  static final long SHUTDOWN_INDEX_BUILD_GRACE_MS = 2_000L;
+
   /** What the hand-off of the last {@link #stop()} did; {@code null} before the first stop. Package-private for tests. */
   ShutdownHandOff getShutdownHandOff() {
     return shutdownHandOff;
+  }
+
+  /**
+   * The first step of every shutdown of this node: raises {@link #shutdownRequested} and hands the leadership off
+   * ({@link #handOffLeadershipOnShutdown()}), once. It is the first call of {@link #stop()}, and
+   * {@code ArcadeDBServer.stopInternal()} asks for it through {@code RaftHAPlugin.prepareForShutdown()} before it stops
+   * any plugin (issue #15238): the plugins stop in the reverse of their discovery order, so those registered after the
+   * Raft plugin are stopped before {@code stop()} runs, and the auto-backup scheduler is one of them, waiting up to 30 s
+   * for a running backup. A leader that handed off only in {@code stop()} then kept the leadership for that wait, or was
+   * killed before it (a Kubernetes pod after its termination grace period) and left the followers to wait out an
+   * election timeout, the outage the hand-off exists to avoid (#12240).
+   * <p>
+   * Run again only when it has something left to do, so the outcome of the early hand-off is not overwritten by the one
+   * {@code stop()} would run next, which finds this node a follower: when this node is the leader again (Raft stays up
+   * until {@code stop()} closes it, so a follower can win an election while the plugins stop), and the earlier attempt
+   * did not already try the eligible followers in vain (a second round of the same length would double the shutdown for
+   * nothing). An attempt that found no eligible follower tried nobody and is run again (issue #15802): it is cheap, and
+   * one may be eligible by now. Never throws.
+   */
+  void prepareForShutdown() {
+    shutdownRequested = true;
+    CodeUtils.executeIgnoringExceptions(this::handOffLeadershipOnShutdownUnlessDone,
+        "Error on handing off the leadership before shutdown", true);
+  }
+
+  private void handOffLeadershipOnShutdownUnlessDone() {
+    synchronized (shutdownPreparationLock) {
+      if (shutdownPrepared && (shutdownHandOff == ShutdownHandOff.NOT_HANDED_OFF && shutdownHandOffTried || !isLeader()))
+        return;
+      shutdownPrepared = true;
+      handOffLeadershipOnShutdown();
+    }
   }
 
   /**
@@ -2247,16 +2335,18 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    * <p>
    * The targeted path only ({@code transferLeadership(budget, false)}: the candidates of
    * {@link StepDownTargets#selectStepDownTargets}, each with a slice of the budget): a bare step-down is the leaderless
-   * election timeout this exists to avoid (#8557). It moves the leadership and nothing else: the node stays a member of
-   * the configuration (#5275). When no follower is eligible or the budget runs out, it logs and returns, and the
-   * shutdown goes on as it would without it.
+   * election timeout this exists to avoid (#8557). A leader elected moments ago first waits, up to
+   * {@link #SHUTDOWN_HAND_OFF_TARGET_GRACE_MS} of the budget, for a follower to answer it (issue #15802). It moves the
+   * leadership and nothing else: the node stays a member of the configuration (#5275). When no follower is
+   * eligible or the budget runs out, it logs and returns, and the shutdown goes on as it would without it.
    */
   ShutdownHandOff handOffLeadershipOnShutdown() {
     final long budgetMs = configuration.getValueAsLong(GlobalConfiguration.HA_LEADER_HAND_OFF_ON_SHUTDOWN_TIMEOUT_MS);
     final ShutdownHandOff outcome;
+    shutdownHandOffTried = false;
     if (!configuration.getValueAsBoolean(GlobalConfiguration.HA_LEADER_HAND_OFF_ON_SHUTDOWN) || budgetMs <= 0)
       outcome = ShutdownHandOff.DISABLED;
-    else if (raftServer == null || raftClient == null || !isLeader())
+    else if (getClient() == null || !isLeader()) // isLeader() is false without a Raft server
       outcome = ShutdownHandOff.NOT_LEADER;
     else if (isSoleVoter())
       outcome = ShutdownHandOff.SOLE_VOTER;
@@ -2267,7 +2357,7 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
       // The budget plus the settle waits the transfer may add after it (one in the targeted transfer, one in the
       // candidate loop), which is the bound the setting's description promises.
       final long boundMs = budgetMs + 2 * clusterManager.leaderConfirmGraceMs;
-      final Boolean handedOff = runHandOffWithinBound(() -> transferLeadership(budgetMs, false), boundMs);
+      final Boolean handedOff = runHandOffWithinBound(() -> handOffToEligibleFollower(budgetMs), boundMs);
       if (handedOff == null) {
         outcome = ShutdownHandOff.NOT_HANDED_OFF;
         LogManager.instance().log(this, Level.WARNING,
@@ -2280,12 +2370,29 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
       } else {
         outcome = ShutdownHandOff.NOT_HANDED_OFF;
         LogManager.instance().log(this, Level.WARNING,
-            "Could not hand off the leadership before shutdown within %d ms (no caught-up, reachable follower took it): "
-                + "the followers elect a new leader after their election timeout", budgetMs);
+            "Could not hand off the leadership before shutdown, gave up after %d ms of a budget of %d ms (%s): "
+                + "the followers elect a new leader after their election timeout", System.currentTimeMillis() - start, budgetMs,
+            shutdownHandOffTried ? "no eligible follower took it" : "no follower was caught up and reachable");
       }
     }
     shutdownHandOff = outcome;
     return outcome;
+  }
+
+  /**
+   * The body of {@link #handOffLeadershipOnShutdown()}: waits for the index this leader is creating again, if any (issue #15797), and
+   * for an eligible follower when this leader is too fresh to have one, then runs the targeted transfer with what is left of the budget.
+   */
+  private boolean handOffToEligibleFollower(final long budgetMs) {
+    final long start = System.nanoTime();
+    final ArcadeStateMachine sm = stateMachine;
+    if (sm != null)
+      sm.indexRecovery.awaitRunningBuild(Math.min(budgetMs / 4, SHUTDOWN_INDEX_BUILD_GRACE_MS));
+    if (!clusterManager.awaitStepDownTarget(Math.min(budgetMs / 2, SHUTDOWN_HAND_OFF_TARGET_GRACE_MS)))
+      // Leadership can also have moved on its own meanwhile, which is all the hand-off is for once it settled
+      return !isLeader() && leadershipMovedAway();
+    shutdownHandOffTried = true;
+    return transferLeadership(budgetMs - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start), false);
   }
 
   /**
@@ -2733,6 +2840,25 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
       LogManager.instance().log(this, Level.WARNING,
           "Cannot schedule the materialized view recovery of database '%s' after its open: run REFRESH MATERIALIZED VIEW on its "
               + "per-record views: %s", e, databaseName, e.getMessage());
+    }
+  }
+
+  /**
+   * Called by the database wrapper for every database the server opens (issue #14339): on the leader, the open creates again the
+   * indexes a truncate dropped and did not create again, which the leadership hook could not because the database was not open when
+   * it ran. On another node it does nothing: the leader creates them through the replicated schema.
+   */
+  void recoverPendingIndexRebuildsOfOpenedDatabase(final String databaseName, final DatabaseInternal database) {
+    final ArcadeStateMachine sm = getStateMachine();
+    if (raftServer == null || shutdownRequested || sm == null)
+      return;
+    try {
+      sm.recoverPendingIndexRebuildsOfOpenedDatabase(databaseName, database);
+    } catch (final RuntimeException e) {
+      // The open itself must not fail for the recovery: the next leader, or REBUILD INDEX, creates the indexes
+      LogManager.instance().log(this, Level.WARNING,
+          "Cannot schedule the creation of the indexes a truncate dropped in database '%s' after its open: REBUILD INDEX creates "
+              + "them: %s", e, databaseName, e.getMessage());
     }
   }
 
@@ -3374,6 +3500,7 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
       leaderCommitProbeLastLeader = leaderPeer.getId();
       leaderCommitProbeFailures = 0;
       leaderCommitProbeSkipTicks = 0;
+      leaderCommitCacheAhead = false;
     }
     if (leaderCommitProbeSkipTicks > 0) {
       leaderCommitProbeSkipTicks--;
@@ -3534,39 +3661,130 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
 
   /**
    * The production {@link LeaderCommitProber}: a Ratis group-info call to {@code leader}, whose reply carries the
-   * leader's commit index for itself among its commit infos. Bounded by {@link #LEADER_COMMIT_PROBE_TIMEOUT_MS}
+   * commit index its log has committed (issue #15393: not the figure of its commit infos, which come from a cache that
+   * never decreases, see {@link LeaderCommitIndex}). Bounded by {@link #LEADER_COMMIT_PROBE_TIMEOUT_MS}
    * with no retry, because it runs on the health-monitor thread and the next tick is the retry. Returns
    * {@code -1} on any failure, after dropping the client so the next tick dials a fresh channel.
    */
   private long queryLeaderCommitIndex(final RaftPeer leader) {
     if (leaderCommitProbeClosed)
       return -1L;
-    RaftClient client = leaderCommitProbeClient.get();
+    RaftClient client = null;
+    // Detached under the lock and closed after it (the finally): closing a Ratis client waits for its channels to terminate,
+    // and a read that needs the lock must not wait for that (review of PR #15394)
+    RaftClient retired = null;
+    RaftClient abandoned = null;
     try {
-      if (client == null || !leader.equals(leaderCommitProbeTarget)) {
-        closeProbeClient(leaderCommitProbeClient.getAndSet(null));
-        client = newLeaderCommitProbeClient(leader);
-        if (client == null)
-          return -1L;
-        leaderCommitProbeTarget = leader;
-        leaderCommitProbeClient.set(client);
-        if (leaderCommitProbeClosed) {
-          // stop() ran while this client was being built: it may have found the reference still empty.
-          closeProbeClient(leaderCommitProbeClient.getAndSet(null));
-          return -1L;
+      synchronized (leaderCommitProbeClientLock) {
+        client = leaderCommitProbeClient.get();
+        if (client == null || !leader.equals(leaderCommitProbeTarget)) {
+          retired = leaderCommitProbeClient.getAndSet(null);
+          client = newLeaderCommitProbeClient(leader);
+          if (client == null)
+            return -1L;
+          leaderCommitProbeTarget = leader;
+          leaderCommitProbeClient.set(client);
+          if (leaderCommitProbeClosed) {
+            // stop() ran while this client was being built: it may have found the reference still empty.
+            abandoned = leaderCommitProbeClient.getAndSet(null);
+            return -1L;
+          }
         }
       }
-      final var reply = client.getGroupManagementApi(leader.getId()).info(raftGroup.getGroupId());
+      final GroupInfoReply reply = client.getGroupManagementApi(leader.getId()).info(raftGroup.getGroupId());
       if (reply == null || !reply.isSuccess())
         return -1L;
-      final long reported = reportedCommitIndexOf(reply.getCommitInfos(), leader.getId());
-      return reported == NO_COMMIT_INFO ? -1L : reported;
+      final LeaderCommitIndex.Reading reading = LeaderCommitIndex.read(reply, leader.getId());
+      noteLeaderCommitCache(leader, reading);
+      return reading.isKnown() ? reading.committed() : -1L;
     } catch (final Exception e) {
       if (!leaderCommitProbeClosed)
         LogManager.instance().log(this, Level.FINE, "Cannot read the commit index of leader %s", e, leader.getId());
       if (client != null && leaderCommitProbeClient.compareAndSet(client, null))
         closeProbeClient(client);
       return -1L;
+    } finally {
+      closeProbeClient(retired);
+      closeProbeClient(abandoned);
+    }
+  }
+
+  /** How often the disagreement between a leader's commit infos and its log is logged while it lasts (issue #15393). */
+  static final long LEADER_COMMIT_CACHE_WARNING_INTERVAL_MS = 5L * 60L * 1_000L;
+
+  /**
+   * Remembers whether the commit infos of {@code leader} are ahead of its log, and says so (issue #15393) when they are,
+   * at WARNING when it starts and at most every {@link #LEADER_COMMIT_CACHE_WARNING_INTERVAL_MS} after that: the figure is
+   * not used, so nothing is wrong with the cluster, but only restarting every node at the same time clears it, and an
+   * operator comparing the Ratis metrics with {@code GET /api/v1/cluster} should know why the two disagree.
+   */
+  private void noteLeaderCommitCache(final RaftPeer leader, final LeaderCommitIndex.Reading reading) {
+    final boolean ahead = reading.cacheIsAhead();
+    final boolean wasAhead = leaderCommitCacheAhead;
+    leaderCommitCacheAhead = ahead;
+    if (!ahead) {
+      if (wasAhead)
+        LogManager.instance().log(this, Level.INFO, "The commit infos of leader %s agree with its log again (issue #15393)",
+            leader.getId());
+      return;
+    }
+    final long now = System.currentTimeMillis();
+    if (!wasAhead || now - leaderCommitCacheWarnedAtMs >= LEADER_COMMIT_CACHE_WARNING_INTERVAL_MS) {
+      leaderCommitCacheWarnedAtMs = now;
+      LogManager.instance().log(this, Level.WARNING,
+          "Leader %s reports commit index %d in the commit infos of its Ratis cache, but its log has committed only %d: "
+              + "the cache never decreases and the peers hand its figures to each other, so it holds a figure of an older "
+              + "history. The figure of the log is used, for the replication lag and for ReadIndex. Restarting every node "
+              + "at the same time clears the cache (issue #15393)", leader.getId(), reading.cached(), reading.committed());
+    }
+  }
+
+  /**
+   * The ReadIndex {@code readIndex} that {@code replier} answered, held to what its log has committed (issue #15393). A
+   * ReadIndex reply carries the commit index of the commit infos of the replier, which come from a cache that never
+   * decreases, so a figure of an older history there would make every LINEARIZABLE read wait for entries that never
+   * existed, and give up after the quorum timeout.
+   * <p>
+   * On the replier itself its log is read directly, which costs nothing: a log only moves forward, so what it has
+   * committed now is at least what it had when it answered, and a ReadIndex that is not stale is never past it. On
+   * another node the log has to be asked for, which costs a call to the leader, so it is made only while the last answer
+   * of the leader showed its cache ahead of its log ({@link #leaderCommitCacheAhead}): the health tick that learns it runs
+   * every {@code arcadedb.ha.healthCheckInterval}, and a read before it is no worse off than it was.
+   * Anything that cannot be checked leaves {@code readIndex} as it is: a read must never be served from less than the
+   * leader had committed.
+   * <p>
+   * That call is bounded by {@link #LEADER_COMMIT_PROBE_TIMEOUT_MS} and not by the budget of the caller (the client of a
+   * probe fixes its request timeout when it is built), so it is started only while the caller has budget left, and it can
+   * run past it by less than that timeout. A spent budget leaves the ReadIndex unchecked, which is what the read would have
+   * had without the check: the wait that follows then ends with the same refusal.
+   *
+   * @param remainingMs what is left of the budget of the caller, {@link Long#MAX_VALUE} when it has none
+   */
+  long boundReadIndex(final long readIndex, final RaftPeerId replier, final long remainingMs) {
+    if (replier == null)
+      return readIndex;
+    if (replier.equals(getLocalPeerId()))
+      return LeaderCommitIndex.boundReadIndex(readIndex, getCommitIndex());
+    if (!leaderCommitCacheAhead || remainingMs <= 0)
+      return readIndex;
+    final RaftPeer peer = peerOf(replier);
+    if (peer == null)
+      return readIndex;
+    return LeaderCommitIndex.boundReadIndex(readIndex, leaderCommitProber.commitIndexOf(peer));
+  }
+
+  /** The member of the current configuration whose id is {@code peerId}, or {@code null}, also when it cannot be read. */
+  private RaftPeer peerOf(final RaftPeerId peerId) {
+    final RaftServer server = raftServer;
+    if (server == null)
+      return null;
+    try {
+      final var conf = server.getDivision(raftGroup.getGroupId()).getRaftConf();
+      return conf == null ? null : findPeer(conf.getCurrentPeers(), peerId);
+    } catch (final Exception e) {
+      // Same Ratis IllegalStateException window as isReadyForTraffic() (issue #5271).
+      LogManager.instance().log(this, Level.FINE, "Cannot read the Raft configuration to find peer %s", e, peerId);
+      return null;
     }
   }
 
@@ -3690,13 +3908,18 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
 
   /**
    * The per-call retry policy of the shared {@link #raftClient}, the one every group-committed entry goes through:
-   * {@code RetryLimited(60, 1s)}, a data write waiting out an election, wrapped so the committer learns which entries an
+   * up to 60 attempts, a data write waiting out an election, wrapped so the committer learns which entries an
    * earlier attempt of may have reached a log. The refusal of a leader stepping down for a leadership transfer is a
    * definite outcome only for an entry with no such attempt (issue #11951, see {@code RaftGroupCommitter.refusedBeforeAppend}).
    * Stateless, so one instance serves every client this node builds.
+   * <p>
+   * The sleep starts at 50 ms and doubles up to 1 s (issue #15733). A write that meets a leadership hand-off fails two or
+   * three attempts in a row while the new leader is already there (its {@code LeaderNotReadyException}, the stream that
+   * failure closed, then the peer that is gone), and a fixed second after each refused writes for 3 s around a hand-off
+   * that took milliseconds. The 60 attempts are unchanged and their sleeps add up to about 55 s.
    */
   static final RetryPolicy DATA_CLIENT_RETRY_POLICY = RaftGroupCommitter.recordingResends(
-      RetryPolicies.retryUpToMaximumCountWithFixedSleep(60, TimeDuration.valueOf(1, TimeUnit.SECONDS)));
+      new BackoffRetryPolicy(60, 50L, 1_000L));
 
   /**
    * The per-call retry policy of the membership-change client (issues #7539, #7561).
@@ -3704,7 +3927,7 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    * Short on purpose, and short is safe here because it does not bound the operation - {@code RaftClusterManager}
    * has its own deadline and its own backoff around it. What it bounds is how many times ONE
    * {@code admin().setConfiguration()} call re-issues before control comes back, and therefore how often the
-   * operator's budget is looked at. The shared {@link #raftClient} carries {@code RetryLimited(60, 1s)}, which
+   * operator's budget is looked at. The shared {@link #raftClient} carries {@link #DATA_CLIENT_RETRY_POLICY}, which
    * is right for a data write waiting out an election and wrong for an admin call whose caller is an HTTP
    * worker thread: it made the 90 s budget observable once a minute, so a change that could not commit cost
    * about 150 s.
@@ -3767,8 +3990,12 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     return builder.build();
   }
 
+  /**
+   * Transfers leadership to {@code targetPeerId}, which must be a follower this leader has proof it reaches (issue
+   * #15637): see {@link RaftClusterManager#transferLeadershipToNamedPeer(String, long)}.
+   */
   public void transferLeadership(final String targetPeerId, final long timeoutMs) {
-    clusterManager.transferLeadership(targetPeerId, timeoutMs);
+    clusterManager.transferLeadershipToNamedPeer(targetPeerId, timeoutMs);
   }
 
   /**
@@ -4125,7 +4352,10 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
 
   /** As {@link #ensureLinearizableRead()}, scoped to the database the read targets (issue #6760). */
   public void ensureLinearizableRead(final String databaseName) {
-    final long readIndex = appliedWaits.fetchReadIndex(true);
+    // Bounded by the quorum timeout, like the wait below (so the read gives up after at most twice that): the shared Raft
+    // client retries up to 60 times when no leader answers, which kept the request for over a minute (issue #11739 bounded
+    // the other ReadIndex caller the same way)
+    final long readIndex = appliedWaits.fetchReadIndex(true, quorumTimeout);
     if (!isLeader())
       throw new ReplicationException("Lost leadership after ReadIndex confirmation");
     // LINEARIZABLE: a timeout MUST throw (HTTP 503) - never silently degrade to a stale read. A removal from the
@@ -4147,7 +4377,7 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
 
   /** As {@link #ensureLinearizableFollowerRead()}, scoped to the database the read targets (issue #6760). */
   public void ensureLinearizableFollowerRead(final String databaseName) {
-    final long readIndex = appliedWaits.fetchReadIndex(false);
+    final long readIndex = appliedWaits.fetchReadIndex(false, quorumTimeout);
     // LINEARIZABLE: a timeout MUST throw (HTTP 503) - never silently degrade to a stale read. A removal from the
     // configuration during the wait refuses the read at once (issue #9606)
     waitForAppliedIndexForRead(databaseName, readIndex, Database.READ_CONSISTENCY.LINEARIZABLE);
@@ -4481,6 +4711,17 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     return sm != null && sm.getMembershipSecuritySeeder().rerunOwedSeedIfDue();
   }
 
+  /**
+   * Asks the leader again to confirm this node's security documents while they are unconfirmed since a snapshot
+   * install. See {@link SecurityCatchUp#askAgainIfUnconfirmed}.
+   *
+   * @return whether a request was submitted
+   */
+  boolean askAgainIfSecurityUnconfirmed() {
+    final ArcadeStateMachine sm = getStateMachine();
+    return sm != null && sm.getSecurityCatchUp().askAgainIfUnconfirmed(getServer(), this, System.nanoTime());
+  }
+
   public boolean allPeersSupport(final String capability) {
     return capabilityMonitor.allPeersSupport(capability);
   }
@@ -4499,6 +4740,10 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
 
   void invalidateFixedWidthFloatArraysCapability() {
     capabilityMonitor.invalidateFixedWidthFloatArraysCapability();
+  }
+
+  public boolean canWriteDownsampledGranularity() {
+    return capabilityMonitor.canWriteDownsampledGranularity();
   }
 
   public boolean canWriteFixedWidthFloatArrays() {
@@ -4722,5 +4967,59 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     transport.reconcileAllowlistMembership(getCommittedPeersOrNull());
 
     filter.proactiveRefresh();
+  }
+
+  /**
+   * Rebuilds this node's outbound Raft channel to every peer whose host stopped resolving to any address it had (issue
+   * #15637). Invoked from the health monitor tick on every node; see {@link StalePeerChannelDetector} for why a node
+   * that does not lead needs it, and why a leader is left to {@link PeerChannelRecovery#resetPeerReplicationChannel}.
+   * <p>
+   * The membership is read here and the rest runs on {@link #channelRecoveryExecutor}: a name lookup and the close of a
+   * channel both block, and the caller is the health tick. One look at a time, so a name server that does not answer
+   * holds one queued task rather than one per tick; a saturated worker drops the look, and the next tick asks again.
+   */
+  @Override
+  public void refreshOutboundPeerChannels() {
+    if (raftServer == null || shutdownRequested)
+      return;
+    // Below WARNING: refreshPeerAllowlist() has just reported, on this same tick, a configuration that cannot be read.
+    final Collection<RaftPeer> peers = readCommittedPeers(Level.FINE);
+    if (peers == null || peers.size() < 2 || !outboundChannelRefreshInFlight.compareAndSet(false, true))
+      return;
+    try {
+      channelRecoveryExecutor.execute(() -> {
+        try {
+          rebuildChannelsToReplacedPeers(peers, stalePeerChannels);
+        } finally {
+          outboundChannelRefreshInFlight.set(false);
+        }
+      });
+    } catch (final RejectedExecutionException e) {
+      outboundChannelRefreshInFlight.set(false);
+    }
+  }
+
+  /**
+   * Rebuilds the channel to every peer {@code detector} reports. Package-private, and the detector a parameter, so a
+   * test can drive it on a live cluster with a resolver of its own.
+   *
+   * @return how many channels were rebuilt
+   */
+  int rebuildChannelsToReplacedPeers(final Collection<RaftPeer> peers, final StalePeerChannelDetector detector) {
+    int rebuilt = 0;
+    for (final RaftPeerId peerId : detector.peersWithReplacedAddress(peers, localPeerId, isLeader())) {
+      final RaftServer server = raftServer;
+      if (server == null || shutdownRequested)
+        break;
+      final boolean reset = resetPeerAppenderChannel(server.getServerRpc(), peerId);
+      if (reset)
+        rebuilt++;
+      LogManager.instance().log(this, Level.INFO,
+          "The address of peer '%s' changed (it now resolves to %s): %s (issue #15637)", peerId,
+          detector.addressesOf(peerId),
+          reset ? "rebuilt this node's Raft channel to it, so a request to it does not wait on the address it had"
+              : "the Raft server RPC is not proxy-based, so this node's channel to it could not be rebuilt");
+    }
+    return rebuilt;
   }
 }

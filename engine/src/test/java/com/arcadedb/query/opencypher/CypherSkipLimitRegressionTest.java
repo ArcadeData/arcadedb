@@ -461,4 +461,90 @@ class CypherSkipLimitRegressionTest {
       };
     }
   }
+
+  /** SKIP and LIMIT of a WITH or RETURN that aggregates. */
+  @Nested
+  class LimitAfterAggregation extends TestHelper {
+    // Regression: #10892
+    @Test
+    void limitZeroAfterAggregatingWithReturnsNoRow() {
+      assertThat(command("UNWIND [1] AS x WITH collect(x) AS q LIMIT 0 RETURN q")).isEmpty();
+    }
+
+    // Regression: #10892
+    @Test
+    void limitZeroAfterAggregatingWithFeedsNoRowToCreate() {
+      assertThat(command("UNWIND [1] AS x WITH collect(x) AS q LIMIT 0 CREATE (:Item) RETURN q")).isEmpty();
+      assertThat(countNodes("Item")).isEqualTo(0L);
+    }
+
+    // Regression: #10892
+    @Test
+    void limitZeroOnPlainWithAndReturn() {
+      assertThat(command("UNWIND [1, 2] AS x WITH x LIMIT 0 RETURN x")).isEmpty();
+      assertThat(command("UNWIND [1, 2] AS x RETURN count(x) AS c LIMIT 0")).isEmpty();
+      assertThat(command("UNWIND [1, 2] AS x WITH x, count(*) AS c LIMIT 0 RETURN x")).isEmpty();
+      assertThat(command("RETURN 1 AS x LIMIT 0")).isEmpty();
+    }
+
+    // Regression: #10892
+    // SKIP of an aggregating WITH was dropped as well
+    @Test
+    void skipAfterAggregatingWith() {
+      final List<Result> grouped = command("UNWIND [1, 2, 3] AS x WITH x, count(*) AS c SKIP 1 RETURN x");
+      assertThat(grouped).hasSize(2);
+      assertThat(command("UNWIND [1, 2, 3] AS x WITH collect(x) AS q SKIP 1 RETURN q")).isEmpty();
+      final List<Result> ordered = command("UNWIND [1, 2, 3] AS x WITH x, count(*) AS c ORDER BY x SKIP 1 LIMIT 1 RETURN x");
+      assertThat(ordered).hasSize(1);
+      assertThat(((Number) ordered.getFirst().getProperty("x")).intValue()).isEqualTo(2);
+      final List<Result> limited = command("UNWIND [1, 2, 3] AS x WITH collect(x) AS q LIMIT 1 RETURN q");
+      assertThat(limited).hasSize(1);
+    }
+
+    // Regression: #10892
+    // SKIP and LIMIT run once, after the post-aggregation WHERE, and read parameters on the aggregation path too
+    @Test
+    void skipLimitAfterAggregatingWithWhereAndParameters() {
+      final List<Result> filtered = command(
+          "UNWIND [1, 1, 2, 3, 3, 4] AS x WITH x, count(*) AS c WHERE c > 1 ORDER BY x SKIP 1 LIMIT 1 RETURN x");
+      assertThat(filtered).hasSize(1);
+      assertThat(((Number) filtered.getFirst().getProperty("x")).intValue()).isEqualTo(3);
+
+      final List<Result> unordered = command("UNWIND [1, 1, 2, 3, 3, 4] AS x WITH x, count(*) AS c WHERE c > 1 SKIP 1 RETURN x");
+      assertThat(unordered).hasSize(1);
+
+      final List<Result> withParams = new ArrayList<>();
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher",
+            "UNWIND [1, 2, 3, 4] AS x WITH x, count(*) AS c ORDER BY x SKIP $skip LIMIT $limit RETURN x",
+            Map.of("skip", 1, "limit", 2))) {
+          while (rs.hasNext())
+            withParams.add(rs.next());
+        }
+        try (final ResultSet rs = database.command("opencypher", "UNWIND [1, 2] AS x WITH collect(x) AS q LIMIT $limit RETURN q",
+            Map.of("limit", 0))) {
+          assertThat(rs.hasNext()).isFalse();
+        }
+      });
+      assertThat(withParams).hasSize(2);
+      assertThat(((Number) withParams.getFirst().getProperty("x")).intValue()).isEqualTo(2);
+      assertThat(((Number) withParams.get(1).getProperty("x")).intValue()).isEqualTo(3);
+    }
+
+    private List<Result> command(final String query) {
+      final List<Result> rows = new ArrayList<>();
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", query)) {
+          while (rs.hasNext())
+            rows.add(rs.next());
+        }
+      });
+      return rows;
+    }
+
+    private long countNodes(final String label) {
+      final List<Result> rows = command("MATCH (n:" + label + ") RETURN count(n) AS nodes");
+      return ((Number) rows.getFirst().getProperty("nodes")).longValue();
+    }
+  }
 }

@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
@@ -150,6 +151,8 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
   private static final int                                MAX_TOKEN_FAILURES   = 5;
   private static final long                               TOKEN_LOCKOUT_MS     = 30_000;
   private final        ConcurrentHashMap<String, long[]>  tokenFailures        = new ConcurrentHashMap<>();
+  // The users of the API tokens that views and triggers name as their creator, by user name, see userOfApiTokenNamed()
+  private final        Map<String, TokenUser>             tokenUsers           = new ConcurrentHashMap<>();
   private              Timer                               tokenFailureCleanupTimer;
   private static final int                                MAX_PASSWORD_FAILURES = 5;
   private static final long                               PASSWORD_LOCKOUT_MS   = 30_000;
@@ -906,6 +909,7 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     final String name = userConfiguration.getString("name");
     // Before the replication below: the entry it submits is applied by every peer, which does not check the name again
     UserNameCheck.requireStorableName(name);
+    requireReadableDatabases(userConfiguration);
 
     final HAServerPlugin ha = server != null ? server.getHA() : null;
     if (ha == null) {
@@ -1008,6 +1012,23 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
             + "copy, or restore '%s' to the cluster's version. Nothing was changed",
         what, document, installed, live, fileName, users ? "" : ", including the migration of legacy plaintext "
             + "tokens it triggers", document, fileName));
+  }
+
+  /**
+   * Refuses a new user whose per-database group lists the permission evaluator cannot read (see {@link SecurityDefinitionCheck}).
+   * Stored as it came, such a user answered every request that reached a database with an internal error, and an HA cluster
+   * replicated it. Before the replication, like the name check: the entry is applied by every peer, which does not check it again.
+   * <p>
+   * Only for a user being created, whose whole document is the caller's. An update is checked where the caller's part of it
+   * is still apart from the stored one ({@code ServerControlPlane.updateUser}): checked here, on the merged document, a
+   * password change of a user whose stored grants predate the check would be refused for something the request did not send.
+   */
+  private static void requireReadableDatabases(final JSONObject userConfiguration) {
+    if (!userConfiguration.has("databases"))
+      return;
+    final String problem = SecurityDefinitionCheck.userDatabasesProblem(userConfiguration.get("databases"));
+    if (problem != null)
+      throw new IllegalArgumentException(problem);
   }
 
   /**
@@ -1205,9 +1226,9 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
    * {@code POST /api/v1/server} forward, the gRPC admin RPCs refuse off-leader, and openCypher
    * {@code CREATE/ALTER/DROP USER} reach these entry points only after {@code RaftReplicatedDatabase.command} has
    * forwarded the non-idempotent statement. What remained was host code running with the engine's privileges: a
-   * JavaScript/Java trigger or a {@code LANGUAGE js} function gets the real {@code database} object, so it can call
-   * {@code database.getSecurity().createUser(...)}, and a function called from an idempotent {@code SELECT} runs on
-   * a follower without any forward. There the mutation was built from the follower's own, possibly lagging, view of
+   * Java trigger gets the real {@code database} object, so it can call {@code database.getSecurity().createUser(...)}, and
+   * what an idempotent {@code SELECT} calls runs on a follower without any forward (a script reaches no member of the
+   * {@link SecurityManager}, on any node). There the mutation was built from the follower's own, possibly lagging, view of
    * the user list and decided off the leader. The compare-and-set of #7509 kept that safe but not cheap: the stale
    * payload could be refused and retried, and deciding whether to attach the precondition could dial every peer
    * synchronously ({@code RaftHAPlugin.preconditionEveryPeerCanRead}) while this node's security monitor was held.
@@ -1268,6 +1289,8 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
 
       for (final ServerSecurityUser user : users.values())
         user.refreshDatabaseConfiguration(database, groupConfiguration);
+      for (final TokenUser tokenUser : tokenUsers.values())
+        tokenUser.user().refreshDatabaseConfiguration(database, groupConfiguration);
     }
   }
 
@@ -1289,8 +1312,8 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
   /**
    * Per-bucket permissions follow the type that owns the bucket, and a bucket of no type is restricted by none: detaching a
    * bucket of records from a type would open them to everybody. Refused unless every group, and every API token, of the
-   * database grants the type every record access. Attaching a bucket of no type to a type can only narrow who can read it,
-   * so it is not checked.
+   * database grants the type every record access. Attaching a bucket is not checked here: ALTER TYPE asks for the caller's own
+   * record grants on the type, both to attach and to detach.
    */
   @Override
   public void checkBucketDetach(final DatabaseInternal database, final String bucketName, final String typeName) {
@@ -2405,8 +2428,10 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
    * living on exactly the node that was already behind.
    * <p>
    * What closes the window instead is having a single seeder: one node, one monitor, one read-and-submit
-   * sequence per admission (issue #7834). The residual window - a security change committed on ANOTHER node
-   * between this read and this entry's apply - is pre-existing and is not made worse by any of that.
+   * sequence per admission (issue #7834). Each read also waits until this node has applied every committed entry it
+   * knows of, see {@link HAServerPlugin#requireCurrentSecurityDocuments()}. The residual window - a security change
+   * committed on ANOTHER node between this read and this entry's apply - is pre-existing and is not made worse by any of
+   * that.
    * <p>
    * This form makes one attempt per document. An admission path wants
    * {@link #seedSecurityStateClusterWide(long)} instead, which retries the ones that failed (issue #7521).
@@ -2532,25 +2557,35 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     }
   }
 
+  /**
+   * Runs {@code readAndSubmit} under this monitor, once this node has applied every committed entry it knows of. When it
+   * cannot get there in time nothing is read, and the document is reported as not seeded.
+   * <p>
+   * Asked twice on purpose: outside the monitor, so a long backlog does not hold up the other security changes of this
+   * node, and again inside it, where the answer is normally immediate, because entries can commit while this thread waits
+   * for the monitor.
+   */
+  private void submitCurrentDocument(final HAServerPlugin ha, final Runnable readAndSubmit) {
+    ha.requireCurrentSecurityDocuments();
+    synchronized (this) {
+      ha.requireCurrentSecurityDocuments();
+      readAndSubmit.run();
+    }
+  }
+
   /** Reads and submits the user list under this monitor. See {@link #seedSecurityStateClusterWide}. */
   private void seedUsersClusterWide(final HAServerPlugin ha) {
-    synchronized (this) {
-      ha.replicateSecurityUsers(getUsersJsonPayload());
-    }
+    submitCurrentDocument(ha, () -> ha.replicateSecurityUsers(getUsersJsonPayload()));
   }
 
   /** Reads and submits the group document under this monitor. See {@link #seedSecurityStateClusterWide}. */
   private void seedGroupsClusterWide(final HAServerPlugin ha) {
-    synchronized (this) {
-      ha.replicateSecurityGroups(getGroupsJsonPayload());
-    }
+    submitCurrentDocument(ha, () -> ha.replicateSecurityGroups(getGroupsJsonPayload()));
   }
 
   /** Reads and submits the API-token document under this monitor. See {@link #seedSecurityStateClusterWide}. */
   private void seedApiTokensClusterWide(final HAServerPlugin ha) {
-    synchronized (this) {
-      ha.replicateSecurityApiTokens(getApiTokensJsonPayload());
-    }
+    submitCurrentDocument(ha, () -> ha.replicateSecurityApiTokens(getApiTokensJsonPayload()));
   }
 
   /**
@@ -2868,6 +2903,46 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     // Clear failure count on successful authentication
     tokenFailures.remove(attemptKey);
 
+    return userOfApiToken(tokenJson);
+  }
+
+  /**
+   * The user {@code name} on {@code database} with the permissions it has now, one that works through an API token included, or
+   * {@code null} when there is no such user, or no such token or an expired one.
+   */
+  @Override
+  public SecurityDatabaseUser getDatabaseUser(final DatabaseInternal database, final String name) {
+    ServerSecurityUser user = getUser(name);
+    if (user == null && name.startsWith(UserNameCheck.RESERVED_NAME_PREFIX))
+      user = userOfApiTokenNamed(name);
+    return user != null ? user.getDatabaseUser(database) : null;
+  }
+
+  /**
+   * The user of the token in force under {@code name}, built once per token: a SQL trigger created through a token asks at every event.
+   * {@link #updateSchema} keeps its permissions up to date, as it does for {@link #users}.
+   */
+  private ServerSecurityUser userOfApiTokenNamed(final String name) {
+    final TokenUser known = tokenUsers.get(name);
+    if (known != null && apiTokenConfig.isInForce(known.token()))
+      return known.user();
+
+    final JSONObject tokenJson = apiTokenConfig.getTokenByName(name.substring(UserNameCheck.RESERVED_NAME_PREFIX.length()));
+    if (tokenJson == null) {
+      tokenUsers.remove(name);
+      return null;
+    }
+    final TokenUser built = new TokenUser(tokenJson, userOfApiToken(tokenJson));
+    // Reachable by updateSchema() before its permissions on a database are computed
+    tokenUsers.put(name, built);
+    return built.user();
+  }
+
+  /** A token, as the configuration holds it, and the user built from it. */
+  private record TokenUser(JSONObject token, ServerSecurityUser user) {
+  }
+
+  private ServerSecurityUser userOfApiToken(final JSONObject tokenJson) {
     final String database = tokenJson.getString("database");
     final String tokenName = tokenJson.getString("name");
     final String tokenHash = tokenJson.getString("tokenHash");
@@ -2897,7 +2972,7 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
 
     // Build synthetic user configuration
     final JSONObject userConfig = new JSONObject();
-    userConfig.put("name", "apitoken:" + tokenName);
+    userConfig.put("name", UserNameCheck.RESERVED_NAME_PREFIX + tokenName);
     userConfig.put("databases", new JSONObject().put(database, new JSONArray().put(syntheticGroupName)));
 
     final ServerSecurityUser user = new ServerSecurityUser(server, userConfig);
@@ -2976,6 +3051,11 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     @Override
     public void checkBucketDetach(final DatabaseInternal database, final String bucketName, final String typeName) {
       delegate.checkBucketDetach(database, bucketName, typeName);
+    }
+
+    @Override
+    public SecurityDatabaseUser getDatabaseUser(final DatabaseInternal database, final String name) {
+      return delegate.getDatabaseUser(database, name);
     }
 
     /**
