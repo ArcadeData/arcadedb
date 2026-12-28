@@ -26,7 +26,6 @@ import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
-import com.arcadedb.query.opencypher.ast.MergeClause;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
@@ -70,9 +69,11 @@ public final class MatchedContent {
 
   // By record, in the order they were taken. A vertex a label write moved shares the notes of the one it replaced
   private final Map<RID, List<Note>>          notes = new HashMap<>();
-  // When the current run of each body began, by its clauses, and when each MERGE matched last, by the clause: a body runs again for
-  // every outer row and a MERGE matches again for every row, on what was written until then
-  private final IdentityHashMap<Object, Long> runs  = new IdentityHashMap<>();
+  // When the current run of each body began, by its clauses: a body runs again for every outer row, and matches what its earlier runs
+  // wrote
+  private final IdentityHashMap<List<ClauseEntry>, Long> runs = new IdentityHashMap<>();
+  // When each MERGE matched the first and the last of its rows in the current run: it matches each row on what was written until then
+  private final IdentityHashMap<Object, long[]>          merges = new IdentityHashMap<>();
   private       long                          time;
   private       boolean                       started;
 
@@ -99,9 +100,18 @@ public final class MatchedContent {
       runs.put(clauses, time);
   }
 
-  /** Called when {@code merge} has matched the records of a row, before its actions write. */
-  public void merged(final MergeClause merge) {
-    runs.put(merge, time);
+  /**
+   * Called when a MERGE has matched the records of a row, before its actions write.
+   *
+   * @param merge the predicates in force at its actions
+   */
+  public void merged(final SelectionPredicates merge) {
+    if (merge == SelectionPredicates.NONE)
+      return;
+    final long[] matched = merges.computeIfAbsent(merge.clause(), clause -> new long[] { time, time });
+    if (matched[0] < runs.getOrDefault(merge.clauses(), 0L))
+      matched[0] = time;
+    matched[1] = time;
   }
 
   /** Called when the transaction of a batch ended: what its records held before is not kept for the batches after it. */
@@ -168,7 +178,7 @@ public final class MatchedContent {
     for (SelectionPredicates level = writer; level != null; level = level.enclosing())
       if (knowsRun(level))
         for (final int position : level.positionsReadingRecords())
-          if (noteOf(taken, level.clauses(), position) == null)
+          if (firstNote(taken, level.clauses(), position, false) == null || firstNote(taken, level.clauses(), position, true) == null)
             return true;
     return false;
   }
@@ -178,7 +188,8 @@ public final class MatchedContent {
     for (SelectionPredicates level = writer; level != null; level = level.enclosing())
       if (knowsRun(level))
         for (final int position : level.positionsReadingRecords())
-          if (noteOf(taken, level.clauses(), position) == note) // NOPMD: the very note
+          if (firstNote(taken, level.clauses(), position, false) == note // NOPMD: the very note
+              || firstNote(taken, level.clauses(), position, true) == note) // NOPMD: the very note
             return true;
     return false;
   }
@@ -189,12 +200,21 @@ public final class MatchedContent {
 
   /**
    * {@code record}, which a row binds, as the clause at {@code position} of {@code clauses} matched it: as it was before the first
-   * write of the clauses after that one in the current run, or {@code record} itself when none is noted.
+   * write of the clauses after that one in the current run, or {@code record} itself when that is not known.
+   * <p>
+   * The rows of a MERGE are matched one after the other, each on what the actions of the MERGE wrote for the ones before. Once such an
+   * action has written the record, a later clause cannot tell what its row was matched on, and the record is answered as it is.
+   *
+   * @param ofCurrentRow whether the clause is the MERGE whose actions write the row now, which matched it last
    */
-  Document asMatched(final Document record, final List<ClauseEntry> clauses, final int position) {
+  Document asMatched(final Document record, final List<ClauseEntry> clauses, final int position, final boolean ofCurrentRow) {
     final RID rid = record.getIdentity();
-    final Note note = rid != null ? noteOf(notes.get(rid), clauses, position) : null;
-    if (note == null)
+    final List<Note> taken = rid != null ? notes.get(rid) : null;
+    if (taken == null)
+      return record;
+    final Note note = firstNote(taken, clauses, position, ofCurrentRow);
+    final long[] matched = merges.get(clauses.get(position).getClause());
+    if (note == null || matched != null && note.time() < matched[1])
       return record;
     if (note.content() instanceof Document kept)
       return kept;
@@ -204,10 +224,18 @@ public final class MatchedContent {
     return (Document) database.getRecordFactory().newImmutableRecord(database, note.type(), note.rid(), content, null);
   }
 
-  private Note noteOf(final List<Note> taken, final List<ClauseEntry> clauses, final int position) {
+  /**
+   * The first note taken by a clause after the one at {@code position} since it matched in the current run.
+   *
+   * @param sinceLastMatch for a MERGE, whether since it matched its last row and not its first
+   */
+  private Note firstNote(final List<Note> taken, final List<ClauseEntry> clauses, final int position, final boolean sinceLastMatch) {
     if (taken == null)
       return null;
-    final long began = Math.max(runs.getOrDefault(clauses, 0L), runs.getOrDefault(clauses.get(position).getClause(), 0L));
+    long began = runs.getOrDefault(clauses, 0L);
+    final long[] matched = merges.get(clauses.get(position).getClause());
+    if (matched != null)
+      began = Math.max(began, matched[sinceLastMatch ? 1 : 0]);
     for (int i = 0; i < taken.size(); i++) {
       final Note note = taken.get(i);
       if (note.time() >= began && note.writer().writesAfter(clauses, position))

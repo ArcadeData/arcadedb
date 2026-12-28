@@ -75,6 +75,7 @@ import java.util.function.UnaryOperator;
 public final class SelectionPredicates {
   /** No predicate: the write of a statement whose predicates are not known. */
   public static final SelectionPredicates NONE = new SelectionPredicates(null, null, null, List.of(), null, false);
+  private static final int LIST_ELEMENTS_LOOKED_AT = 8;
   // What a rename answers for an entry that reads a variable the WITH does not pass on: compared by identity
   private static final Map<String, String> DROPPED = Map.of("", "");
 
@@ -221,12 +222,19 @@ public final class SelectionPredicates {
     return records;
   }
 
-  /** A record a list holds past its first element is missed: a predicate that reads it is then evaluated on what it holds now. */
+  /**
+   * Only the first elements of a list are looked at, as it can be long and is asked for at every row: a record past them is missed when
+   * nothing else tells the predicate reads two records, and the predicate is then evaluated on what that record holds now.
+   */
   private static boolean holdsRecord(final Object value) {
     if (value instanceof Document || value instanceof RID || value instanceof TraversalPath)
       return true;
-    if (value instanceof List<?> list)
-      return !(list instanceof LongRangeList) && !list.isEmpty() && holdsRecord(list.getFirst());
+    if (value instanceof List<?> list && !(list instanceof LongRangeList)) {
+      final int limit = Math.min(list.size(), LIST_ELEMENTS_LOOKED_AT);
+      for (int i = 0; i < limit; i++)
+        if (holdsRecord(list.get(i)))
+          return true;
+    }
     if (value instanceof Map<?, ?> map)
       for (final Object element : map.values())
         if (holdsRecord(element))
@@ -236,6 +244,10 @@ public final class SelectionPredicates {
 
   SelectionPredicates enclosing() {
     return enclosing;
+  }
+
+  Object clause() {
+    return clause;
   }
 
   List<ClauseEntry> clauses() {
@@ -323,11 +335,12 @@ public final class SelectionPredicates {
    *
    * @return {@code row} itself when the statement is not known to have written one of them since
    */
-  private static Result asMatched(final RID rid, final Result row, final Map<String, String> names, final Set<String> reads,
+  private Result asMatched(final RID rid, final Result row, final Map<String, String> names, final Set<String> reads,
       final String variable, final List<ClauseEntry> clauses, final int position, final CommandContext context) {
     final MatchedContent content = MatchedContent.of(context);
+    final boolean ofCurrentRow = inclusive && clauses == this.clauses && position == position();
     final UnaryOperator<Document> before = record -> rid.equals(record.getIdentity()) ? record :
-        content.asMatched(record, clauses, position);
+        content.asMatched(record, clauses, position, ofCurrentRow);
     ResultInternal view = variable != null ? replaced(row, null, variable, before) : null;
     for (final String name : reads)
       view = replaced(row, view, current(names, name), before);

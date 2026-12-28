@@ -155,6 +155,8 @@ class CypherOwnWritesKeepRowsSelectedTest extends TestHelper {
           + "WITH n1, n3, p ORDER BY n1.id DESC SET n1.v = 7",
       "MATCH (n1:A)-[:T]->(n3:A) WITH n1, n3, [n3] AS ns WHERE n1.id * 0 + head(ns).v = 1 AND race16158.interleave(n1) "
           + "WITH n1, n3, ns ORDER BY n1.id DESC SET n1.v = 7",
+      "MATCH (n1:A)-[:T]->(n3:A) WITH n1, n3, [null, n3] AS ns WHERE n1.id * 0 + ns[1].v = 1 AND race16158.interleave(n1) "
+          + "WITH n1, n3, ns ORDER BY n1.id DESC SET n1.v = 7",
       "MATCH (n1:A)-[:T]->(n3:A) WITH n1, n3, {o: n3} AS m WHERE n1.id * 0 + m.o.v = 1 AND race16158.interleave(n1) "
           + "WITH n1, n3, m ORDER BY n1.id DESC SET n1.v = 7" })
   void aRowWhoseTargetAConcurrentCommitChangedElsewhereStaysSelected(final String statement) {
@@ -320,6 +322,17 @@ class CypherOwnWritesKeepRowsSelectedTest extends TestHelper {
     assertThat(cypherValue("MATCH (x:X {claimed: true}) RETURN count(x) AS value")).isEqualTo(0L);
   }
 
+  /** Each row of a MERGE is matched on what its actions wrote for the rows before, which is not what a later row was matched on. */
+  @Test
+  void aConcurrentClaimOfARowAMergeMatchedBeforeItsActionsWroteIsRefused() {
+    database.transaction(() -> database.command("opencypher", "CREATE (:X {id: 0, n: 10}), (:X {id: 1, n: 20}), (:O {max: 10})").close());
+    assertThat(runWithConcurrentCommit("UPDATE X SET n = 20 WHERE id = 0",
+        "MATCH (o:O) UNWIND [0, 1] AS i MERGE (x:X {id: i, n: o.max}) ON MATCH SET o.max = 20 "
+            + "WITH o, x, race16158.interleave(x) AS raced ORDER BY x.id SET o.max = 99 SET x.claimed = true")).isFalse();
+    assertThat(cypherValue("MATCH (x:X) RETURN count(x) AS value")).isEqualTo(2L);
+    assertThat(cypherValue("MATCH (x:X {claimed: true}) RETURN count(x) AS value")).isEqualTo(0L);
+  }
+
   /** The second MATCH selects its rows on the first SET, and the second SET writes the record both read again. */
   @Test
   void aRowMatchedAfterAWriteOfTheStatementIsKeptThroughTheNextWrite() {
@@ -406,13 +419,22 @@ class CypherOwnWritesKeepRowsSelectedTest extends TestHelper {
 
   private void arm(final String concurrentCommand) {
     Race.PENDING.set(() -> {
-      final Thread concurrent = new Thread(() -> database.transaction(() -> database.command("sql", concurrentCommand).close()));
+      final AtomicReference<Throwable> failure = new AtomicReference<>();
+      final Thread concurrent = new Thread(() -> {
+        try {
+          database.transaction(() -> database.command("sql", concurrentCommand).close());
+        } catch (final Throwable t) {
+          failure.set(t);
+        }
+      });
       concurrent.start();
       try {
         concurrent.join();
       } catch (final InterruptedException e) {
         Thread.currentThread().interrupt();
       }
+      if (failure.get() != null)
+        throw new AssertionError("the concurrent commit failed", failure.get());
     });
   }
 

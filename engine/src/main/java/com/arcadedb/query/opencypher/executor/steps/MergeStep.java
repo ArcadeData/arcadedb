@@ -415,7 +415,7 @@ public class MergeStep extends AbstractExecutionStep {
         else
           results = mergePathAll(pathPattern, baseResult);
 
-        MatchedContent.of(context).merged(mergeClause);
+        MatchedContent.of(context).merged(selection);
         // Apply ON CREATE SET or ON MATCH SET to each result
         for (final Result r : results) {
           matchStep();
