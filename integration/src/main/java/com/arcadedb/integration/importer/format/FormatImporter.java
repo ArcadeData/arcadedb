@@ -48,6 +48,7 @@ public interface FormatImporter {
    */
   default void checkSchema(final AnalyzedSchema analyzedSchema, final AnalyzedEntity.EntityType entityType, final DatabaseInternal database,
       final ImporterContext context) {
+    // NOTHING TO CHECK BY DEFAULT: A FORMAT OVERRIDES THIS TO REFUSE A SOURCE
   }
 
   default void printProgress(final ImporterSettings settings, final ImporterContext context, final Source source, final Parser parser,
