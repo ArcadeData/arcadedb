@@ -163,6 +163,13 @@ public final class WorkGuard {
   }
 
   /**
+   * The heap tracker of the query this guard was made for, or null for a guard made without a command context.
+   */
+  public QueryHeapTracker getQueryHeapTracker() {
+    return context != null ? context.getQueryHeapTracker() : null;
+  }
+
+  /**
    * Whether {@code t} is one of the aborts {@link #check()} raises (deadline, termination, interrupt), as opposed to a failure
    * of the work itself. A layer that wraps the failures of work run on other threads uses it to let an abort through unchanged,
    * so the caller sees the abort and not a wrapper around it. An interrupt is raised as a plain {@link CommandExecutionException},
