@@ -354,7 +354,7 @@ public class LoadCSVStep extends AbstractExecutionStep {
     // THE DATABASE'S OWN CONFIGURATION, NOT THE GlobalConfiguration ENUM: BOTH TIMEOUTS ARE SCOPE.SERVER AND A
     // ContextConfiguration NEVER WRITES THROUGH TO THE ENUM, SO A SERVER-CONFIGURED VALUE IS INVISIBLE TO A FETCH
     // THAT READS THE ENUM ALONE (PR #7755 REVIEW) - THE SAME OVERLAY THE BLOCK-LIST ABOVE IS READ FROM
-    return SafeHttpFetcher.openBody(url, address -> !blocklist.isEmpty() && blocklist.isBlocked(address), "LOAD CSV",
+    return SafeHttpFetcher.openBody(url, blocklist.isEmpty() ? null : blocklist::isBlocked, "LOAD CSV",
         context.getDatabase().getConfiguration(), WorkGuard.forCommandDeadline(context));
   }
 
