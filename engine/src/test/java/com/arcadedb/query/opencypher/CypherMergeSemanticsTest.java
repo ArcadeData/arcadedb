@@ -27,6 +27,7 @@ import com.arcadedb.engine.Bucket;
 import com.arcadedb.event.AfterRecordUpdateListener;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
@@ -707,12 +708,12 @@ class CypherMergeSemanticsTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void singleNonChainedMatchIsUnaffected(final String clauseBefore) {
       // A single MATCH (not cartesian-joined with a second pattern) never re-opens its scan mid-query, so it
       // was never affected by the bug and must keep behaving exactly as before: only alias0 = 'D' survives the
       // WHERE filter, contributing the 15 pre-existing Seed vertices - MERGE's new vertex must not appear.
-      // The CALL in front keeps the statement on the steps.
+      // The clause in front keeps the statement on the steps.
       final ResultSet rs = database.command("opencypher", clauseBefore + """
           UNWIND ['D', 'eUu'] AS alias0
           MATCH (n:Seed)
@@ -729,9 +730,9 @@ class CypherMergeSemanticsTest {
       assertThat(database.countType("Seed", true)).isEqualTo(16L);
     }
 
-    /** The CALL in front keeps the statement on the steps, which cache the candidates; without it the optimizer joins the patterns. */
+    /** The clause in front keeps the statement on the steps, which cache the candidates; without it the optimizer joins the patterns. */
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void singleLabelChainedPatternWithNoPropertiesIsAlsoCacheable(final String clauseBefore) {
       // The other regression tests exercise the no-label and multi-label branches; this one exercises a
       // genuine single-label pattern with no properties/WHERE - the branch with the most conditional logic

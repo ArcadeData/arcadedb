@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
@@ -315,7 +316,7 @@ class CypherUnwindRegressionTest {
    * Bug: With type constraint (a:CHUNK), only 1 result returned instead of expected 2.
    * Workaround: Removing type constraint makes the query work correctly.
    * <p>
-   * Each statement runs as it is, planned by the optimizer, and behind a CALL, which keeps it on the steps the issue is about.
+   * Each statement runs as it is, planned by the optimizer, and behind {@link LegacySteps#FIRST_CLAUSE}, which keeps it on the steps the issue is about.
    *
    * @see <a href="https://github.com/ArcadeData/arcadedb/issues/1948">Issue #1948</a>
    */
@@ -382,7 +383,7 @@ class CypherUnwindRegressionTest {
      * only 1 result is returned instead of 2.
      */
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void unwindMatchWithTypeConstraintSameSource(final String clauseBefore) {
       // Create test vertices
       RID chunkRid = null;
@@ -454,7 +455,7 @@ class CypherUnwindRegressionTest {
      * This test verifies that removing the type constraint works correctly (workaround).
      */
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void unwindMatchWithoutTypeConstraintSameSource(final String clauseBefore) {
       // Create test vertices
       RID chunkRid = null;
@@ -525,7 +526,7 @@ class CypherUnwindRegressionTest {
      * Simpler test: UNWIND + MATCH with type constraint, verifying the step chain works correctly.
      */
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void unwindMatchWithTypeConstraintSimple(final String clauseBefore) {
       // Create test vertices
       database.transaction(() ->
@@ -567,7 +568,7 @@ class CypherUnwindRegressionTest {
      * Test with different source IDs to verify basic UNWIND + MATCH + type constraint works.
      */
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void unwindMatchWithTypeConstraintDifferentSources(final String clauseBefore) {
       // Create multiple CHUNK vertices
       database.transaction(() -> {

@@ -23,6 +23,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
@@ -868,9 +869,9 @@ class OpenCypherCollectUnwindTest extends TestHelper {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void unwindMatchMergeCreateRelations(final String clauseBefore) {
-      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       final List<Map<String, Object>> batch = new ArrayList<>();
       for (String sourceId : sourceIds) {
         Map<String, Object> row = new HashMap<>();
@@ -909,9 +910,9 @@ class OpenCypherCollectUnwindTest extends TestHelper {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void unwindMatchMergeWithCreate(final String clauseBefore) {
-      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       final List<Map<String, Object>> batch = new ArrayList<>();
       for (String sourceId : sourceIds) {
         Map<String, Object> row = new HashMap<>();
@@ -1177,9 +1178,9 @@ class OpenCypherCollectUnwindTest extends TestHelper {
 
     /** See issue #1948 */
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void issue1948UnwindMatchWithSameSourceId(final String clauseBefore) {
-      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       final List<String> targetIds = new ArrayList<>();
       database.transaction(() -> {
         for (int i = 0; i < 3; i++) {
@@ -1516,9 +1517,9 @@ class OpenCypherCollectUnwindTest extends TestHelper {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void unwindWithInlinePropertyFilterCommaPattern(final String clauseBefore) {
-      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       database.command("opencypher", "MATCH ()-[k:KNOWS]->() DELETE k");
 
       final List<Map<String, Object>> batch = List.of(
@@ -1543,9 +1544,9 @@ class OpenCypherCollectUnwindTest extends TestHelper {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void unwindWithWhereClause(final String clauseBefore) {
-      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       database.command("opencypher", "MATCH ()-[k:KNOWS]->() DELETE k");
 
       final List<Map<String, Object>> batch = List.of(
@@ -1611,9 +1612,9 @@ class OpenCypherCollectUnwindTest extends TestHelper {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void unwindBatchWhereUsesIndex(final String clauseBefore) {
-      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       database.command("opencypher", "MATCH ()-[k:KNOWS]->() DELETE k");
 
       final List<Map<String, Object>> batch = new ArrayList<>();

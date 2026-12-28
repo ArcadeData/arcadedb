@@ -320,20 +320,19 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
       many.add("e" + i);
     final Map<String, Object> params = Map.of("many", many, "few", List.of("c1", "c2"), "xs", List.of(1));
 
-    // The choice between two fixed lists is the step's, which runs after a CALL (a MATCH after an UNWIND looks its node up on the
-    // optimizer, #15778)
+    // The choice between two fixed lists is the step's, which LegacySteps.FIRST_CLAUSE keeps
     // external_id IN (12 keys) AND code IN (2 keys): the index with 2 keys is the cheaper seek
-    final String fewer = "CALL { RETURN 1 AS x } MATCH (n:Chunk) WHERE n.external_id IN $many AND n.code IN $few RETURN n.seq AS seq";
+    final String fewer = LegacySteps.FIRST_CLAUSE + "MATCH (n:Chunk) WHERE n.external_id IN $many AND n.code IN $few RETURN n.seq AS seq";
     assertThat(plan(fewer, params)).contains("[index: Chunk[code]]");
     assertThat(seqs(fewer, params)).containsExactlyInAnyOrder(1, 2, 6, 7, 11);
 
-    final String fewerFirst = "CALL { RETURN 1 AS x } MATCH (n:Chunk) WHERE n.code IN $few AND n.external_id IN $many RETURN n.seq AS seq";
+    final String fewerFirst = LegacySteps.FIRST_CLAUSE + "MATCH (n:Chunk) WHERE n.code IN $few AND n.external_id IN $many RETURN n.seq AS seq";
     assertThat(plan(fewerFirst, params)).contains("[index: Chunk[code]]");
     assertThat(seqs(fewerFirst, params)).containsExactlyInAnyOrder(1, 2, 6, 7, 11);
 
     // equally long lists: the first one written is the one sought
     final Map<String, Object> equal = Map.of("a", List.of("e1", "e2"), "b", List.of("c1", "c2"), "xs", List.of(1));
-    final String tie = "CALL { RETURN 1 AS x } MATCH (n:Chunk) WHERE n.external_id IN $a AND n.code IN $b RETURN n.seq AS seq";
+    final String tie = LegacySteps.FIRST_CLAUSE + "MATCH (n:Chunk) WHERE n.external_id IN $a AND n.code IN $b RETURN n.seq AS seq";
     assertThat(plan(tie, equal)).contains("[index: Chunk[external_id]]");
     assertThat(seqs(tie, equal)).containsExactlyInAnyOrder(1, 2);
   }

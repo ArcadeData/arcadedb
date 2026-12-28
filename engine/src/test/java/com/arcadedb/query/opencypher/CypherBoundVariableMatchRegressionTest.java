@@ -23,6 +23,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.AfterEach;
@@ -862,9 +863,9 @@ class CypherBoundVariableMatchRegressionTest {
 
     // Regression: #13534
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void detachDeleteThroughALinkDeletesNothing(final String clauseBefore) {
-      // a CALL in front keeps the statement on the steps; without it the optimizer plans the second MATCH
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the second MATCH
       database.transaction(
           () -> database.command("opencypher", clauseBefore + LINK_M + "MATCH (c)-[:knows]->(m) DETACH DELETE m").close());
       final List<Object> names = new ArrayList<>();

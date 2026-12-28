@@ -20,6 +20,7 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import org.assertj.core.api.SoftAssertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -117,13 +118,13 @@ class FloatBoundOnDoubleIndexTest extends TestHelper {
       for (final Float value : FLOATS) {
         final Object[] parameters = { "p", value, "l", List.of(value, 0.5f), "d", 0.5d };
         // the optimizer, then the steps, which an OPTIONAL MATCH and a CALL subquery in front keep
-        for (final String prefix : new String[] { "", "OPTIONAL ", "CALL { RETURN 1 AS one } " })
+        for (final String prefix : new String[] { "", "OPTIONAL ", LegacySteps.FIRST_CLAUSE })
           for (final String pattern : new String[] { "(n:%s {m: $p})", "(n:%s {m: $p, j: 1})", "(n:%s) WHERE n.m = $p", "(n:%s) WHERE $p = n.m",
               "(n:%s) WHERE n.m = $p AND n.j = 1", "(n:%s) WHERE n.m IN [$p]", "(n:%s) WHERE n.m IN $l", "(n:%s) WHERE n.m IN $l AND n.j = 0",
               "(n:%s) WHERE n.m = $p OR n.m = $d", "(n:%s) WHERE n.m > $p", "(n:%s) WHERE n.m >= $p", "(n:%s) WHERE n.m < $p",
               "(n:%s) WHERE n.m <= $p", "(n:%s) WHERE n.m >= $p AND n.m <= $p" })
             assertCypherAnswersAsTheScan(softly, prefix + "MATCH " + pattern + " RETURN coalesce(n.id, -1) AS id ORDER BY id", value, parameters);
-        for (final String prefix : new String[] { "", "CALL { RETURN 1 AS one } " })
+        for (final String prefix : new String[] { "", LegacySteps.FIRST_CLAUSE })
           for (final String query : new String[] { "UNWIND [$p] AS x MATCH (n:%s) WHERE n.m = x RETURN n.id AS id ORDER BY id",
               "UNWIND [$p] AS x MATCH (n:%s {m: x}) RETURN n.id AS id ORDER BY id",
               "UNWIND [$p] AS x MATCH (n:%s) WHERE n.m = x AND n.j = 1 RETURN n.id AS id ORDER BY id",
@@ -145,7 +146,7 @@ class FloatBoundOnDoubleIndexTest extends TestHelper {
       database.newVertex("F").set("g", 0.1f).save();
     });
     for (final String type : allTypes()) {
-      for (final String prefix : new String[] { "", "CALL { RETURN 1 AS one } " }) {
+      for (final String prefix : new String[] { "", LegacySteps.FIRST_CLAUSE }) {
         assertThat(cypherIds(prefix + "MATCH (a:F), (n:" + type + ") WHERE n.m = a.f RETURN n.id AS id ORDER BY id")).as(prefix + type)
             .containsExactly(1, 2, 3, 4, 7);
         assertThat(cypherIds(prefix + "MATCH (a:F) MATCH (n:" + type + ") WHERE a.g = n.m RETURN n.id AS id ORDER BY id"))
@@ -162,7 +163,7 @@ class FloatBoundOnDoubleIndexTest extends TestHelper {
   @Test
   void aNodeOfSeveralLabelsOrNoneFindsEveryDoubleThatNarrowsToIt() {
     for (final String labels : new String[] { ":I|IMJ", ":H|HU" })
-      for (final String prefix : new String[] { "", "OPTIONAL ", "CALL { RETURN 1 AS one } " })
+      for (final String prefix : new String[] { "", "OPTIONAL ", LegacySteps.FIRST_CLAUSE })
         for (final String where : new String[] { "n.m = $p", "n.m IN [$p]" })
           assertThat(cypherIds(prefix + "MATCH (n" + labels + ") WHERE " + where + " RETURN n.id AS id ORDER BY id", "p", 0.1f))
               .as(prefix + labels + " " + where).containsExactly(1, 1, 2, 2, 3, 3, 4, 4);
