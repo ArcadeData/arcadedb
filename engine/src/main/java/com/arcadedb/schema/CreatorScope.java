@@ -281,6 +281,11 @@ public final class CreatorScope implements AutoCloseable {
     }
 
     @Override
+    public boolean isNarrowed() {
+      return user.isNarrowed();
+    }
+
+    @Override
     public Object getAccessState() {
       return user.getAccessState();
     }

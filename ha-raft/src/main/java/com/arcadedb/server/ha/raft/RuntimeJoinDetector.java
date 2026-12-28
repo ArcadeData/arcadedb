@@ -541,6 +541,20 @@ public final class RuntimeJoinDetector {
   }
 
   /**
+   * The index past which a security document has to be installed to be the one of the current membership: the latest configuration that
+   * added this node or the latest snapshot install that may have skipped it, {@code -1} when neither is known.
+   */
+  synchronized long membershipBoundary() {
+    return Math.max(joinIndex, snapshotInstallIndex == NO_INDEX ? NO_INDEX : snapshotInstallIndex - 1);
+  }
+
+  /** Whether the membership moved past {@code previousBoundary} and the user list was installed, or matched the leader's, since then. */
+  synchronized boolean usersInstalledSinceBoundaryMovedPast(final long previousBoundary) {
+    final long boundary = membershipBoundary();
+    return boundary > previousBoundary && lastInstalledIndex[USERS] > boundary;
+  }
+
+  /**
    * Bumps {@link #holdStateVersion} when the unarmed hold is open, so the caller writes the hold marker; must be
    * called under this instance's monitor.
    *

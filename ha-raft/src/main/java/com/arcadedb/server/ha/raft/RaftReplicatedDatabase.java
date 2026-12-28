@@ -98,6 +98,7 @@ import com.arcadedb.network.binary.QuorumNotReachedException;
 import com.arcadedb.network.binary.ReplicatedEntryTooLargeException;
 import com.arcadedb.network.binary.ReplicationQueueFullException;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
+import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.facet.FacetResults;
@@ -116,6 +117,7 @@ import com.arcadedb.query.sql.parser.StatementCache;
 import com.arcadedb.remote.RemoteExceptionRebuilder;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.security.LocalSourceAccess;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityManager;
 import com.arcadedb.serializer.BinarySerializer;
@@ -1711,6 +1713,16 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           + "could not apply this one. Send the request to a server of the cluster, or add this server back to it");
   }
 
+  /**
+   * Refuses, retryably, to send a command to the leader while this node cannot name a user of the cluster: it left or was removed, or
+   * was added back and has not received the user list since. The leader runs the command as the user this node names.
+   */
+  private void refuseForwardOutsideTheCluster(final RaftHAServer raft) {
+    final String refusal = raft.getForwardRefusal();
+    if (refusal != null)
+      throw new NeedRetryException("Database '" + getName() + "' cannot forward a command to the leader: " + refusal);
+  }
+
   /** Upper bound on the wait for a refused page to catch up locally: a committed entry is a heartbeat away, not more. */
   private static final long CONFLICT_CATCH_UP_TIMEOUT_MS = 2_000L;
 
@@ -2218,6 +2230,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * <p>
    * Only a transaction that ends as one block of several statements counts ({@link TransactionContext#isEndedAsOneBlock()}): one
    * the CLIENT opened, or the implicit block of a Postgres pipeline, which its Sync commits or discards as a whole (issue #13760).
+   * A principal that holds less than the user of its name is the exception, see {@link #runsHereForANarrowedUser}.
    * The HTTP auto-commit wrapper and the gRPC auto-wrap open one around a single request too, and those keep forwarding, which is
    * what gives a retried request its exactly-once execution on the leader (#8323, #8347).
    * <p>
@@ -2228,6 +2241,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * be honoured either way: forwarded, its writes would escape the transaction; run here, its DDL could not.
    */
   private boolean runsInTheClientTransaction(final QueryEngine queryEngine, final QueryEngine.AnalyzedQuery analyzed) {
+    final SecurityDatabaseUser user = LocalSourceAccess.currentUser(proxied);
+    if (user != null && user.isNarrowed())
+      return runsHereForANarrowedUser(user, analyzed);
     if (!isInAClientBlock())
       return false;
     if (queryEngine.isExecutedByTheLeader() && analyzed.isIdempotent())
@@ -2240,6 +2256,25 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       throw new TransactionException("A script that changes the schema cannot run inside a transaction on a replica server: "
           + "its writes would commit outside the transaction. Run it outside the transaction, or send its schema changes "
           + "as separate commands");
+    return false;
+  }
+
+  /**
+   * Whether a statement of a principal that holds less than the user of its name ({@link SecurityDatabaseUser#isNarrowed()}) runs here.
+   * The leader is told the name only, so every such statement runs on this replica, under the principal, whether or not a transaction
+   * is open. The exceptions are the ones a replica cannot run, a schema change and the management of the server: these are still
+   * forwarded, once the principal has been checked here for what the leader would check the user for.
+   */
+  private boolean runsHereForANarrowedUser(final SecurityDatabaseUser user, final QueryEngine.AnalyzedQuery analyzed) {
+    final Set<OperationType> operations = analyzed.getOperationTypes();
+    final boolean administers = operations.contains(OperationType.ADMIN);
+    final boolean changesSchema = analyzed.isDDL() || operations.contains(OperationType.SCHEMA);
+    if (!administers && !changesSchema)
+      return true;
+    if (changesSchema)
+      checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    if (administers && !user.isServerAdministrator())
+      throw new SecurityException("User '" + user.getName() + "' is not allowed to administer the server");
     return false;
   }
 
@@ -6709,6 +6744,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       final AtomicLong commitIndexOut) {
     final RaftHAServer raft = requireRaftServer();
 
+    // Before the wait for a leader too: a statement accepted while this node is out of the cluster is not sent once it is back
+    refuseForwardOutsideTheCluster(raft);
+
     // Resolved first, before the statement leaves this node or takes anything (an ordinal, the admission slot back)
     final String proxiedUser = resolveForwardedUser();
 
@@ -6794,6 +6832,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       // Nothing was executed and an election clears the condition: retryable (503), not an internal error (500)
       throw new LeaderNotAvailableException("Cannot forward command to leader: leader HTTP address is not available "
           + "(no leader elected within " + leaderWaitMs + "ms; tune " + GlobalConfiguration.HA_FORWARD_LEADER_WAIT_TIMEOUT_MS.getKey() + ")");
+    // Again after the wait, which may have been long enough for this node to leave the cluster
+    refuseForwardOutsideTheCluster(raft);
 
     // The scheme the write travels on: the leader's HTTPS endpoint when the cluster has one for it, the
     // plain-HTTP address awaited above otherwise (issue #7508). On an SSL cluster the plain branch puts the
@@ -7415,6 +7455,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     }
 
     if (exceptionClass == null) {
+      // The user was removed from the cluster, or is one this node alone knows: a refusal of the client, not a failure of the leader
+      if (httpStatus == 401 && AbstractServerHttpHandler.UNKNOWN_FORWARDED_USER.equals(reason))
+        return new SecurityException("The leader does not know the user of the forwarded command");
       if (httpStatus == 503 && RetryLaterException.SNAPSHOT_INSTALL_REFUSAL.equals(reason))
         return new RetryLaterException("The leader refused the forwarded command without executing it: " + reason,
             parseRetryAfterSeconds(retryAfterHeader));

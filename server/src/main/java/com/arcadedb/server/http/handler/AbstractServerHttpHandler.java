@@ -202,6 +202,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   // header (the logout handler, the leader forwarder, the gRPC interceptor, the snapshot endpoint) matches them one way
   public static final String AUTHORIZATION_BASIC  = "Basic";
   public static final String AUTHORIZATION_BEARER = "Bearer";
+  /** The error of the 401 a node answers a peer that names a user it does not know. The peer recognizes it by this text. */
+  public static final String UNKNOWN_FORWARDED_USER = "Unknown forwarded user";
   // The importer's wrapper (the integration module is reached by name, as ServerControlPlane reaches the importer)
   private static final String IMPORTER_WRAPPER_CLASS = "com.arcadedb.integration.importer.ImportException";
   // How many levels of a cause chain classifyError follows: no failure the engine builds is wrapped that deep, and a chain
@@ -2758,7 +2760,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final ServerSecurityUser forwardedUser = httpServer.getServer().getSecurity().getUser(userName);
     if (forwardedUser == null) {
       exchange.setStatusCode(401);
-      sendErrorResponse(exchange, 401, "Unknown forwarded user", null, null);
+      sendErrorResponse(exchange, 401, UNKNOWN_FORWARDED_USER, null, null);
       return null;
     }
     return forwardedUser;

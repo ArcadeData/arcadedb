@@ -112,6 +112,10 @@ public final class HealthMonitor {
     default void refreshPeerAllowlist() {
     }
 
+    /** Records whether this node is still a member of the Raft configuration, see {@link ForwardingEligibility}. Never blocks the tick. */
+    default void observeMembership() {
+    }
+
     /**
      * Rebuilds this node's outbound Raft channel to every peer whose host no longer resolves to any address it had
      * (issue #15637), so a node that does not lead can still reach the peers recreated after it when it has to ask
@@ -602,6 +606,8 @@ public final class HealthMonitor {
     // Reconcile the inbound peer allowlist with current DNS every tick, regardless of Ratis lifecycle
     // state, so a returned peer's new pod IP is admitted proactively (issue #4696). The filter throttles
     // the actual re-resolution to its configured refresh interval.
+    target.observeMembership();
+
     target.refreshPeerAllowlist();
     // The outbound side of the same event (issue #15637): a channel this node built to a peer that has since been
     // recreated under a new address. Queued on the channel-recovery worker; this tick does not wait for it.
