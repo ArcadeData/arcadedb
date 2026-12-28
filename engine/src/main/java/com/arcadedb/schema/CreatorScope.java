@@ -92,7 +92,8 @@ public final class CreatorScope implements AutoCloseable {
       final SecurityDatabaseUser caller = storedCode ? StoredCodeUser.of(callerOf(bound)) : callerOf(bound);
       if (!trigger && isNobody(caller) && database instanceof final DatabaseInternal internal && internal.getSecurity() != null) {
         final DatabaseContext.DatabaseContextTL context = outer != null ? outer : DatabaseContext.INSTANCE.init(internal);
-        context.setCurrentUser(new NoCreator(database, backingTypeName));
+        final SecurityDatabaseUser nobody = new NoCreator(database, backingTypeName);
+        context.setCurrentUser(caller instanceof StoredCodeUser ? StoredCodeUser.of(nobody) : nobody);
         return new CreatorScope(database, context, bound);
       }
       if (caller == bound)

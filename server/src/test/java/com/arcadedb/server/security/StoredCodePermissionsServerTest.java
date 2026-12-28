@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.event.AfterRecordCreateListener;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.trigger.JavaTrigger;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -32,6 +33,7 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
 import com.arcadedb.server.LeaderForwardContext;
 import com.arcadedb.server.PeerRequest;
+import com.arcadedb.server.http.IdempotencyCache;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -44,6 +46,7 @@ import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -280,11 +283,48 @@ class StoredCodePermissionsServerTest extends BaseGraphServerTest {
     assertThat(answer.body()).contains(REFUSED);
   }
 
+  /** The answer kept for a request of the administrator is not the answer to the same request made for stored code. */
+  @Test
+  void aForwardForStoredCodeIsNotAnsweredWithWhatAClientWasAnswered() throws Exception {
+    getServer(0).getConfiguration().setValue(GlobalConfiguration.HA_CLUSTER_TOKEN, CLUSTER_TOKEN);
+    assertThat(forwarded(false, "same-id").statusCode()).isEqualTo(200);
+    assertThat(forwarded(true, "same-id").body()).contains(REFUSED);
+    assertThat(forwarded(false, "same-id").statusCode()).isEqualTo(200);
+  }
+
+  /** A view with no creator that stored code refreshes with nobody there: what the refresh fires is a part of the code. */
+  @Test
+  void aRefreshStoredCodeMakesIsAPartOfIt() {
+    as(null, "INSERT INTO Log SET name = 'a'");
+    as(null, "CREATE MATERIALIZED VIEW Inner AS SELECT name FROM Log");
+    as(root, "CREATE MATERIALIZED VIEW Outer AS SELECT name FROM Log");
+    as(root, "CREATE TRIGGER Q AFTER CREATE ON TYPE Inner EXECUTE SQL 'INSERT INTO Restricted SET name = 1'");
+    // The control: the same SQL trigger, fired by a refresh no code makes. A refresh updates the rows it finds: it takes one more record
+    // in Log to create one
+    final AtomicReference<Boolean> administrator = new AtomicReference<>();
+    database.getSchema().getType("Restricted").getEvents()
+        .registerListener((AfterRecordCreateListener) record -> administrator.set(currentUser().isServerAdministrator()));
+    as(null, "INSERT INTO Log SET name = 'b'");
+    database.getSchema().getMaterializedView("Inner").refresh();
+    assertThat(administrator.getAndSet(null)).isTrue();
+
+    as(root, scriptTrigger("T", "AFTER CREATE ON TYPE Outer", "database.getSchema().getMaterializedView(\"Inner\").refresh()"));
+    as(null, "INSERT INTO Log SET name = 'c'");
+    database.getSchema().getMaterializedView("Outer").refresh();
+    assertThat(administrator.get()).isFalse();
+  }
+
   private HttpResponse<String> forwarded(final boolean storedCode) throws Exception {
+    return forwarded(storedCode, null);
+  }
+
+  private HttpResponse<String> forwarded(final boolean storedCode, final String requestId) throws Exception {
     final HttpRequest.Builder request = PeerRequest.newRequest(getServerHttpUrl(0, "/api/v1/command/" + getDatabaseName()), false,
         StoredCodePermissionsServerTest.class, "testing", CLUSTER_TOKEN, "root").header("Content-Type", "application/json");
     if (storedCode)
       request.header(LeaderForwardContext.FORWARDED_STORED_CODE_HEADER, "true");
+    if (requestId != null)
+      request.header(IdempotencyCache.HEADER_REQUEST_ID, requestId);
     final String body = new JSONObject().put("language", "opencypher").put("command", loadCsv).toString();
     try (final HttpClient client = HttpClient.newHttpClient()) {
       return client.send(request.POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());

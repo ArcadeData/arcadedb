@@ -6711,6 +6711,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     final RaftHAServer raft = requireRaftServer();
 
     // Resolved first, before the statement leaves this node or takes anything (an ordinal, the admission slot back)
+    // The flag before the name: a database closed in between leaves no name to resolve, so the name never travels without it
+    final boolean storedCode = StoredCodeUser.isBound(proxied);
     final String proxiedUser = resolveForwardedUser();
 
     // The request waits on the leader from here on and does no work on this node: its query admission slot goes back now
@@ -6878,8 +6880,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     // the client sends straight to the leader and for this forward when a direct attempt settled the key first. The
     // answer comes back in that rendering and is handed to the handler as it is, below. Under the cluster token only,
     // like the key. A request with no id posts its own body too, with no key to relay (issue #16079).
+    // Never for stored code: what it runs is not the client's request, even when the text is the same
     final ForwardedRequestIdContext.WholeRequest wholeRequest =
-        clientRequest && ordinalTrusted && (relaysRequestId || forwardOrdinal == 0) ?
+        clientRequest && !storedCode && ordinalTrusted && (relaysRequestId || forwardOrdinal == 0) ?
             ForwardedRequestIdContext.wholeRequestForward(forwardOrdinal, language, query) :
             null;
 
@@ -7017,7 +7020,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       builder.header(LeaderForwardContext.FORWARDED_NO_DEFAULT_LIMIT_HEADER, "true");
 
     // The user travels by name, and the leader binds the user of that name: stored code stays stored code there
-    if (StoredCodeUser.isBound(proxied))
+    if (storedCode)
       builder.header(LeaderForwardContext.FORWARDED_STORED_CODE_HEADER, "true");
 
     // The statement this forward is the work of, on this node (issue #9689). The leader records this node's id for it,

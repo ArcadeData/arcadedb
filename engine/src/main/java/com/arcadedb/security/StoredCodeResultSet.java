@@ -103,6 +103,6 @@ final class StoredCodeResultSet implements ResultSet {
 
   @Override
   public FacetResults getFacets() {
-    return result.getFacets();
+    return asItsUser(result::getFacets);
   }
 }

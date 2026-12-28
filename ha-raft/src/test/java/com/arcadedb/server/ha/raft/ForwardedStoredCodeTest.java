@@ -25,6 +25,8 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.StoredCodeUser;
+import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.ForwardedRequestIdContext;
 import com.arcadedb.server.LeaderForwardContext;
 import com.arcadedb.server.PeerRequest;
 import com.arcadedb.server.StaticBaseServerTest;
@@ -54,6 +56,7 @@ class ForwardedStoredCodeTest {
 
   private final List<String>           users      = new CopyOnWriteArrayList<>();
   private final List<Boolean>          storedCode = new CopyOnWriteArrayList<>();
+  private final List<Boolean>          clientKeys = new CopyOnWriteArrayList<>();
   private       HttpServer             leader;
   private       DatabaseFactory        factory;
   private       LocalDatabase          local;
@@ -61,10 +64,11 @@ class ForwardedStoredCodeTest {
 
   @BeforeEach
   void startLeader() throws Exception {
-    leader = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), StaticBaseServerTest.allocateFreePorts(1)[0]), 16);
+    leader = HttpServer.create(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), StaticBaseServerTest.allocateFreePorts(1)[0]), 16);
     leader.createContext("/", exchange -> {
       users.add(exchange.getRequestHeaders().getFirst(PeerRequest.FORWARDED_USER_HEADER));
       storedCode.add(exchange.getRequestHeaders().containsKey(LeaderForwardContext.FORWARDED_STORED_CODE_HEADER));
+      clientKeys.add(exchange.getRequestHeaders().containsKey(ForwardedRequestIdContext.CLIENT_KEY_HEADER));
       exchange.getRequestBody().readAllBytes();
       final byte[] answer = "{\"result\":[]}".getBytes(StandardCharsets.UTF_8);
       exchange.getResponseHeaders().add("Content-Type", "application/json");
@@ -111,6 +115,30 @@ class ForwardedStoredCodeTest {
 
     assertThat(users).containsExactly("root", "root", "root");
     assertThat(storedCode).containsExactly(false, true, false);
+  }
+
+  /** A body that runs the very statement of the client does not take the answer of the client's request for its own. */
+  @Test
+  void theForwardOfStoredCodeIsNotTheRequestOfTheClient() {
+    final String sql = "INSERT INTO Item SET n = 1";
+    bind(root());
+    try {
+      publishRequest(sql);
+      replicated.command("sql", sql).close();
+      publishRequest(sql);
+      StoredCodeUser.run(replicated, () -> {
+        replicated.command("sql", sql).close();
+        return null;
+      });
+    } finally {
+      ForwardedRequestIdContext.clear();
+    }
+    assertThat(clientKeys).containsExactly(true, false);
+  }
+
+  private static void publishRequest(final String sql) {
+    ForwardedRequestIdContext.set("client-1", "a".repeat(64), true);
+    ForwardedRequestIdContext.declareWholeRequestCommand("sql", sql, new JSONObject().put("language", "sql").put("command", sql).toString());
   }
 
   private void bind(final SecurityDatabaseUser user) {

@@ -258,6 +258,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   private static final byte[]     FORWARD_ORDINAL_KEY_TAG = "forward-ordinal".getBytes(StandardCharsets.US_ASCII);
   // Ends that section: non-zero, so its input can never equal an untagged key's, which always ends in a zero byte.
   private static final byte       FORWARD_ORDINAL_KEY_END = (byte) 0x01;
+  // Ends the idempotency key of a command forwarded for stored code: the digest is hexadecimal, so no other key can be equal to it.
+  private static final String     STORED_CODE_KEY_SUFFIX  = "-stored-code";
   // Per-thread SHA-256 for the idempotency key: reused (reset) each call so the request hot path avoids the
   // JCA provider lookup of MessageDigest.getInstance() per request. SHA-256 is JCA-mandated, so init cannot
   // fail in practice; if it ever did the digest would be unusable, so we fail fast.
@@ -1169,6 +1171,9 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
         idempotencyKey = buildIdempotencyKey(rawRequestId, exchange.getRequestMethod().toString(),
             exchange.getRelativePath(), rawDatabaseParameter(exchange), payloadAsString,
             idempotencyBodyBytes(exchange), trustedForwardOrdinal);
+        // The answer to a client and the answer to stored code are not each other's replay: the user is not the same there
+        if (exchange.getAttachment(FORWARDED_STORED_CODE) != null)
+          idempotencyKey += STORED_CODE_KEY_SUFFIX;
 
         // The same id, for a SQL write this request forwards to the leader from deep in the engine, where this
         // exchange is out of reach (issue #8323): the leader then runs that write inside its own cache, which is
