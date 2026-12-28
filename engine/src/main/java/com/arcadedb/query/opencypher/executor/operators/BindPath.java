@@ -22,6 +22,7 @@ import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.InternalVariables;
 import com.arcadedb.query.opencypher.executor.steps.AcyclicPathCheckStep;
+import com.arcadedb.query.opencypher.optimizer.plan.LogicalPlan;
 import com.arcadedb.query.opencypher.optimizer.plan.LogicalPlan.NamedPath;
 import com.arcadedb.query.opencypher.optimizer.plan.LogicalRelationship;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
@@ -73,6 +74,13 @@ public class BindPath extends AbstractPhysicalOperator {
       return path;
     }
 
+    /** The parser names a pattern to have it checked: that name is not the query's. */
+    private String explained() {
+      if (InternalVariables.isInternal(variable))
+        return "ACYCLIC";
+      return acyclic ? variable + " ACYCLIC" : variable;
+    }
+
     private <T> T bound(final Result row, final String name, final Class<T> type) {
       final Object value = row.getProperty(name);
       if (!type.isInstance(value))
@@ -89,7 +97,7 @@ public class BindPath extends AbstractPhysicalOperator {
     for (int i = 0; i < paths.length; i++) {
       paths[i] = Assembly.of(namedPaths.get(i));
       for (final String hop : paths[i].hops)
-        if (InternalVariables.isInternal(hop))
+        if (LogicalPlan.isNameOfAHop(hop))
           names.add(hop);
     }
     this.madeUpNames = names.toArray(new String[0]);
@@ -162,7 +170,7 @@ public class BindPath extends AbstractPhysicalOperator {
     final StringBuilder sb = new StringBuilder();
     sb.append(getIndent(depth)).append("+ BindPath(");
     for (int i = 0; i < paths.length; i++)
-      sb.append(i > 0 ? ", " : "").append(paths[i].variable.trim()).append(paths[i].acyclic ? " ACYCLIC" : "");
+      sb.append(i > 0 ? ", " : "").append(paths[i].explained());
     sb.append(") [cost=").append(String.format(Locale.US, "%.2f", estimatedCost));
     sb.append(", rows=").append(estimatedCardinality).append("]\n");
     sb.append(child.explain(depth + 1));

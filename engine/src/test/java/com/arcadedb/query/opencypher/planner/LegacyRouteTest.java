@@ -61,6 +61,11 @@ class LegacyRouteTest extends TestHelper {
         Arguments.of("MATCH (a:A)-[r:KNOWS WHERE r.since = b.x AND a.x > 1]->(b) RETURN b", null),//
         Arguments.of("MATCH (a:A)-[r:KNOWS]->(b)-[s:KNOWS WHERE s.since > r.since]->(c) RETURN c",
             LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN),//
+        // a hop of variable length may be walked from either end: its filter reads its own relationships alone
+        Arguments.of("MATCH (a:A)-[r:KNOWS*1..2 WHERE r.since > 1]->(b) RETURN b", null),//
+        Arguments.of("MATCH (a:A)-[r:KNOWS*1..2 WHERE r.since > a.x]->(b) RETURN b", LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN),//
+        Arguments.of("MATCH p = (a:A), (a)-[r:KNOWS*1..2 WHERE r.since > length(p)]->(b) RETURN b",
+            LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN),//
         Arguments.of("MATCH (a:A) MATCH (b:B)-[r:KNOWS {since: a.x}]->(a) RETURN b", null),//
         Arguments.of("MATCH (a:A)-[:R]->(c) MATCH (b:B)-[r:KNOWS {since: a.x}]->(c) RETURN b",
             LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN),//

@@ -104,6 +104,10 @@ class CypherPathVariableBenchmark extends TestHelper {
     measure(prefix + "variable, then fixed", "MATCH p = (a:A)-[:S|R*1..2]->(b)-[:S]->(c) WHERE a.id < 1000 RETURN p", 1);
     measure(prefix + "variable alone", "MATCH p = (a:A)-[:R|S*1..2]->(b) WHERE a.id < 1000 RETURN p", 1);
     measure(prefix + "variable alone, unread", "MATCH p = (a:A)-[:R|S*1..2]->(b) WHERE a.id < 1000 RETURN sum(b.v)", 1);
+    measure(prefix + "WHERE, then a clause", "MATCH p = (a:A)-[:R]->(b) WHERE nodes(p)[0].id < 50 MATCH (b)-[:S]->(c)-[:S]->(d) RETURN sum(d.v)", 1);
+    measure(prefix + "WHERE, then a node", "MATCH p = (a:A)-[:R]->(b) WHERE nodes(p)[0].id = 6 MATCH (c:B) RETURN sum(c.v)", 1);
+    measure(prefix + "the next clause seeks", "MATCH p = (a:A)-[:R]->(b) MATCH (c:B {id: length(p)}) RETURN sum(c.v)", 1);
+    measure(prefix + "read after two clauses", "MATCH p = (a:A)-[:R]->(b) MATCH (b)-[:S]->(c) RETURN sum(length(p))", 1);
     measure(prefix + "one node", "MATCH p = (a:A) RETURN p", 10);
     measure(prefix + "two hops, unread", "MATCH p = (a:A)-[:R]->(b)-[:S]->(c) RETURN sum(c.v)", 1);
     measure(prefix + "ACYCLIC", "MATCH p = ACYCLIC (a:A)-[:R]->(b)-[:S]->(c) RETURN sum(length(p))", 1);

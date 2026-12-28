@@ -30,6 +30,7 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
@@ -224,6 +225,21 @@ class CypherPathVariablePlanTest extends TestHelper {
       "MATCH (a:A) WITH a MATCH p = (a) RETURN p",
       "MATCH p = (a:A)-[:T]->(b) WITH p, b MATCH q = (b)-[:R]->(c) RETURN p, q",
       "MATCH p = (a:A)-[:T]->(b) WITH p, b MATCH (b)-[:R]->(c) WHERE length(p) = 1 AND c.id > 4 RETURN p, c.id",
+      // the filter of a variable-length hop reads the path of an earlier clause
+      "MATCH p = (a:A)-[:T]->(b) MATCH (b)-[:T*1..2 {w: 71 + length(p)}]->(c) RETURN p, c.id",
+      "MATCH (x:A) OPTIONAL MATCH p = (x)-[:T]->(b), (b)-[r:T*1..2 WHERE r.w > length(p)]->(c) RETURN x.id, c.id",
+      // the property map of a hop of the path reads it: the parser names the relationship for that test
+      "MATCH p = (a:A)-[:T {w: 80 + length(p)}]->(b) RETURN p",
+      "MATCH p = (a:A)-[:T {w: 70 + length(p)}]->(b)-[:T]->(c) RETURN p",
+      "MATCH p = (a:A)-[:T]->(b), q = (b)-[:T {w: 70 + length(p)}]->(c) RETURN p, q",
+      // a path read before the MATCH clauses are over
+      "MATCH p = (a:A)-[:T]->(b) WHERE nodes(p)[0].id > 1 MATCH (b)-[:R]->(c) RETURN p, c.id",
+      "MATCH p = (a:A)-[:T]->(b) WHERE length(p) = 1 MATCH (c:C) RETURN a.id, c.id",
+      "MATCH p = (a:A)-[:T]->(b) MATCH (b)-[:R]->(c) WHERE nodes(p)[0].id < c.id RETURN p, c.id",
+      "MATCH p = (a:A)-[:T]->(b) MATCH (b)-[:T]->(c) MATCH (d:B {id: length(p)}) WHERE c.id > 2 RETURN p, c.id, d.id",
+      "MATCH p = (a:A)-[:T]->(b), (d:B {id: length(p)}) RETURN p, d.id",
+      "MATCH ACYCLIC (a:A)-[:T]->(b)-[:T]->(c) MATCH (c)-[:R]->(d) RETURN a.id, d.id",
+      "MATCH (a:A) CALL (a) { MATCH p = (a)-[:T]->(b) WHERE length(p) = 1 MATCH (b)-[:R]->(c) RETURN p, c } RETURN p, c.id",
       // OPTIONAL MATCH
       "MATCH (a:A) OPTIONAL MATCH p = (a)-[:R]->(b) RETURN a.id, p",
       "MATCH (a:A) OPTIONAL MATCH p = (a)-[:R]->(b)-[:S]->(c) RETURN a.id, p, c.id",
@@ -282,6 +298,8 @@ class CypherPathVariablePlanTest extends TestHelper {
       "MATCH p = (a:A)-[:T]->(b) WITH p, a MERGE (n:N {a: a.id}) SET n.l = length(p)",
       "MATCH (a:A) CALL (a) { MATCH p = (a)-[:R]->(b) RETURN sum(length(p)) AS s } SET a.s = s",
       "MATCH p = (a:A)-[:T]->(b) SET a.x = b.id",
+      "MATCH p = (a:A)-[:T]->(b) WHERE length(p) = 1 MATCH (b)-[:R]->(c) SET c.x = 1",
+      "MATCH p = (a:A)-[:T]->(b) WHERE length(p) = 1 MATCH (b)-[:R]->(c) MERGE (n:N {l: length(p)})",
       "MATCH p = (a:A) SET a.x = length(p) RETURN p"
   })
   void theTwoPathsLeaveTheSameGraph(final String query) {
@@ -331,6 +349,33 @@ class CypherPathVariablePlanTest extends TestHelper {
     assertThat(GraphAnalyticalViewRegistry.get(database, "v").awaitReady(60, TimeUnit.SECONDS)).isTrue();
     assertThat(plan("MATCH p = (a:A)-[:R]->(b)-[:S]->(c) RETURN a.id, c.id")).contains("GAV");
     assertThat(plan("MATCH p = (a:A)-[:R]->(b)-[:S]->(c) RETURN p")).doesNotContain("GAV").contains("BindPath");
+  }
+
+  /** The filter of a variable-length hop is tested as it walks, from either end: one that reads another name of its pattern is for the steps. */
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+      "MATCH p = (a:A)-[:T]->(b), (b)-[r:T*1..2 WHERE r.w > length(p)]->(c) RETURN a.id, c.id | 28",
+      "MATCH p = (a:A), (a)-[r:T*1..2 WHERE r.w > length(p)]->(c) RETURN a.id, c.id | 23",
+      "MATCH p = (a:A)-[:T]->(b)-[r:T*1..2 WHERE r.w > a.id]->(c {id: 3}) RETURN p | 4",
+      "MATCH p = (a:A)-[r1:T]->(b)-[r:T*1..2 WHERE r.w > r1.w]->(c {id: 4}) RETURN p | 4",
+      "MATCH (a:A)-[:T]->(b)-[r:T*1..2 WHERE r.w > a.id]->(c {id: 3}) RETURN a.id | 4",
+      "MATCH (a:A)-[r:T*1..2 WHERE r.w > a.id]->(c {id: 3}) RETURN a.id | 2" })
+  void aWalkWaitsForWhatItsFilterReads(final String query, final int rows) {
+    assertThat(plan(query)).doesNotContain("Physical Plan");
+    try (final ResultSet rs = database.query("opencypher", query)) {
+      assertThat(rs.stream().count()).isEqualTo(rows);
+    }
+  }
+
+  /** A path one clause reads is not carried unread through the clauses after it: they start from the rows its reader let through. */
+  @Test
+  void aPathIsReadBeforeTheNextClauseRuns() {
+    assertThat(plan("MATCH p = (a:A)-[:T]->(b) WHERE nodes(p)[0].id = 1 MATCH (c:B) RETURN c.id"))
+        .contains("OPTIMIZED MATCH (physical operators, clause 0)", "OPTIMIZED MATCH (physical operators, clause 1)");
+    assertThat(plan("MATCH p = (a:A)-[:T]->(b) MATCH (c:B {id: length(p)}) RETURN c.id")).contains("clause 1");
+    // nothing reads this one before the clauses are over: they are planned together, from the end the index finds
+    assertThat(plan("MATCH p = (a:A)-[:T]->(b) MATCH (b)-[:R]->(c:B {id: 3}) RETURN p")).contains("NodeIndexSeek(c:B)")
+        .doesNotContain("OPTIMIZED MATCH (physical operators");
   }
 
   private String plan(final String query) {

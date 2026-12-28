@@ -43,7 +43,7 @@ public enum LegacyRoute {
   QUANTIFIED_PATH,
   /** A relationship property map given as a whole parameter, -[r $props]->. */
   RELATIONSHIP_PROPERTIES_PARAMETER,
-  /** The property map or the WHERE of a fixed-length relationship reads a name another part of the pattern binds (#15593). */
+  /** The property map or the WHERE of a relationship reads a name another part of the pattern binds (#15593). */
   RELATIONSHIP_FILTER_READS_THE_PATTERN,
   /** An inline node WHERE or dynamic labels. */
   NODE_WHERE_OR_DYNAMIC_LABELS,

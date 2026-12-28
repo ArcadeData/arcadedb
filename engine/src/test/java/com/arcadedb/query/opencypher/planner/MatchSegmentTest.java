@@ -143,6 +143,19 @@ class MatchSegmentTest extends TestHelper {
             List.of(segment(0, 1, 2, Set.of(), null), segment(2, 2, 1, Set.of("b"), null), segment(3, 3, 1, Set.of("c"), null),
                 segment(4, 5, 2, Set.of("a"), null))),//
         Arguments.of("OPTIONAL MATCH (a:A) RETURN a", List.of(segment(0, 0, 1, Set.of(), null))),//
+        // a path read by the WHERE of its clause, or by the pattern of a later one, ends the run before the next clause that has to wait
+        Arguments.of("MATCH p = (a:A)-[:R]->(b) WHERE length(p) = 1 MATCH (b)-[:S]->(c) MATCH (c)-[:S]->(d) RETURN d",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(1, 2, 2, Set.of("b"), null))),//
+        Arguments.of("MATCH p = (a:A)-[:R]->(b) MATCH (b)-[:S]->(c) MATCH (d:B {x: length(p)}) RETURN d",
+            List.of(segment(0, 1, 2, Set.of(), null), segment(2, 2, 1, Set.of(), null))),//
+        Arguments.of("MATCH p = (a:A)-[:R]->(b) MATCH (b)-[:S]->(c) WHERE length(p) = 1 MATCH (c)-[:S]->(d) RETURN d",
+            List.of(segment(0, 1, 2, Set.of(), null), segment(2, 2, 1, Set.of("c"), null))),//
+        Arguments.of("MATCH ACYCLIC (a:A)-[:R]->(b)-[:R]->(c) MATCH (c)-[:S]->(d) RETURN d",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(1, 1, 1, Set.of("c"), null))),//
+        // a path only a later clause of another kind reads does not, nor does one its only hop binds
+        Arguments.of("MATCH p = (a:A)-[:R]->(b) MATCH (b)-[:S]->(c) RETURN p", List.of(segment(0, 1, 2, Set.of(), null))),//
+        Arguments.of("MATCH p = (a:A)-[:R*1..2]->(b) WHERE length(p) = 1 MATCH (b)-[:S]->(c) RETURN p",
+            List.of(segment(0, 1, 2, Set.of(), null))),//
         // a clause before the segment whose bindings are not modelled
         Arguments.of("CALL { MATCH (a:A) RETURN a } MATCH (a)-[:R]->(b) RETURN b",
             List.of(segment(1, 1, 1, Set.of("a"), LegacyRoute.CALL_OR_FOREACH))));

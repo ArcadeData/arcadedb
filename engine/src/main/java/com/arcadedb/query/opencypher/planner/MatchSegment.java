@@ -31,14 +31,17 @@ import com.arcadedb.query.opencypher.ast.OrderByClause;
 import com.arcadedb.query.opencypher.ast.PathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.ReturnClause;
+import com.arcadedb.query.opencypher.ast.ShortestPathPattern;
 import com.arcadedb.query.opencypher.ast.SubqueryClause;
 import com.arcadedb.query.opencypher.ast.UnwindClause;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.executor.operators.InputRows;
+import com.arcadedb.query.opencypher.optimizer.plan.LogicalPlan;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -72,14 +75,66 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
     return matches.getFirst().isOptional();
   }
 
-  /** The position of the last clause of the run of MATCH clauses that starts at {@code first}. */
+  /**
+   * The position of the last clause of the run of MATCH clauses that starts at {@code first}. A named path is assembled when every hop
+   * of its run is done, so a run ends before the next clause when that one would only multiply rows a path has yet to decide, or finds
+   * its nodes by one (see {@link #hasToWaitForAPath}).
+   */
   public static int lastClauseOf(final List<ClauseEntry> clauses, final int first) {
     int last = first;
-    if (!isOptionalMatch(clauses.get(first)))
-      while (last + 1 < clauses.size() && clauses.get(last + 1).getType() == ClauseEntry.ClauseType.MATCH
-          && !isOptionalMatch(clauses.get(last + 1)))
+    if (!isOptionalMatch(clauses.get(first))) {
+      final Set<String> paths = new HashSet<>();
+      while (isPlainMatchAt(clauses, last + 1) && !hasToWaitForAPath(clauses, last, paths))
         last++;
+    }
     return last;
+  }
+
+  /** Whether a run of MATCH clauses of {@code clauses} ends before another MATCH clause that is not an OPTIONAL one. */
+  public static boolean endsARunAtAPath(final List<ClauseEntry> clauses) {
+    if (clauses != null)
+      for (int i = 0; i < clauses.size(); i++)
+        if (isPlainMatchAt(clauses, i)) {
+          i = lastClauseOf(clauses, i);
+          if (isPlainMatchAt(clauses, i + 1))
+            return true;
+        }
+    return false;
+  }
+
+  private static boolean isPlainMatchAt(final List<ClauseEntry> clauses, final int index) {
+    return index < clauses.size() && clauses.get(index).getType() == ClauseEntry.ClauseType.MATCH && !isOptionalMatch(clauses.get(index));
+  }
+
+  /**
+   * Whether the clause after {@code index} has to wait for a path the run assembles (#15593): the WHERE of the clause at {@code index}
+   * reads one or its pattern is checked by one ({@code ACYCLIC}), so that rows are dropped before the next clause, or the pattern of
+   * the next clause reads one.
+   *
+   * @param paths the assembled paths of the clauses of the run before {@code index}, to which its own are added
+   */
+  private static boolean hasToWaitForAPath(final List<ClauseEntry> clauses, final int index, final Set<String> paths) {
+    final MatchClause match = clauses.get(index).getTypedClause();
+    if (match.hasPathPatterns())
+      for (final PathPattern path : match.getPathPatterns())
+        if (path.hasPathVariable() && !(path instanceof ShortestPathPattern) && LogicalPlan.isAssembled(path)) {
+          if (path.needsAcyclicPathCheck())
+            return true;
+          paths.add(path.getPathVariable());
+        }
+    if (paths.isEmpty())
+      return false;
+
+    final WhereClause where = match.getWhereClause();
+    if (where != null && where.getConditionExpression() != null
+        && CypherReferencedVariables.freeOf(where.getConditionExpression()).referencesAny(paths))
+      return true;
+    final MatchClause next = clauses.get(index + 1).getTypedClause();
+    if (next.hasPathPatterns())
+      for (final PathPattern path : next.getPathPatterns())
+        if (CypherReferencedVariables.of(path).referencesAny(paths))
+          return true;
+    return false;
   }
 
   private static boolean isOptionalMatch(final ClauseEntry clause) {

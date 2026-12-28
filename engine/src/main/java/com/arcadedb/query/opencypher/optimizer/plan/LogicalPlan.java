@@ -76,6 +76,9 @@ public class LogicalPlan {
   // By identity: see isAPathOfItsOwn()
   private final Set<LogicalRelationship> pathsOfOneHop = Collections.newSetFromMap(new IdentityHashMap<>());
   private final List<WhereClause> whereFilters;
+  /** What the names a plan gives to the unnamed hops of its named paths start with. */
+  private static final String HOP_NAME = "  __hop";
+
   /** The named paths a {@code BindPath} assembles when every hop of the pattern is done (#15593), in the order they are written. */
   private final List<NamedPath> namedPaths = new ArrayList<>();
   /** The conjuncts of the WHERE clauses that read one of {@link #namedPaths}: only the rows a {@code BindPath} made hold it. */
@@ -96,7 +99,7 @@ public class LogicalPlan {
   private String anonNodePrefix = "  __anon";
   private int pathHopCounter = 0;
   /** The names the hops of the named paths bind their relationships and parts to: told apart per segment, as the anonymous nodes are. */
-  private String pathHopPrefix = "  __hop";
+  private String pathHopPrefix = HOP_NAME;
 
   /**
    * A named path the plan assembles from what its hops bind (#15593): one made of a variable-length hop alone is bound by the hop.
@@ -183,7 +186,7 @@ public class LogicalPlan {
       final Set<String> unreadPaths) {
     final LogicalPlan plan = new LogicalPlan(statement, matches, false, unreadPaths);
     plan.anonNodePrefix = "  __anon" + firstClause + "_";
-    plan.pathHopPrefix = "  __hop" + firstClause + "_";
+    plan.pathHopPrefix = HOP_NAME + firstClause + "_";
     return build(plan);
   }
 
@@ -257,8 +260,7 @@ public class LogicalPlan {
     // Each hop of a path the plan assembles binds what the path is made of, under a name no query can write when it has none
     final String path = pathPattern.hasPathVariable() && !unreadPaths.contains(pathPattern.getPathVariable()) ?
         pathPattern.getPathVariable() : null;
-    final boolean assembled = path != null
-        && (relPatterns.size() != 1 || !relPatterns.getFirst().isVariableLength());
+    final boolean assembled = path != null && isAssembled(pathPattern);
     final List<LogicalRelationship> hops = assembled ? new ArrayList<>(relPatterns.size()) : null;
 
     // Extract relationships using the resolved (never-null) variable names.
@@ -554,6 +556,16 @@ public class LogicalPlan {
   /** Whether the relationship is a path pattern by itself, and no path before it names one of its nodes. */
   public boolean isAPathOfItsOwn(final LogicalRelationship relationship) {
     return pathsOfOneHop.contains(relationship);
+  }
+
+  /** Whether the plan made the name up for a hop of a named path. The parser makes names up too, for a predicate that reads them. */
+  public static boolean isNameOfAHop(final String name) {
+    return name.startsWith(HOP_NAME);
+  }
+
+  /** Whether the path of a named pattern is assembled when its hops are done: a single hop of variable length binds it itself. */
+  public static boolean isAssembled(final PathPattern pattern) {
+    return pattern.getRelationshipCount() != 1 || !pattern.getRelationship(0).isVariableLength();
   }
 
   /** The named paths the plan assembles above its hops, in the order they are written. */
