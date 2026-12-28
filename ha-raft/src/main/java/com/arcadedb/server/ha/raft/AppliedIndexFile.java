@@ -111,8 +111,109 @@ final class AppliedIndexFile {
   // failed. Replaced under appliedIndexFileLock, read without it
   private volatile Set<String>               quarantinedOnDisk                 = Set.of();
 
+  // The Raft storage was formatted under the positions on record (issue #16213), so they may be of another log. While it is set
+  // every reader is told that nothing is known, and it is on disk with them: a restart before the log is told apart must not
+  // read them as positions of the log it recovers. Written under appliedIndexFileLock, read without it
+  private volatile boolean                   positionsOfUnverifiedLog          = false;
+
+  // The first application entry of the log the positions are of, which tells that log from any other, or null when this node
+  // did not see its log from the beginning. Under appliedIndexFileLock for writes
+  private volatile String                    firstEntryOfLog                   = null;
+
   AppliedIndexFile(final ArcadeStateMachine sm) {
     this.sm = sm;
+  }
+
+  /**
+   * The Raft storage of this node is about to be formatted (issue #16213): emptied by the operator, on a volume of its own, not
+   * kept across starts, or discarded by a divergence reformat. The files under {@code .raft} are beside the databases, so they
+   * outlive it, and an index means nothing without the log it counts. The log this node gets next is either a new one, or the
+   * one the positions are of, sent again by the leader. The first application entry applied tells
+   * ({@link #verifyLogOfPositions}); until then the positions are neither trusted nor lost.
+   * <p>
+   * Called before the storage goes, so a crash in between cannot leave a new storage beside positions that pass for its own.
+   */
+  void raftStorageFormatted() {
+    synchronized (appliedIndexFileLock) {
+      ensureAppliedIndexLoaded();
+      final Path file = getAppliedIndexFile();
+      if (file == null || !Files.exists(file) && createdIndexByDb.isEmpty())
+        return;
+      positionsOfUnverifiedLog = true;
+      if (!persistAppliedIndexFile(true))
+        LogManager.instance().log(sm, Level.WARNING,
+            "Could not record in '%s' that the Raft storage was formatted: a restart before the first entry is applied would take "
+                + "the applied positions of the previous Raft log for positions of the new one", file);
+    }
+  }
+
+  /** Whether the positions on record may be of another log than the one this node is on, see {@link #raftStorageFormatted()}. */
+  boolean arePositionsOfUnverifiedLog() {
+    ensureAppliedIndexLoaded();
+    return positionsOfUnverifiedLog;
+  }
+
+  /**
+   * Whether the entry about to be applied is the first application entry of its log this node sees from the beginning, i.e.
+   * whether {@link #verifyLogOfPositions} has to be called with it. Two field reads for every other entry.
+   */
+  boolean isLogToBeVerified() {
+    ensureAppliedIndexLoaded();
+    return positionsOfUnverifiedLog || firstEntryOfLog == null && globalAppliedIndex < 0 && sm.lastAppliedIndex.get() < 0;
+  }
+
+  /**
+   * Settles which log the positions on record are of, with the first application entry applied since the Raft storage was
+   * formatted (issue #16213). The entry the positions were counted from means the leader is sending the same log again: they
+   * hold, and so does everything decided on them. Any other entry, or no entry on record (a node that joined by a snapshot, a
+   * file written before this one was recorded), means they cannot be told from the positions of another log, and they are
+   * forgotten: the entries are then applied in full, as on a copy this node never applied anything to, which the versions of
+   * the pages and the names of the files make safe. Trusting them wrongly skips committed schema changes silently.
+   */
+  void verifyLogOfPositions(final String entryIdentity) {
+    synchronized (appliedIndexFileLock) {
+      ensureAppliedIndexLoaded();
+      if (positionsOfUnverifiedLog) {
+        if (entryIdentity.equals(firstEntryOfLog)) {
+          positionsOfUnverifiedLog = false;
+          return;
+        }
+        forgetPositionsOfAnotherLog();
+      }
+      firstEntryOfLog = entryIdentity;
+    }
+  }
+
+  /**
+   * Forgets positions that may be of another log. Called under appliedIndexFileLock. The caller writes applied-index next, and
+   * a crash before that leaves the unverified mark on disk, so the positions are judged again.
+   */
+  private void forgetPositionsOfAnotherLog() {
+    LogManager.instance().log(sm, Level.WARNING,
+        "The Raft storage of this node was formatted while '%s' kept the applied positions of a previous Raft log (up to index %d, "
+            + "databases %s): they do not describe the current log and are discarded (issue #16213)", getAppliedIndexFile(),
+        globalAppliedIndex, appliedIndexByDb);
+    globalAppliedIndex = -1;
+    appliedIndexByDb.clear();
+    appliedIndexByDbOfPreviousSession.clear();
+    firstEntryOfLog = null;
+    // A quarantine stands whatever the log: the copy is what is damaged. Its read floor is a position, and none is known
+    sm.staleDatabaseAppliedFloors.replaceAll((name, floor) -> 0L);
+    if (!createdIndexByDb.isEmpty()) {
+      createdIndexByDb.clear();
+      persistCreatedIndexFile();
+    }
+    positionsOfUnverifiedLog = false;
+  }
+
+  /**
+   * Loads the file for a writer, under appliedIndexFileLock. A position written while the ones on record are unverified comes
+   * from an install, which brings a copy that none of them describes.
+   */
+  void ensureAppliedIndexLoadedForWrite() {
+    ensureAppliedIndexLoaded();
+    if (positionsOfUnverifiedLog)
+      forgetPositionsOfAnotherLog();
   }
 
   /**
@@ -123,7 +224,7 @@ final class AppliedIndexFile {
    */
   long readPersistedAppliedIndex() {
     ensureAppliedIndexLoaded();
-    return globalAppliedIndex;
+    return positionsOfUnverifiedLog ? -1 : globalAppliedIndex;
   }
 
   /**
@@ -148,6 +249,8 @@ final class AppliedIndexFile {
     if (dbName == null)
       return -1;
     ensureAppliedIndexLoaded();
+    if (positionsOfUnverifiedLog)
+      return -1;
     final Long v = appliedIndexByDb.get(dbName);
     return v != null ? v : -1;
   }
@@ -165,6 +268,8 @@ final class AppliedIndexFile {
     if (dbName == null)
       return false;
     ensureAppliedIndexLoaded();
+    if (positionsOfUnverifiedLog)
+      return false;
     final Long applied = appliedIndexByDbOfPreviousSession.get(dbName);
     return applied != null && entryIndex <= applied;
   }
@@ -189,7 +294,7 @@ final class AppliedIndexFile {
    */
   void writePersistedAppliedIndex(final long index, final String dbName) {
     synchronized (appliedIndexFileLock) {
-      ensureAppliedIndexLoaded();
+      ensureAppliedIndexLoadedForWrite();
       globalAppliedIndex = index;
       if (dbName != null)
         appliedIndexByDb.put(dbName, index);
@@ -205,7 +310,7 @@ final class AppliedIndexFile {
     if (dbName == null || dbName.isEmpty())
       return;
     synchronized (appliedIndexFileLock) {
-      ensureAppliedIndexLoaded();
+      ensureAppliedIndexLoadedForWrite();
       if (drop) {
         appliedIndexByDb.remove(dbName);
         evictCreatedIndex(dbName);
@@ -225,7 +330,7 @@ final class AppliedIndexFile {
    */
   void writePersistedAppliedIndexDroppingDatabase(final long index, final String dbName) {
     synchronized (appliedIndexFileLock) {
-      ensureAppliedIndexLoaded();
+      ensureAppliedIndexLoadedForWrite();
       globalAppliedIndex = index;
       if (dbName != null) {
         appliedIndexByDb.remove(dbName);
@@ -246,7 +351,7 @@ final class AppliedIndexFile {
    */
   void recordDatabaseCreated(final long index, final String dbName) {
     synchronized (appliedIndexFileLock) {
-      ensureAppliedIndexLoaded();
+      ensureAppliedIndexLoadedForWrite();
       final Long previous = createdIndexByDb.get(dbName);
       if (previous != null && previous >= index)
         return;
@@ -282,13 +387,15 @@ final class AppliedIndexFile {
    */
   boolean isOfEarlierIncarnation(final String dbName, final long index) {
     ensureAppliedIndexLoaded();
+    if (positionsOfUnverifiedLog)
+      return false;
     final Long created = createdIndexByDb.get(dbName);
     return created != null && index < created;
   }
 
   /** The creation boundary of {@code dbName}, or null when none is recorded (issue #11919). */
   Long createdIndex(final String dbName) {
-    return createdIndexByDb.get(dbName);
+    return positionsOfUnverifiedLog ? null : createdIndexByDb.get(dbName);
   }
 
   /**
@@ -339,7 +446,7 @@ final class AppliedIndexFile {
    */
   void writePersistedAppliedIndexForAllDatabases(final long index, final Set<String> excluded) {
     synchronized (appliedIndexFileLock) {
-      ensureAppliedIndexLoaded();
+      ensureAppliedIndexLoadedForWrite();
       globalAppliedIndex = index;
       if (sm.server != null)
         for (final String dbName : sm.server.getOpenOrIdleDatabaseNames())
@@ -378,6 +485,8 @@ final class AppliedIndexFile {
             if (content.charAt(0) == '{') {
               final JSONObject json = new JSONObject(content);
               globalAppliedIndex = json.getLong("global", -1);
+              firstEntryOfLog = json.getString("firstEntry", null);
+              positionsOfUnverifiedLog = json.getBoolean("unverifiedLog", false);
               final JSONObject perDb = json.getJSONObject("db", new JSONObject());
               for (final String name : perDb.keySet())
                 appliedIndexByDb.put(name, perDb.getLong(name, -1));
@@ -545,6 +654,11 @@ final class AppliedIndexFile {
       for (final Map.Entry<String, Long> entry : appliedIndexByDb.entrySet())
         perDb.put(entry.getKey(), entry.getValue());
       json.put("db", perDb);
+      // Which log the positions are of (issue #16213). A build that predates them ignores both
+      if (firstEntryOfLog != null)
+        json.put("firstEntry", firstEntryOfLog);
+      if (positionsOfUnverifiedLog)
+        json.put("unverifiedLog", true);
       // The quarantine travels in the SAME atomic write as the applied position it qualifies (issue #7735), so a
       // crash can never leave a file that says "applied up to N" without saying "and database X was skipped on the
       // way". Omitted when nothing is quarantined, which is the overwhelmingly common case, so the file shape an

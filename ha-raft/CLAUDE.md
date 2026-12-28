@@ -32,6 +32,15 @@ The ones that cannot be quarantined are **held** (`heldEntryFloors`, `holdEntryF
 
 Note that `globalAppliedIndex` and `lastAppliedIndex` track the same value on the apply path but are seeded independently, so they can briefly differ right after `reinitialize()`. Do not assert equality across that window.
 
+### The positions under `.raft` outlive the log they count (#16213)
+
+`.raft/applied-index` and `.raft/created-index` are beside the databases, the Raft storage can be on another volume, and either can be emptied without the other: an operator who reuses a database volume with a new Raft storage, `raftPersistStorage=false`, the divergence reformat. The positions then number the entries of a log that is gone, and read against the new one they are silently wrong: every schema entry below them counted as applied by the previous session, so a follower applied its pages and never created its files, and a creation boundary dropped whole transactions.
+
+- **Every path that formats the Raft storage calls `AppliedIndexFile.raftStorageFormatted()` BEFORE the storage goes.** Until the first application entry is applied the positions are neither used nor lost: every reader answers "unknown" (`positionsOfUnverifiedLog`, on disk too, since the next restart finds a storage and formats nothing).
+- **The first application entry settles it.** Its identity (term, index, Ratis client id and call id, the client id being random) is kept in the file as `firstEntry`. The same entry again is the same log, sent again to a node that lost its storage, and the positions hold. Anything else forgets them, a file with no `firstEntry` included (written by 26.12.1 or older, or a node that joined by a snapshot): applying an entry again is safe, skipping one is not.
+- **A new reader of a position goes through the accessors, a new writer through `ensureAppliedIndexLoadedForWrite()`.** A field read directly bypasses the check.
+- A transaction with a page of a file id this copy never handed out is refused and quarantines the database (`refusePagesOfAFileNeverSeen`). The engine skips a page of a missing file at INFO because the file was dropped since, which is not what an id past every known one means.
+
 ### The creation boundary: what a replay does NOT apply (#11919)
 
 A drop followed by a create of the same name leaves the log with two incarnations of one database, and a restart whose marker is older than the drop replays both. The create of the first is a no-op (the name exists), so everything that followed it - its schema entries, its transactions, its drop - used to reach the copy the second create made. `.raft/created-index` holds, per database, the index of the `INSTALL_DATABASE_ENTRY` that made the copy (`servedAt + 1` for a copy acquired from the leader), and `applyTransaction` applies no entry naming the database below it, whatever its type: the position still advances, the database's own position and boundary stay the copy's.

@@ -471,7 +471,13 @@ class BootstrapElection {
     if (commitIndex < 0L)
       return false; // division not ready / transient read failure: never treat as an empty log (#4800)
     final ArcadeStateMachine stateMachine = haServer.getStateMachine();
-    return stateMachine != null && stateMachine.hasNeverAppliedApplicationEntry();
+    if (stateMachine == null)
+      return false;
+    // A node whose Raft storage was formatted can lead a cluster that kept its log (issue #16213): it received the entries, and
+    // may not have applied them yet. Its file no longer closes the gate, so the entries must: a ready leader has applied them
+    if (stateMachine.appliedIndexes.arePositionsOfUnverifiedLog() && !MaterializedViewRecovery.awaitLeaderReady(haServer))
+      return false;
+    return stateMachine.hasNeverAppliedApplicationEntry();
   }
 
   /**

@@ -135,15 +135,23 @@ final class BootstrapPasses {
       return;
     sm.baselines.ensureBootstrapBaselinesLoaded();
     for (final String dbName : dbNames) {
-      if (dbName == null || ArcadeDBServer.isReservedDatabaseName(dbName) || sm.baselines.bootstrapBaselines.containsKey(dbName))
+      if (dbName == null || ArcadeDBServer.isReservedDatabaseName(dbName) || isBaselineOfThisLog(dbName))
         continue;
       bootstrapPassesPending.put(dbName, pending);
       // No lock spans the two maps, and none is needed: the apply thread records the baseline BEFORE it removes the
       // hold, and each ConcurrentHashMap operation is a happens-before edge. So either the apply's remove comes after
       // this put and clears it, or it came before - in which case the baseline it recorded earlier is visible here.
-      if (sm.baselines.bootstrapBaselines.containsKey(dbName))
+      if (isBaselineOfThisLog(dbName))
         bootstrapPassesPending.remove(dbName, pending);
     }
+  }
+
+  /**
+   * Whether the baseline of {@code dbName} reached this node. One recorded before the Raft storage was formatted is of a pass
+   * this one repeats, so it releases nothing (issue #16213).
+   */
+  private boolean isBaselineOfThisLog(final String dbName) {
+    return sm.baselines.bootstrapBaselines.containsKey(dbName) && !sm.appliedIndexes.arePositionsOfUnverifiedLog();
   }
 
   /**
