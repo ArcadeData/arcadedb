@@ -263,7 +263,7 @@ public final class OneHopPattern {
    */
   private void checkLabelReadable(final Vertex vertex, final Side side) {
     if (edgeTypes.length != 1 || side.farLabels.size() != 1 || !(vertex.getDatabase() instanceof DatabaseInternal database)
-        || IncomingEdgeLookup.isAnyUnidirectional(database.getSchema(), edgeTypes))
+        || IncomingEdgeLookup.isAnyDeclaredUnidirectional(database.getSchema(), edgeTypes))
       return;
     final DocumentType type = database.getSchema().getTypeOrNull(side.farLabels.getFirst());
     // An edge type named as a label is not counted: it keeps no record when its edges are lightweight
@@ -300,7 +300,7 @@ public final class OneHopPattern {
       }
       if (self != null && self.equals(neighbor) && (++selfSeen & 1) == 0)
         continue;
-      if (Labels.matches(DatabaseLinks.typeOf(vertex.getDatabase(), neighbor), side.farLabels, side.farDisjunction)) {
+      if (Labels.matches(DatabaseLinks.typeOf(vertex.getDatabase(), neighbor, side.farLabels), side.farLabels, side.farDisjunction)) {
         ++count;
         if (any)
           break;
@@ -337,10 +337,10 @@ public final class OneHopPattern {
           edge.getIn();
       final RID edgeRid = edge.getIdentity();
       if (edgeRid.getPosition() >= 0 && !(RID.linkOf(edgeRid.getBucketId()) != 0 ?
-          DatabaseLinks.existsEdge(database, edgeRid) :
+          DatabaseLinks.existsReadableEdge(database, edgeRid) :
           schema.getBucketById(edgeRid.getBucketId()).existsRecord(edgeRid)))
         continue;
-      if (side.farLabels.isEmpty() || Labels.matches(DatabaseLinks.typeOf(database, far), side.farLabels,
+      if (side.farLabels.isEmpty() || Labels.matches(DatabaseLinks.typeOf(database, far, side.farLabels), side.farLabels,
           side.farDisjunction)) {
         ++count;
         if (any)

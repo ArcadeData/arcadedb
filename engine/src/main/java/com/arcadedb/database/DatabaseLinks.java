@@ -308,10 +308,13 @@ public final class DatabaseLinks {
     return targetOrNull(source, link.database()) != null;
   }
 
-  /** Whether the current user may know the database a link points to. A database that is not open cannot be asked, and is not hidden. */
+  /** Whether the current user may know the database a link points to: one with access to it, whether it is open or not. */
   public static boolean isVisible(final Database source, final DatabaseLink link) {
     final Database target = targetOrNull(source, link.database());
-    return target == null || canCurrentUserAccess((DatabaseInternal) source, target);
+    if (target != null)
+      return canCurrentUserAccess((DatabaseInternal) source, target);
+    final SecurityDatabaseUser user = currentUser((DatabaseInternal) source);
+    return user == null || user.canAccessDatabase(link.database());
   }
 
   private static boolean canCurrentUserAccess(final DatabaseInternal source, final Database target) {
@@ -354,12 +357,39 @@ public final class DatabaseLinks {
   /**
    * The type of the record {@code rid} names, read from its bucket without loading it: a type of the linked database for a linked RID. Null
    * when no type has the bucket, or the link does not exist.
+   *
+   * @throws SecurityException when the current user may not access the linked database
    */
   public static DocumentType typeOf(final Database source, final RID rid) {
+    return typeOf(source, rid, null);
+  }
+
+  /**
+   * {@link #typeOf(Database, RID)} for a caller that compares the type with {@code labels}. The labels that are types of the linked database
+   * have to be readable there, subtypes included, whatever the type of the record is: the refusal does not depend on the record, as the one
+   * of a label of this database, which its callers ask before they read anything, does not.
+   *
+   * @param labels the names the type is compared with, null or empty for none
+   *
+   * @throws SecurityException when the current user may not access the linked database, or read one of the labels there
+   */
+  public static DocumentType typeOf(final Database source, final RID rid, final List<String> labels) {
     final int link = RID.linkOf(rid.getBucketId());
     if (link == 0)
       return source.getSchema().getTypeByBucketId(rid.getBucketId());
-    return exists(source, link) ? target((DatabaseInternal) source, link).getSchema().getTypeByBucketId(RID.localBucketOf(rid.getBucketId())) : null;
+    if (!exists(source, link))
+      return null;
+    final DatabaseInternal database = (DatabaseInternal) source;
+    final DatabaseInternal target = target(database, link);
+    final Schema schema = target.getSchema();
+    if (currentUser(database) != null)
+      readAsCaller(database, target, () -> {
+        if (labels != null)
+          for (int i = 0; i < labels.size(); i++)
+            SecurityHelper.checkReadOnTypeAndSubTypes(target, schema.getTypeOrNull(labels.get(i)));
+        return null;
+      });
+    return schema.getTypeByBucketId(RID.localBucketOf(rid.getBucketId()));
   }
 
   /**
@@ -546,6 +576,13 @@ public final class DatabaseLinks {
     final int link = RID.linkOf(rid.getBucketId());
     return !exists(source, link) || GhostEdgeReporter.edgeRecordExists(target(source, link),
         new RID(RID.localBucketOf(rid.getBucketId()), rid.getPosition()));
+  }
+
+  /** {@link #existsEdge} for a caller that answers with the edge, and so needs the grant to read it. */
+  public static boolean existsReadableEdge(final DatabaseInternal source, final RID rid) {
+    if (exists(source, RID.linkOf(rid.getBucketId())))
+      checkPermissionsOnBucket(source, rid.getBucketId(), SecurityDatabaseUser.ACCESS.READ_RECORD);
+    return existsEdge(source, rid);
   }
 
   /** Loads a record through a link. */

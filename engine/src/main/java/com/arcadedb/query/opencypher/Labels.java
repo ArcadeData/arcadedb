@@ -26,6 +26,7 @@ import com.arcadedb.database.Record;
 import com.arcadedb.database.async.AsyncQuiesce;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.graph.LinkedVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VirtualVertex;
 import com.arcadedb.index.Index;
@@ -410,6 +411,8 @@ public final class Labels {
   public static boolean hasLabel(final Vertex vertex, final String label) {
     if (vertex instanceof VirtualVertex virtual)
       return virtual.getLabels().contains(label);
+    if (vertex instanceof LinkedVertex)
+      checkReadableWhereLinked(vertex, List.of(label));
     return vertex.getType().instanceOf(label);
   }
 
@@ -442,7 +445,18 @@ public final class Labels {
           return true;
       return false;
     }
+    if (vertex instanceof LinkedVertex)
+      checkReadableWhereLinked(vertex, labels);
     return matches(vertex.getType(), labels, disjunction);
+  }
+
+  /**
+   * Refuses the caller who may not read one of the labels in the database of a linked vertex, whether the vertex carries it or not, as the
+   * scan of a label of this database does.
+   */
+  private static void checkReadableWhereLinked(final Vertex vertex, final List<String> labels) {
+    if (labels != null && !labels.isEmpty())
+      DatabaseLinks.typeOf(vertex.getDatabase(), vertex.getIdentity(), labels);
   }
 
   /**

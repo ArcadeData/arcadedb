@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.executor.operators;
 
 import com.arcadedb.database.BaseRecord;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -29,6 +30,7 @@ import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
+import com.arcadedb.query.opencypher.LinkedPatterns;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.executor.SelfLoops;
@@ -315,7 +317,9 @@ final class DistinctEndsGraph {
 
   private int readNeighbours(final int hopIndex, final ExpandToDistinctEnds.Hop hop, final Vertex source) {
     final Vertex.DIRECTION direction = hop.direction().toArcadeDirection();
-    final Iterator<Vertex> neighbours = incomingLookup[hopIndex] ?
+    final Iterator<Vertex> neighbours = hop.labels() != null && DatabaseLinks.hasLinks(context.getDatabase()) ?
+        LinkedPatterns.neighbours(context, source, direction, hop.types(), hop.labels().alternatives(), true) :
+        incomingLookup[hopIndex] ?
         IncomingEdgeLookup.getVertices(context, source, direction, hop.types()) :
         source.getVertices(direction, hop.types()).iterator();
     int count = 0;
@@ -356,6 +360,8 @@ final class DistinctEndsGraph {
       final Edge edge = edges.next();
       final int target;
       try {
+        if (!LinkedPatterns.canReach(context.getDatabase(), edge, source, direction, hop.labels()))
+          continue;
         target = farEnd(edge, source, hop.direction());
       } catch (final RecordNotFoundException e) {
         GhostEdgeReporter.reportSkipped(e);

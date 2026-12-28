@@ -64,7 +64,7 @@ public final class RowIdLookup {
       text = id.toString();
     try {
       final RID rid = database.newRID(text);
-      if (!Labels.matches(DatabaseLinks.typeOf(database, rid), labels, labelDisjunction))
+      if (!Labels.matches(DatabaseLinks.typeOf(database, rid, labels), labels, labelDisjunction))
         return null;
       return database.lookupByRID(rid, true);
     } catch (final DatabaseLinkException e) {

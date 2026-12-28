@@ -620,8 +620,12 @@ public final class IncomingEdgeLookup {
    * (issue #15819).
    */
   public static boolean isAnyUnidirectional(final Schema schema, final String... edgeTypes) {
-    return DatabaseLinks.hasLinks(schema)
-        || schema.hasUnidirectionalEdgeTypes() && cachedClosure(schema, edgeTypes).unidirectional.length > 0;
+    return DatabaseLinks.hasLinks(schema) || isAnyDeclaredUnidirectional(schema, edgeTypes);
+  }
+
+  /** {@link #isAnyUnidirectional} by the declaration of the types alone, whether the database has links or not. */
+  public static boolean isAnyDeclaredUnidirectional(final Schema schema, final String... edgeTypes) {
+    return schema.hasUnidirectionalEdgeTypes() && cachedClosure(schema, edgeTypes).unidirectional.length > 0;
   }
 
   /**
