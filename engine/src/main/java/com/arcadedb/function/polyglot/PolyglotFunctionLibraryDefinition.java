@@ -25,6 +25,7 @@ import com.arcadedb.function.FunctionMemberWithCreator;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.polyglot.GraalPolyglotEngine;
 import com.arcadedb.query.polyglot.PolyglotEngineManager;
+import com.arcadedb.security.StoredCodeUser;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
@@ -245,9 +246,10 @@ public abstract class PolyglotFunctionLibraryDefinition<T extends PolyglotFuncti
     }
   }
 
-  private static Object run(final GraalPolyglotEngine engine, final Callback callback) {
+  private Object run(final GraalPolyglotEngine engine, final Callback callback) {
     // A function looping in the guest language never returns to the statement's checks: a terminate interrupts it
-    // (issue #9689)
-    return engine.runTerminable(RunningQuery.current(), "the function", () -> callback.execute(engine));
+    // (issue #9689). It has the permissions of who calls it, and is never the administrator of the server
+    return StoredCodeUser.run(database,
+        () -> engine.runTerminable(RunningQuery.current(), "the function", () -> callback.execute(engine)));
   }
 }

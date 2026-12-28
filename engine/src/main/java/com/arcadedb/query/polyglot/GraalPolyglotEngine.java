@@ -18,10 +18,18 @@
  */
 package com.arcadedb.query.polyglot;
 
+import com.arcadedb.ContextConfiguration;
+import com.arcadedb.database.DataEncryption;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.RecordEvents;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.FileManager;
+import com.arcadedb.function.FunctionDefinition;
+import com.arcadedb.function.FunctionLibraryDefinition;
+import com.arcadedb.function.polyglot.PolyglotFunctionDefinition;
+import com.arcadedb.graph.GraphEngine;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.QueryEngineManager;
@@ -117,13 +125,21 @@ public class GraalPolyglotEngine implements AutoCloseable {
    * {@link Readable}, {@link Flushable}, {@link Closeable} and {@link AutoCloseable} declare themselves are denied, but
    * not their subtypes: a type that declares its own {@code close()} or {@code append()}, like a database, a result set or
    * a string builder, keeps it.
+   * <p>
+   * The configuration of the database, its record listeners and the internals of the transaction are for host code too: a setting is
+   * changed with {@code ALTER DATABASE}, an event is handled with a trigger, and a transaction is driven through the database. What a
+   * script passes as a callback is called while the call it is passed to runs, or as the user who ran the script: a type whose
+   * instances the database keeps and calls on its own later is not one a script can implement ({@link #notFromAScript}).
    */
-  private static final HostAccess SANDBOXED_HOST_ACCESS = HostAccess.newBuilder(HostAccess.ALL)//
+  private static final HostAccess SANDBOXED_HOST_ACCESS = notFromAScript(HostAccess.newBuilder(HostAccess.ALL)//
       .denyAccess(Class.class)//
       .denyAccess(ClassLoader.class)//
       .denyAccess(java.lang.reflect.AccessibleObject.class)//
       .denyAccess(java.lang.reflect.Member.class)//
       .denyAccess(DatabaseContext.DatabaseContextTL.class)//
+      .denyAccess(TransactionContext.class)//
+      .denyAccess(ContextConfiguration.class)//
+      .denyAccess(RecordEvents.class)//
       .denyAccess(SecurityDatabaseUser.class)//
       .denyAccess(SecurityUser.class)//
       // USERS BELONG TO THE SERVER, NOT TO THE DATABASE A SCRIPT WORKS WITH
@@ -164,8 +180,18 @@ public class GraalPolyglotEngine implements AutoCloseable {
       .denyAccess(AutoCloseable.class, false)//
       // A PROXY THAT STANDS FOR A JAVA OBJECT (THE RECORD OF A TRIGGER) REACHES A HOST METHOD AS THAT OBJECT, NEVER AS THE PROXY
       .targetTypeMapping(Value.class, Object.class, GraalPolyglotEngine::isHostBackedProxy,
-          GraalPolyglotEngine::hostObjectOfProxy, HostAccess.TargetMappingPrecedence.HIGHEST)//
-      .build();
+          GraalPolyglotEngine::hostObjectOfProxy, HostAccess.TargetMappingPrecedence.HIGHEST), //
+      FunctionLibraryDefinition.class, FunctionDefinition.class, PolyglotFunctionDefinition.class, DataEncryption.class,
+      GraphEngine.EdgeWriteListener.class).build();
+
+  /** Refuses to turn a value of a script into an instance of {@code types}. The instances the database hands to a script are accepted. */
+  private static HostAccess.Builder notFromAScript(final HostAccess.Builder builder, final Class<?>... types) {
+    for (final Class<?> type : types)
+      builder.targetTypeMapping(Value.class, type, value -> !value.isNull() && !value.isHostObject(), value -> {
+        throw new ClassCastException("A script cannot implement " + type.getSimpleName());
+      }, HostAccess.TargetMappingPrecedence.HIGHEST);
+    return builder;
+  }
 
   private static boolean isHostBackedProxy(final Value value) {
     return value.isProxyObject() && value.asProxyObject() instanceof HostBackedProxy;
