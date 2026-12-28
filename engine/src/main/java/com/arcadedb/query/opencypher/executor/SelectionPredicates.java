@@ -280,7 +280,7 @@ public final class SelectionPredicates {
    */
   boolean writesAfter(final List<ClauseEntry> statement, final int position) {
     for (SelectionPredicates level = this; level != null; level = level.enclosing)
-      if (level.clauses == statement && level.clause != null)
+      if (level.clauses == statement && level.clause != null) // NOPMD: the very list of that statement, as the entries keep it
         return level.inclusive ? level.position() >= position : level.position() > position;
     return true;
   }
