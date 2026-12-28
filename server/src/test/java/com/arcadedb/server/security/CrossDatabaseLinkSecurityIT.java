@@ -489,7 +489,7 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
       for (final String user : new String[] { "linkboth", "linksource" })
         if (security.existsUser(user))
           security.dropUser(user);
-      final Database reopened = getServer(0).getDatabase(TARGET);
+      final Database reopened = getServer(0).getDatabaseForOperator(TARGET);
       ((ServerDatabase) reopened).getEmbedded().drop();
       getServer(0).removeDatabase(TARGET);
     }
