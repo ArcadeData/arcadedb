@@ -3154,10 +3154,12 @@ public class ArcadeDBServer {
     // only a database whose files cannot be parsed can be dropped without being opened (see dropUnreadableDatabase)
     final JSONException unreadable = unreadableFilesCause(failure);
     final String message = unreadable != null ?
-        ("Database '%s' was NOT opened: its files cannot be read (%s). The other databases are served. Restore it from a backup, or "
-            + "drop it with 'drop database %s'").formatted(databaseName, unreadable.getMessage(), databaseName) :
-        ("Database '%s' was NOT opened: %s. The other databases are served. Fix the cause and run 'open database %s', or restore it "
-            + "from a backup").formatted(databaseName, failure.getMessage(), databaseName);
+        String.format(Locale.ROOT,
+            "Database '%s' was NOT opened: its files cannot be read (%s). The other databases are served. Restore it from a backup, or "
+                + "drop it with 'drop database %s'", databaseName, unreadable.getMessage(), databaseName) :
+        String.format(Locale.ROOT,
+            "Database '%s' was NOT opened: %s. The other databases are served. Fix the cause and run 'open database %s', or restore it "
+                + "from a backup", databaseName, failure.getMessage(), databaseName);
     LogManager.instance().log(this, Level.SEVERE, "%s", failure, message);
     getEventLog().reportEvent(ServerEventLog.EVENT_TYPE.CRITICAL, "Startup", databaseName, message);
   }
