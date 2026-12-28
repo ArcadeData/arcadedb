@@ -620,9 +620,10 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
     int ticks = 0;
     ensureCounters();
     final long totalDocs = scoringContext != null ? scoringContext.totalDocs() : resolveTotalDocs();
-    final double avgdl = scoringContext != null ? scoringContext.avgDocLength() : resolveAvgDocLength();
+    final boolean wholeCorpus = scoringContext != null || isCorpusReadable();
+    final double avgdl = scoringContext != null ? scoringContext.avgDocLength() : wholeCorpus ? resolveAvgDocLength() : 1.0;
     final double k1 = ftMetadata.getBm25K1();
-    final double b = ftMetadata.getBm25B();
+    final double b = scoringContext != null ? scoringContext.b() : resolveLengthNormalization(wholeCorpus);
 
     // Accumulate in a per-RID double[1] cell rather than a boxed Double: a document matched by T query terms is updated T times,
     // and Map.merge(..., Double::sum) would box on every one of those updates. The cell is allocated once per unique document
@@ -909,14 +910,28 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    */
   BM25ScoringContext bucketScoringContext(final Map<String, Long> documentFrequencies) {
     ensureCounters();
-    return new BM25ScoringContext(resolveTotalDocs(), resolveAvgDocLength(), documentFrequencies);
+    final boolean wholeCorpus = isCorpusReadable();
+    return new BM25ScoringContext(resolveTotalDocs(), wholeCorpus ? resolveAvgDocLength() : 1.0,
+        resolveLengthNormalization(wholeCorpus), documentFrequencies);
+  }
+
+  /**
+   * The BM25 length normalization parameter {@code b} a query is scored with: the configured one, or 0 (documents are not
+   * normalized by length) for a user who may not read the whole corpus. The average length covers every bucket of the corpus and no
+   * counter keeps the lengths of one bucket, so there is no average of the readable buckets to normalize by.
+   *
+   * @param wholeCorpus what {@link #isCorpusReadable()} answers, resolved once per query
+   */
+  float resolveLengthNormalization(final boolean wholeCorpus) {
+    return wholeCorpus ? ftMetadata.getBm25B() : 0F;
   }
 
   /**
    * Builds the query-level BM25 scoring explanation surfaced by {@code EXPLAIN}/{@code PROFILE}: the similarity mode, the BM25
    * parameters (k1, b), the corpus statistics (N, avgdl) and, for each scoring token, its document frequency, IDF and applied
    * boost. This is the "why are the scores what they are" view; per-document contributions are intentionally not included since a
-   * plan describes the query, not individual rows.
+   * plan describes the query, not individual rows. A user who may not read the whole corpus is scored with no length normalization,
+   * so {@code b} is 0 and there is no average length to report.
    *
    * @param tokenBoosts the scoring tokens (stored-key form) mapped to their field boost
    */
@@ -929,12 +944,13 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
 
     ensureCounters();
     final long totalDocs = resolveTotalDocs();
-    final double avgdl = resolveAvgDocLength();
+    final boolean wholeCorpus = isCorpusReadable();
     json.put("similarity", FullTextIndexMetadata.SIMILARITY_BM25);
     json.put("k1", ftMetadata.getBm25K1());
-    json.put("b", ftMetadata.getBm25B());
+    json.put("b", resolveLengthNormalization(wholeCorpus));
     json.put("totalDocs", totalDocs);
-    json.put("avgDocLength", avgdl);
+    if (wholeCorpus)
+      json.put("avgDocLength", resolveAvgDocLength());
     // This leaf-index explanation is bucket-local. SQL EXPLAIN/PROFILE routes through FullTextSearch and reports type-wide
     // statistics; retain the local scope here for callers deliberately addressing a bucket index directly.
     final Bucket bucket = associatedBucket();
@@ -974,7 +990,7 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
   /**
    * Returns N for a bucket-level lookup. The logical {@link TypeIndex}/{@link FullTextSearch} path supplies type-wide N and df
    * through {@link BM25ScoringContext}; a caller deliberately addressing this leaf index instead keeps both values scoped to this
-   * bucket. The shared type-wide counters still provide the average document length.
+   * bucket. The shared type-wide counters still provide the average document length to a user who may read the whole corpus.
    */
   private long resolveTotalDocs() {
     final long count = associatedBucketCount();

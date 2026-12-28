@@ -75,6 +75,7 @@ import com.arcadedb.server.support.SupportService;
 import com.arcadedb.utility.CodeUtils;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.LockException;
+import com.arcadedb.utility.SafeHttpFetcher;
 import com.arcadedb.utility.ServerPathUtils;
 import com.arcadedb.utility.UrlRedaction;
 import io.micrometer.core.instrument.Meter;
@@ -321,8 +322,8 @@ public class ArcadeDBServer {
   // a request that resolved the name in that window opened the directory being deleted. Set before the drop starts and
   // cleared after the files are gone, by dropLocalDatabase, and refused to every caller by getDatabase under databasesLock.
   private final       Set<String>                           beingDropped                         = ConcurrentHashMap.newKeySet();
-  // The databases the last boot scan skipped because their files cannot be read: what loadDefaultDatabases() must not recreate
-  private final       Set<String>                           unreadableAtBoot                     = ConcurrentHashMap.newKeySet();
+  // The databases the last boot scan skipped because they could not be opened: what loadDefaultDatabases() must not recreate
+  private final       Set<String>                           notOpenedAtBoot                      = ConcurrentHashMap.newKeySet();
   // The databases on disk, open or not, for isDatabaseOfServer (issue #10567). Built at each start, for the database directory of
   // that lifecycle
   private volatile    DatabaseDirectoryNames                databaseDirectoryNames;
@@ -2572,7 +2573,7 @@ public class ArcadeDBServer {
    * (a backup schedule, for instance) stays in step with the registry instead of outliving its database (issue #6752).
    * <p>
    * Called after the registry mutation, on the thread that performed it. That thread may still hold
-   * {@link #databasesLock} - the HA snapshot installer holds it across its whole close-&gt;swap-&gt;reopen sequence -
+   * {@link #databasesLock} - the HA snapshot installer holds it across its swap-&gt;reopen sequence -
    * so an implementation has to be short and non-blocking.
    * <p>
    * Dispatching here rather than inside the lock keeps plugin code off the monitor that every database open
@@ -2897,7 +2898,7 @@ public class ArcadeDBServer {
     // runs, the slow path returns the plain instance too (issue #8270). What makes that instance safe to hand out
     // is the write refusal wrapForHA() puts on it, not this gate.
     //
-    // The other lock holder is the runtime HA snapshot installer (close->swap->reopen while ONLINE). The HTTP request
+    // The other lock holder is the runtime HA snapshot installer (swap->reopen while ONLINE). The HTTP request
     // path is normally deflected with 503 during an install (snapshotInstallInProgress), though that is a check at
     // request entry rather than a hard guarantee for the whole request or for non-HTTP callers. Once the installer
     // closes and removeDatabase-s the entry, databases.get() returns null/closed here and the lookup falls through to
@@ -3075,8 +3076,8 @@ public class ArcadeDBServer {
    *                              first it is the expected, self-healing state of a node that crashed mid-install.
    */
   private void loadDatabases(final boolean afterSnapshotRecovery) {
-    // each pass opens every directory again, so it says again which ones it could not read
-    unreadableAtBoot.clear();
+    // each pass opens every directory again, so it says again which ones it could not open
+    notOpenedAtBoot.clear();
     final File databaseDir = new File(configuration.getValueAsString(GlobalConfiguration.SERVER_DATABASE_DIRECTORY));
     if (!databaseDir.exists()) {
       databaseDir.mkdirs();
@@ -3138,20 +3139,31 @@ public class ArcadeDBServer {
             try {
               getDatabaseForOperator(f.getName());
             } catch (final RuntimeException e) {
-              // One database whose own files cannot be read (an empty or truncated configuration.json) is not a
-              // reason to keep every other database down: it stays closed, a request for it fails with the same error, and it can
-              // be dropped or restored over. Anything else (a database locked by another process, an I/O error) still aborts the boot
-              final JSONException unreadable = unreadableFilesCause(e);
-              if (unreadable == null)
+              // One database that cannot be opened is not a reason to keep every other database down: it stays closed and a
+              // request for it opens it again, failing with the same error while the cause is there. A database another process
+              // holds still aborts the boot: that is this node's setup, not the database
+              if (isLockedElsewhereFailure(e))
                 throw e;
-              unreadableAtBoot.add(f.getName());
-              LogManager.instance().log(this, Level.SEVERE,
-                  "Database '%s' was NOT opened: its files cannot be read (%s). The other databases are served. Restore it from a "
-                      + "backup, or drop it with 'drop database %s'", null, f.getName(), unreadable.getMessage(), f.getName());
+              notOpenedAtBoot.add(f.getName());
+              reportNotOpenedAtBoot(f.getName(), e);
             }
           }
       }
     }
+  }
+
+  private void reportNotOpenedAtBoot(final String databaseName, final RuntimeException failure) {
+    // only a database whose files cannot be parsed can be dropped without being opened (see dropUnreadableDatabase)
+    final JSONException unreadable = unreadableFilesCause(failure);
+    final String message = unreadable != null ?
+        String.format(Locale.ROOT,
+            "Database '%s' was NOT opened: its files cannot be read (%s). The other databases are served. Restore it from a backup, or "
+                + "drop it with 'drop database %s'", databaseName, unreadable.getMessage(), databaseName) :
+        String.format(Locale.ROOT,
+            "Database '%s' was NOT opened: %s. The other databases are served. Fix the cause and run 'open database %s', or restore it "
+                + "from a backup", databaseName, failure.getMessage(), databaseName);
+    LogManager.instance().log(this, Level.SEVERE, "%s", failure, message);
+    getEventLog().reportEvent(ServerEventLog.EVENT_TYPE.CRITICAL, "Startup", databaseName, message);
   }
 
   // How far a cause chain is followed: an open failure is a handful of causes deep, and a chain that loops must not hang the boot
@@ -3168,10 +3180,19 @@ public class ArcadeDBServer {
 
   /** The {@link JSONException} in the cause chain of {@code failure}, or null. Bounded, so a chain that loops ends. */
   static JSONException unreadableFilesCause(final Throwable failure) {
+    return causeOfType(failure, JSONException.class);
+  }
+
+  /** Whether {@code failure} comes from the exclusive lock of the database being held. */
+  static boolean isLockedElsewhereFailure(final Throwable failure) {
+    return causeOfType(failure, LockException.class) != null;
+  }
+
+  private static <T extends Throwable> T causeOfType(final Throwable failure, final Class<T> type) {
     Throwable t = failure;
     for (int depth = 0; t != null && depth < MAX_CAUSE_DEPTH; depth++, t = t.getCause())
-      if (t instanceof JSONException jsonException)
-        return jsonException;
+      if (type.isInstance(t))
+        return type.cast(t);
     return null;
   }
 
@@ -3341,10 +3362,9 @@ public class ArcadeDBServer {
 
         // The boot scan left it closed and unregistered, so it reads as an absent database below, and creating one over
         // its files fails and aborts the start the scan had just kept alive (issue #15058)
-        if (unreadableAtBoot.contains(dbName)) {
+        if (notOpenedAtBoot.contains(dbName)) {
           LogManager.instance().log(this, Level.WARNING,
-              "Default database '%s' cannot be opened (its files cannot be read): not opened, and NOT recreated - its "
-                  + "startup commands are not executed", null, dbName);
+              "Default database '%s' cannot be opened: NOT recreated - its startup commands are not executed", null, dbName);
           continue;
         }
 
@@ -3518,6 +3538,8 @@ public class ArcadeDBServer {
    *                                                         nothing is published.
    */
   void restoreDatabaseFromStartupCommand(final String databaseName, final String url, final String databasePath) {
+    requireDirectRestoreSource(url);
+
     // Issue #7454. Taken FIRST, before the drop and before anything is published: a refusal must leave the
     // database on disk exactly as it found it. Released in the finally at the bottom, which is the only exit.
     //
@@ -3629,6 +3651,22 @@ public class ArcadeDBServer {
     } finally {
       releaseDatabaseNameReservedForRestore(databaseName);
       backupCoordinator.end(databaseName, Operation.RESTORE);
+    }
+  }
+
+  /**
+   * Refuses, before the existing database is dropped, a remote archive that the restore would refuse to fetch because the JVM
+   * is configured to reach it through a proxy.
+   */
+  private void requireDirectRestoreSource(final String url) {
+    if (!url.startsWith("http://") && !url.startsWith("https://"))
+      return;
+    if (new ServerControlPlane(this).isRestoreImportLocalUrlsAllowed())
+      return;
+    try {
+      SafeHttpFetcher.requireDirectConnection(url, "RESTORE DATABASE");
+    } catch (final IOException e) {
+      throw new CommandExecutionException("Error on restoring database", e);
     }
   }
 

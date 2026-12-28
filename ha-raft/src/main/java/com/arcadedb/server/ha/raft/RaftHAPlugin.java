@@ -603,6 +603,17 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
       raft.waitForLocalApply();
   }
 
+  @Override
+  public void requireCurrentSecurityDocuments() {
+    final RaftHAServer raft = raftHAServer;
+    final ArcadeStateMachine stateMachine = raft != null ? raft.getStateMachine() : null;
+    if (stateMachine == null)
+      throw new NeedRetryException("Raft HA server not started");
+    final String refusal = stateMachine.awaitSecuritySeedAllowed();
+    if (refusal != null)
+      throw new NeedRetryException(refusal);
+  }
+
   /**
    * Submits the install-database entry and waits for THIS node's apply of it, which is what creates the database here, as it
    * does on every other node (issue #11848). Nothing is created before the entry commits, so an entry the cluster never

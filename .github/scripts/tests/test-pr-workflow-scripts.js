@@ -562,8 +562,13 @@ const withheldReviewCases = async () => {
   check("withhold: only the lines that name the purpose go", mixed.text.split("\n").filter((l) => !l.startsWith("- (")).join("|"), "Looks fine.|- adds a size check");
   check("withhold: counted", mixed.withheld, 2);
   check("withhold: each withheld line is replaced by a neutral one", mixed.text.split("\n").filter((l) => l.startsWith("- (")).length, 2);
-  for (const word of ["SSRF block-list", "script injection", "permission gap", "privilege escalation", "attacker-chosen keys", "a security issue", "XSS", "path traversal", "CVE-2026-1", "GHSA-xxxx-yyyy-zzzz", "bypass", "unauthorized access", "spoofing"])
+  for (const word of ["SSRF block-list", "script injection", "permission gap", "privilege escalation", "attacker-chosen keys", "a security issue", "XSS", "path traversal", "CVE-2026-1", "GHSA-xxxx-yyyy-zzzz", "bypass", "unauthorized access", "spoofing",
+    "DNS rebinding", "a TOCTOU window", "an information leak", "leaks data", "an untrusted file", "a crafted request", "heap exhaustion", "an OutOfMemoryError",
+    "documents they cannot read", "a count that could make the server allocate a huge list"])
     check(`withhold: ${word}`, withholdPurpose(`- fixes ${word} here`).withheld, 1);
+
+  for (const line of ["- bounds the list by the element cap", "- fixes a connection leak on close", "- the room left in the queue", "- reads the setting once"])
+    check(`withhold: kept: ${line}`, withholdPurpose(line).withheld, 0);
 
   const body = (r) => callsOf(r.log, "createComment")[0]?.args.body ?? "";
   const review = "- adds a size check\n- closes a log injection hole in the parser\n- keeps the old default";

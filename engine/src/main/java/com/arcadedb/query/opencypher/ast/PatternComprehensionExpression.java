@@ -170,7 +170,7 @@ public class PatternComprehensionExpression implements Expression {
     final EdgeIdentityMultiset usedEdges =
         hops > 1 || (hops == 1 && pathPattern.getRelationship(0).isVariableLength()) ? new EdgeIdentityMultiset() : null;
     try {
-      traversePattern(result, context, 0, result, resultList, pathElements, usedEdges, null);
+      traversePattern(context, 0, result, resultList, pathElements, usedEdges, null);
     } finally {
       limit.release();
     }
@@ -212,8 +212,8 @@ public class PatternComprehensionExpression implements Expression {
    *                         (issue #5007). Null at the first hop, where the start is resolved from
    *                         the outer-bound variable instead.
    */
-  private void traversePattern(final Result baseResult, final CommandContext context,
-      final int hopIndex, final Result currentResult, final Collected resultList,
+  private void traversePattern(final CommandContext context, final int hopIndex,
+      final Result currentResult, final Collected resultList,
       final List<Object> pathElements, final EdgeIdentityMultiset usedEdges, final Vertex knownStartVertex) {
     if (hopIndex >= pathPattern.getRelationshipCount()) {
       // All hops matched - apply WHERE filter and map expression
@@ -247,7 +247,7 @@ public class PatternComprehensionExpression implements Expression {
       // node (a link, a string) matches nothing; only a variable not in scope at all is an uncorrelated start (issues #11685,
       // #13534).
       if (hopIndex == 0 && !isBoundToNonNode(startNodePattern, currentResult))
-        traverseUncorrelatedStart(baseResult, context, currentResult, resultList, pathElements, usedEdges, startNodePattern);
+        traverseUncorrelatedStart(context, currentResult, resultList, pathElements, usedEdges, startNodePattern);
       return;
     }
 
@@ -279,7 +279,7 @@ public class PatternComprehensionExpression implements Expression {
     final Direction direction = relPattern.getDirection();
 
     if (relPattern.isVariableLength() && GraphTraverser.isBoundRelationshipList(currentResult, relPattern.getVariable()))
-      traverseBoundRelationshipList(baseResult, context, hopIndex, currentResult, resultList, pathElements, usedEdges, startVertex,
+      traverseBoundRelationshipList(context, hopIndex, currentResult, resultList, pathElements, usedEdges, startVertex,
           direction, relTypeArray, endNodePattern, relPattern);
     else if (relPattern.isVariableLength()) {
       final int minHops = relPattern.getEffectiveMinHops();
@@ -288,17 +288,17 @@ public class PatternComprehensionExpression implements Expression {
       // Zero-length path: start and end are the same vertex (only valid if matches end pattern). Its
       // relationship variable is the empty list, as in the MATCH spelling.
       if (minHops == 0
-          && matchesEndPattern(startVertex, endNodePattern, baseResult, currentResult,
+          && matchesEndPattern(startVertex, endNodePattern, currentResult,
               inlineWhereRow(endNodePattern, currentResult), relPattern, List.of(), context)) {
         final Result hopResult = buildHopResult(currentResult, endNodePattern, startVertex, relPattern, List.of());
-        traversePattern(baseResult, context, hopIndex + 1, hopResult, resultList, pathElements, usedEdges, startVertex);
+        traversePattern(context, hopIndex + 1, hopResult, resultList, pathElements, usedEdges, startVertex);
       }
 
       if (maxHops >= 1)
-        traverseVariableLength(baseResult, context, hopIndex, currentResult, resultList, pathElements, usedEdges,
+        traverseVariableLength(context, hopIndex, currentResult, resultList, pathElements, usedEdges,
             startVertex, direction, relTypeArray, endNodePattern, relPattern, 0, minHops, maxHops, new ArrayList<>());
     } else
-      traverseEdges(baseResult, context, hopIndex, currentResult, resultList, pathElements, usedEdges,
+      traverseEdges(context, hopIndex, currentResult, resultList, pathElements, usedEdges,
           startVertex, direction, relTypeArray, endNodePattern, relPattern);
 
     // Remove start vertex from path when backtracking
@@ -311,7 +311,7 @@ public class PatternComprehensionExpression implements Expression {
    * outer-bound variable (issue #4106). Candidates are filtered by the start
    * node pattern's labels and inline properties.
    */
-  private void traverseUncorrelatedStart(final Result baseResult, final CommandContext context,
+  private void traverseUncorrelatedStart(final CommandContext context,
       final Result currentResult, final Collected resultList, final List<Object> pathElements,
       final EdgeIdentityMultiset usedEdges, final NodePattern startNodePattern) {
     // The scan visits every vertex type the label constraint can be satisfied by, which for a disjunction
@@ -327,14 +327,14 @@ public class PatternComprehensionExpression implements Expression {
       final Iterator<? extends Identifiable> candidates = seek != null ?
           seek.records() :
           Labels.iterateMatchingVertices(context.getDatabase(), startNodePattern.getLabels(), startNodePattern.isLabelDisjunction());
-      walkCandidates(baseResult, context, currentResult, resultList, pathElements, usedEdges, startNodePattern, candidates);
+      walkCandidates(context, currentResult, resultList, pathElements, usedEdges, startNodePattern, candidates);
     } finally {
       if (seek != null)
         seek.close();
     }
   }
 
-  private void walkCandidates(final Result baseResult, final CommandContext context, final Result currentResult,
+  private void walkCandidates(final CommandContext context, final Result currentResult,
       final Collected resultList, final List<Object> pathElements, final EdgeIdentityMultiset usedEdges,
       final NodePattern startNodePattern, final Iterator<? extends Identifiable> candidates) {
     // Row reused across every candidate vertex, for the same reason as the edge expansions below:
@@ -366,7 +366,7 @@ public class PatternComprehensionExpression implements Expression {
       // Re-enter traversal with this candidate as the known start vertex. Passing it directly
       // (rather than re-resolving) also handles an anonymous uncorrelated start node, which has
       // no variable to bind and would otherwise re-trigger this iteration endlessly (issue #5007).
-      traversePattern(baseResult, context, 0, candidateResult, resultList, pathElements, usedEdges, candidate);
+      traversePattern(context, 0, candidateResult, resultList, pathElements, usedEdges, candidate);
     }
   }
 
@@ -399,8 +399,8 @@ public class PatternComprehensionExpression implements Expression {
     return matchesNodeWhereExpression(vertex, startNodePattern, inlineWhereRow(startNodePattern, bindings), context);
   }
 
-  private void traverseVariableLength(final Result baseResult, final CommandContext context,
-      final int hopIndex, final Result currentResult, final Collected resultList,
+  private void traverseVariableLength(final CommandContext context, final int hopIndex,
+      final Result currentResult, final Collected resultList,
       final List<Object> pathElements, final EdgeIdentityMultiset usedEdges,
       final Vertex currentVertex, final Direction direction,
       final String[] relTypeArray, final NodePattern endNodePattern,
@@ -456,16 +456,16 @@ public class PatternComprehensionExpression implements Expression {
         // The relationship variable of a variable-length hop is the list of relationships walked so far, as in the
         // MATCH spelling, never the last one alone
         final List<Edge> relationships = relPattern.getVariable() != null ? new ArrayList<>(walkedEdges) : null;
-        if (matchesEndPattern(nextVertex, endNodePattern, baseResult, currentResult, nodeWhereEvalRow, relPattern,
-            relationships, context)) {
+        if (matchesEndPattern(nextVertex, endNodePattern, currentResult, nodeWhereEvalRow, relPattern, relationships,
+            context)) {
           final Result hopResult = buildHopResult(currentResult, endNodePattern, nextVertex, relPattern,
               inWrittenOrder(relationships));
-          traversePattern(baseResult, context, hopIndex + 1, hopResult, resultList, pathElements, usedEdges, nextVertex);
+          traversePattern(context, hopIndex + 1, hopResult, resultList, pathElements, usedEdges, nextVertex);
         }
       }
 
       if (nextHop < maxHops)
-        traverseVariableLength(baseResult, context, hopIndex, currentResult, resultList, pathElements, usedEdges,
+        traverseVariableLength(context, hopIndex, currentResult, resultList, pathElements, usedEdges,
             nextVertex, direction, relTypeArray, endNodePattern, relPattern, nextHop, minHops, maxHops, walkedEdges);
 
       if (trackPath) {
@@ -482,7 +482,7 @@ public class PatternComprehensionExpression implements Expression {
    * path, as the MATCH spelling does (issue #9828). The variable keeps the bound list, so the end node's inline
    * {@code WHERE} sees the list rather than one of its relationships.
    */
-  private void traverseBoundRelationshipList(final Result baseResult, final CommandContext context, final int hopIndex,
+  private void traverseBoundRelationshipList(final CommandContext context, final int hopIndex,
       final Result currentResult, final Collected resultList, final List<Object> pathElements,
       final EdgeIdentityMultiset usedEdges, final Vertex startVertex, final Direction direction, final String[] relTypeArray,
       final NodePattern endNodePattern, final RelationshipPattern relPattern) {
@@ -496,7 +496,7 @@ public class PatternComprehensionExpression implements Expression {
       return;
 
     final Vertex endVertex = path.getEndVertex();
-    if (!matchesEndPattern(endVertex, endNodePattern, baseResult, currentResult, inlineWhereRow(endNodePattern, currentResult),
+    if (!matchesEndPattern(endVertex, endNodePattern, currentResult, inlineWhereRow(endNodePattern, currentResult),
         relPattern, null, context))
       return;
 
@@ -517,7 +517,7 @@ public class PatternComprehensionExpression implements Expression {
       }
 
     final Result hopResult = buildHopResult(currentResult, endNodePattern, endVertex, relPattern, null);
-    traversePattern(baseResult, context, hopIndex + 1, hopResult, resultList, pathElements, usedEdges, endVertex);
+    traversePattern(context, hopIndex + 1, hopResult, resultList, pathElements, usedEdges, endVertex);
 
     if (trackPath)
       for (int i = 0; i < edges.size() * 2; i++)
@@ -526,21 +526,20 @@ public class PatternComprehensionExpression implements Expression {
       usedEdges.remove(edges.get(i).getIdentity());
   }
 
-  private boolean matchesEndPattern(final Vertex vertex, final NodePattern endNodePattern, final Result baseResult,
-      final Result bindings, final ResultInternal whereEvalRow, final RelationshipPattern relPattern,
-      final Object relationship, final CommandContext context) {
+  private boolean matchesEndPattern(final Vertex vertex, final NodePattern endNodePattern, final Result bindings,
+      final ResultInternal whereEvalRow, final RelationshipPattern relPattern, final Object relationship, final CommandContext context) {
     if (!Labels.matches(vertex, endNodePattern.getLabels(), endNodePattern.isLabelDisjunction()))
       return false;
     if (!InlineProperties.matches(vertex, endNodePattern.getProperties(), bindings, context))
       return false;
-    // Variable binding consistency (issue #4111): if the end variable is already
-    // bound in the outer scope, the candidate target must equal that vertex.
-    if (baseResult != null && endNodePattern.getVariable() != null) {
-      final Object bound = baseResult.getProperty(endNodePattern.getVariable());
+    // Variable binding consistency: when the end variable is already bound, by the outer scope (issue #4111) or by an earlier
+    // node of this pattern (issue #16169), the candidate target must equal that vertex.
+    if (endNodePattern.getVariable() != null) {
+      final Object bound = bindings.getProperty(endNodePattern.getVariable());
       if (bound instanceof Vertex boundVertex) {
         if (!boundVertex.getIdentity().equals(vertex.getIdentity()))
           return false;
-      } else if (BoundNodeCheckStep.isUnmatchableNodeBinding(baseResult, endNodePattern.getVariable(), bound))
+      } else if (BoundNodeCheckStep.isUnmatchableNodeBinding(bindings, endNodePattern.getVariable(), bound))
         // An end variable in scope but bound to null (issue #11685) or to a value that is not a node, such as a link or a
         // string (issue #13534), matches no vertex
         return false;
@@ -634,8 +633,8 @@ public class PatternComprehensionExpression implements Expression {
         .bind(targetVertex, relationship);
   }
 
-  private void traverseEdges(final Result baseResult, final CommandContext context,
-      final int hopIndex, final Result currentResult, final Collected resultList,
+  private void traverseEdges(final CommandContext context, final int hopIndex,
+      final Result currentResult, final Collected resultList,
       final List<Object> pathElements, final EdgeIdentityMultiset usedEdges,
       final Vertex startVertex, final Direction direction,
       final String[] relTypeArray, final NodePattern endNodePattern,
@@ -687,8 +686,7 @@ public class PatternComprehensionExpression implements Expression {
         continue;
       }
 
-      if (!matchesEndPattern(targetVertex, endNodePattern, baseResult, currentResult, nodeWhereEvalRow, relPattern, edge,
-          context))
+      if (!matchesEndPattern(targetVertex, endNodePattern, currentResult, nodeWhereEvalRow, relPattern, edge, context))
         continue;
 
       hopResult.bind(targetVertex, edge);
@@ -703,7 +701,7 @@ public class PatternComprehensionExpression implements Expression {
       // which is required when the next hop's start node is anonymous (issue #5007).
       if (usedEdges != null)
         usedEdges.add(edge.getIdentity());
-      traversePattern(baseResult, context, hopIndex + 1, hopResult, resultList, pathElements, usedEdges, targetVertex);
+      traversePattern(context, hopIndex + 1, hopResult, resultList, pathElements, usedEdges, targetVertex);
       if (usedEdges != null)
         usedEdges.remove(edge.getIdentity());
 
