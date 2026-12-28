@@ -30,6 +30,7 @@ import de.bwaldvogel.mongo.exception.MongoServerError;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -171,6 +172,91 @@ class MongoPipelineLimitsTest {
     assertThatThrownBy(() -> aggregate("Item", json("{$group: {_id: null, s: {$addToSet: '$$ROOT'}}}"), json("{$count: 'n'}")))
         .hasRootCauseInstanceOf(HeapLimitExceededException.class);
     assertThat(QueryHeapBudget.getReservedBytes()).isLessThanOrEqualTo(baseline);
+  }
+
+  @Test
+  void theArraysAConcatenationBuildsShareTheCap() {
+    // thirty doublings, inside one expression and stage after stage
+    assertOverCap("One", json("{$project: {n: {$size: {$reduce: {input: {$range: [0, 30]}, initialValue: [1],"
+        + " in: {$concatArrays: ['$$value', '$$value']}}}}}}"));
+    final Document[] doubling = new Document[31];
+    doubling[0] = json("{$addFields: {l: [1]}}");
+    for (int i = 1; i < doubling.length; i++)
+      doubling[i] = json("{$addFields: {l: {$concatArrays: ['$l', '$l']}}}");
+    assertOverCap("One", doubling);
+    // one array taken several times by each element of a loop
+    assertOverCap("One", json("{$addFields: {l: {$range: [0, 40]}}}"),
+        json("{$project: {n: {$map: {input: [1, 2, 3], in: {$concatArrays: ['$l', [1]]}}}}}"));
+  }
+
+  @Test
+  void anArrayBuiltOneElementAtATimeCostsWhatItHolds() {
+    assertThat(aggregate("One", json("{$project: {_id: 0, n: {$size: {$reduce: {input: {$range: [0, 45]}, initialValue: [],"
+        + " in: {$concatArrays: ['$$value', ['$$this']]}}}}}}"))).containsExactly(json("{n: 45}"));
+    // every document has a count of its own
+    assertThat(aggregate("Item", json("{$match: {k: {$lte: 20}}}"),
+        json("{$project: {_id: 0, n: {$size: {$concatArrays: [{$range: [0, 20]}, {$range: [0, 20]}]}}}}"))).hasSize(20)
+        .allSatisfy(document -> assertThat(document.get("n")).isEqualTo(40));
+    assertThat(aggregate("One", json("{$lookup: {from: 'One', as: 'j', pipeline: [{$project: {_id: 0,"
+        + " l: {$concatArrays: [[1], [2]]}}}]}}"), json("{$project: {_id: 0, l: {$concatArrays: ['$refs', [3]]}, j: 1}}")))
+        .singleElement().satisfies(document -> {
+          assertThat(document.get("l")).isEqualTo(List.of("s", "s", 3));
+          assertThat(document.get("j")).isEqualTo(List.of(json("{l: [1, 2]}")));
+        });
+  }
+
+  @Test
+  void theTextsAConcatenationBuildsAreChargedToTheBudget() {
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, -1L);
+    final long baseline = QueryHeapBudget.getReservedBytes();
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1L);
+
+    assertThatThrownBy(() -> aggregate("Item", json("{$limit: 1}"), json("{$project: {n: {$strLenCP: {$reduce: {input: {$range: [0, 30]},"
+        + " initialValue: 'x', in: {$concat: ['$$value', '$$value']}}}}}}"))).hasStackTraceContaining("queryMaxHeapRAM");
+    final Document[] doubling = new Document[31];
+    doubling[0] = json("{$addFields: {s: 'x'}}");
+    for (int i = 1; i < doubling.length; i++)
+      doubling[i] = json("{$addFields: {s: {$concat: ['$s', '$s']}}}");
+    assertThatThrownBy(() -> aggregate("One", doubling)).hasStackTraceContaining("queryMaxHeapRAM");
+    assertThat(QueryHeapBudget.getReservedBytes()).isLessThanOrEqualTo(baseline);
+
+    // the charge of one document is given back before the next one: 400 texts of 16KB are far past the budget altogether
+    assertThat(aggregate("Item", json("{$project: {_id: 0, n: {$strLenCP: {$concat: ['$payload', '$payload']}}}}"),
+        json("{$group: {_id: '$n', c: {$sum: 1}}}"))).containsExactly(json("{_id: 16384, c: 400}"));
+    assertThat(QueryHeapBudget.getReservedBytes()).isLessThanOrEqualTo(baseline);
+  }
+
+  @Test
+  void theConcatenationsAnswerAsTheyDo() {
+    assertThat(aggregate("One", json("{$project: {_id: 0, a: {$concat: ['a', 'b']}, b: {$concat: ['a', '$nope']}, c: {$concat: []},"
+        + " d: {$concat: {$literal: '$k'}}, e: {$concat: [{$literal: '$'}, {$literal: '$x'}]}, f: {$concatArrays: '$refs'},"
+        + " g: {$concatArrays: [[1], null]}, h: {$concatArrays: []}, i: {$concatArrays: [['$k', 'z'], [[2]]]}}}"))).containsExactly(
+        json("{a: 'ab', b: null, c: '', d: '$k', e: '$$x', f: ['s', 's'], g: null, h: [], i: [1, 'z', [2]]}"));
+    assertThatThrownBy(() -> aggregate("One", json("{$project: {a: {$concat: ['a', 1]}}}"))).isInstanceOf(MongoServerError.class)
+        .hasMessageContaining("$concat only supports strings");
+    assertThatThrownBy(() -> aggregate("One", json("{$project: {a: {$concatArrays: ['a']}}}"))).isInstanceOf(MongoServerError.class)
+        .hasMessageContaining("$concatArrays only supports arrays");
+    assertThat(aggregate("One", json("{$project: {_id: 0, f: {$filter: {input: '$refs', cond: {$eq: ['$$this', 's']}}},"
+        + " m: {$map: {input: '$refs', in: '$$ROOT.k'}}}}"))).containsExactly(json("{f: ['s', 's'], m: [1, 1]}"));
+  }
+
+  @Test
+  @Timeout(120)
+  void theCommandTimeoutStopsLoopsAndUnwinds() {
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, -1L);
+    database.getConfiguration().setValue(GlobalConfiguration.COMMAND_TIMEOUT, 500L);
+    final Document range = json("{$addFields: {r: {$range: [0, 10000]}}}");
+
+    assertTimedOut(range, json("{$project: {x: {$size: {$map: {input: '$r', as: 'a', in: {$size: {$map: {input: '$r', as: 'b', in: 1}}}}}}}}"));
+    assertTimedOut(range, json("{$project: {x: {$reduce: {input: '$r', initialValue: 0, in: {$size: {$filter: {input: '$r', as: 'f',"
+        + " cond: false}}}}}}}"));
+    assertTimedOut(range, json("{$addFields: {a: '$r', b: '$r'}}"), json("{$unwind: '$r'}"), json("{$unwind: '$a'}"),
+        json("{$unwind: '$b'}"), json("{$count: 'n'}"));
+  }
+
+  private void assertTimedOut(final Document... stages) {
+    assertThatThrownBy(() -> aggregate("One", stages)).as("%s", List.of(stages)).isInstanceOfSatisfying(MongoServerError.class,
+        e -> assertThat(e.getCode()).as(e.getMessage()).isEqualTo(50));
   }
 
   private void assertOverCap(final String collection, final Document... stages) {

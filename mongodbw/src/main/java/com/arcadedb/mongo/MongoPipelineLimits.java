@@ -19,7 +19,16 @@
 package com.arcadedb.mongo;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
+import com.arcadedb.query.sql.executor.HeapEstimator;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
+import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.exception.QueryTerminatedException;
+import de.bwaldvogel.mongo.backend.Missing;
+import de.bwaldvogel.mongo.backend.Utils;
 import de.bwaldvogel.mongo.bson.Document;
 import de.bwaldvogel.mongo.exception.ErrorCode;
 import de.bwaldvogel.mongo.exception.MongoServerError;
@@ -28,15 +37,21 @@ import de.bwaldvogel.mongo.exception.TypeMismatchException;
 import java.util.AbstractCollection;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 
 /**
- * The limits applied while the expressions of one aggregation are evaluated: the elements the {@code $range} expressions build for
- * one document are held to {@code arcadedb.queryMaxHeapElementsAllowedPerOp}, and a {@code $redact} is answered with the value of
- * its expression as it is.
+ * The limits applied while the expressions of one aggregation are evaluated: the elements the {@code $range} and
+ * {@code $concatArrays} expressions build for one document are held to {@code arcadedb.queryMaxHeapElementsAllowedPerOp}, the texts
+ * of its {@code $concat} to {@link ExpressionHeapLimit#MAX_TEXT_LENGTH}, what the two concatenations build is charged to the query
+ * heap budget, and a {@code $redact} is answered with the value of its expression as it is. The loops of the expressions and the
+ * documents of the pipeline check whether the command has to stop: terminated, past {@code arcadedb.command.timeout}, or with its
+ * client gone.
  * <p>
  * The expressions of the bundled library are an enum, which cannot be overridden, and they are evaluated inside it, also once per
  * element of a {@code $map}. So each {@code $range} of the request is rewritten to ask this class first, through the one operator
@@ -47,12 +62,42 @@ import java.util.Map;
  *   = first({$map: {input: [{s: start, e: end, t: step}], as: V,
  *       in: {$cond: [{$in: ['$$V', limit]}, {$range: ['$$V.s', '$$V.e', '$$V.t']}, null]}}})
  * </pre>
+ * A {@code $concat} and a {@code $concatArrays} are made the same way, but the value is built here, once the sizes of the operands
+ * are known: {@code $$V.r}. The expression a {@code $map}, {@code $filter} or {@code $reduce} applies is made
+ * {@code {$cond: [{$in: [null, running]}, expression, null]}}.
+ * <p>
+ * A concatenation that takes over what another one of the same document built (the {@code $$value} of a {@code $reduce}, a field a
+ * previous {@code $addFields} made) is counted for what it adds, so appending one element at a time costs what the answer holds.
+ * <p>
  * One instance serves one command and is not thread-safe.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
 final class MongoPipelineLimits {
   private static final String PREFIX = "arcadedb-";
+
+  private final BasicCommandContext        context = new BasicCommandContext();
+  private final AbstractCollection<Object> textCheck = new Check() {
+    @Override
+    public boolean contains(final Object operands) {
+      concatText((Document) operands);
+      return true;
+    }
+  };
+  private final AbstractCollection<Object> arrayCheck = new Check() {
+    @Override
+    public boolean contains(final Object operands) {
+      concatArrays((Document) operands);
+      return true;
+    }
+  };
+  private final AbstractCollection<Object> runningCheck = new Check() {
+    @Override
+    public boolean contains(final Object ignored) {
+      checkRunning();
+      return true;
+    }
+  };
 
   private final OperationHeapLimit        limit;
   private final AbstractCollection<Object> rangeCheck = new Check() {
@@ -73,6 +118,15 @@ final class MongoPipelineLimits {
   /** The elements the ranges have built for the document being evaluated. */
   private       long                      elements;
   private       int                       rewritten;
+  /** The elements the {@code $concatArrays} of the document have added, part of {@link #elements}. */
+  private       long                      joinedElements;
+  /** The characters the {@code $concat} of the document have added. */
+  private       long                      joinedText;
+  /** What the concatenations of the document built and no other one has taken over, with its size. */
+  private       IdentityHashMap<Object, Integer> joined;
+  /** Null when nothing stops the evaluation and nothing is charged: a change stream, which lives as long as its cursor. */
+  private       WorkGuard                 guard;
+  private       BooleanSupplier           clientGone;
 
   /** An object the rewritten expressions hand a value to: a collection with no elements, so that nothing else reads it. */
   private abstract static class Check extends AbstractCollection<Object> {
@@ -88,27 +142,72 @@ final class MongoPipelineLimits {
   }
 
   MongoPipelineLimits(final Database database) {
-    this.limit = MongoResultHeap.of(database, "$range");
+    this.limit = MongoResultHeap.of(database, "MongoDB aggregation expression");
+    context.setDatabase(database);
+    this.guard = WorkGuard.forCommandDeadline(context);
   }
 
-  /** The number of elements the ranges have built for the current document, for {@link #restore}. */
-  long mark() {
-    return elements;
+  /** Tells the evaluation how to know that nobody waits for the answer anymore, or {@code null} when that cannot be known. */
+  void watch(final BooleanSupplier clientGone) {
+    this.clientGone = clientGone;
+  }
+
+  /**
+   * For the events of a change stream, which are evaluated by later commands: each value is still held to its limits, but nothing is
+   * charged to the budget and the deadline of this command does not apply to them.
+   */
+  void detach() {
+    guard = null;
+  }
+
+  /** Fails the command when it has to stop: terminated, past its deadline, or with its client gone. */
+  void checkRunning() {
+    if (guard == null)
+      return;
+    if (clientGone != null && clientGone.getAsBoolean()) {
+      final RunningQuery runningQuery = RunningQuery.current();
+      if (runningQuery == null)
+        throw new QueryTerminatedException("MongoDB aggregation has been terminated: the client disconnected");
+      runningQuery.terminate("client disconnected");
+    }
+    guard.check();
+  }
+
+  /** What is counted for one document, for {@link #restore}. */
+  record Mark(long elements, long joinedElements, long joinedText, IdentityHashMap<Object, Integer> joined) {
+  }
+
+  Mark mark() {
+    return new Mark(elements, joinedElements, joinedText, joined);
   }
 
   /** Goes back to the count of a document whose evaluation was interrupted by the one of other documents (a {@code $lookup}). */
-  void restore(final long mark) {
-    elements = mark;
+  void restore(final Mark mark) {
+    elements = mark.elements;
+    joinedElements = mark.joinedElements;
+    joinedText = mark.joinedText;
+    joined = mark.joined;
+    charge();
   }
 
   /** The evaluation of another document starts. */
   void nextDocument() {
+    checkRunning();
+    release();
     elements = 0L;
+    joinedElements = 0L;
+    joinedText = 0L;
+    joined = null;
+  }
+
+  /** Gives back what is charged to the budget. */
+  void release() {
+    limit.release();
   }
 
   /**
-   * The pipeline with its {@code $range} expressions and {@code $redact} stages rewritten: the same list when it holds none. To be
-   * applied after the other rewrites of the pipeline.
+   * The pipeline with its {@code $range}, {@code $concat}, {@code $concatArrays} and iterating expressions and its {@code $redact}
+   * stages rewritten: the same list when it holds none. To be applied after the other rewrites of the pipeline.
    */
   List<Document> bounded(final List<Document> pipeline) {
     @SuppressWarnings("unchecked")
@@ -151,6 +250,16 @@ final class MongoPipelineLimits {
         if (operand instanceof List<?> operands && (operands.size() == 2 || operands.size() == 3)
             && !MongoArrayIteration.isIndexes(operands))
           return range((List<?>) walk(operands));
+        break;
+      case "$concat":
+        return concatenation(walk(operand), textCheck);
+      case "$concatArrays":
+        return concatenation(walk(operand), arrayCheck);
+      case "$map", "$reduce", "$filter":
+        if (operand instanceof Document arguments) {
+          final Document converted = stoppable(arguments, "$filter".equals(entry.getKey()) ? "cond" : "in");
+          return converted == arguments ? document : new Document(entry.getKey(), converted); // NOPMD: identity, unchanged
+        }
         break;
       default:
         break;
@@ -212,6 +321,116 @@ final class MongoPipelineLimits {
       read.add("$$" + variable + ".t");
     }
     return checked(values, variable, rangeCheck, "$$" + variable, new Document("$range", read));
+  }
+
+  /**
+   * The arguments of a {@code $map}, {@code $filter} or {@code $reduce} whose expression asks, for every element, whether the command
+   * has to stop. An iteration over a list written in the pipeline is left as it is: its length is the one of the request.
+   */
+  private Document stoppable(final Document arguments, final String name) {
+    final Document walked = (Document) walk(arguments);
+    if (arguments.get("input") instanceof List<?> || !arguments.containsKey(name))
+      return walked;
+    final Document result = new Document(walked);
+    result.put(name, new Document("$cond",
+        Arrays.asList(new Document("$in", Arrays.asList(null, runningCheck)), walked.get(name), null)));
+    return result;
+  }
+
+  /** A {@code $concat} or {@code $concatArrays} whose value {@code check} builds from the evaluated operands. */
+  private Document concatenation(final Object operand, final Object check) {
+    final String variable = PREFIX + "c" + rewritten++;
+    final Document values = new Document();
+    if (operand instanceof Collection<?> operands) {
+      int i = 0;
+      for (final Object item : operands)
+        values.put("o" + i++, item);
+    } else
+      values.put("o0", operand);
+    return checked(values, variable, check, "$$" + variable, "$$" + variable + ".r");
+  }
+
+  /** Puts the text the {@code $concat} of these operands answers into the field {@code r}. */
+  private void concatText(final Document operands) {
+    long length = 0L;
+    for (final Object value : operands.values()) {
+      if (Missing.isNullOrMissing(value)) {
+        operands.put("r", null);
+        return;
+      }
+      if (!(value instanceof String text))
+        throw new MongoServerError(16702, "$concat only supports strings, not " + Utils.describeType(value));
+      length += text.length();
+    }
+
+    final long added = length - takenOver(operands);
+    joinedText += added;
+    if (length > ExpressionHeapLimit.MAX_TEXT_LENGTH || joinedText > ExpressionHeapLimit.MAX_TEXT_LENGTH)
+      throw new HeapLimitExceededException(
+          "The text built by $concat would be longer than " + ExpressionHeapLimit.MAX_TEXT_LENGTH + " characters");
+    charge();
+
+    final StringBuilder result = new StringBuilder((int) length);
+    for (final Object value : operands.values())
+      result.append((String) value);
+    built(operands, result.toString(), (int) length);
+  }
+
+  /** Puts the array the {@code $concatArrays} of these operands answers into the field {@code r}. */
+  private void concatArrays(final Document operands) {
+    long size = 0L;
+    for (final Object value : operands.values()) {
+      if (Missing.isNullOrMissing(value)) {
+        operands.put("r", null);
+        return;
+      }
+      if (!(value instanceof Collection<?> array))
+        throw new MongoServerError(28664, "$concatArrays only supports arrays, not " + Utils.describeType(value));
+      size += array.size();
+    }
+
+    limit.check(size);
+    final long added = size - takenOver(operands);
+    elements += added;
+    joinedElements += added;
+    limit.check(elements);
+    charge();
+
+    final List<Object> result = new ArrayList<>((int) size);
+    for (final Object value : operands.values())
+      result.addAll((Collection<?>) value);
+    built(operands, result, (int) size);
+  }
+
+  /** The size of what earlier concatenations of the document built and these operands hold, which is counted already. */
+  private long takenOver(final Document operands) {
+    long size = 0L;
+    if (joined != null)
+      for (final Object value : operands.values()) {
+        final Integer counted = joined.remove(value);
+        if (counted != null)
+          size += counted;
+      }
+    return size;
+  }
+
+  private void built(final Document operands, final Object result, final int size) {
+    if (size > 0) {
+      if (joined == null)
+        joined = new IdentityHashMap<>();
+      joined.put(result, size);
+    }
+    operands.put("r", result);
+  }
+
+  /** Brings what is charged to the budget up to what the concatenations of the document have added. */
+  private void charge() {
+    if (guard == null)
+      return;
+    final long bytes = joinedText + joinedElements * HeapEstimator.REFERENCE_BYTES;
+    final long charged = limit.getChargedBytes();
+    if (bytes > charged)
+      limit.charge(bytes - charged);
   }
 
   /** The value of the expression of a {@code $redact}, which the library would evaluate again when it is a document. */

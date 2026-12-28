@@ -255,7 +255,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       new Route("insert", (wrapper, channel, document, opLog, quota) -> wrapper.insertDocument(document)),
       new Route("delete", (wrapper, channel, document, opLog, quota) -> wrapper.deleteDocuments(document)),
       new Route("update", (wrapper, channel, document, opLog, quota) -> wrapper.updateDocuments(document)),
-      new Route("aggregate", (wrapper, channel, document, opLog, quota) -> wrapper.aggregateCollection(document, opLog, quota)),
+      new Route("aggregate", (wrapper, channel, document, opLog, quota) -> wrapper.aggregateCollection(channel, document, opLog, quota)),
       new Route("createIndexes", (wrapper, channel, document, opLog, quota) -> wrapper.createIndexes(document)));
 
   private static Map<String, Route> routes(final Route... routes) {
@@ -511,7 +511,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     };
   }
 
-  private Document aggregateCollection(final Document document, final Oplog oplog, final long quota) throws MongoServerException {
+  private Document aggregateCollection(final Channel channel, final Document document, final Oplog oplog, final long quota)
+      throws MongoServerException {
     final String collectionName = document.get("aggregate").toString();
     // a stage this database cannot run is refused before the collection or any document is looked at, so the answer is the same whether
     // the collection exists or not, and a stage nested in a $facet or in the pipeline of a $lookup is refused as one at the top is
@@ -543,6 +544,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         final Aggregation aggregation = Aggregation.fromPipeline(pipeline.subList(1, pipeline.size()), plugin, this, collection,
             oplog);
         aggregation.validate(document);
+        limits.detach();
         // each event is a document of its own for the limits of the expressions
         aggregation.getStages().addFirst(new AggregationStage() {
           @Override
@@ -560,6 +562,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     }
     final Aggregation aggregation = Aggregation.fromPipeline(pipeline, plugin, this, collection, oplog);
     aggregation.validate(document);
+    limits.watch(MongoClientWatch.of(channel));
 
     // THE PIPELINE RUNS OVER EVERY DOCUMENT: THE QUOTA CAPS THE DOCUMENTS IT ANSWERS
     return firstBatchCursorResponse(collectionName, "firstBatch", computeResult(aggregation, pipeline, collection, oplog, quota, limits), 0);
@@ -604,6 +607,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     } finally {
       // the list is the answer by now: the limits count what a query buffers, not a reply on its way out
       heap.release();
+      limits.release();
       input.close();
     }
   }
@@ -903,7 +907,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       }
       final Document result = document.clone();
       // the pipeline evaluates documents of its own: the count of this one is taken back afterwards
-      final long mark = limits.mark();
+      final MongoPipelineLimits.Mark mark = limits.mark();
       final List<Document> answered =
           from == null ? new ArrayList<>() : joinedWith(from, stages.getFirst(), variables, oplog, heap, limits);
       limits.restore(mark);
