@@ -78,20 +78,22 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
   /**
    * The position of the last clause of the run of MATCH clauses that starts at {@code first}. A named path is assembled when every hop
    * of its run is done, so a run ends before the next clause when that one would only multiply rows a path has yet to decide, or finds
-   * its nodes by one (see {@link #hasToWaitForAPath}).
+   * its nodes by one (see {@link #hasToWaitForAPath}). It ends too before a clause that names one of its relationships again, or with a
+   * pattern nothing joins to it (see {@link #startsFromItsRows}).
    */
   public static int lastClauseOf(final List<ClauseEntry> clauses, final int first) {
     int last = first;
     if (!isOptionalMatch(clauses.get(first))) {
       final Set<String> paths = new HashSet<>();
-      while (isPlainMatchAt(clauses, last + 1) && !hasToWaitForAPath(clauses, first, last, paths))
+      while (isPlainMatchAt(clauses, last + 1) && !hasToWaitForAPath(clauses, first, last, paths)
+          && !startsFromItsRows(clauses, first, last))
         last++;
     }
     return last;
   }
 
   /** Whether a run of MATCH clauses of {@code clauses} ends before another MATCH clause that is not an OPTIONAL one. */
-  public static boolean endsARunAtAPath(final List<ClauseEntry> clauses) {
+  public static boolean splitsARun(final List<ClauseEntry> clauses) {
     if (clauses != null)
       for (int i = 0; i < clauses.size(); i++)
         if (isPlainMatchAt(clauses, i)) {
@@ -100,6 +102,57 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
             return true;
         }
     return false;
+  }
+
+  /**
+   * Whether the clause after {@code last} is planned from the rows of the run {@code first} to {@code last} (#15593): it names a
+   * relationship of the run, which the rows hold then, or it has a pattern of several nodes that no node joins to the run, which is
+   * joined onto the rows. A later clause may join the two: they are one pattern then, and one run.
+   */
+  private static boolean startsFromItsRows(final List<ClauseEntry> clauses, final int first, final int last) {
+    final Set<String> relationships = new HashSet<>();
+    for (int i = first; i <= last; i++)
+      relationships.addAll(fixedRelationshipsOf(clauses.get(i).getTypedClause()));
+    if (!Collections.disjoint(relationships, fixedRelationshipsOf(clauses.get(last + 1).getTypedClause())))
+      return true;
+
+    final MatchClause next = clauses.get(last + 1).getTypedClause();
+    if (!next.hasPathPatterns() || next.getPathPatterns().stream().allMatch(PathPattern::isSingleNode))
+      return false;
+    final Set<String> joined = new HashSet<>();
+    final List<Set<String>> apart = new ArrayList<>();
+    for (int i = first; i == first || isPlainMatchAt(clauses, i); i++) {
+      final MatchClause match = clauses.get(i).getTypedClause();
+      if (match.hasPathPatterns())
+        for (final PathPattern pattern : match.getPathPatterns())
+          if (i <= last)
+            joined.addAll(CypherExecutionPlanner.pathVariables(pattern));
+          else
+            apart.add(CypherExecutionPlanner.pathVariables(pattern));
+    }
+    for (boolean grown = true; grown; ) {
+      grown = false;
+      for (int i = apart.size() - 1; i >= 0; i--)
+        if (!Collections.disjoint(joined, apart.get(i))) {
+          joined.addAll(apart.remove(i));
+          grown = true;
+        }
+    }
+    for (final PathPattern pattern : next.getPathPatterns())
+      if (!pattern.isSingleNode() && Collections.disjoint(joined, CypherExecutionPlanner.pathVariables(pattern)))
+        return true;
+    return false;
+  }
+
+  /** The names of the fixed-length relationships of {@code match}: one that walks many binds a list, which its operator compares. */
+  private static Set<String> fixedRelationshipsOf(final MatchClause match) {
+    final Set<String> names = new HashSet<>();
+    if (match.hasPathPatterns())
+      for (final PathPattern path : match.getPathPatterns())
+        for (final RelationshipPattern relationship : path.getRelationships())
+          if (relationship.getVariable() != null && !relationship.isVariableLength())
+            names.add(relationship.getVariable());
+    return names;
   }
 
   private static boolean isPlainMatchAt(final List<ClauseEntry> clauses, final int index) {

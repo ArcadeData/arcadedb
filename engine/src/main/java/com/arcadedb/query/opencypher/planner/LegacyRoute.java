@@ -27,14 +27,13 @@ public enum LegacyRoute {
   NO_MATCH,
   /** One of several MATCH clauses has no path pattern. */
   MATCH_WITHOUT_PATTERN,
-  /** A pattern of several hops shares no variable with the rest of the statement. */
+  /**
+   * Patterns of several hops of one clause share no node, and the run of MATCH clauses goes on after it: {@code MATCH (a)-->(b),
+   * (c)-->(d) MATCH (b)-->(e)}. A run ends before a clause whose patterns share none with the clauses before it (#15593).
+   */
   DISCONNECTED_MULTI_HOP,
   /** The WHERE of a MATCH clause reads a name only a later MATCH clause binds (#14180). */
   NAME_BOUND_BY_LATER_CLAUSE,
-  /** One clause names one relationship variable in two of its patterns, which cannot match (#13867). */
-  UNSATISFIABLE_REPEATED_RELATIONSHIP,
-  /** Two fixed-length hops name the same relationship variable (#14044). */
-  REPEATED_RELATIONSHIP_VARIABLE,
   /** Disconnected patterns of one clause with an inline relationship predicate. */
   DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE,
   /** shortestPath or allShortestPaths. */
@@ -52,8 +51,6 @@ public enum LegacyRoute {
   FILTER_JOINS_ON_A_PATH,
   /** An inline node WHERE or dynamic labels. */
   NODE_WHERE_OR_DYNAMIC_LABELS,
-  /** A label conjunction, (n:A:B). */
-  LABEL_CONJUNCTION,
   /** A node property map given as a whole parameter, (n $props). */
   NODE_PROPERTIES_PARAMETER,
   /** An inline property map on an anonymous node no relationship binds. */
@@ -83,7 +80,7 @@ public enum LegacyRoute {
    * read after it, a pull batch at a time, depend on what it wrote for the rows before.
    */
   WRITES_IN_A_BODY,
-  /** A run of MATCH clauses whose pattern names a relationship or a path an earlier clause bound (#15769). */
+  /** A run of MATCH clauses whose pattern names a path or a variable-length relationship an earlier clause bound (#15769). */
   RELATIONSHIP_BOUND_BEFORE,
   /**
    * A run of MATCH clauses with a part of its pattern that holds no node of the input rows, bounded by a range or a

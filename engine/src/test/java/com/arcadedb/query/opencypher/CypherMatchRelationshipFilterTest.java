@@ -156,6 +156,7 @@ class CypherMatchRelationshipFilterTest extends TestHelper {
       "MATCH (a:A) WITH a MATCH (a)-[r:R WHERE r.w > a.id]->(b) RETURN a.id, r.w, b.id => 1-2-2",
       "MATCH (a:A)-[p:S]->() WITH a, p MATCH (a)-[r:R WHERE r.w = p.w]->(b) RETURN a.id, p.w, b.id => 1-1-2|1-1-3|2-1-5",
       "UNWIND [2, 1] AS k MATCH (a:A {id: 1}), (b:A {id: 2}) MATCH (a)-[r:R {w: k}]->(b) RETURN k, r.w => 1-1|2-2",
+      "MATCH (a:A) MATCH (b)-[r:R {w: a.id}]->(c) RETURN a.id, b.id, c.id => 1-1-2|1-1-3|1-2-5|1-3-2|2-1-2|2-2-3|3-3-1|4-4-4",
       "MATCH (a:A) WITH a ORDER BY a.id LIMIT 2 MATCH (a)-[:R {w: 1}]->(b)-[:R {w: 2}]->(c) RETURN a.id, b.id, c.id => 1-2-3" };
 
   /** The body of a subquery. */
@@ -175,8 +176,7 @@ class CypherMatchRelationshipFilterTest extends TestHelper {
 
   /** A filter that reads a name another hop or part of the pattern binds. */
   private static final String[] READS_THE_PATTERN = {
-      "MATCH (a:A)-[r:R]->(b)-[s:R WHERE s.w > r.w]->(c) RETURN a.id, r.w, s.w, c.id => 1-1-2-3|1-1-3-1|2-2-3-1|3-1-2-3",
-      "MATCH (a:A) MATCH (b)-[r:R {w: a.id}]->(c) RETURN a.id, b.id, c.id => 1-1-2|1-1-3|1-2-5|1-3-2|2-1-2|2-2-3|3-3-1|4-4-4" };
+      "MATCH (a:A)-[r:R]->(b)-[s:R WHERE s.w > r.w]->(c) RETURN a.id, r.w, s.w, c.id => 1-1-2-3|1-1-3-1|2-2-3-1|3-1-2-3" };
 
   @Override
   protected void beginTest() {

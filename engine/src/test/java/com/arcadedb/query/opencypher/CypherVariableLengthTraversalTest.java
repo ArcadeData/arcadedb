@@ -727,9 +727,8 @@ class CypherVariableLengthTraversalTest {
       final String optimized = "MATCH (a:V {id: 1})-[:E*1..5]->(b) WHERE b <> a RETURN count(DISTINCT b) AS c";
       assertThat(profileOf(optimized)).contains(FUSED_COUNT).contains("VarLengthExpand").doesNotContainIgnoringCase("aggregat");
       assertThat(rows(optimized)).containsExactly("c=3");
-      // a label conjunction keeps the step-based plan
-      final String query = optimized.replace("(a:V ", "(a:V&V ");
-      final String reference = MARK + query.replace("MATCH ", "MATCH p = ");
+      final String query = MARK + optimized;
+      final String reference = MARK + optimized.replace("MATCH ", "MATCH p = ");
 
       assertThat(profileOf(query)).contains(FUSED_COUNT).contains(STEP_WALK).doesNotContainIgnoringCase("aggregat");
       assertThat(rows(query)).isEqualTo(rows(reference)).containsExactly("c=3");
