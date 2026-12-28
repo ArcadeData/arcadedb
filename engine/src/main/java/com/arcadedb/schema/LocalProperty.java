@@ -83,7 +83,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     owner.getSchema().getEmbedded().recordChange(change, documentGrowth);
   }
 
-  /** What replacing the text {@code previous} of an attribute by {@code text} adds to the schema document, {@code null} for none. */
+  /** What replacing a text attribute adds to the schema document. Either text is {@code null} when the attribute is not set. */
   private static long growthOfText(final String text, final String previous) {
     return SchemaValueSize.of(text) - SchemaValueSize.of(previous);
   }

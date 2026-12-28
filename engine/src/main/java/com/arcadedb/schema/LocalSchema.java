@@ -7078,6 +7078,11 @@ public class LocalSchema implements Schema {
         && library.getLanguage() != null ? library.toJSON() : null) + growthOfMembers(root, "extensions", name -> extensions.get(name));
   }
 
+  /** Whether an extension describes the database it was written by, so that the import of a file leaves it out. */
+  private static boolean isExtensionNotImported(final String name) {
+    return PENDING_INDEX_REBUILD.equals(name) || DatabaseLinkTable.EXTENSION.equals(name);
+  }
+
   /** @param replaced answers the definition a member of the same name replaces, or {@code null} when there is none */
   private static long growthOfMembers(final JSONObject root, final String member, final Function<String, JSONObject> replaced) {
     final JSONObject incoming = root.getJSONObject(member, null);
@@ -7085,7 +7090,8 @@ public class LocalSchema implements Schema {
       return 0L;
     long growth = SchemaValueSize.of(member);
     for (final String name : incoming.keySet())
-      growth += SchemaValueSize.ofEntry(name, incoming.get(name)) - SchemaValueSize.ofEntry(name, replaced.apply(name));
+      if (!"extensions".equals(member) || !isExtensionNotImported(name))
+        growth += SchemaValueSize.ofEntry(name, incoming.get(name)) - SchemaValueSize.ofEntry(name, replaced.apply(name));
     return growth;
   }
 
@@ -7423,7 +7429,7 @@ public class LocalSchema implements Schema {
         // INTERNAL TO THE DATABASE THAT WROTE IT (issue #14339): THE INDEXES ONE OF ITS TRUNCATES OWES, WHICH AN IMPORT DOES NOT OWE
         // SO ARE ITS LINKS (issue #15819): THE FILE HOLDS NO RID THAT GOES THROUGH THEM, AND THEY WOULD REPLACE THE ONES THIS DATABASE HAS,
         // WHOSE RIDS WOULD THEN LEAD TO ANOTHER DATABASE
-        if (source == SchemaMemberSource.IMPORTED_FILE && (PENDING_INDEX_REBUILD.equals(extName) || DatabaseLinkTable.EXTENSION.equals(extName)))
+        if (source == SchemaMemberSource.IMPORTED_FILE && isExtensionNotImported(extName))
           continue;
         try {
           extensionTarget.put(extName, extJSON.getJSONObject(extName));

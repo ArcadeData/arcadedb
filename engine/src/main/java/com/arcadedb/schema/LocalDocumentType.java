@@ -1268,12 +1268,6 @@ public class LocalDocumentType implements DocumentType {
   protected void collectOwnedComponentFiles(final Collection<Integer> fileIds) {
   }
 
-  /**
-   * File id to component name of every file a rename of this type can move: its buckets with the ones a subclass involves
-   * (edge buckets, stripe pool), the components it owns besides them ({@link #collectOwnedComponentFiles}) and the components of
-   * its indexes. Only this type's files, so a concurrent rename of another type is never published early by this one. A file
-   * dropped concurrently is simply absent from the map.
-   */
   /** The schema document keeps the name each file had before a rename, with the suffixes of the component. */
   private long sizeOfFormerFileNames(final DatabaseInternal database) {
     long size = 0L;
@@ -1282,6 +1276,12 @@ public class LocalDocumentType implements DocumentType {
     return size;
   }
 
+  /**
+   * File id to component name of every file a rename of this type can move: its buckets with the ones a subclass involves
+   * (edge buckets, stripe pool), the components it owns besides them ({@link #collectOwnedComponentFiles}) and the components of
+   * its indexes. Only this type's files, so a concurrent rename of another type is never published early by this one. A file
+   * dropped concurrently is simply absent from the map.
+   */
   private Map<Integer, String> componentNamesOfFiles(final FileManager fileManager) {
     final Map<Integer, String> names = new LinkedHashMap<>();
     for (final Bucket bucket : getInvolvedBuckets())

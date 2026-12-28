@@ -718,6 +718,7 @@ public class AlterTypeStatement extends DDLStatement {
       try {
         final Runnable step = undo.pop();
         if (type instanceof LocalDocumentType local)
+          // never refused for the size of the schema document: the step puts back what was there
           local.getSchema().getEmbedded().recordTakeBack(step);
         else
           step.run();
