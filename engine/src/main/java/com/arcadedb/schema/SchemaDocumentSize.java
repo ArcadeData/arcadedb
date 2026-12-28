@@ -49,6 +49,8 @@ final class SchemaDocumentSize {
   private volatile long        measured = -1L;
   /** What the changes since the last save or measure declared. */
   private volatile long        unsaved  = 0L;
+  /** Whether an admitted change failed: what it declared is not what it did, so the next one measures the document. */
+  private volatile boolean     stale    = false;
   /** The size when the outermost frame started. A change of several steps that is taken back ends where it started. */
   private          long        atFrameStart;
   /** Whether a change is admitted: the frames nested in it are its steps, and are never refused half way. */
@@ -69,6 +71,13 @@ final class SchemaDocumentSize {
   void saved() {
     measured = -1L;
     unsaved = 0L;
+    stale = false;
+  }
+
+  private void measure() {
+    measured = SchemaValueSize.rawLength(schema.toJSON().toString());
+    unsaved = 0L;
+    stale = false;
   }
 
   /**
@@ -88,14 +97,15 @@ final class SchemaDocumentSize {
     if (!database.limitsSchemaDocumentSize())
       return false;
 
+    if (stale)
+      measure();
     if (outermost)
       atFrameStart = current();
     final long growth = declaredGrowth != null ? declaredGrowth.getAsLong() : 0L;
 
     String refusal = database.refuseSchemaDocumentSize(current(), growth, atFrameStart, outermost);
     if (refusal != null && unsaved != 0L) {
-      measured = SchemaValueSize.rawLength(schema.toJSON().toString());
-      unsaved = 0L;
+      measure();
       if (outermost)
         atFrameStart = measured;
       refusal = database.refuseSchemaDocumentSize(measured, growth, atFrameStart, outermost);
@@ -110,16 +120,41 @@ final class SchemaDocumentSize {
     return true;
   }
 
-  /** Ends the change {@link #admit} answered {@code admittedHere} for. */
-  void end(final boolean admittedHere) {
-    if (admittedHere)
-      admitted = false;
+  /**
+   * Ends the change {@link #admit} answered {@code admittedHere} for.
+   *
+   * @param applied whether the change completed: one that failed may have applied none of what it declared, or a part of it
+   */
+  void end(final boolean admittedHere, final boolean applied) {
+    if (!admittedHere)
+      return;
+    admitted = false;
+    if (!applied)
+      stale = true;
   }
 
-  /** What a new type of {@code buckets} buckets adds, zero for the default number, each with an index a view may put on it. */
-  static long ofNewType(final DatabaseInternal database, final String typeName, final int buckets) {
+  /**
+   * Refuses, as {@link #admit} would, a change of several frames before the first of them, which the others could not take back.
+   *
+   * @param growth the most the change adds to the document at any of its steps
+   */
+  void requireRoom(final long growth) {
+    final DatabaseInternal database = ((DatabaseInternal) schema.getDatabase()).getWrappedDatabaseInstance();
+    if (admitted || !database.limitsSchemaDocumentSize())
+      return;
+    if (stale)
+      measure();
+    final long size = current();
+    final String refusal = database.refuseSchemaDocumentSize(size, growth, size, true);
+    if (refusal != null)
+      throw new SchemaException(refusal);
+  }
+
+  /** What a new type of {@code buckets} buckets adds, zero for the default number, each with an index on {@code indexedProperty}. */
+  static long ofNewType(final DatabaseInternal database, final String typeName, final int buckets, final String indexedProperty) {
     final int bucketCount = buckets > 0 ? buckets : database.getConfiguration().getValueAsInteger(GlobalConfiguration.TYPE_DEFAULT_BUCKETS);
-    return TYPE_SIZE + 2L * SchemaValueSize.of(typeName) + bucketCount * (PROPERTY_SIZE + INDEX_SIZE + 8L * SchemaValueSize.of(typeName));
+    return TYPE_SIZE + 2L * SchemaValueSize.of(typeName) + bucketCount * (PROPERTY_SIZE + INDEX_SIZE + 8L * SchemaValueSize.of(typeName)
+        + 4L * SchemaValueSize.of(indexedProperty));
   }
 
   /** What an index adds: one definition per bucket, each with the names of the type, of its bucket and of its file. */

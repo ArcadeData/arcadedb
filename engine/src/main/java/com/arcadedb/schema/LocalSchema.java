@@ -76,8 +76,8 @@ import com.arcadedb.function.FunctionLibraryFactory;
 import com.arcadedb.function.FunctionMemberWithCreator;
 import com.arcadedb.function.cypher.CypherFunctionDefinition;
 import com.arcadedb.function.polyglot.PolyglotFunctionDefinition;
-import com.arcadedb.function.sql.SQLFunctionDefinition;
 import com.arcadedb.function.polyglot.PolyglotFunctionLibraryDefinition;
+import com.arcadedb.function.sql.SQLFunctionDefinition;
 import com.arcadedb.graph.EdgeSegment;
 import com.arcadedb.graph.StripeDirectory;
 import com.arcadedb.graph.olap.GraphAnalyticalViewPersistence;
@@ -2361,6 +2361,14 @@ public class LocalSchema implements Schema {
   /** Runs a change that takes back one made in the same session: it is never refused for the size of the schema document. */
   public void recordTakeBack(final Runnable change) {
     recordChange(change);
+  }
+
+  /**
+   * Refuses a change made of several sessions, before the first one, when the schema document has no room for it: the ones after it
+   * would be refused with the first one applied.
+   */
+  public void requireRoomInDocument(final long growth) {
+    documentSize.requireRoom(growth);
   }
 
   /** The size of the schema document in bytes, as far as it is known without rendering it. */
@@ -7050,7 +7058,7 @@ public class LocalSchema implements Schema {
         failure[0] = e;
         return null;
       }
-    }, () -> sizeOfSchemaMembers(root));
+    }, () -> growthOfSchemaMembers(root));
 
     if (failure[0] != null)
       throw failure[0];
@@ -7059,13 +7067,26 @@ public class LocalSchema implements Schema {
     return failures;
   }
 
-  /** What a file adds to the schema document beside its settings and its types, which are not restored with the other members. */
-  private static long sizeOfSchemaMembers(final JSONObject root) {
-    long size = 0L;
-    for (final String member : root.keySet())
-      if (!"settings".equals(member) && !TYPES.equals(member))
-        size += SchemaValueSize.ofEntry(member, root.get(member));
-    return size;
+  /** What the members {@link #restoreSchemaMembersFromJSON} installs from a file add to the schema document, net of what they replace. */
+  private long growthOfSchemaMembers(final JSONObject root) {
+    return growthOfMembers(root, "triggers", name -> triggers.get(name) instanceof TriggerImpl trigger ? trigger.toJSON() : null)
+        + growthOfMembers(root, "materializedViews", name -> materializedViews.get(name) instanceof MaterializedViewImpl view ?
+        view.toJSON() :
+        null) + growthOfMembers(root, "continuousAggregates",
+        name -> continuousAggregates.get(name) instanceof ContinuousAggregateImpl aggregate ? aggregate.toJSON() : null)
+        + growthOfMembers(root, "functions", name -> functionLibraries.get(name) instanceof FunctionLibraryDefinition<?> library
+        && library.getLanguage() != null ? library.toJSON() : null) + growthOfMembers(root, "extensions", name -> extensions.get(name));
+  }
+
+  /** @param replaced answers the definition a member of the same name replaces, or {@code null} when there is none */
+  private static long growthOfMembers(final JSONObject root, final String member, final Function<String, JSONObject> replaced) {
+    final JSONObject incoming = root.getJSONObject(member, null);
+    if (incoming == null)
+      return 0L;
+    long growth = SchemaValueSize.of(member);
+    for (final String name : incoming.keySet())
+      growth += SchemaValueSize.ofEntry(name, incoming.get(name)) - SchemaValueSize.ofEntry(name, replaced.apply(name));
+    return growth;
   }
 
   /** Said once for each of them, not at every reload of the schema. */
@@ -8161,7 +8182,10 @@ public class LocalSchema implements Schema {
     return size;
   }
 
-  /** What a type rename adds to the schema document: its buckets, its indexes, its files, the views and the other types repeat the name. */
+  /**
+   * What a type rename adds to the schema document: its buckets, its indexes, its files, the views and the other types repeat
+   * the name. Renders the document to count them: only a longer name on a database that limits the document pays for it.
+   */
   long growthOfTypeRename(final String oldName, final String newName) {
     final long longer = SchemaValueSize.of(newName) - SchemaValueSize.of(oldName);
     if (longer <= 0L)
@@ -8184,7 +8208,7 @@ public class LocalSchema implements Schema {
   }
 
   /** What the definitions of the indexes take in the schema document. */
-  private long sizeOfIndexes(final Collection<String> indexNames) {
+  long sizeOfIndexes(final Collection<String> indexNames) {
     long size = 0L;
     for (final String indexName : indexNames) {
       final IndexInternal index = lookupIndex(indexName);
@@ -8976,6 +9000,7 @@ public class LocalSchema implements Schema {
       // ONLY READS FIELDS, AND THE DEPTH IS COUNTED FIRST, BY A FIELD WRITE THAT CANNOT THROW, SO THE FINALLY NEVER TAKES BACK A DEPTH
       // THIS FRAME DID NOT ADD
       boolean admittedHere = false;
+      boolean applied = false;
       try {
         recordingDepth++;
         prevGeneration[0] = dirtyGeneration.get();
@@ -8993,6 +9018,7 @@ public class LocalSchema implements Schema {
           multipleUpdate = true;
 
         final Object callbackResult = callback.call();
+        applied = true;
         executed[0] = true;
 
         if (suspendIntermediateSaves)
@@ -9037,7 +9063,7 @@ public class LocalSchema implements Schema {
         // #14339: THE OUTERMOST FRAME SAVES IN HERE (THE SAVE IT OWES OTHER THREADS, OR WHAT A FAILED CALLBACK APPLIED). AN ERROR OUT OF
         // IT (AN OutOfMemoryError WHILE SERIALIZING) MUST STILL END THE FRAME: LEFT BEHIND, multipleUpdate POSTPONES EVERY LATER SAVE AND
         // THE DEPTH MAKES EVERY LATER FRAME A NESTED ONE THAT NEVER SAVES
-        documentSize.end(admittedHere);
+        documentSize.end(admittedHere, applied);
         try {
           if (outermost) {
             recordingThread = null;

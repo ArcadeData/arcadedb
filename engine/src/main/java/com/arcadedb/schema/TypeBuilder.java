@@ -331,7 +331,10 @@ public class TypeBuilder<T> {
           schema.updateSecurity();
 
         return t;
-      }, () -> sizeOfBuckets(buckets - t.buckets.size()) + sizeOfSuperTypes(toLink, Math.max(buckets, t.buckets.size())));
+      }, () -> sizeOfBuckets(buckets - t.buckets.size()) + LocalDocumentType.sizeOfIndexesOn(t, Math.max(0, buckets - t.buckets.size()))
+          + sizeOfSuperTypes(toLink, Math.max(buckets, t.getBuckets(true).size())) + (toLink.isEmpty() ?
+          0L :
+          t.sizeOfMissingExternalBuckets()));
     }
 
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);

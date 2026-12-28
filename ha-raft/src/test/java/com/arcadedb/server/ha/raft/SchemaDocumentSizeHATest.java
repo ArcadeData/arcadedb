@@ -26,6 +26,7 @@ import com.arcadedb.exception.SchemaException;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Property;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.json.JSONObject;
 import org.assertj.core.api.ThrowableAssert;
@@ -186,12 +187,62 @@ class SchemaDocumentSizeHATest extends BaseRaftHATest {
     refused(() -> property.setRegexp(large));
     refused(() -> type.setAliases(Set.of(large)));
     refused(() -> type.createProperty(large, Type.STRING));
-
     assertThat(schema.getVersion()).as("nothing was saved").isEqualTo(before);
+
+    // An aggregate repeats the name of its bucket column in the index of every bucket
+    leader.command("sql", "CREATE TIMESERIES TYPE Sample TIMESTAMP ts TAGS (sensor STRING) FIELDS (value DOUBLE)");
+    final String alias = "b".repeat(20_000);
+    refused(() -> leader.command("sql", "CREATE CONTINUOUS AGGREGATE agg AS SELECT ts.timeBucket('1h', ts) AS " + alias
+        + ", avg(value) AS mean FROM Sample GROUP BY " + alias));
+    assertThat(leader.getSchema().existsType("agg")).isFalse();
+
     requireHealthy(leaderIndex);
     assertThat(findLeaderIndex()).isEqualTo(leaderIndex);
     leader.getSchema().createDocumentType("After");
     assertClusterConsistency();
+  }
+
+  @Test
+  void anIndexIsRebuiltWithNoRoomLeftAndAFailedDropFreesNone() throws Exception {
+    final int leaderIndex = requireLeaderIndex();
+    final Database leader = getServerDatabase(leaderIndex, getDatabaseName());
+    final DocumentType type = leader.getSchema().createDocumentType("Doc", 4);
+    type.createProperty("name", Type.STRING);
+    type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "name");
+    leader.command("sql", "CREATE EDGE TYPE Rel UNIQUE");
+    leader.transaction(() -> leader.newDocument("Doc").set("name", "a").save());
+    fill(type);
+
+    leader.command("sql", "REBUILD INDEX `Doc[name]`");
+    leader.command("sql", "REBUILD INDEX *");
+    assertThat(leader.query("sql", "SELECT FROM Doc WHERE name = 'a'").stream().count()).isEqualTo(1);
+
+    // The index of a UNIQUE edge type is not dropped alone: each refusal leaves the document as large as it was
+    final String ofTheEdges = leader.getSchema().getType("Rel").getAllIndexes(false).iterator().next().getName();
+    for (int i = 0; i < 100; i++)
+      assertThatThrownBy(() -> leader.getSchema().dropIndex(ofTheEdges)).isInstanceOf(RuntimeException.class);
+    refused(() -> type.setCustomValue("more", CHUNK));
+    assertThat(documentSize(leader)).isLessThanOrEqualTo(RaftReplicatedDatabase.maxSchemaDocumentSize(ENTRY_CAP));
+
+    // More buckets repeat the definitions of the indexes the type has
+    refused(() -> leader.getSchema().buildDocumentType().withName("Doc").withTotalBuckets(32).withIgnoreIfExists(true).create());
+    assertThat(type.getBuckets(false)).hasSize(4);
+
+    requireHealthy(leaderIndex);
+    assertThat(findLeaderIndex()).isEqualTo(leaderIndex);
+    assertClusterConsistency();
+  }
+
+  /** Custom values up to the last KB the document has room for. */
+  private static void fill(final DocumentType type) {
+    int key = 0;
+    for (int size = CHUNK.length(); size >= 1_000; )
+      try {
+        type.setCustomValue("fill" + key, "x".repeat(size));
+        ++key;
+      } catch (final SchemaException e) {
+        size /= 2;
+      }
   }
 
   private static void refused(final ThrowableAssert.ThrowingCallable change) {

@@ -215,7 +215,8 @@ public class ContinuousAggregateBuilder {
     try (final AsyncQuiesce asyncPaused = databaseInternal.quiesceAsync()) {
       return schema.recordFileChanges(() -> createInFrame(databaseInternal, schema, sourceTypeName, bucketIntervalMs,
           finalBucketAlias, finalTsColumn),
-          () -> 2L * SchemaDocumentSize.TYPE_SIZE + SchemaValueSize.of(query) + SchemaDocumentSize.ofNewType(databaseInternal, name, 0)
+          () -> 2L * SchemaDocumentSize.TYPE_SIZE + SchemaValueSize.of(query) + SchemaDocumentSize.ofNewType(databaseInternal, name, 0,
+              finalBucketAlias)
               + SchemaValueSize.of(sourceTypeName) + 4L * SchemaValueSize.of(finalBucketAlias) + SchemaValueSize.of(finalTsColumn));
     }
   }

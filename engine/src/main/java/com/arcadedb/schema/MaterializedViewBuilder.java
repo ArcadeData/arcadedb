@@ -350,7 +350,8 @@ public class MaterializedViewBuilder {
 
       return view;
     }, () -> {
-      long size = 2L * SchemaDocumentSize.TYPE_SIZE + SchemaValueSize.of(query) + SchemaDocumentSize.ofNewType(databaseInternal, name, buckets);
+      long size = 2L * SchemaDocumentSize.TYPE_SIZE + SchemaValueSize.of(query) + SchemaDocumentSize.ofNewType(databaseInternal, name, buckets,
+          null);
       for (final String sourceTypeName : sourceTypeNames)
         size += SchemaValueSize.of(sourceTypeName) + 1L;
       return size;
