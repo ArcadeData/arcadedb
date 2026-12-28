@@ -154,6 +154,11 @@ public final class CreatorScope implements AutoCloseable {
     ((DatabaseInternal) database).checkPermissionsOnFile(bucketId, SecurityDatabaseUser.ACCESS.READ_RECORD);
   }
 
+  /** Who runs the triggers fired by background work nobody asked for: reads the records of the database and does nothing else. */
+  public static SecurityDatabaseUser nobody(final Database database) {
+    return new NoCreator(database, null);
+  }
+
   /** The name to record as the creator of what the calling thread creates, null when no user is bound to it. */
   static String current(final Database database) {
     final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
@@ -204,6 +209,8 @@ public final class CreatorScope implements AutoCloseable {
    * Who refreshes a view with no creator recorded when no user is bound to the thread, and who runs a trigger with no creator recorded
    * that any refresh made with no user fires: reads the records of the database, as the query
    * of the view may need any of them, writes the rows of that view and nothing else, and has no permission on the database itself.
+   *
+   * @param backingTypeName the type the refresh writes, null when there is no refresh: nothing is written then
    */
   private record NoCreator(Database database, String backingTypeName) implements SecurityDatabaseUser {
     @Override
@@ -215,18 +222,20 @@ public final class CreatorScope implements AutoCloseable {
     public boolean requestAccessOnFile(final int fileId, final ACCESS access) {
       if (access == ACCESS.READ_RECORD)
         return true;
+      if (backingTypeName == null)
+        return false;
       final DocumentType type = database.getSchema().getTypeByBucketId(fileId);
       return type != null && backingTypeName.equals(type.getName());
     }
 
     @Override
     public boolean requestAccessOnType(final String typeName, final ACCESS access) {
-      return access == ACCESS.READ_RECORD || backingTypeName.equals(typeName);
+      return access == ACCESS.READ_RECORD || (backingTypeName != null && backingTypeName.equals(typeName));
     }
 
     @Override
     public String getName() {
-      return "refresh of " + backingTypeName;
+      return backingTypeName != null ? "refresh of " + backingTypeName : "background task";
     }
 
     @Override

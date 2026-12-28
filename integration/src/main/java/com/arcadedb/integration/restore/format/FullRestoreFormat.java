@@ -60,6 +60,7 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.logging.Level;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -83,6 +84,10 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
    */
   private static final Pattern BUCKET_FILE_NAME = Pattern.compile("(.+)\\.\\d+\\.\\d+(?:\\.v\\d+)?\\." + LocalBucket.BUCKET_EXT,
       Pattern.DOTALL);
+
+  /** The members of the schema that record who created them, and the property they record it in. */
+  private static final String[] SECTIONS_WITH_CREATOR = { "triggers", "materializedViews", "continuousAggregates" };
+  private static final String   CREATOR               = "creator";
 
   private interface RestoreCallback {
     ParallelZipExtractor.ExtractStats restore(ZipInputStream zipFile, ZipArchiveTail.TailCapturingInputStream archiveStream)
@@ -311,6 +316,7 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
       throw new RestoreException("Unable to perform restore");
 
     checkRestoredDirectoryIsADatabase(directory);
+    removeCreators(directory);
     checkRestoredDirectoryOpens(directory);
     return stats;
   }
@@ -324,7 +330,8 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
    * <p>
    * Opened where it was extracted, before anything is moved or replaced, so the caller's cleanup of the staging directory is all a
    * refusal needs. {@code READ_ONLY}, because that open writes nothing to the directory and takes no lock on it: the copy that
-   * lands is byte for byte the one that was extracted, and the open that follows the restore is still its first writable one.
+   * lands is the one that was extracted, but for the creators {@link #removeCreators} takes out of its schema, and the open that
+   * follows the restore is still its first writable one.
    * <p>
    * The reason travels in the message and as a suppressed exception rather than as the cause: a {@code RestoreException} with no
    * cause is how the server recognises an archive that is not a usable backup, the caller's bad input rather than its own fault.
@@ -397,12 +404,50 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
   }
 
   /**
+   * Takes the creators of the triggers, of the materialized views and of the continuous aggregates out of the restored schema, and
+   * out of the previous copy of it the open can fall back to. A creator is recorded by name, and the name in an archive is of a user
+   * of the server the backup was made on. Restored, they are as the ones created before creators were recorded, and creating them
+   * again records the new one.
+   */
+  private void removeCreators(final File databaseDirectory) throws IOException {
+    final Set<String> names = new TreeSet<>();
+    for (final String fileName : new String[] { LocalSchema.SCHEMA_FILE_NAME, LocalSchema.SCHEMA_PREV_FILE_NAME }) {
+      final File file = new File(databaseDirectory, fileName);
+      final JSONObject schema = isUsable(file) ? readSchema(file) : null;
+      if (schema == null)
+        // THE OPEN DOES NOT LOAD IT EITHER
+        continue;
+
+      boolean changed = false;
+      for (final String section : SECTIONS_WITH_CREATOR) {
+        if (!(schema.get(section, null) instanceof JSONObject definitions))
+          continue;
+        for (final String name : definitions.keySet())
+          if (definitions.get(name, null) instanceof JSONObject definition && definition.has(CREATOR)) {
+            definition.remove(CREATOR);
+            names.add(name);
+            changed = true;
+          }
+      }
+      if (changed)
+        FileUtils.atomicWriteSharedFile(file, schema.toString());
+    }
+
+    if (!names.isEmpty())
+      LogManager.instance().log(this, Level.WARNING,
+          "Restore of '%s': the creators recorded in the archive are not kept for %s. Their triggers run as the user who fires them, and "
+              + "the scheduled refreshes of their views may only read records and write their own rows, until they are created again",
+          null, settings.inputFileURL, names);
+  }
+
+  /**
    * The schema document in {@code file}, or null when it cannot be read or parsed. A schema the open will refuse or repair itself
    * is not the restore's to judge, so the failure is only logged.
    */
   private JSONObject readSchema(final File file) {
     try {
-      return new JSONObject(FileUtils.readFileAsString(file));
+      // AS THE OPEN PARSES IT
+      return LocalSchema.parseSchemaJSON(FileUtils.readFileAsString(file));
     } catch (final IOException | RuntimeException e) {
       LogManager.instance()
           .log(this, Level.FINE, "Restore: the schema file '%s' does not parse, its buckets are not checked: %s", null, file, e.toString());
