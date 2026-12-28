@@ -649,8 +649,9 @@ public class CypherOptimizer {
     for (final Map.Entry<String, List<List<String>>> entry : logicalPlan.getNodesOfSeveralLabelGroups().entrySet()) {
       final String variable = entry.getKey();
       final List<List<String>> candidates = new ArrayList<>(entry.getValue().size() + 1);
+      List<String> types = null;
       if (typesAreKnown(logicalPlan, variable)) {
-        final List<String> types = statisticsProvider.getVertexRootTypesOfAll(entry.getValue());
+        types = statisticsProvider.getVertexRootTypesOfAll(entry.getValue());
         if (types.isEmpty())
           return false;
         statisticsProvider.collectStatistics(types);
@@ -671,7 +672,7 @@ public class CypherOptimizer {
           bestCost = cost;
         }
       }
-      logicalPlan.findNodeBy(variable, best);
+      logicalPlan.findNodeBy(variable, best, best == types); // NOPMD: by identity, a group may hold the same names
     }
     return true;
   }

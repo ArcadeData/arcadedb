@@ -414,7 +414,7 @@ public class LogicalPlan {
   private void settleNodesOfOneLabelGroup() {
     for (final Map.Entry<String, List<List<String>>> entry : labelGroups.entrySet())
       if (entry.getValue().size() == 1 && !sameLabelSet(patternNodes.get(entry.getKey()).getLabels(), entry.getValue().getFirst()))
-        findNodeBy(entry.getKey(), entry.getValue().getFirst());
+        findNodeBy(entry.getKey(), entry.getValue().getFirst(), false);
     labelGroups.values().removeIf(groups -> groups.size() == 1);
   }
 
@@ -435,14 +435,16 @@ public class LogicalPlan {
   /**
    * Makes the plan find the node by {@code group}: one of its groups of labels, the others being tested as {@code WHERE n:B} is, or the
    * types that carry a label of each, which leave nothing to test.
+   *
+   * @param carriesAll whether {@code group} is those types: it may read as one of the groups, {@code A~B} in {@code (n:A:`A~B`)}
    */
-  public void findNodeBy(final String variable, final List<String> group) {
+  public void findNodeBy(final String variable, final List<String> group, final boolean carriesAll) {
     final LogicalNode node = nodeFoundBy(variable, group);
     patternNodes.put(variable, node);
     if (nodes.containsKey(variable))
       nodes.put(variable, node);
     final List<List<String>> groups = labelGroups.get(variable);
-    if (!groups.contains(group))
+    if (carriesAll)
       return;
     for (final List<String> other : groups)
       if (other != group)

@@ -318,6 +318,8 @@ class CypherMatchPatternShapesTest extends TestHelper {
   @Test
   void aNodeIsFoundByTheTypesThatCarryItsLabels() {
     assertThat(planOf("MATCH (n:A:B) RETURN n")).contains("A~B").doesNotContain("filter");
+    // the type with both labels is one of the labels as they are written: nothing is left to test either
+    assertThat(planOf("MATCH (n:A:`A~B`) RETURN n")).contains("A~B").doesNotContain("filter");
     assertThat(planOf("MATCH (n:A:B {id: 20}) RETURN n")).contains("IndexSeek");
     assertThat(planOf("UNWIND [20, 21] AS x MATCH (n:A:B {id: x}) RETURN n")).contains("IndexNestedLoopJoin");
     // no type carries both: nothing is read
