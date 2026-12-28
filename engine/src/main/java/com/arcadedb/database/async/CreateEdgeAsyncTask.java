@@ -18,12 +18,15 @@
  */
 package com.arcadedb.database.async;
 
+import com.arcadedb.database.CallerUser;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphEngine;
 import com.arcadedb.graph.VertexInternal;
+import com.arcadedb.schema.EdgeType;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 /**
  * Asynchronous Task that creates the edge that connects 2 vertices.
@@ -92,7 +95,22 @@ public class CreateEdgeAsyncTask extends DatabaseAsyncAbstractTask {
           graphEngine.newOutgoingOnlyEdgeReportingVeto(source, edgeType, destination, edgeAttributes) :
           graphEngine.newEdgeReportingVeto(source, edgeType, destination, edgeAttributes);
 
+    if (edge != null)
+      checkVerticesAreWritable(database, edge);
     return edge;
+  }
+
+  /**
+   * Refuses the edge when the submitter may not update the vertices it is added to. The list of a vertex that already has edges is written
+   * by the commit only, which comes after the task, with no user bound. An error raised here takes the batch back, edge included.
+   */
+  private static void checkVerticesAreWritable(final DatabaseInternal database, final Edge edge) {
+    if (CallerUser.current(database) == null)
+      return;
+    // THE VERTICES THE RECORD NAMES, WHICH ITS PROPERTIES CAN CHANGE (issue #12247)
+    database.checkPermissionsOnFile(edge.getOut().getBucketId(), SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
+    if (database.getSchema().getType(edge.getTypeName()) instanceof EdgeType type && type.isBidirectional())
+      database.checkPermissionsOnFile(edge.getIn().getBucketId(), SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
   }
 
   protected void report(final Edge edge, final boolean createdSourceVertex, final boolean createdDestinationVertex) {
