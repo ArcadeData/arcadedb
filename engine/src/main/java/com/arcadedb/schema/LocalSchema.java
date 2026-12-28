@@ -1939,9 +1939,13 @@ public class LocalSchema implements Schema {
             unrestored.put("custom", customKept);
           }
           customKept.put(customKey, definition.getJSONObject("custom", new JSONObject()).opt(customKey));
-        } else
+        } else {
           unrestored.put(attribute, definition.get(attribute));
-      });
+          if ("default".equals(attribute) && definition.has(AbstractProperty.DEFAULT_CREATOR))
+            unrestored.put(AbstractProperty.DEFAULT_CREATOR, definition.get(AbstractProperty.DEFAULT_CREATOR));
+        }
+      }, (created, value) -> ((LocalProperty) created).restoreDefaultValue(value,
+          definition.getString(AbstractProperty.DEFAULT_CREATOR, null)));
     } catch (final RuntimeException e) {
       LogManager.instance().log(this, Level.SEVERE,
           "Cannot restore property '%s.%s' from the schema (%s): the property is not loaded, and the schema keeps its definition "
@@ -1950,8 +1954,13 @@ public class LocalSchema implements Schema {
       return;
     }
 
-    if (!unrestored.isEmpty() && property instanceof LocalProperty local)
-      local.keepUnrestoredAttributes(unrestored);
+    if (property instanceof final LocalProperty local) {
+      if (!unrestored.isEmpty())
+        local.keepUnrestoredAttributes(unrestored);
+      if (local.isDefaultWithoutCreator())
+        warnAboutMissingCreator("The default value of property", type.getName() + "." + propName, null,
+            "it is evaluated as whoever creates the record");
+    }
   }
 
   /**
