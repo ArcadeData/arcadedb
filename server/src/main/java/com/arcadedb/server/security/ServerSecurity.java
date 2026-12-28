@@ -1312,8 +1312,8 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
   /**
    * Per-bucket permissions follow the type that owns the bucket, and a bucket of no type is restricted by none: detaching a
    * bucket of records from a type would open them to everybody. Refused unless every group, and every API token, of the
-   * database grants the type every record access. Attaching a bucket of no type to a type can only narrow who can read it,
-   * so it is not checked.
+   * database grants the type every record access. Attaching a bucket is not checked here: ALTER TYPE asks for the caller's own
+   * record grants on the type, both to attach and to detach.
    */
   @Override
   public void checkBucketDetach(final DatabaseInternal database, final String bucketName, final String typeName) {

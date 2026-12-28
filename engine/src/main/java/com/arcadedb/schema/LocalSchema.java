@@ -9608,7 +9608,8 @@ public class LocalSchema implements Schema {
 
   /**
    * Refuses detaching a bucket that holds records from {@code typeName} when per-type permissions restrict the type: a bucket
-   * of no type is restricted by none. An empty bucket opens no record, so it is never refused.
+   * of no type is restricted by none. An empty bucket is not refused here; ALTER TYPE asks for the caller's own record grants on
+   * the type whatever the bucket holds.
    */
   void checkBucketDetachKeepsAccess(final Bucket bucket, final String typeName) {
     // THE CACHED COUNTER, NOT count(): THAT ONE ASKS THE CALLER FOR THE READ GRANT THIS CHECK IS ABOUT. AN UNKNOWN COUNT (-1)
