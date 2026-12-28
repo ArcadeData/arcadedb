@@ -2572,7 +2572,7 @@ public class ArcadeDBServer {
    * (a backup schedule, for instance) stays in step with the registry instead of outliving its database (issue #6752).
    * <p>
    * Called after the registry mutation, on the thread that performed it. That thread may still hold
-   * {@link #databasesLock} - the HA snapshot installer holds it across its whole close-&gt;swap-&gt;reopen sequence -
+   * {@link #databasesLock} - the HA snapshot installer holds it across its swap-&gt;reopen sequence -
    * so an implementation has to be short and non-blocking.
    * <p>
    * Dispatching here rather than inside the lock keeps plugin code off the monitor that every database open
@@ -2897,7 +2897,7 @@ public class ArcadeDBServer {
     // runs, the slow path returns the plain instance too (issue #8270). What makes that instance safe to hand out
     // is the write refusal wrapForHA() puts on it, not this gate.
     //
-    // The other lock holder is the runtime HA snapshot installer (close->swap->reopen while ONLINE). The HTTP request
+    // The other lock holder is the runtime HA snapshot installer (swap->reopen while ONLINE). The HTTP request
     // path is normally deflected with 503 during an install (snapshotInstallInProgress), though that is a check at
     // request entry rather than a hard guarantee for the whole request or for non-HTTP callers. Once the installer
     // closes and removeDatabase-s the entry, databases.get() returns null/closed here and the lookup falls through to
