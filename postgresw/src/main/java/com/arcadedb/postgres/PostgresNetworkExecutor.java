@@ -5350,6 +5350,14 @@ public class PostgresNetworkExecutor extends Thread {
       shutdown = true;
       writeError(ERROR_SEVERITY.FATAL, "Credentials not valid", "28P01");
       return false;
+    } catch (final RuntimeException e) {
+      // The context may still hold the rights read before the change: the connection ends rather than serving on them
+      shutdown = true;
+      LogManager.instance().log(this, Level.WARNING,
+          "PSQL: cannot compute the permissions of user '%s' on database '%s', closing the connection (error: %s)",
+          authenticatedUser.getName(), databaseName, e.toString());
+      writeError(ERROR_SEVERITY.FATAL, "Cannot compute the permissions of the user on the database", "42501");
+      return false;
     }
   }
 

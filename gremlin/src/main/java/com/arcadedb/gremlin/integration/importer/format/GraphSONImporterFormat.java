@@ -24,6 +24,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.gremlin.ArcadeProperty;
 import com.arcadedb.gremlin.io.graphson.ArcadeGraphSONValuesModule;
 import com.arcadedb.integration.importer.AnalyzedEntity;
 import com.arcadedb.integration.importer.AnalyzedSchema;
@@ -840,6 +841,8 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
    */
   private Object extractPropertyValue(final JSONObject properties, final String propName) {
     final Object propObj = properties.get(propName);
+    // ONE FOR ALL THE VALUES OF THE PROPERTY, WHICH ARE STORED TOGETHER
+    final long[] bulkBudget = { ArcadeProperty.MAX_BULK_ELEMENTS };
 
     if (propObj instanceof JSONArray propArray) {
       // GraphSON format: vertex properties are arrays of {id, value} objects. A list/set cardinality property
@@ -857,14 +860,14 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
         if (entry instanceof JSONObject entryJson) {
           final Object wrapped = entryJson.get("value", null);
           if (wrapped != null)
-            value = extractTypedValue(wrapped);
+            value = extractTypedValue(wrapped, bulkBudget);
           else if (entryJson.has("@type") && entryJson.has("@value"))
             // A PRODUCER THAT LISTS THE TYPED VALUES DIRECTLY, WITHOUT THE {id, value} WRAPPER
-            value = extractTypedValue(entryJson);
+            value = extractTypedValue(entryJson, bulkBudget);
           else
             continue;
         } else
-          value = extractTypedValue(entry);
+          value = extractTypedValue(entry, bulkBudget);
 
         if (value != null)
           values.add(value);
@@ -878,13 +881,13 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
     } else if (propObj instanceof JSONObject propJson) {
       // Check for typed value format
       if (propJson.has("@type") && propJson.has("@value")) {
-        return extractTypedValue(propObj);
+        return extractTypedValue(propObj, bulkBudget);
       } else if (propJson.has("value")) {
-        return extractTypedValue(propJson.get("value"));
+        return extractTypedValue(propJson.get("value"), bulkBudget);
       }
       return propObj.toString();
     } else {
-      return extractTypedValue(propObj);
+      return extractTypedValue(propObj, bulkBudget);
     }
   }
 
@@ -892,7 +895,7 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
    * Extracts a value from GraphSON typed format.
    * Handles formats like {"@type": "g:Int32", "@value": 42}
    */
-  private Object extractTypedValue(final Object value) {
+  private Object extractTypedValue(final Object value, final long[] bulkBudget) {
     if (value instanceof JSONObject json) {
       if (json.has("@type") && json.has("@value")) {
         final String type = json.getString("@type", null);
@@ -910,7 +913,7 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
           case "g:Double" -> innerValue instanceof Number ? ((Number) innerValue).doubleValue() : Double.parseDouble(innerValue.toString());
           case "g:String" -> innerValue.toString();
           // EVERY OTHER TYPED VALUE THROUGH THE SAME TYPES THE EXPORT WRITES (issue #10202): gx:Byte, gx:BigDecimal, the dates...
-          default -> ArcadeGraphSONValuesModule.readTypedValue(type, json.toString(), innerValue);
+          default -> ArcadeGraphSONValuesModule.readTypedValue(type, json.toString(), innerValue, bulkBudget);
         };
       }
       return json.toString();

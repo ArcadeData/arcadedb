@@ -18,6 +18,7 @@
  */
 package com.arcadedb.mcp;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.security.SecurityDatabaseUser;
 
 /**
@@ -31,6 +32,9 @@ import com.arcadedb.security.SecurityDatabaseUser;
  * ({@code UPDATE_DATABASE_SETTINGS}) are refused the same way, and so are the members a restored file brings (triggers, function
  * libraries, extensions), which the engine asks {@code UPDATE_SCHEMA} for before it installs any of them.
  * <p>
+ * With {@code allowAdmin=false} the principal is not the server administrator either, whoever the caller is: what the engine and
+ * the query languages reserve to the administrator (the files of the host, user management) stays out of reach of the tools.
+ * <p>
  * It can only narrow: every other decision is the caller's own principal's, so the per-type and per-database permissions of
  * the user still apply on top.
  *
@@ -39,17 +43,19 @@ import com.arcadedb.security.SecurityDatabaseUser;
 public final class MCPScopedDatabaseUser implements SecurityDatabaseUser {
   private final SecurityDatabaseUser delegate;
   private final boolean              allowSchemaChange;
+  private final boolean              allowAdmin;
 
-  private MCPScopedDatabaseUser(final SecurityDatabaseUser delegate, final boolean allowSchemaChange) {
+  private MCPScopedDatabaseUser(final SecurityDatabaseUser delegate, final boolean allowSchemaChange, final boolean allowAdmin) {
     this.delegate = delegate;
     this.allowSchemaChange = allowSchemaChange;
+    this.allowAdmin = allowAdmin;
   }
 
   /** The principal to bind for {@code permissions}: the caller's own when the configuration narrows nothing. */
   public static SecurityDatabaseUser of(final SecurityDatabaseUser user, final MCPPermissions permissions) {
-    if (user == null || permissions == null || permissions.isAllowSchemaChange())
+    if (user == null || permissions == null || (permissions.isAllowSchemaChange() && permissions.isAllowAdmin()))
       return user;
-    return new MCPScopedDatabaseUser(user, false);
+    return new MCPScopedDatabaseUser(user, permissions.isAllowSchemaChange(), permissions.isAllowAdmin());
   }
 
   @Override
@@ -78,7 +84,16 @@ public final class MCPScopedDatabaseUser implements SecurityDatabaseUser {
 
   @Override
   public boolean isServerAdministrator() {
-    return delegate.isServerAdministrator();
+    return allowAdmin && delegate.isServerAdministrator();
+  }
+
+  /** Database links are followed by a principal that may change the schema, narrowed there as it is here. */
+  @Override
+  public SecurityDatabaseUser onDatabase(final Database database) {
+    if (!allowSchemaChange)
+      return null;
+    final SecurityDatabaseUser there = delegate.onDatabase(database);
+    return there != null ? new MCPScopedDatabaseUser(there, true, allowAdmin) : null;
   }
 
   @Override

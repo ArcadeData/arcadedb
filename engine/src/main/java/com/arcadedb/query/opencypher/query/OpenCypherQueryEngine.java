@@ -88,6 +88,7 @@ import com.arcadedb.query.sql.parser.ExplainResultSet;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.LocalProperty;
 import com.arcadedb.schema.MultiTypeIndexes;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
@@ -1204,7 +1205,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
         if ("default".equals(attribute))
           throw refuseRetype(typeName, existing, newType, List.of(defaultNotCarried(existing.getDefaultValueDefinition(), newType)), e);
         throw e;
-      });
+      }, (p, value) -> setDefaultValueOf(existing, p, value));
       requireDefaultReadableAs(database, typeName, existing, created, newType);
       ExistingRecordsCheck.requireDeclaration(database, type, created);
     } catch (final Throwable e) {
@@ -1218,12 +1219,20 @@ public class OpenCypherQueryEngine implements QueryEngine {
         // record create of the type already.
         type.createProperty(propName, previous, (attribute, refusal) -> LogManager.instance().log(this, Level.WARNING,
             "The %s of property '%s.%s' was not put back after the refused change of its type, because the schema refuses it: %s",
-            attribute, typeName, propName, refusal.getMessage()));
+            attribute, typeName, propName, refusal.getMessage()), (p, value) -> setDefaultValueOf(existing, p, value));
       } catch (final Throwable restoreFailure) {
         e.addSuppressed(restoreFailure);
       }
       throw e;
     }
+  }
+
+  /** The default of the previous declaration keeps its creator: who changes the type of the property did not write it. */
+  private static void setDefaultValueOf(final Property existing, final Property created, final Object value) {
+    if (created instanceof final LocalProperty local)
+      local.setDefaultValueOf(existing, value);
+    else
+      created.setDefaultValue(value);
   }
 
   /**
