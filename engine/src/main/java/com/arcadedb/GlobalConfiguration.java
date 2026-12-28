@@ -926,7 +926,8 @@ public enum GlobalConfiguration {
       and concatenated back in order, so the parallelism applies WITHIN a file too and a database made of one \
       dominant file still scales. -1 (the default) sizes the pool automatically at half the available processors, \
       capped at 8, leaving room for the live workload the backup is running alongside; 0 selects the legacy \
-      single-threaded java.util.zip.ZipOutputStream writer, kept as an escape hatch. The archive is an ordinary ZIP \
+      single-threaded java.util.zip.ZipOutputStream writer, kept as an escape hatch. A count above the available \
+      processors is reduced to them when the backup runs. The archive is an ordinary ZIP \
       whichever value is used: old backups restore and new backups restore with the unchanged restore path. Peak heap \
       for the parallel path is bounded by construction at two chunks in flight per thread, each holding one input and \
       one output buffer of about the 1 MB chunk size - so roughly 4 MB per thread, ~32 MB of buffers at 8 threads. That \
