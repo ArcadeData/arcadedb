@@ -23,8 +23,10 @@ import com.arcadedb.log.LogManager;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 
@@ -87,6 +89,12 @@ public class ImporterContext {
   public final AtomicLong danglingLinks              = new AtomicLong();
   public final AtomicLong errors                     = new AtomicLong();
   public final AtomicLong warnings                   = new AtomicLong();
+  /**
+   * The document types {@link AbstractImporter#updateDatabaseSchema} created in this run for the entities of a source imported as
+   * a whole ({@code DATABASE}), before the format decided which kind of record it loads. A format that loads another kind may
+   * replace these, while they are empty, and no other type.
+   */
+  public final Set<String> placeholderTypes          = new LinkedHashSet<>();
   /** See {@link #addWarning}. Written by the thread running the import, read by {@link #toMap()} once it ended. */
   private final List<String> warningMessages         = new ArrayList<>();
   /**

@@ -42,6 +42,14 @@ public interface FormatImporter {
 
   String getFormat();
 
+  /**
+   * Refuses an analyzed source the format cannot load into the database as it is. Called after the analysis and before any type or
+   * property is created from it, so a refused source leaves the schema as it was.
+   */
+  default void checkSchema(final AnalyzedSchema analyzedSchema, final AnalyzedEntity.EntityType entityType, final DatabaseInternal database,
+      final ImporterContext context) {
+  }
+
   default void printProgress(final ImporterSettings settings, final ImporterContext context, final Source source, final Parser parser,
       final ConsoleLogger logger) {
     if (settings.verboseLevel < 2)
