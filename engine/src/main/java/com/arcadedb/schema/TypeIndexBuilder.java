@@ -794,7 +794,7 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
           schema.pendingIndexCreated(built);
 
         return null;
-      })), sortedBuild);
+      })), sortedBuild, () -> SchemaDocumentSize.ofIndex(metadata, type.getBuckets(true).size()));
       // The build was refused and the session ended with the replaced index already back (issue #10569): the failure goes out
       // through the arms below, which find nothing left to clean up or to restore
       if (refusedWithReplacedRestored[0] != null)

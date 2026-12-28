@@ -228,7 +228,7 @@ public class BucketIndexBuilder extends IndexBuilder<Index> {
         }
 
         return result1.get();
-      });
+      }, () -> SchemaDocumentSize.ofIndex(metadata, 1));
     }
   }
 }

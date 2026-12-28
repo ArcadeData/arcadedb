@@ -74,7 +74,9 @@ import com.arcadedb.function.FunctionDefinition;
 import com.arcadedb.function.FunctionLibraryDefinition;
 import com.arcadedb.function.FunctionLibraryFactory;
 import com.arcadedb.function.FunctionMemberWithCreator;
+import com.arcadedb.function.cypher.CypherFunctionDefinition;
 import com.arcadedb.function.polyglot.PolyglotFunctionDefinition;
+import com.arcadedb.function.sql.SQLFunctionDefinition;
 import com.arcadedb.function.polyglot.PolyglotFunctionLibraryDefinition;
 import com.arcadedb.graph.EdgeSegment;
 import com.arcadedb.graph.StripeDirectory;
@@ -141,6 +143,7 @@ import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.logging.Level;
 
@@ -624,6 +627,10 @@ public class LocalSchema implements Schema {
   boolean isTypeBeingDropped(final String typeName) {
     return typeName.equals(typeBeingDropped);
   }
+
+  /** Asks a database that limits the size of the schema document whether a change fits, before the change is applied. */
+  private final       SchemaDocumentSize                     documentSize;
+
   /** Nesting depth of {@link #recordFileChanges} frames. Read and written under the database write lock only. */
   private             int                                    recordingDepth                = 0;
   /**
@@ -731,6 +738,7 @@ public class LocalSchema implements Schema {
     indexFactory.register(INDEX_TYPE.HASH.name(), new HashIndex.HashIndexFactoryHandler());
     indexFactory.register(INDEX_TYPE.COLUMNAR.name(), new ColumnarIndexFactoryHandler());
     configurationFile = new File(databasePath + File.separator + SCHEMA_FILE_NAME);
+    documentSize = new SchemaDocumentSize(this, configurationFile);
   }
 
   @Override
@@ -2310,7 +2318,7 @@ public class LocalSchema implements Schema {
             database.getSerializer().getDateImplementation(), database.getSerializer().getDateTimeImplementation(),
             this.dateTimeFormat, dateFormat);
         this.dateFormat = dateFormat;
-      });
+      }, () -> SchemaValueSize.of(dateFormat) - SchemaValueSize.of(this.dateFormat));
   }
 
   @Override
@@ -2327,7 +2335,7 @@ public class LocalSchema implements Schema {
             database.getSerializer().getDateImplementation(), database.getSerializer().getDateTimeImplementation(),
             dateTimeFormat, this.dateFormat);
         this.dateTimeFormat = dateTimeFormat;
-      });
+      }, () -> SchemaValueSize.of(dateTimeFormat) - SchemaValueSize.of(this.dateTimeFormat));
   }
 
   /**
@@ -2339,10 +2347,25 @@ public class LocalSchema implements Schema {
    * schema load the session is a plain call. Nested in another frame on this thread, the outermost one saves.
    */
   void recordChange(final Runnable change) {
+    recordChange(change, null);
+  }
+
+  /** @param documentGrowth as in {@link #recordFileChanges(Callable, LongSupplier)} */
+  void recordChange(final Runnable change, final LongSupplier documentGrowth) {
     recordFileChanges(() -> {
       change.run();
       return null;
-    });
+    }, documentGrowth);
+  }
+
+  /** Runs a change that takes back one made in the same session: it is never refused for the size of the schema document. */
+  public void recordTakeBack(final Runnable change) {
+    recordChange(change);
+  }
+
+  /** The size of the schema document in bytes, as far as it is known without rendering it. */
+  public long getDocumentSize() {
+    return documentSize.current();
   }
 
   @Override
@@ -2374,7 +2397,8 @@ public class LocalSchema implements Schema {
    */
   public <T> T changeDatabaseLinks(final Callable<Object> change) {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
-    return recordFileChanges(change);
+    // The size is asked by setExtension(), which writes the links
+    return recordFileChanges(change, false, true, null);
   }
 
   /** Whether the calling thread is inside a schema change of this database, whose write lock it holds then. */
@@ -2391,7 +2415,8 @@ public class LocalSchema implements Schema {
     // Inside a schema recording session, not followed by a bare saveConfiguration(): under HA only the session ships the
     // schema, so the extension existed on the leader alone (issue #9747)
     // THE CALLER GOES ON CHANGING ITS OWN OBJECT
-    recordChange(() -> replaceExtension(name, value != null ? value.copy() : null));
+    recordChange(() -> replaceExtension(name, value != null ? value.copy() : null),
+        () -> SchemaValueSize.ofEntry(name, value) - SchemaValueSize.ofEntry(name, extensions.get(name)));
   }
 
   private synchronized void replaceExtension(final String name, final JSONObject value) {
@@ -3589,7 +3614,7 @@ public class LocalSchema implements Schema {
             return null;
           });
       return null;
-    });
+    }, () -> -sizeOfIndexes(indexNames));
   }
 
   /**
@@ -3806,7 +3831,8 @@ public class LocalSchema implements Schema {
       registerTriggerListener(adapter);
 
       return null;
-    });
+    }, () -> SchemaDocumentSize.PROPERTY_SIZE + SchemaValueSize.of(definition.getName()) * 2L + SchemaValueSize.of(
+        definition.getTypeName()) + SchemaValueSize.of(definition.getActionCode()) + SchemaValueSize.of(CreatorScope.current(database)));
   }
 
   @Override
@@ -3826,7 +3852,7 @@ public class LocalSchema implements Schema {
       triggers.remove(triggerName);
 
       return null;
-    });
+    }, () -> triggers.get(triggerName) instanceof TriggerImpl trigger ? -SchemaValueSize.ofEntry(triggerName, trigger.toJSON()) : 0L);
   }
 
   // -- Materialized View management --
@@ -3953,7 +3979,9 @@ public class LocalSchema implements Schema {
         saveConfiguration();
         return null;
       });
-    });
+    }, () -> materializedViews.get(viewName) instanceof MaterializedViewImpl view ?
+        -sizeOfType(view.getBackingTypeName()) - SchemaValueSize.ofEntry(viewName, view.toJSON()) :
+        0L);
   }
 
   @Override
@@ -4128,7 +4156,7 @@ public class LocalSchema implements Schema {
         saveConfiguration();
         return null;
       });
-    });
+    }, () -> -sizeOfType(ca.getBackingTypeName()) - SchemaValueSize.ofEntry(name, ca.toJSON()));
   }
 
   @Override
@@ -4777,7 +4805,7 @@ public class LocalSchema implements Schema {
       // After the drop, with the sub types linked again and the bucket maps rebuilt: the records of the type are gone with it
       MaterializedViewRefresher.refreshViewsAfterTypeDrop(this, viewsLosingRows, canonicalTypeName);
       return null;
-    });
+    }, () -> -sizeOfType(typeName));
   }
 
   /**
@@ -7022,13 +7050,22 @@ public class LocalSchema implements Schema {
         failure[0] = e;
         return null;
       }
-    });
+    }, () -> sizeOfSchemaMembers(root));
 
     if (failure[0] != null)
       throw failure[0];
 
     // Null only when the callback failed, which threw just above
     return failures;
+  }
+
+  /** What a file adds to the schema document beside its settings and its types, which are not restored with the other members. */
+  private static long sizeOfSchemaMembers(final JSONObject root) {
+    long size = 0L;
+    for (final String member : root.keySet())
+      if (!"settings".equals(member) && !TYPES.equals(member))
+        size += SchemaValueSize.ofEntry(member, root.get(member));
+    return size;
   }
 
   /** Said once for each of them, not at every reload of the schema. */
@@ -7572,9 +7609,15 @@ public class LocalSchema implements Schema {
    * Runs {@code change}, the several steps of an {@code ALTER TYPE}, inside one schema recording session (issue #16013): the database
    * write lock is held from the first step to the last, so no record is created while the type is between two of them. Unlike
    * {@link #bulkChange}, an exception ends the session without publishing it: {@code change} throws only when it changed nothing.
+   *
+   * @param customValues the custom values of {@code type} the steps set, whose size decides whether the statement fits in the schema
+   *                     document
    */
-  public void recordTypeAlteration(final Runnable change) {
-    recordChange(change);
+  public void recordTypeAlteration(final DocumentType type, final Map<String, Object> customValues, final Runnable change) {
+    recordFileChanges(() -> {
+      change.run();
+      return null;
+    }, false, true, () -> type instanceof LocalDocumentType local ? local.growthOfCustomValues(customValues) : 0L);
   }
 
   /**
@@ -7998,7 +8041,7 @@ public class LocalSchema implements Schema {
         setFunctionCreator(function, creator);
       functionLibraries.put(library.getName(), library);
       return null;
-    });
+    }, () -> SchemaDocumentSize.PROPERTY_SIZE + SchemaValueSize.ofEntry(library.getName(), library.toJSON()));
     return this;
   }
 
@@ -8031,7 +8074,7 @@ public class LocalSchema implements Schema {
         functionLibraries.remove(name, library);
       }
       return null;
-    });
+    }, () -> -SchemaValueSize.ofEntry(name, library.toJSON()));
     return this;
   }
 
@@ -8090,7 +8133,68 @@ public class LocalSchema implements Schema {
         functionLibraries.put(libraryName, newLibrary);
       }
       return null;
-    });
+    }, () -> sizeOfFunction(libraryName, function));
+  }
+
+  /** What the definition of {@code function} adds to the schema document, the library it may be the first one of included. */
+  private static long sizeOfFunction(final String libraryName, final FunctionDefinition function) {
+    long size = 2L * SchemaDocumentSize.PROPERTY_SIZE + 2L * SchemaValueSize.of(libraryName) + 2L * SchemaValueSize.of(function.getName());
+    final String[] parameters;
+    switch (function) {
+    case SQLFunctionDefinition sql -> {
+      size += SchemaValueSize.of(sql.getImplementation());
+      parameters = sql.getParameters();
+    }
+    case CypherFunctionDefinition cypher -> {
+      size += SchemaValueSize.of(cypher.getImplementation());
+      parameters = cypher.getParameters();
+    }
+    case PolyglotFunctionDefinition polyglot -> {
+      size += SchemaValueSize.of(polyglot.getImplementation());
+      parameters = polyglot.getParameters();
+    }
+    default -> parameters = null;
+    }
+    if (parameters != null)
+      for (final String parameter : parameters)
+        size += SchemaValueSize.of(parameter) + 1L;
+    return size;
+  }
+
+  /** What a type rename adds to the schema document: its buckets, its indexes, its files, the views and the other types repeat the name. */
+  long growthOfTypeRename(final String oldName, final String newName) {
+    final long longer = SchemaValueSize.of(newName) - SchemaValueSize.of(oldName);
+    if (longer <= 0L)
+      return longer;
+    final String document = toJSON().toString();
+    long occurrences = 0L;
+    for (int i = document.indexOf(oldName); i >= 0; i = document.indexOf(oldName, i + oldName.length())) {
+      final int end = i + oldName.length();
+      if ((i == 0 || !Character.isLetterOrDigit(document.charAt(i - 1))) && (end == document.length()
+          || !Character.isLetterOrDigit(document.charAt(end))))
+        ++occurrences;
+    }
+    return longer * occurrences;
+  }
+
+  /** What the definition of a type takes in the schema document, zero when there is no such type. */
+  private long sizeOfType(final String typeName) {
+    final LocalDocumentType type = typeMap().get(typeName);
+    return type != null ? SchemaValueSize.ofEntry(type.getName(), type.toJSON()) : 0L;
+  }
+
+  /** What the definitions of the indexes take in the schema document. */
+  private long sizeOfIndexes(final Collection<String> indexNames) {
+    long size = 0L;
+    for (final String indexName : indexNames) {
+      final IndexInternal index = lookupIndex(indexName);
+      if (index instanceof TypeIndex typeIndex)
+        for (final IndexInternal onBucket : typeIndex.getIndexesOnBuckets())
+          size += SchemaValueSize.ofEntry(onBucket.getName(), onBucket.toJSON());
+      else if (index != null)
+        size += SchemaValueSize.ofEntry(index.getName(), index.toJSON());
+    }
+    return size;
   }
 
   /**
@@ -8452,6 +8556,8 @@ public class LocalSchema implements Schema {
     // charset, which was asymmetric with the reader on any platform whose default is not UTF-8 (issue #6114).
     primaryPublishedAtomically = FileUtils.atomicWriteSharedFile(configurationFile, latestSchema);
 
+    documentSize.saved();
+
     // #15775: THE SCHEMA ON DISK NAMES THE FILES AS THEY ARE NOW, SO THE MOVES A RENAME LISTED ARE PUBLISHED
     forgetPublishedFileRenames();
 
@@ -8788,18 +8894,38 @@ public class LocalSchema implements Schema {
         failure[0] = e;
       }
       return null;
-    }, true);
+    }, true, true, null);
 
     if (failure[0] != null)
       throw failure[0];
   }
 
   protected <RET> RET recordFileChanges(final Callable<Object> callback) {
-    return recordFileChanges(callback, false);
+    return recordFileChanges(callback, false, false, null);
   }
 
-  protected <RET> RET recordFileChanges(final Callable<Object> callback,
-      final boolean deferIntermediateSchemaSaves) {
+  /**
+   * @param documentGrowth the bytes the change adds to the schema document, estimated on the high side and negative when it removes
+   *                       some: a database that limits the document refuses a change that does not fit before {@code callback} runs.
+   *                       Called only on such a database, under the write lock
+   */
+  protected <RET> RET recordFileChanges(final Callable<Object> callback, final LongSupplier documentGrowth) {
+    return recordFileChanges(callback, false, false, documentGrowth);
+  }
+
+  /** @param documentGrowth as in {@link #recordFileChanges(Callable, LongSupplier)} */
+  protected <RET> RET recordFileChanges(final Callable<Object> callback, final boolean deferIntermediateSchemaSaves,
+      final LongSupplier documentGrowth) {
+    return recordFileChanges(callback, deferIntermediateSchemaSaves, false, documentGrowth);
+  }
+
+  /**
+   * @param severalChanges whether {@code callback} makes several changes that can each be refused: their own frames ask whether they
+   *                       fit in the schema document. The frames nested in any other one are steps of the change it makes, and are not
+   *                       refused half way
+   */
+  private <RET> RET recordFileChanges(final Callable<Object> callback, final boolean deferIntermediateSchemaSaves,
+      final boolean severalChanges, final LongSupplier documentGrowth) {
     if (readingFromFile || !loadInRamCompleted) {
       try {
         return (RET) callback.call();
@@ -8849,6 +8975,7 @@ public class LocalSchema implements Schema {
       // MADE A FRAME OF ANOTHER THREAD WAIT FOREVER, AND EVERY LATER ONE OF THIS THREAD A NESTED ONE THAT NEVER SAVES. THE LINE ABOVE
       // ONLY READS FIELDS, AND THE DEPTH IS COUNTED FIRST, BY A FIELD WRITE THAT CANNOT THROW, SO THE FINALLY NEVER TAKES BACK A DEPTH
       // THIS FRAME DID NOT ADD
+      boolean admittedHere = false;
       try {
         recordingDepth++;
         prevGeneration[0] = dirtyGeneration.get();
@@ -8860,6 +8987,8 @@ public class LocalSchema implements Schema {
           // #14339: THE FILES THIS FRAME DROPS ARE DELETED BY THE SAVE THAT PUBLISHES THEIR DROP
           database.getFileManager().beginDeferringDrops();
         }
+        // BEFORE THE CHANGE IS APPLIED: NOTHING TAKES IT BACK AFTERWARDS
+        admittedHere = documentSize.admit(outermost, severalChanges, documentGrowth);
         if (suspendIntermediateSaves)
           multipleUpdate = true;
 
@@ -8908,6 +9037,7 @@ public class LocalSchema implements Schema {
         // #14339: THE OUTERMOST FRAME SAVES IN HERE (THE SAVE IT OWES OTHER THREADS, OR WHAT A FAILED CALLBACK APPLIED). AN ERROR OUT OF
         // IT (AN OutOfMemoryError WHILE SERIALIZING) MUST STILL END THE FRAME: LEFT BEHIND, multipleUpdate POSTPONES EVERY LATER SAVE AND
         // THE DEPTH MAKES EVERY LATER FRAME A NESTED ONE THAT NEVER SAVES
+        documentSize.end(admittedHere);
         try {
           if (outermost) {
             recordingThread = null;
