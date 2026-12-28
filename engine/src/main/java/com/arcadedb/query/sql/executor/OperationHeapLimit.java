@@ -123,6 +123,14 @@ public final class OperationHeapLimit {
   }
 
   /**
+   * For a buffer whose element count is capped elsewhere: only bytes are charged, through {@link #charge(long)}, to
+   * {@code tracker}. A null tracker charges nothing.
+   */
+  public static OperationHeapLimit ofBytes(final QueryHeapTracker tracker, final String operation) {
+    return new OperationHeapLimit(0L, "elements", operation, tracker, null);
+  }
+
+  /**
    * An operation nested in this one, under the same element cap, whose bytes are charged to this one and released with
    * it: the list a collect() gathers for one group of a GROUP BY.
    */
