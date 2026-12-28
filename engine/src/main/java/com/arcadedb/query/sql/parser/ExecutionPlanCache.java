@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
 import com.arcadedb.query.sql.executor.InternalExecutionPlan;
@@ -140,6 +141,9 @@ public class ExecutionPlanCache {
    *                      against stale schema/index state
    */
   public synchronized void put(final String statement, final ExecutionPlan plan, final long planningEpoch) {
+    if (statement.length() > LiteralParameterizer.MAX_CACHED_TEXT_LENGTH)
+      // a plan grows with its statement: one of a long statement is built for its execution only
+      return;
     if (invalidationEpoch != planningEpoch)
       // a DDL invalidated the cache after planning started: the plan may reference a dropped/renamed bucket or
       // index (or be missing a new one), so it must not be cached

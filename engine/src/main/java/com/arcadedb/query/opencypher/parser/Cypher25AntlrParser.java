@@ -247,7 +247,7 @@ public class Cypher25AntlrParser {
           CypherFunctionFactory.collectCalledProcedures(rewritten) :
           List.of();
       return new ParsedTree(new ParsedQuery(rewritten, collectParameterNames(statementContext, query),
-          collectNamespacedFunctionCalls(statementContext), calledProcedures, holdsMoreLiteralsThanAShape(tokens)), statementContext);
+          collectNamespacedFunctionCalls(statementContext), calledProcedures, isKeptOutOfCaches(query, tokens)), statementContext);
 
     } catch (final CommandParsingException e) {
       // semantic-validation and explicit parse errors already carry a clear, actionable message
@@ -267,12 +267,13 @@ public class Cypher25AntlrParser {
   }
 
   /**
-   * Whether the query holds more literals than a shape records, counted as the openCypher literal scan counts them (see
-   * {@link LiteralParameterizer#holdsMoreLiteralsThanAShape}, issue #12605). Called once the parser has read the whole query, so
-   * every token is in the stream.
+   * Whether the query is longer than {@link LiteralParameterizer#MAX_CACHED_TEXT_LENGTH}, or holds more literals than a shape
+   * records, counted as the openCypher literal scan counts them (see {@link LiteralParameterizer#holdsMoreLiteralsThanAShape},
+   * issue #12605). Called once the parser has read the whole query, so every token is in the stream.
    */
-  private static boolean holdsMoreLiteralsThanAShape(final CommonTokenStream tokens) {
-    return LiteralParameterizer.holdsMoreLiteralsThanAShape(tokens.getTokens(), CypherLiteralParameterizer::isCandidate);
+  private static boolean isKeptOutOfCaches(final String query, final CommonTokenStream tokens) {
+    return query.length() > LiteralParameterizer.MAX_CACHED_TEXT_LENGTH
+        || LiteralParameterizer.holdsMoreLiteralsThanAShape(tokens.getTokens(), CypherLiteralParameterizer::isCandidate);
   }
 
   /**

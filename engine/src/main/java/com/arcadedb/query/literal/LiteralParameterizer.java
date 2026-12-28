@@ -71,11 +71,16 @@ public abstract class LiteralParameterizer<S> {
    * never planned into one either, its plan being keyed by a text that holds every literal (issue #12605).
    */
   public static final  int    MAX_LITERALS = 4096;
+  /**
+   * A text longer than this many characters is parsed for its execution and not cached, in the statement cache or in a plan
+   * cache: what an entry holds grows with its text, and the caches are bounded by their number of entries.
+   */
+  public static final  int    MAX_CACHED_TEXT_LENGTH = 64 * 1024;
 
   private final SegmentedLRUCache<String, Lookup<S>> statements;
   private final SegmentedLRUCache<String, byte[]>    policies;
   /**
-   * The lookup of the last text too big to cache (see {@link #MAX_LITERALS}), so a caller that analyzes a statement before it
+   * The lookup of the last text too big to cache (see {@link #MAX_LITERALS} and {@link #MAX_CACHED_TEXT_LENGTH}), so a caller that analyzes a statement before it
    * executes it - classifying it as DDL or as read-only, which the statement cache makes free for every other text - does not
    * parse a bulk text twice. One entry, held softly: it is replaced by the next bulk text and gives way to the heap before
    * anything else does, so it never grows into the retention it exists to avoid.
@@ -200,6 +205,10 @@ public abstract class LiteralParameterizer<S> {
     if (bulk != null)
       return bulk;
 
+    if (text.length() > MAX_CACHED_TEXT_LENGTH)
+      // nothing is made of its literals either: every cache below would keep the text
+      return parseBulk(text, null);
+
     if (!parameterize || !LiteralScan.isEligible(text))
       return parseAsWritten(text);
 
@@ -246,8 +255,9 @@ public abstract class LiteralParameterizer<S> {
 
     final Map<String, Object> values = new HashMap<>();
     final String key = buildKey(scan, policy, values);
-    if (key == null)
-      // A VALUE THE LANGUAGE CANNOT REPRESENT (AN OVERFLOW): THE TEXT AS WRITTEN RAISES THE PARSER'S OWN ERROR
+    if (key == null || key.length() > MAX_CACHED_TEXT_LENGTH)
+      // A VALUE THE LANGUAGE CANNOT REPRESENT (AN OVERFLOW): THE TEXT AS WRITTEN RAISES THE PARSER'S OWN ERROR.
+      // OR THE PARAMETER NAMES TOOK THE KEY PAST THE LENGTH A CACHE KEEPS: THE TEXT AS WRITTEN IS WITHIN IT
       return parseAndCache(text, scan);
 
     synchronized (statements) {
@@ -378,10 +388,12 @@ public abstract class LiteralParameterizer<S> {
 
   /**
    * Parses a text whose literals have not been counted, and caches it as written unless it is a bulk text (see
-   * {@link #parseBulk}). The count costs one lex of the text, paid only by a text longer than the limit: a literal takes a
+   * {@link #parseBulk}) or longer than {@link #MAX_CACHED_TEXT_LENGTH}. The count costs one lex of the text, paid only by a text longer than the limit: a literal takes a
    * character at least, so a shorter one cannot exceed it.
    */
   private Lookup<S> parseAsWritten(final String text) {
+    if (text.length() > MAX_CACHED_TEXT_LENGTH)
+      return parseBulk(text, null);
     if (text.length() > MAX_LITERALS) {
       final LiteralScan scan = scan(text);
       if (scan != null && scan.isBulk())
@@ -397,9 +409,9 @@ public abstract class LiteralParameterizer<S> {
   }
 
   /**
-   * Parses a text with more literals than {@link #MAX_LITERALS}, keyed as written and not cached: it is the data of a bulk write,
-   * which only an exact resend would share, and its parse tree is a multiple of its size (issue #12350). The lookup is kept as
-   * {@link #lastBulk} for the caller that asks for the same text again at once.
+   * Parses a text with more literals than {@link #MAX_LITERALS}, or longer than {@link #MAX_CACHED_TEXT_LENGTH}, keyed as
+   * written and not cached: its parse tree is a multiple of its size (issue #12350), and a bulk write is shared by an exact resend
+   * only. The lookup is kept as {@link #lastBulk} for the caller that asks for the same text again at once.
    */
   private Lookup<S> parseBulk(final String text, final LiteralScan scan) {
     final Lookup<S> lookup = new Lookup<>(parse(text, scan), text, null);

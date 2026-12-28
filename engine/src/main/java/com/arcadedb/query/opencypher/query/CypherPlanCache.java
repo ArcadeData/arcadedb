@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.query;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.utility.MostUsedCache;
@@ -136,7 +137,8 @@ public class CypherPlanCache {
    * @param planningEpoch the {@link #getInvalidationEpoch()} read before planning began
    */
   public void put(final String query, final PhysicalPlan plan, final long planningEpoch) {
-    putPlan(query, plan, planningEpoch);
+    if (query.length() <= LiteralParameterizer.MAX_CACHED_TEXT_LENGTH)
+      putPlan(query, plan, planningEpoch);
   }
 
   /**
@@ -144,7 +146,8 @@ public class CypherPlanCache {
    * {@link #getWithoutViews} returns it. It counts towards the size of the cache as any other plan.
    */
   public void putWithoutViews(final String query, final PhysicalPlan plan, final long planningEpoch) {
-    putPlan(new WithoutViews(query), plan, planningEpoch);
+    if (query.length() <= LiteralParameterizer.MAX_CACHED_TEXT_LENGTH)
+      putPlan(new WithoutViews(query), plan, planningEpoch);
   }
 
   /** The plan cached for a subquery body started from a row of these names, or null. */
