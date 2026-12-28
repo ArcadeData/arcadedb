@@ -53,6 +53,7 @@ import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.executor.operators.GAVFusedChainOperator;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
+import com.arcadedb.query.opencypher.executor.steps.OptimizedOptionalStep;
 import com.arcadedb.query.opencypher.executor.steps.OptimizedSegmentStep;
 import com.arcadedb.query.opencypher.executor.steps.AcyclicPathCheckStep;
 import com.arcadedb.query.opencypher.executor.steps.AggregationStep;
@@ -87,6 +88,7 @@ import com.arcadedb.query.opencypher.executor.steps.UnwindStep;
 import com.arcadedb.query.opencypher.executor.steps.WithStep;
 import com.arcadedb.query.opencypher.executor.steps.ZeroLengthPathStep;
 import com.arcadedb.query.opencypher.planner.CypherEagernessAnalyzer;
+import com.arcadedb.query.opencypher.planner.MatchSegment;
 import com.arcadedb.query.opencypher.optimizer.CypherOptimizer;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
@@ -659,14 +661,6 @@ final class CypherStepBuilder {
     return false;
   }
 
-  /** The last clause of the run of MATCH clauses that starts at {@code first}: the run a {@code MatchSegment} is. */
-  private static int segmentEnd(final List<ClauseEntry> clausesInOrder, final int first) {
-    int last = first;
-    while (last + 1 < clausesInOrder.size() && clausesInOrder.get(last + 1).getType() == ClauseEntry.ClauseType.MATCH)
-      last++;
-    return last;
-  }
-
   /** Adds every name the patterns of {@code match} bind, as the steps of the clause would have bound them. */
   private static void addPatternVariables(final MatchClause match, final Set<String> boundVariables) {
     if (!match.hasPathPatterns())
@@ -999,11 +993,14 @@ final class CypherStepBuilder {
         }
         final PhysicalPlan segmentPlan = segmentPlans != null ? segmentPlans.getSegment(entryIndex) : null;
         if (segmentPlan != null) {
-          final OptimizedSegmentStep segmentStep = new OptimizedSegmentStep(segmentPlan, entryIndex, context);
+          final AbstractExecutionStep segmentStep = matchClause.isOptional() ?
+              new OptimizedOptionalStep(segmentPlan, entryIndex, MatchSegment.variablesOf(List.of(matchClause)),
+                  statement.isReadOnly() ? DistinctSemiJoin.matchMemoKey(matchClause) : null, context) :
+              new OptimizedSegmentStep(segmentPlan, entryIndex, context);
           if (currentStep != null)
             segmentStep.setPrevious(currentStep);
           currentStep = segmentStep;
-          plannedSegmentEnd = segmentEnd(clausesInOrder, entryIndex);
+          plannedSegmentEnd = MatchSegment.lastClauseOf(clausesInOrder, entryIndex);
         }
         if (entryIndex <= plannedSegmentEnd)
           addPatternVariables(matchClause, boundVariables);

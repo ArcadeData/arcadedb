@@ -35,6 +35,7 @@ import com.arcadedb.query.opencypher.ast.SubqueryClause;
 import com.arcadedb.query.opencypher.ast.UnwindClause;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
+import com.arcadedb.query.opencypher.executor.operators.InputRows;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -44,13 +45,14 @@ import java.util.Set;
 
 /**
  * A run of consecutive MATCH clauses of a statement, which the optimizer can plan on its own (#15769). The clauses before it hand
- * it its input rows; the clauses after it read what it binds.
+ * it its input rows; the clauses after it read what it binds. An OPTIONAL MATCH is a run of its own (#15593): its WHERE must not drop
+ * the rows of the clauses beside it.
  *
  * @param firstClause the position of its first MATCH clause in {@link CypherStatement#getClausesInOrder()}
  * @param lastClause  the position of its last MATCH clause there
  * @param matches     its MATCH clauses, in order
  * @param boundNodes  the node variables of its patterns the input row binds
- * @param boundNames  every name the input row holds. Exact after MATCH, WITH, UNWIND and LOAD CSV clauses only:
+ * @param boundNames  every name the input row holds, for an OPTIONAL MATCH the number of the row too. Exact after MATCH, WITH, UNWIND and LOAD CSV clauses only:
  *                    {@link CypherExecutionPlanner#segmentRoute} keeps a segment after any other clause on the steps
  * @param readLater   the names the row holds after the segment that a later clause may read. When a later clause reads what
  *                    cannot be listed (a {@code RETURN *}, a {@code WITH DISTINCT *}, a procedure call, a write), every name
@@ -63,6 +65,25 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
   /** Whether rows come to the segment: those of the clause before it, or for the first clause of a subquery body its seed row. */
   public boolean readsInputRows() {
     return seeded || firstClause > 0;
+  }
+
+  /** Whether it is an OPTIONAL MATCH: every input row is handed on, with nulls when it has no match. */
+  public boolean isOptional() {
+    return matches.getFirst().isOptional();
+  }
+
+  /** The position of the last clause of the run of MATCH clauses that starts at {@code first}. */
+  public static int lastClauseOf(final List<ClauseEntry> clauses, final int first) {
+    int last = first;
+    if (!isOptionalMatch(clauses.get(first)))
+      while (last + 1 < clauses.size() && clauses.get(last + 1).getType() == ClauseEntry.ClauseType.MATCH
+          && !isOptionalMatch(clauses.get(last + 1)))
+        last++;
+    return last;
+  }
+
+  private static boolean isOptionalMatch(final ClauseEntry clause) {
+    return clause.<MatchClause>getTypedClause().isOptional();
   }
 
   /** The segments of {@code statement}, in the order of its clauses; empty when it has no MATCH clause. */
@@ -113,9 +134,9 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
 
       final int first = i;
       final List<MatchClause> matches = new ArrayList<>();
-      while (i < size && clauses.get(i).getType() == ClauseEntry.ClauseType.MATCH)
+      final int last = lastClauseOf(clauses, first);
+      while (i <= last)
         matches.add(clauses.get(i++).getTypedClause());
-      final int last = i - 1;
 
       final Set<String> boundNodes = new LinkedHashSet<>();
       for (final MatchClause match : matches)
@@ -125,10 +146,16 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
               if (node.getVariable() != null && scope.contains(node.getVariable()))
                 boundNodes.add(node.getVariable());
 
-      final Set<String> boundNames = Collections.unmodifiableSet(new LinkedHashSet<>(scope));
+      final Set<String> boundNames = new LinkedHashSet<>(scope);
       scope.addAll(variablesOf(matches));
-      segments.add(new MatchSegment(first, last, List.copyOf(matches), Collections.unmodifiableSet(boundNodes), boundNames,
-          Collections.unmodifiableSet(readLater(reads, last + 1, scope)), seeded));
+      final Set<String> readLater = readLater(reads, last + 1, scope);
+      if (matches.getFirst().isOptional() && (seeded || first > 0)) {
+        // The step of the clause reads the number on every row the plan makes
+        boundNames.add(InputRows.ROW_NUMBER);
+        readLater.add(InputRows.ROW_NUMBER);
+      }
+      segments.add(new MatchSegment(first, last, List.copyOf(matches), Collections.unmodifiableSet(boundNodes),
+          Collections.unmodifiableSet(boundNames), Collections.unmodifiableSet(readLater), seeded));
     }
     return segments;
   }
