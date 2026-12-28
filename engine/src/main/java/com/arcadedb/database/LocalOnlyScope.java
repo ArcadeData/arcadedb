@@ -21,12 +21,13 @@ package com.arcadedb.database;
 import com.arcadedb.exception.QueryNotIdempotentException;
 
 /**
- * Keeps what a request runs inside its database: no file and no URL of the caller's choice is read or written while the calling
- * thread is in the scope. The operations that do that ({@code LOAD CSV}, {@code BACKUP}, {@code EXPORT} and
- * {@code IMPORT DATABASE}, the Gremlin {@code io()} step) ask {@link #check} before they start, so it holds for a statement
- * wherever it comes from: written in the request, nested in another one, or put together while it runs.
+ * Keeps what a request runs inside its database. The statements and steps that read or write a file or a URL named by the caller
+ * ({@code LOAD CSV}, {@code BACKUP}, {@code EXPORT} and {@code IMPORT DATABASE}, the Gremlin {@code io()} step) ask
+ * {@link #check} before they start and are refused while the calling thread is in the scope, wherever they come from: written in
+ * the request, nested in another statement, or put together while it runs. A new operation of that kind asks too. The code of a
+ * function the deployment installs in a host language is not covered.
  * <p>
- * The scope is the calling thread's. It is entered by {@code GET /api/v1/query}.
+ * The scope is the calling thread's, so an operation that asks must run on it. It is entered by {@code GET /api/v1/query}.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
