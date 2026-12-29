@@ -431,6 +431,24 @@ class ConstraintDeclaredUnderOpenTransactionTest extends TestHelper {
     assertThat(stored[0].asDocument().getInteger("n")).isEqualTo(5);
   }
 
+  /** The reload comes in between the validation of an update and its write: validated again under the lock, it still has its old type. */
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void theSchemaIsReloadedBetweenTheValidationAndTheWrite(final boolean incremental) {
+    createType();
+    final RID[] stored = new RID[1];
+    database.transaction(() -> stored[0] = database.newDocument("D").set("n", 5).save().getIdentity());
+
+    database.begin();
+    final MutableDocument update = new DeclaresOnceValidated(stored[0].asDocument(true), () -> onTheOtherThread(() -> {
+      reloadWith(incremental, new JSONObject().put("max", "10"));
+      return null;
+    }));
+    update.set("n", 50).save();
+    assertThatThrownBy(database::commit).isInstanceOf(ValidationException.class);
+    assertThat(stored[0].asDocument().getInteger("n")).isEqualTo(5);
+  }
+
   /** The reload for another change neither forgets what was declared before it nor holds the transactions to what was not. */
   @ParameterizedTest
   @ValueSource(booleans = { true, false })
