@@ -496,11 +496,18 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
    * schema save makes the loss permanent, after a restore that reported success. The backup archives every registered page file, so
    * a bucket without its file means the archive was cut down, assembled by hand or damaged.
    * <p>
-   * Only a type's {@code buckets} are checked, the list the open resolves by name and prunes. The buckets of external properties
-   * are declared apart, under {@code externalBuckets}, and are not part of this check.
+   * A type declares the buckets of its records under {@code buckets}, and the ones holding the values of its EXTERNAL properties
+   * apart, under {@code externalBuckets} (issue #15249). Both are checked and each is reported for what it costs: without an
+   * external bucket the records are there and those values are not. The backup archives an external bucket flat, by its file name,
+   * also when it is kept in the directory of {@code arcadedb.externalPropertyBucketPath}, so the staged directory is the only
+   * place to look in.
+   * <p>
+   * Only the presence of the file is checked. While a property is EXTERNAL, an open of the source without that setting creates an
+   * empty bucket under the name of the one it does not find, and a backup taken then carries the empty file: it is not refused here.
    */
   private void checkEveryDeclaredBucketHasItsFile(final File databaseDirectory, final JSONObject schema) {
     final List<String> missing = new ArrayList<>();
+    final List<String> missingExternal = new ArrayList<>();
     try {
       final JSONObject types = schema.getJSONObject("types", null);
       if (types == null)
@@ -517,7 +524,17 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
       }
 
       for (final String typeName : types.keySet()) {
-        final JSONArray buckets = types.getJSONObject(typeName).getJSONArray("buckets", null);
+        final JSONObject type = types.getJSONObject(typeName);
+        // PRIMARY BUCKET NAME -> EXTERNAL BUCKET NAME
+        final JSONObject externalBuckets = type.getJSONObject("externalBuckets", null);
+        if (externalBuckets != null)
+          for (final String primary : externalBuckets.keySet()) {
+            final String bucket = externalBuckets.getString(primary);
+            if (!present.contains(bucket))
+              missingExternal.add(bucket);
+          }
+
+        final JSONArray buckets = type.getJSONArray("buckets", null);
         if (buckets == null)
           continue;
         for (int i = 0; i < buckets.length(); i++) {
@@ -534,10 +551,21 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
               e.toString());
     }
 
+    if (missing.isEmpty() && missingExternal.isEmpty())
+      return;
+
+    final StringBuilder reason = new StringBuilder();
     if (!missing.isEmpty())
-      throw new RestoreException(("Restore of '%s' aborted: the archive carries no page file for the bucket(s) %s that its schema "
-          + "declares, so the restored database would lose their records").formatted(
-          UrlRedaction.redact(settings.inputFileURL), missing));
+      reason.append("the archive carries no page file for the bucket(s) ").append(missing)
+          .append(" that its schema declares, so the restored database would lose their records");
+    if (!missingExternal.isEmpty())
+      reason.append(reason.isEmpty() ? "" : "; ").append("the archive carries no page file for the external bucket(s) ")
+          .append(missingExternal)
+          .append(" that its schema declares, so the restored database would lose the values of the EXTERNAL properties kept there, ")
+          .append("not the records themselves. An external bucket in the directory of '")
+          .append(GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.getKey())
+          .append("' is in the backup only when the source database was opened with that setting");
+    throw new RestoreException("Restore of '%s' aborted: %s".formatted(UrlRedaction.redact(settings.inputFileURL), reason));
   }
 
   private static boolean isUsable(final File file) {

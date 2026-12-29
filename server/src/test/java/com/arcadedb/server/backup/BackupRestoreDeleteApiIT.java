@@ -20,6 +20,8 @@ package com.arcadedb.server.backup;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
+import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
@@ -29,6 +31,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.net.URI;
@@ -36,6 +39,10 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.util.Base64;
+import java.util.Collections;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
+import java.util.zip.ZipOutputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -170,6 +177,57 @@ class BackupRestoreDeleteApiIT extends BaseGraphServerTest {
     final HttpResponse<String> listAfterDelete = postCommand("list backups " + databaseName);
     assertThat(listAfterDelete.statusCode()).isEqualTo(200);
     assertThat(new JSONObject(listAfterDelete.body()).getJSONArray("backups").length()).isZero();
+  }
+
+  /**
+   * An archive without the file of an external bucket its schema declares is refused by the server's restore too, as the caller's
+   * bad input, and an overwrite leaves the database it was to replace in place (issue #15249).
+   */
+  @Test
+  void anArchiveWithoutADeclaredExternalBucketIsRefusedAndTheOverwrittenDatabaseKept() throws Exception {
+    final String databaseName = getDatabaseName();
+    restoredDatabaseName = databaseName + "_restored";
+    final Database source = getServer(0).getDatabaseForOperator(databaseName);
+    source.getSchema().createDocumentType("WithExternal").createProperty("blob", Type.STRING).setExternal(true);
+    source.transaction(() -> source.newDocument("WithExternal").set("blob", "payload").save());
+
+    assertThat(postCommand("trigger backup " + databaseName).statusCode()).isEqualTo(200);
+    final String fileName = new JSONObject(postCommand("list backups " + databaseName).body()).getJSONArray("backups").getJSONObject(0)
+        .getString("fileName");
+    final HttpResponse<String> complete = postCommand(
+        "restore backup " + databaseName + " " + fileName + " as " + restoredDatabaseName);
+    assertThat(complete.statusCode()).as(complete.body()).isEqualTo(200);
+    final Database existing = getServer(0).getDatabaseForOperator(restoredDatabaseName);
+    assertThat(existing.iterateType("WithExternal", false).next().asDocument().getString("blob")).isEqualTo("payload");
+    existing.getSchema().createDocumentType("OnlyInTheExistingOne");
+
+    final File folder = new File(backupDir, databaseName);
+    final String cutName = databaseName + "-backup-20260101-000000.zip";
+    int leftOut = 0;
+    try (final ZipFile in = new ZipFile(new File(folder, fileName));
+        final ZipOutputStream out = new ZipOutputStream(new FileOutputStream(new File(folder, cutName)))) {
+      for (final ZipEntry entry : Collections.list(in.entries())) {
+        if (entry.getName().contains("_ext.")) {
+          leftOut++;
+          continue;
+        }
+        out.putNextEntry(new ZipEntry(entry.getName()));
+        in.getInputStream(entry).transferTo(out);
+        out.closeEntry();
+      }
+    }
+    assertThat(leftOut).as("the fixture left the external buckets out").isPositive();
+
+    final HttpResponse<String> refused = postCommand(
+        new JSONObject().put("command", "restore backup " + databaseName + " " + cutName + " as " + restoredDatabaseName)
+            .put("overwrite", true));
+
+    assertThat(refused.statusCode()).as(refused.body()).isEqualTo(400);
+    assertThat(refused.body()).contains("Invalid backup archive").contains("external bucket(s)").contains("WithExternal_0_ext")
+        .contains(GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.getKey());
+    assertThat(getServer(0).getDatabaseForOperator(restoredDatabaseName).getSchema().existsType("OnlyInTheExistingOne")).isTrue();
+    final File databases = new File(getServer(0).getConfiguration().getValueAsString(GlobalConfiguration.SERVER_DATABASE_DIRECTORY));
+    assertThat(databases.list((dir, name) -> name.contains("restore-"))).as("no partial database is left behind").isEmpty();
   }
 
   private HttpResponse<String> postCommand(final String command) throws Exception {
