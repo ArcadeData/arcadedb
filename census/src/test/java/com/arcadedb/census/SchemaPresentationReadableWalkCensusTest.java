@@ -101,6 +101,8 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("schema/LocalEdgeType#findLightweightEdge",
           "DDL: looks for the lightweight edges an ALTER TYPE ... lightweight = false or unique = true would strand or duplicate (issue #12248)"),
       // MAINTENANCE
+      Map.entry("database/LocalDatabase#getExternalBucketFilesOutsideDatabase",
+          "the drop: collects the files of the external buckets to delete with the database, describes no type (issue #16272)"),
       Map.entry("database/DatabaseComparator#compareTypes", MAINTENANCE),
       Map.entry("database/DatabaseComparatorErrorsReporter#compareTypes", MAINTENANCE),
       Map.entry("database/DocumentValidator#findUnsatisfiableDateRegexps", MAINTENANCE),
