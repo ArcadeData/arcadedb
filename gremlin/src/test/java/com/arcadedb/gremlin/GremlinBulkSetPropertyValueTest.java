@@ -18,6 +18,7 @@
  */
 package com.arcadedb.gremlin;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.FileUtils;
@@ -156,6 +157,8 @@ class GremlinBulkSetPropertyValueTest {
 
   @Test
   void isRefusedWhenATraversalBuildsIt() {
+    // THE LIMIT OF aggregate() FOLLOWS THE HEAP OF THE JVM: ABOVE 2^21, SO THAT THE ONE OF THE PROPERTY VALUE ANSWERS
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 4_000_000L);
     graph.tx().open();
     graph.addVertex("P");
 
