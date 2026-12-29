@@ -37,14 +37,7 @@ import com.arcadedb.query.opencypher.ast.MatchClause;
 import com.arcadedb.query.opencypher.ast.MergeClause;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.PathPattern;
-import com.arcadedb.query.opencypher.ast.OrderByClause;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
-import com.arcadedb.query.opencypher.executor.steps.MatchEdgeByIndexStep;
-import com.arcadedb.query.opencypher.optimizer.CypherOptimizer;
-import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
-import com.arcadedb.schema.EdgeType;
-import com.arcadedb.schema.Property;
-import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.RemoveClause;
@@ -1399,9 +1392,8 @@ final class CypherStepBuilder {
       }
     }
 
-    // ORDER BY (unless a single-type edge range seek already produces rows in exact index order under LIMIT)
-    if (statement.getOrderByClause() != null && currentStep != null
-        && !tryElideOrderByOnEdgeRangeSeek(currentStep, statement, context)) {
+    // ORDER BY
+    if (statement.getOrderByClause() != null && currentStep != null) {
       // Top-K must keep SKIP + LIMIT rows so SKIP can discard from them
       final Integer topKVal = topKRows(statement, functionFactory, context);
 
@@ -1438,66 +1430,6 @@ final class CypherStepBuilder {
     }
 
     return withLastWriteStreaming(currentStep);
-  }
-
-  /**
-   * Elides {@link OrderByStep} when a read-only single-hop query with {@code LIMIT} is driven by a single-type
-   * {@link MatchEdgeByIndexStep} range seek whose ordered index already delivers rows in the requested
-   * {@code ORDER BY r.prop [ASC|DESC]} order (issue #15654).
-   */
-  private boolean tryElideOrderByOnEdgeRangeSeek(final AbstractExecutionStep currentStep, final CypherStatement statement,
-      final CommandContext context) {
-    if (!statement.isReadOnly() || statement.getLimit() == null)
-      return false;
-    final OrderByClause orderBy = statement.getOrderByClause();
-    if (orderBy == null || orderBy.getItems().size() != 1)
-      return false;
-    final ReturnClause returnClause = statement.getReturnClause();
-    if (returnClause != null && (returnClause.isDistinct() || returnClause.hasAggregations()))
-      return false;
-
-    // Walk back through order-preserving single-row steps to find the seed step
-    AbstractExecutionStep step = currentStep;
-    while (step != null && (step instanceof ProjectReturnStep || step instanceof FilterPropertiesStep))
-      step = (AbstractExecutionStep) step.getPrev();
-    if (!(step instanceof MatchEdgeByIndexStep edgeIndexStep) || step.getPrev() != null)
-      return false;
-
-    final EdgeIndexSeedPlanner.TypeSeek rangeSeek = edgeIndexStep.getSingleRangeSeek();
-    final String relVar = edgeIndexStep.getRelationshipVariable();
-    if (rangeSeek == null || relVar == null || relVar.isEmpty())
-      return false;
-
-    final OrderByClause.OrderByItem item = orderBy.getItems().getFirst();
-    Expression orderExpr = item.getExpressionAST();
-    if (orderExpr == null)
-      return false;
-    // Resolve alias if ORDER BY references a RETURN alias (e.g. RETURN r.group_key AS gk ORDER BY gk)
-    if (returnClause != null && orderExpr instanceof VariableExpression varExpr) {
-      for (final ReturnClause.ReturnItem ri : returnClause.getReturnItems()) {
-        if (varExpr.getVariableName().equals(ri.getAlias())) {
-          orderExpr = ri.getExpression();
-          break;
-        }
-      }
-    }
-    if (!(orderExpr instanceof PropertyAccessExpression propAccess)
-        || !relVar.equals(propAccess.getVariableName())
-        || !rangeSeek.propertyNames()[0].equals(propAccess.getPropertyName()))
-      return false;
-
-    final String prop = rangeSeek.propertyNames()[0];
-    if (!(context.getDatabase().getSchema().getTypeOrNull(rangeSeek.edgeType()) instanceof EdgeType edgeType))
-      return false;
-    final Property schemaProperty = edgeType.getPolymorphicPropertyIfExists(prop);
-    if (schemaProperty == null || !CypherOptimizer.INDEX_ORDERED_KEY_TYPES.contains(schemaProperty.getType()))
-      return false;
-    final TypeIndex index = edgeType.getPolymorphicIndexByProperties(prop);
-    if (index == null || SelectExecutionPlanner.keysOrderOtherThanValues(index))
-      return false;
-
-    edgeIndexStep.setRangeOrder(item.isAscending());
-    return true;
   }
 
   /** Whether {@code source} is reached from {@code end} through the steps' previous links. */

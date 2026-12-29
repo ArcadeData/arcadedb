@@ -22,9 +22,12 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
+import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
+import com.arcadedb.query.opencypher.paths.BothPaths;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -37,7 +40,9 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -155,7 +160,7 @@ class CypherEdgeIndexTest {
     @Test
     void parameterizedValuesUseIndexAndReturnCorrectResult() {
       // Parameters are row-independent, so they must drive the same index seek as literals.
-      final java.util.Map<String, Object> params = new java.util.HashMap<>();
+      final java.util.Map<String, Object> params = new HashMap<>();
       params.put("tx", "74529884");
       try (final ResultSet rs = database.query("opencypher",
           "MATCH ()-[t:TRANSFER]->() WHERE t.transactionId=$tx AND t.date=date('2026-02-28') RETURN t", params)) {
@@ -1218,7 +1223,7 @@ class CypherEdgeIndexTest {
       }
 
       // Null bound -> empty
-      final Map<String, Object> nullParams = new java.util.HashMap<>();
+      final Map<String, Object> nullParams = new HashMap<>();
       nullParams.put("lo", null);
       try (final ResultSet rs = database.query("opencypher",
           "MATCH ()-[r:MEMBER]->() WHERE r.group_key > $lo RETURN r", nullParams)) {
@@ -1239,6 +1244,236 @@ class CypherEdgeIndexTest {
           "MATCH ()-[r:MEMBER]->() WHERE r.group_key STARTS WITH 'g1:000' AND r.group_key ENDS WITH '_moved' RETURN count(r) AS c")) {
         assertThat(((Number) rs.next().getProperty("c")).longValue()).isEqualTo(5L);
       }
+    }
+  }
+
+  /**
+   * The range seek of an edge index (issue #15654) against its oracle: SEEN and PLAIN hold the same edges, created in no order of
+   * their keys, and only SEEN has indexes, so every statement must answer alike on both.
+   */
+  @Nested
+  class Issue15654EdgeIndexRangeAnswersAsTheScan {
+    private static final int  EDGES       = 400;
+    /** From here on a DOUBLE holds the even integers only. */
+    private static final long PAST_DOUBLE = 1L << 53;
+
+    private Database database;
+
+    @BeforeEach
+    void setUp() {
+      final DatabaseFactory factory = new DatabaseFactory("./target/databases/issue-15654-edge-index-range-oracle");
+      if (factory.exists())
+        factory.open().drop();
+      database = factory.create();
+      final Schema schema = database.getSchema();
+      schema.createVertexType("P").createProperty("k", Type.INTEGER);
+      schema.buildTypeIndex("P", new String[] { "k" }).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true).create();
+      schema.createVertexType("Q").createProperty("k", Type.INTEGER);
+      for (final String name : List.of("SEEN", "PLAIN")) {
+        final EdgeType type = schema.createEdgeType(name);
+        type.createProperty("n", Type.INTEGER);
+        type.createProperty("s", Type.STRING);
+        type.createProperty("at", Type.DATETIME);
+        type.createProperty("micros", Type.DATETIME_MICROS);
+        type.createProperty("d", Type.DOUBLE);
+        type.createProperty("grp", Type.STRING);
+        type.createProperty("seq", Type.INTEGER);
+        schema.createEdgeType(name + "_SUB").addSuperType(name);
+        schema.createEdgeType(name + "_SUB2").addSuperType(name);
+      }
+      for (final String property : List.of("n", "s", "at", "micros", "d"))
+        schema.buildTypeIndex("SEEN", new String[] { property }).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(false).create();
+      schema.buildTypeIndex("SEEN", new String[] { "seq", "grp" }).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(false).create();
+
+      database.transaction(() -> {
+        final MutableVertex[] vertices = new MutableVertex[50];
+        for (int i = 0; i < vertices.length; i++)
+          vertices[i] = database.newVertex(i % 5 == 0 ? "Q" : "P").set("k", i).save();
+        for (int i = 0; i < EDGES; i++) {
+          // 149 is prime to 400: every key once, in no order
+          final int key = i * 149 % EDGES;
+          final MutableVertex from = vertices[i % vertices.length];
+          final MutableVertex to = vertices[(i * 7 + 1) % vertices.length];
+          final String suffix = i % 4 == 1 ? "_SUB" : i % 4 == 2 ? "_SUB2" : "";
+          for (final String name : List.of("SEEN", "PLAIN")) {
+            final MutableEdge edge = from.newEdge(name + suffix, to);
+            // One edge in 40 has no key
+            if (key % 40 != 0)
+              edge.set("n", key).set("s", String.format("s%04d", key)).set("at", LocalDateTime.of(2026, 1, 1, 0, 0).plusHours(key))
+                  .set("micros", LocalDateTime.of(2026, 1, 1, 0, 0).plusHours(key)).set("d", (double) (PAST_DOUBLE + 2L * key));
+            edge.set("grp", "g" + key % 3).set("seq", key).save();
+          }
+        }
+      });
+    }
+
+    @AfterEach
+    void tearDown() {
+      if (database != null)
+        database.drop();
+    }
+
+    @Test
+    void ordersAsTheSortWhateverTheBoundsAre() {
+      final List<Object[]> cases = List.of(
+          new Object[] { "r.n > $a", 100, null },
+          new Object[] { "r.n >= $a AND r.n < $b", 100, 130 },
+          new Object[] { "$a < r.n AND $b >= r.n", 100.5, 130.5 },
+          new Object[] { "r.n < $a", 50, null },
+          new Object[] { "r.n > $a AND r.n < $b", 130, 100 },
+          new Object[] { "r.n > $a AND r.n > $b", 10, 300L },
+          new Object[] { "r.n < $a AND r.n <= $b", 300.0, 20 },
+          // a bound of another kind than the key
+          new Object[] { "r.n > $a", "100", null },
+          new Object[] { "r.n > $a", true, null },
+          new Object[] { "r.n > $a", Double.NaN, null },
+          new Object[] { "r.n > $a", null, null },
+          new Object[] { "r.s > $a", 5, null },
+          new Object[] { "r.s > $a AND r.s < $b", "s02", "s03" },
+          new Object[] { "r.s > $a AND r.s < $b", "s03", "s02" },
+          new Object[] { "r.s STARTS WITH $a", "s01", null },
+          new Object[] { "r.s STARTS WITH $a", "", null },
+          new Object[] { "r.s STARTS WITH $a AND r.s > $b", "s01", "s0150" },
+          new Object[] { "r.s STARTS WITH $a AND r.s > $b", "", "s0150" },
+          new Object[] { "r.s STARTS WITH $a", 5, null },
+          new Object[] { "r.s STARTS WITH $a", null, null },
+          new Object[] { "r.at > $a", "2026-01-03T00:00:00", null },
+          new Object[] { "r.at > $a AND r.at <= $b", LocalDateTime.of(2026, 1, 3, 0, 0), LocalDateTime.of(2026, 1, 5, 0, 0) },
+          new Object[] { "r.at > $a", "2026-01-03 00:00:00", null },
+          new Object[] { "r.micros > $a", LocalDateTime.of(2026, 1, 3, 0, 0), null },
+          new Object[] { "r.micros > localdatetime('2026-01-03T00:00:00')", null, null },
+          // an integer no DOUBLE key equals: the index cannot tell where the range starts, and the rows are in order all the same
+          new Object[] { "r.d > $a", PAST_DOUBLE + 101, null },
+          new Object[] { "r.d > $a AND r.d < $b", PAST_DOUBLE + 101, (double) (PAST_DOUBLE + 200) },
+          new Object[] { "r.seq > $a", 100, null },
+          new Object[] { "r.seq > $a AND r.grp = $b", 100, "g1" });
+
+      for (final Object[] test : cases) {
+        final String where = (String) test[0];
+        final String property = where.replaceAll("^.*?r\\.(\\w+).*$", "$1");
+        final Map<String, Object> params = new HashMap<>();
+        params.put("a", test[1]);
+        params.put("b", test[2]);
+        for (final String pattern : List.of("(a)-[r:%s]->(b)", "(a)<-[r:%s]-(b)", "(a)-[r:%s]-(b)", "(a:P)-[r:%s]->(b:P)",
+            "(a)-[r:%s]->(b:Q)", "(a)-[r:%s_SUB]->(b)", "(a)-[r:%s_SUB|%1$s_SUB2]->(b)"))
+          for (final String tail : List.of("ORDER BY r." + property + " LIMIT 7", "ORDER BY r." + property + " DESC LIMIT 7",
+              "ORDER BY r." + property + " SKIP 3 LIMIT 7", "ORDER BY r." + property, "ORDER BY r.grp, r.seq LIMIT 9")) {
+            final String query = "MATCH " + pattern + " WHERE " + where + " RETURN r." + property + " AS p " + tail;
+            assertThat(rows(query.formatted("SEEN"), params)).as(query + " " + params).isEqualTo(rows(query.formatted("PLAIN"), params));
+            BothPaths.assertBothPathsAgree(database, query.formatted("SEEN"), params);
+          }
+        final String count = "MATCH (a)-[r:%s]->(b) WHERE " + where + " RETURN count(r) AS p";
+        assertThat(rows(count.formatted("SEEN"), params)).as(count + " " + params).isEqualTo(rows(count.formatted("PLAIN"), params));
+      }
+    }
+
+    @Test
+    void readsTheIndexOrderInPlaceOfTheSortOnlyWhenItIsTheOneAskedFor() {
+      for (final String query : List.of(
+          "MATCH (a)-[r:SEEN]->(b) WHERE r.n > 100 RETURN b ORDER BY r.n LIMIT 5",
+          "MATCH (a)-[r:SEEN]-(b) WHERE r.n > 100 RETURN r.n AS key ORDER BY key DESC LIMIT 5",
+          "MATCH (a:P)-[r:SEEN]->(b:P) WHERE r.n > 100 RETURN b ORDER BY r.n LIMIT 5",
+          "MATCH (a)-[r:SEEN_SUB]->(b) WHERE r.n > 100 RETURN b ORDER BY r.n LIMIT 5",
+          // the first row of each value is kept, in the order they come
+          "MATCH (a)-[r:SEEN]->(b) WHERE r.n > 100 RETURN DISTINCT r.n AS n ORDER BY n LIMIT 5",
+          // the first column of a composite index
+          "MATCH (a)-[r:SEEN]->(b) WHERE r.seq > 100 RETURN b ORDER BY r.seq LIMIT 5"))
+        assertThat(plan(query, Map.of())).as(query).containsPattern("MATCH EDGE BY INDEX").doesNotContain("ORDER BY");
+
+      for (final String query : List.of(
+          "MATCH (a)-[r:SEEN]->(b) WHERE r.n > 100 RETURN b ORDER BY r.n",
+          "MATCH (a)-[r:SEEN]->(b) WHERE r.n > 100 RETURN b ORDER BY r.s LIMIT 5",
+          "MATCH (a)-[r:SEEN]->(b) WHERE r.n > 100 RETURN b ORDER BY r.n, r.s LIMIT 5",
+          // two seeks: each is in order, their rows are not
+          "MATCH (a)-[r:SEEN_SUB|SEEN_SUB2]->(b) WHERE r.n > 100 RETURN b ORDER BY r.n LIMIT 5",
+          // an equality on another index is sought in place of the range
+          "MATCH (a)-[r:SEEN]->(b) WHERE r.n > 100 AND r.s = 's0101' RETURN b ORDER BY r.n LIMIT 5"))
+        assertThat(plan(query, Map.of())).as(query).contains("MATCH EDGE BY INDEX").contains("ORDER BY");
+    }
+
+    @Test
+    void aColumnThatHidesTheRelationshipIsSorted() {
+      final String query = "MATCH (a)-[r:%s]->(b) WHERE r.n > 100 RETURN {n: -r.n} AS r ORDER BY r.n LIMIT 5";
+      assertThat(rows(query.formatted("SEEN"), Map.of(), "r")).isEqualTo(rows(query.formatted("PLAIN"), Map.of(), "r"));
+    }
+
+    @Test
+    void relationshipsCreatedInTheRangeAreNotMatched() {
+      database.transaction(() -> {
+        final long matched = (Long) rows("MATCH (a)-[r:SEEN]->(b) WHERE r.n > 390 RETURN count(r) AS p", Map.of()).getFirst();
+        assertThat(rows("MATCH (a)-[r:SEEN]->(b) WHERE r.n > 390 CREATE (a)-[x:SEEN {n: r.n + 1}]->(b) RETURN count(x) AS p", Map.of()))
+            .containsExactly(matched);
+      });
+    }
+
+    @Test
+    void aRangeWhoseLastKeysAreDeletedEndsThere() {
+      database.transaction(() -> database.command("opencypher", "MATCH (a)-[r:SEEN]->(b) WHERE r.n > 380 DELETE r").close());
+      assertThat(rows("MATCH (a)-[r:SEEN]->(b) WHERE r.n > 375 RETURN r.n AS p", Map.of())).containsExactly(376, 377, 378, 379, 380);
+      assertThat(rows("MATCH (a)-[r:SEEN]->(b) WHERE r.n > 385 RETURN r.n AS p", Map.of())).isEmpty();
+    }
+
+    @Test
+    void aNarrowedStartIsWalked() {
+      final String id = (String) rows("MATCH (a:P {k: 1}) RETURN elementId(a) AS p", Map.of()).getFirst();
+      for (final String where : List.of("elementId(a) = $id", "a.k = 1", "a.k %% 10 = 1")) {
+        final String query = "MATCH (a)-[r:%s]->(b) WHERE " + where + " AND r.n > 0 RETURN r.n AS p ORDER BY r.n LIMIT 5";
+        assertThat(plan(query.formatted("SEEN"), Map.of("id", id))).as(query).doesNotContain("MATCH EDGE BY INDEX");
+        assertThat(rows(query.formatted("SEEN"), Map.of("id", id))).isEqualTo(rows(query.formatted("PLAIN"), Map.of("id", id)));
+      }
+    }
+
+    @Test
+    void aRangeOfMostOfTheTypeGivesWayToAScanOfIt() {
+      for (final String pattern : List.of("(a)-[r:%s]->(b)", "(a:P)-[r:%s]->(b:P)", "(a)-[r:%s_SUB|%1$s_SUB2]->(b)")) {
+        final String query = "MATCH " + pattern + " WHERE r.n > $a RETURN count(r) AS p";
+        for (final int bound : List.of(5, 390, 5)) {
+          final String text = query.formatted("SEEN");
+          assertThat(rows(text, Map.of("a", bound))).as(text).isEqualTo(rows(query.formatted("PLAIN"), Map.of("a", bound)));
+          final String plan = plan("PROFILE " + text, Map.of("a", bound));
+          if (bound == 5)
+            assertThat(plan).as(text).contains("read by a scan of the type");
+          else
+            assertThat(plan).as(text).contains("MATCH EDGE BY INDEX").doesNotContain("read by a scan of the type");
+        }
+      }
+    }
+
+    @Test
+    void aPageReadsItsOwnEntriesOnly() {
+      final String plan = plan("PROFILE MATCH (a)-[r:SEEN]->(b) WHERE r.n > 100 RETURN r.n AS p ORDER BY r.n LIMIT 5", Map.of());
+      assertThat(plan).contains("in key order").containsPattern("PROJECT RETURN p \\(.*, 5 rows\\)").doesNotContain("ORDER BY");
+    }
+
+    @Test
+    void thePageOfTheLastKeysOfAnIndexThatHoldsTheNullOnes() {
+      database.getSchema().getType("PLAIN").createProperty("z", Type.INTEGER);
+      database.getSchema().buildTypeIndex("PLAIN", new String[] { "z" }).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(false)
+          .withNullStrategy(LSMTreeIndexAbstract.NULL_STRATEGY.INDEX).create();
+      database.transaction(() -> database.command("opencypher", "MATCH (a)-[r:PLAIN]->(b) WHERE r.seq < 5 SET r.z = r.seq").close());
+      assertThat(rows("MATCH (a)-[r:PLAIN]->(b) WHERE r.z < 3 RETURN r.z AS p ORDER BY r.z LIMIT 10", Map.of())).containsExactly(0, 1, 2);
+      assertThat(rows("MATCH (a)-[r:PLAIN]->(b) WHERE r.z < 3 RETURN r.z AS p ORDER BY r.z DESC LIMIT 10", Map.of())).containsExactly(2, 1, 0);
+    }
+
+    private String plan(final String query, final Map<String, Object> params) {
+      try (final ResultSet rs = database.query("opencypher", query.startsWith("PROFILE") ? query : "EXPLAIN " + query, params)) {
+        while (rs.hasNext())
+          rs.next();
+        return rs.getExecutionPlan().get().prettyPrint(0, 2);
+      }
+    }
+
+    private List<Object> rows(final String query, final Map<String, Object> params) {
+      return rows(query, params, "p");
+    }
+
+    private List<Object> rows(final String query, final Map<String, Object> params, final String column) {
+      final List<Object> rows = new ArrayList<>();
+      try (final ResultSet rs = database.command("opencypher", query, params)) {
+        while (rs.hasNext())
+          rows.add(rs.next().getProperty(column));
+      }
+      return rows;
     }
   }
 }
