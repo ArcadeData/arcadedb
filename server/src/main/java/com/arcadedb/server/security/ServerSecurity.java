@@ -2944,6 +2944,11 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
 
   /**
    * One document of an import, with the compare-and-set retry of {@link #createUserClusterWide}.
+   * <p>
+   * Every attempt first makes sure this node has applied every committed security change it knows of, asked twice for the reason
+   * {@link #submitCurrentDocument} gives. While a peer of an older version is in the cluster the precondition is withheld, and
+   * then nothing else keeps a node that lags from reverting a change with the whole document it submits. When the node cannot
+   * catch up in time the document is not submitted.
    *
    * @param documentKey the key of a document whose precondition is the one in force here, {@code null} for the groups: see
    *                    {@link #awaitSupersededChange(HAServerPlugin, String, String, String, int)}
@@ -2954,7 +2959,9 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
       final Supplier<BooleanSupplier> change) {
     for (int attempt = 1; ; attempt++) {
       final boolean applied;
+      ha.requireCurrentSecurityDocuments();
       synchronized (this) {
+        ha.requireCurrentSecurityDocuments();
         final BooleanSupplier submit = change.get();
         try {
           applied = submit.getAsBoolean();

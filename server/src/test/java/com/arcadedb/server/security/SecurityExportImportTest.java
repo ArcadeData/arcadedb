@@ -612,6 +612,83 @@ class SecurityExportImportTest {
     assertThat(security.existsUser("alice")).isFalse();
   }
 
+  /** Once without the monitor, so a backlog holds nobody up, and once with it; again when a document lost the race. */
+  @Test
+  void eachDocumentWaitsForTheCommittedChangesBeforeEveryAttempt() {
+    final JSONObject document = documentWithAliceEditorsAndToken();
+    startFreshServer();
+    joinCluster();
+    ha.competing.put("users", () -> security.applyReplicatedUsers(
+        new JSONArray(security.getUsersJsonPayload()).put(user("bob", "bob-password")).toString()));
+    final List<String> calls = new ArrayList<>();
+    ha.onRequire = () -> calls.add(ha.submitted.size() + (Thread.holdsLock(security) ? " inside" : " outside"));
+
+    security.importSecurityClusterWide(document, MERGE, false);
+
+    assertThat(ha.submitted).containsExactly("groups", "users", "users", "API tokens");
+    assertThat(calls).as("the entries submitted so far, and where the wait was").containsExactly("0 outside", "0 inside",
+        "1 outside", "1 inside", "2 outside", "2 inside", "3 outside", "3 inside");
+  }
+
+  @Test
+  void aNodeThatCannotCatchUpSubmitsNothingForThatDocument() {
+    final JSONObject document = documentWithAliceEditorsAndToken();
+    startFreshServer();
+    for (final boolean inside : new boolean[] { false, true }) {
+      joinCluster();
+      final IllegalStateException behind = new IllegalStateException("not caught up");
+      ha.onRequire = () -> {
+        if (ha.submitted.contains("groups") && Thread.holdsLock(security) == inside)
+          throw behind;
+      };
+
+      final SecurityImportIncompleteException failure = catchThrowableOfType(SecurityImportIncompleteException.class,
+          () -> security.importSecurityClusterWide(document, MERGE, false));
+
+      assertLists(failure, List.of("groups"), List.of(), List.of("users", "API tokens"));
+      assertThat(failure).hasCause(behind);
+      assertThat(ha.submitted).containsExactly("groups");
+    }
+  }
+
+  /** In a mixed-version cluster the precondition is withheld, so only an up to date read protects what a lagging node missed. */
+  @Test
+  void aCommittedChangeNotYetAppliedHereSurvivesAMergeWithoutPreconditions() {
+    final JSONObject document = documentWithAliceEditorsAndToken();
+    startFreshServer();
+    joinCluster();
+    ha.ignoringPreconditions = true;
+    final AtomicReference<String> caughtUp = new AtomicReference<>();
+    ha.onRequire = () -> {
+      // Each entry arrives in the last call before its document: the one with the monitor held
+      final String next = List.of("groups", "users", "API tokens").get(ha.submitted.size());
+      if (!Thread.holdsLock(security) || next.equals(caughtUp.getAndSet(next)))
+        return;
+      switch (next) {
+      case "groups" -> {
+        final JSONObject groups = new JSONObject(security.getGroupsJsonPayload());
+        groups.getJSONObject("databases").put(DATABASE,
+            new JSONObject().put("groups", new JSONObject().put("auditors", group())));
+        security.applyReplicatedGroups(groups.toString());
+      }
+      case "users" -> security.applyReplicatedUsers(
+          new JSONArray(security.getUsersJsonPayload()).put(user("bob", "bob-password")).toString());
+      default -> {
+        final JSONObject tokens = new JSONObject(security.getApiTokensJsonPayload());
+        tokens.getJSONArray("tokens").put(token("other-node", 0));
+        security.applyReplicatedApiTokens(tokens.toString());
+      }
+      }
+    };
+
+    security.importSecurityClusterWide(document, MERGE, false);
+
+    assertThat(ha.submitted).as("nothing was refused").containsExactly("groups", "users", "API tokens");
+    assertThat(groupsOf(DATABASE).keySet()).contains("editors", "auditors");
+    assertThat(security.getUsers()).contains("root", "alice", "bob");
+    assertThat(tokenNames()).containsExactlyInAnyOrder("ci", "other-node");
+  }
+
   // ---------------------------------------------------------------------------------------------------------------------- EXPORT
 
   @Test
@@ -774,6 +851,8 @@ class SecurityExportImportTest {
     final         List<String>                  refusing                = new ArrayList<>();
     final         List<Boolean>                 requiredUnderTheMonitor = new ArrayList<>();
     RuntimeException                            notCurrent;
+    Runnable                                    onRequire;
+    boolean                                     ignoringPreconditions;
     boolean                                     awaitedUnderTheMonitor;
 
     private FixtureHAPlugin(final ServerSecurity security) {
@@ -782,7 +861,7 @@ class SecurityExportImportTest {
 
     @Override
     public boolean replicateSecurityGroups(final String document, final String expected) {
-      return submit("groups", () -> applyGroups(document, expected));
+      return submit("groups", () -> applyGroups(document, judged(expected)));
     }
 
     boolean applyGroups(final String document, final String expected) {
@@ -791,12 +870,17 @@ class SecurityExportImportTest {
 
     @Override
     public boolean replicateSecurityUsers(final String document, final String expected) {
-      return submit("users", () -> security.applyReplicatedUsers(document, expected));
+      return submit("users", () -> security.applyReplicatedUsers(document, judged(expected)));
     }
 
     @Override
     public boolean replicateSecurityApiTokens(final String document, final String expected) {
-      return submit("API tokens", () -> security.applyReplicatedApiTokens(document, expected));
+      return submit("API tokens", () -> security.applyReplicatedApiTokens(document, judged(expected)));
+    }
+
+    /** Without a precondition the entry is installed whatever is in force. */
+    private String judged(final String expected) {
+      return ignoringPreconditions ? null : expected;
     }
 
     private boolean submit(final String name, final BooleanSupplier apply) {
@@ -823,6 +907,8 @@ class SecurityExportImportTest {
     public void requireCurrentSecurityDocuments() {
       if (notCurrent != null)
         throw notCurrent;
+      if (onRequire != null)
+        onRequire.run();
       requiredUnderTheMonitor.add(Thread.holdsLock(security));
     }
 
