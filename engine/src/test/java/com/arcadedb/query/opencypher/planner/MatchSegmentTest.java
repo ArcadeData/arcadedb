@@ -267,9 +267,12 @@ class MatchSegmentTest extends TestHelper {
         // what keeps a segment of a statement that only reads on the steps keeps these too
         Arguments.of("UNWIND [1] AS k MATCH (n:A) WHERE n.id > k SET n.x = k", LegacyRoute.RANGE_FROM_THE_INPUT_ROW),//
         Arguments.of("UNWIND [1] AS k MATCH p = (n:A {id: k})-[:R]->(b) SET n.x = k", null),//
-        Arguments.of("UNWIND [1] AS k CALL (k) { CREATE (:B {id: k}) } MATCH (n:A {id: k}) SET n.x = k", LegacyRoute.MATCH_AFTER_WRITE),//
-        Arguments.of("UNWIND [1] AS k CALL merge.node(['B'], {id: k}) YIELD node MATCH (n:A {id: k}) RETURN n", LegacyRoute.MATCH_AFTER_WRITE),//
-        Arguments.of("UNWIND [1] AS k FOREACH (x IN [k] | CREATE (:B {id: x})) WITH k MATCH (n:A {id: k}) RETURN n", LegacyRoute.MATCH_AFTER_WRITE));
+        Arguments.of("UNWIND [1] AS k CALL (k) { CREATE (:B {id: k}) } MATCH (n:A {id: k}) SET n.x = k", null),//
+        Arguments.of("UNWIND [1] AS k CALL (k) { CREATE (:B {id: k}) } IN TRANSACTIONS MATCH (n:A {id: k}) RETURN n", LegacyRoute.MATCH_AFTER_COMMITTED_BATCHES),//
+        Arguments.of("UNWIND [1] AS k CALL (k) { CALL (k) { CREATE (:B {id: k}) } IN TRANSACTIONS } MATCH (n:A {id: k}) RETURN n", LegacyRoute.MATCH_AFTER_COMMITTED_BATCHES),//
+        Arguments.of("UNWIND [1] AS k CALL (k) { MATCH (b:B) RETURN b } IN TRANSACTIONS MATCH (n:A {id: k}) RETURN n", null),//
+        Arguments.of("UNWIND [1] AS k CALL merge.node(['B'], {id: k}) YIELD node MATCH (n:A {id: k}) RETURN n", null),//
+        Arguments.of("UNWIND [1] AS k FOREACH (x IN [k] | CREATE (:B {id: x})) WITH k MATCH (n:A {id: k}) RETURN n", null));
   }
 
   @ParameterizedTest
@@ -279,14 +282,14 @@ class MatchSegmentTest extends TestHelper {
     assertThat(planner(statement, query).segmentRoute(MatchSegment.of(statement).getFirst())).as(query).isEqualTo(route);
   }
 
-  /** A segment reads for each input row what a write before it left for that row: it keeps the steps, and the segment before does not. */
+  /** The write is done for every row where the segment may read what it wrote (#15593). */
   @ParameterizedTest
   @ValueSource(strings = { "CREATE (:B {id: a.id})", "MERGE (:B {id: a.id})", "SET a.x = 1", "REMOVE a.x", "DELETE a", "DETACH DELETE a" })
-  void aSegmentAfterAWriteKeepsTheSteps(final String write) {
+  void aSegmentAfterAWriteIsPlanned(final String write) {
     final String query = "UNWIND [1] AS k MATCH (a:A {id: k}) " + write + " WITH k MATCH (b:B {id: k}) RETURN b";
     final CypherStatement statement = parse(query);
     assertThat(MatchSegment.of(statement).stream().map(planner(statement, query)::segmentRoute).toList()).as(query)
-        .containsExactly(null, LegacyRoute.MATCH_AFTER_WRITE);
+        .containsExactly(null, null);
   }
 
   @Test
@@ -298,6 +301,10 @@ class MatchSegmentTest extends TestHelper {
     assertThat(segment("MATCH (a:A)-[r:R]->(b) WITH *, 1 AS k MATCH (b)-[:S]->(c) RETURN c", 1).boundNames())
         .containsExactlyInAnyOrder("a", "r", "b", "k");
     assertThat(segment("MATCH (a:A) RETURN a", 0).boundNames()).isEmpty();
+    assertThat(segment("MATCH (a:A) CREATE p = (a)-[r:R]->(b:B) MATCH (c) RETURN c", 1).boundNames())
+        .containsExactlyInAnyOrder("a", "p", "r", "b");
+    assertThat(segment("MATCH (a:A) MERGE p = (a)-[r:R]->(b:B) MATCH (c) RETURN c", 1).boundNames())
+        .containsExactlyInAnyOrder("a", "p", "r", "b");
   }
 
   @Test

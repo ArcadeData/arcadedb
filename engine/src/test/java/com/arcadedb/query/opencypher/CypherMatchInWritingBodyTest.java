@@ -177,6 +177,10 @@ class CypherMatchInWritingBodyTest extends TestHelper {
         // In a type the statement creates
         new Pin("UNWIND [1, 2, 3] AS k CALL (k) { MATCH (a:A {id: k}) CREATE (:Fresh {v: k}) RETURN COUNT { MATCH (n:Fresh) WHERE n.v > 0 } AS c } "
             + "RETURN k, c", "1-1", "2-2", "3-3"),
+        // After a write of the body itself
+        new Pin("UNWIND [1, 2] AS k CALL (k) { CREATE (:N {v: k}) WITH k MATCH (n:N) RETURN count(n) AS c } RETURN k, c", "1-1", "2-2"),
+        new Pin("UNWIND [1, 2] AS k CALL (k) { MATCH (t:T {id: k}) SET t.x = 5 WITH k MATCH (u:T {x: 5}) RETURN count(u) AS c } RETURN k, c",
+            "1-1", "2-2"),
         // UNION branches, one of which reads what the other wrote, and bodies in bodies
         new Pin("MATCH (a:A {id: 1}) CALL (a) { MATCH (a)-[:R]->(b) SET b.x = 1 RETURN b.id AS i "
             + "UNION ALL MATCH (a)-[:R]->(b) WHERE b.x = 1 RETURN b.id + 100 AS i } RETURN i", "2", "3", "102", "103"),
@@ -189,14 +193,13 @@ class CypherMatchInWritingBodyTest extends TestHelper {
   }
 
   /**
-   * Bodies the gate keeps on the steps: a MATCH after a write of the body, one whose rows reach a write in a body of it, and a range the
+   * Bodies the gate keeps on the steps: a MATCH whose rows reach a write in a body of it, and a range the
    * row gives on an indexed property.
    */
   static Stream<Pin> onTheSteps() {
     return Stream.of(//
         new Pin("UNWIND [1, 6] AS k MERGE (t:T {id: k}) ON CREATE SET t.x = COUNT { MATCH (o:T) WHERE o.id < k } "
             + "ON MATCH SET t.x = -1 RETURN k, t.x", "1--1", "6-4"),
-        new Pin("UNWIND [1, 2] AS k CALL (k) { CREATE (:N {v: k}) WITH k MATCH (n:N) RETURN count(n) AS c } RETURN k, c", "1-1", "2-2"),
         new Pin("UNWIND [1, 2] AS k CALL (k) { MATCH (a:A) FOREACH (i IN [1] | CREATE (:N {v: k})) RETURN count(*) AS c } RETURN k, c",
             "1-4", "2-4"));
   }

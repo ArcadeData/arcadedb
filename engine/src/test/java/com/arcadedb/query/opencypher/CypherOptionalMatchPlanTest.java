@@ -238,7 +238,6 @@ class CypherOptionalMatchPlanTest extends TestHelper {
   void aShapeTheOptimizerRefusesKeepsTheStatementOnTheSteps() {
     assertThat(explain("MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b:$('B')) RETURN b")).doesNotContain("OPTIMIZED");
     assertThat(explain("MATCH (a:$('A'))-[:R]->(b) OPTIONAL MATCH (b)-[:S]->(c) RETURN a, c")).doesNotContain("OPTIMIZED");
-    assertThat(explain("CREATE (n:N {k: 1}) WITH n OPTIONAL MATCH (n)-[:R]->(b) RETURN n.k, b")).doesNotContain("OPTIMIZED");
     assertThat(explain("MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b) FOREACH (x IN CASE WHEN b IS NULL THEN [1] ELSE [] END | SET a.x = 1)"))
         .doesNotContain("OPTIMIZED");
     // a range the input row bounds is read in the index for each row (#15778)
