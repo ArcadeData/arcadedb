@@ -25,6 +25,7 @@ import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
+import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.exception.UnknownProcedureException;
@@ -901,7 +902,7 @@ public class CallStep extends AbstractExecutionStep {
         return null;
 
       // Execute the function with arguments
-      final Object result = function.execute(args.toArray());
+      final Object result = StatementDeadlineScope.call(function, args.toArray(), context);
       if (result == null)
         return functionResult(null);
 
@@ -924,6 +925,9 @@ public class CallStep extends AbstractExecutionStep {
       // a conflict keeps its type, OPTIONAL or not: Database.transaction(..., retries) retries on it (#9487). So does a refusal of
       // the heap limits (#10160)
       throw refusal;
+    } catch (final TimeoutException | QueryTerminatedException stopped) {
+      // the statement has to stop, OPTIONAL or not: it is not a failure of the function
+      throw stopped;
     } catch (final Exception e) {
       if (callClause.isOptional())
         return null;

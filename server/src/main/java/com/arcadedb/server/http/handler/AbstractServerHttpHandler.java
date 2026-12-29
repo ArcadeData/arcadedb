@@ -99,6 +99,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.net.InetSocketAddress;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
@@ -1025,10 +1026,20 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
                 // thread before it got here whenever one of them was about to (issue #9864), so on the IO thread
                 // neither has to. What is left is the request whose answer changed in between, and mayDial keeps
                 // that one off the network too: a lease that fell due is served as it stands and renewed by the next
-                // request, a token that would now need its issuer is refused as it is when the lookups are
+                // request, a token that would now need its issuer is answered 503 as it is when the lookups are
                 // saturated. The same lookup serves the gRPC endpoint, so both apply one set of lease rules.
                 final boolean mayDial = !exchange.isInIoThread();
-                final HttpAuthSession authSession = clusterResolver.sessionFor(token, true, mayDial);
+                final HttpAuthSession authSession;
+                try {
+                  final InetSocketAddress source = exchange.getSourceAddress();
+                  authSession = clusterResolver.sessionFor(token, true, mayDial,
+                      source != null ? source.getAddress() : null);
+                } catch (final RetryLaterException ex) {
+                  // Not judged rather than invalid: a 401 would make the client discard a token that may be good
+                  exchange.getResponseHeaders().put(RETRY_AFTER_HEADER, String.valueOf(ex.getRetryAfterSeconds()));
+                  sendErrorResponse(exchange, 503, ex.getMessage(), ex, String.valueOf(ex.getRetryAfterSeconds()));
+                  return;
+                }
                 if (authSession == null) {
                   exchange.setStatusCode(401);
                   sendErrorResponse(exchange, 401, "Invalid or expired authentication token", null, null);
@@ -2607,7 +2618,9 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * route is simply not idempotent over HTTP, and says so here rather than pretending with a key that cannot
    * tell two requests apart.
    * <p>
-   * Overridden by {@link PostBatchHandler} and by it alone, verified with
+   * Also {@code false} for the peer capability route, whose answer must be computed for every request.
+   * <p>
+   * Overridden by {@link PostBatchHandler} and by it alone in this module, verified with
    * {@code grep -rn 'bodyReachesIdempotencyKey' server/src/main}: it is the only handler that overrides
    * {@link #parseRequestPayload} to return {@code null} without overriding {@link #idempotencyBodyBytes}
    * ({@code AbstractBinaryHttpHandler} does both, {@code PostTimeSeriesWriteHandler} returns the text).
@@ -2775,8 +2788,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * with the string issue #9554 was filed about, so existing log searches still match.
    */
   static final String INVALID_CLUSTER_TOKEN_MESSAGE =
-      "Invalid cluster token: the caller's cluster token does not match this node's. See this node's log for where its "
-          + "token comes from";
+      "Invalid cluster token: the caller's cluster token does not match this node's, or is not in force. See this node's "
+          + "log for where its token comes from";
 
   /**
    * Whether {@code providedToken} is the shared secret this cluster's members authenticate to each other
@@ -2789,7 +2802,16 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   private boolean isValidClusterToken(final String providedToken) {
     final String clusterToken = HAServerPlugin.effectiveClusterToken(httpServer.getServer());
-    return clusterToken != null && !clusterToken.isBlank() && constantTimeEquals(clusterToken, providedToken);
+    return clusterToken != null && !clusterToken.isBlank() && constantTimeEquals(clusterToken, providedToken)
+        && (answersClusterTokenNotInForce() || HAServerPlugin.isClusterTokenInForce(httpServer.getServer()));
+  }
+
+  /**
+   * Whether this handler answers a peer whose cluster token matches this node's and is not in force (see
+   * {@link HAServerPlugin#isClusterTokenInForce()}). False for every handler but the one the nodes negotiate with.
+   */
+  protected boolean answersClusterTokenNotInForce() {
+    return false;
   }
 
   /**

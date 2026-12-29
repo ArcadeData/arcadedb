@@ -25,6 +25,8 @@ import com.arcadedb.function.FunctionMemberWithCreator;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.polyglot.GraalPolyglotEngine;
 import com.arcadedb.query.polyglot.PolyglotEngineManager;
+import com.arcadedb.query.sql.executor.StatementDeadlineScope;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.security.StoredCodeUser;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
@@ -211,6 +213,9 @@ public abstract class PolyglotFunctionLibraryDefinition<T extends PolyglotFuncti
    * {@link #registerFunction} that runs meanwhile does not wait for them: it publishes a new engine, so a call running
    * on the replaced (retired) engine can run at the same time as the registration and as the new calls, which take the
    * new engine. A call nested in a running call stays on the engine of that call.
+   * <p>
+   * A call made for a statement ends with it, while it waits for the engine as while it runs: when the statement is terminated or its
+   * deadline passes.
    */
   public Object execute(final Callback callback) {
     final EngineHolder active = running.get();
@@ -227,7 +232,8 @@ public abstract class PolyglotFunctionLibraryDefinition<T extends PolyglotFuncti
 
     while (true) {
       final EngineHolder holder = current;
-      holder.lock.lock();
+      if (!holder.lock.tryLock())
+        WorkGuard.forCommandDeadline(StatementDeadlineScope.current()).lock(holder.lock);
       try {
         // A RETIRED ENGINE ONLY FINISHES THE CALLS ALREADY RUNNING ON IT: A NEW CALL TAKES THE CURRENT ONE
         if (!holder.retired) {
@@ -248,8 +254,10 @@ public abstract class PolyglotFunctionLibraryDefinition<T extends PolyglotFuncti
 
   private Object run(final GraalPolyglotEngine engine, final Callback callback) {
     // A function looping in the guest language never returns to the statement's checks: a terminate interrupts it
-    // (issue #9689). It has the permissions of who calls it, and is never the administrator of the server
+    // (issue #9689), and so does the deadline of the statement. It has the permissions of who calls it, and is never the
+    // administrator of the server
     return StoredCodeUser.run(database,
-        () -> engine.runTerminable(RunningQuery.current(), "the function", () -> callback.execute(engine)));
+        () -> engine.runTerminable(RunningQuery.current(), "the function", StatementDeadlineScope.current(),
+            () -> callback.execute(engine)));
   }
 }

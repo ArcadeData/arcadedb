@@ -1147,7 +1147,8 @@ public enum GlobalConfiguration {
       including SELECT/UPDATE/DELETE/MATCH/TRAVERSE and the openCypher algo.* procedures. A per-statement SQL \
       TIMEOUT clause is enforced alongside it and the earlier of the two wins, so a statement may ask for less \
       time than this setting allows but not for more. A Gremlin traversal is checked on every pass of a repeat() loop, \
-      whatever the loop does. The other polyglot scripting \
+      whatever the loop does. The functions of a library and the triggers a statement runs, JavaScript included, share \
+      its deadline. The commands of the other polyglot scripting \
       engines are NOT covered - they have their own arcadedb.polyglotCommand.timeout - and neither is regular \
       expression backtracking, which arcadedb.command.regexTimeout bounds separately. On an HA follower a write \
       forwarded to the leader is waited for this long plus arcadedb.ha.quorumTimeout and \
@@ -1235,7 +1236,9 @@ public enum GlobalConfiguration {
       the body of a function) and the elements of the arrays and objects a user defined JavaScript function answers, the records a MATCH prefetches, the vertices a MATCH while:/maxDepth: walk holds along its current path and the \
       values an aggregate that keeps them holds, like list(), set(), percentile() or the ts.* windows; in OpenCypher also the rows \
       a Cartesian product or a hash join buffers, UNION, collect(), the eager materialization ahead of a write, the rows a CALL that only reads holds ahead of a write, and the rows the \
-      YIELD/WHERE clause of a SHOW command produces, the objects a GraphQL query builds for one row of its answer, and the lists an expression builds, like a list comprehension or a concatenation, from 8192 elements on), and the distinct dimensions a sparse vector search names. If exceeded, the query fails with a CommandExecutionException. Negative number means no limit. \
+      YIELD/WHERE clause of a SHOW command produces, the objects a GraphQL query builds for one row of its answer, and the lists an expression builds, like a list comprehension or a concatenation, from 8192 elements on), the distinct dimensions a sparse vector search names, and in Gremlin the collections the steps build (fold(), group(), groupCount(), \
+      tree(), aggregate(), an element counted once per occurrence in a list), the traversers order(), sample(), barrier(), tail() and the \
+      passes of a repeat() hold, the values dedup() remembers and the results toList(), toSet() and next(n) collect in a script. If exceeded, the query fails with a CommandExecutionException. Negative number means no limit. \
       This setting is intended as a safety measure against excessive resource consumption from a single query (eg. prevent OutOfMemory). \
       When left at the default it auto-scales with the JVM max heap (roughly one element every 2KB of heap, never below 500000), so \
       large-cardinality analytical queries (eg. top-N-by-aggregate over millions of distinct keys) complete out of the box on servers \
@@ -1257,10 +1260,12 @@ public enum GlobalConfiguration {
       database: the rows an ORDER BY sorts, the keys a DISTINCT or a UNION remembers, the groups a GROUP BY keeps, the result \
       of a LET subquery, the records a TRAVERSE has visited and the rows it keeps queued to expand, the records a MATCH prefetches, the record addresses an UPDATE reads ahead \
       of its writes, the cursors a sparse vector search keeps open for the dimensions it names, the values an aggregate like list() or percentile() holds, and in OpenCypher also the values collect() gathers, the rows a Cartesian product or a hash join buffers, the eager \
-      materialization ahead of a write, the rows a CALL that only reads holds ahead of a write and the records a label write (SET n:Label, REMOVE n:Label) replaced until its statement ends, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, the rows and the buckets a TIMESERIES read holds, the rows of a buffered HTTP answer (application/json) and of an MCP answer until it has been sent, the rows, portals and prepared statements a Postgres connection holds and the row it is sending, the temporary ids a gRPC graph batch load keeps until it ends, or the record addresses an index range reads ahead of a write to its key; also the texts and lists an expression or a LET builds, from 64KB on (a single text an expression builds is limited to 100 million characters whatever the budget, and so are the JSON of a value in an HTTP or MCP answer and a list or map in a Postgres answer when the budget is disabled). Every \
+      materialization ahead of a write, the rows a CALL that only reads holds ahead of a write and the records a label write (SET n:Label, REMOVE n:Label) replaced until its statement ends, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, the rows and the buckets a TIMESERIES read holds, the rows of a buffered HTTP answer (application/json) and of an MCP answer until it has been sent, the rows, portals and prepared statements a Postgres connection holds and the row it is sending, the temporary ids a gRPC graph batch load keeps until it ends, the collections and the traversers the steps of a Gremlin traversal hold until it is closed, or the record addresses an index range reads ahead of a write to its key; also the texts and lists an expression or a LET builds, from 64KB on (a single text an expression builds is limited to 100 million characters whatever the budget, and so are the JSON of a value in an HTTP or MCP answer and a list or map in a Postgres answer when the budget is disabled). Every \
       buffer reserves its estimated size from this budget as it grows and gives it \
       back when it is released, so many large queries running together cannot exhaust the heap even when each one stays \
-      below arcadedb.queryMaxHeapElementsAllowedPerOp. A query whose buffers would take the reservations past the budget \
+      below arcadedb.queryMaxHeapElementsAllowedPerOp. When there is no room left, the results that wait for their client to \
+      read on (a Postgres portal, a Bolt stream, a MongoDB cursor) are closed first, the one idle for the longest first, and the \
+      next read of a closed one fails. A query whose buffers would take the reservations past the budget \
       fails with a QueryHeapBudgetExceededException, which is transient: the same query can succeed once the others release \
       what they hold (HTTP answers it with 503). A query that alone needs more than the whole budget fails with a \
       CommandExecutionException instead, since no retry can help it. The first 256KB a query buffers are not reserved, so \
@@ -3041,6 +3046,9 @@ public enum GlobalConfiguration {
       arcadedb.ha.clusterName and the root password (arcadedb.server.rootPassword, or the content of the file at \
       arcadedb.server.rootPasswordPath); the derived token is never stored, so changing either input changes the token \
       at the next start of each node, and nodes holding different tokens refuse each other's requests. \
+      Once every node of the cluster runs a version that checks it, a derived token is accepted only while the \
+      configured root password is the root user's current one: after the root user's password is changed, set an \
+      explicit token on every node and restart them all. \
       SECURITY: set an explicit high-entropy value in production. The derivation uses a fixed public salt, so a weak \
       root password plus a reachable replication HTTP port could let an attacker forge the token and impersonate the \
       root user via forwarded-user authentication. The replication HTTP port must never be exposed to untrusted networks.""",
@@ -3895,12 +3903,13 @@ public enum GlobalConfiguration {
       Read when the server starts. A non-positive value disables the bound. Default is 1000""", Integer.class, 1000),
 
   GRPC_MAX_CONCURRENT_TRANSACTIONS("arcadedb.grpc.maxConcurrentTransactions", SCOPE.SERVER,
-      "Maximum number of gRPC transactions open at the same time. A non-positive value disables the bound. Default is 1000",
+      "Maximum number of gRPC transactions open at the same time, the one an InsertStream or InsertBidirectional call holds "
+          + "counting as one. A non-positive value disables the bound. Default is 1000",
       Integer.class, 1000),
 
   GRPC_MAX_CONCURRENT_TRANSACTIONS_PER_PRINCIPAL("arcadedb.grpc.maxConcurrentTransactionsPerPrincipal", SCOPE.SERVER,
-      "Maximum number of gRPC transactions one user may have open at the same time. A non-positive value disables the bound. "
-          + "Default is 100", Integer.class, 100),
+      "Maximum number of gRPC transactions one user may have open at the same time, the one an InsertStream or "
+          + "InsertBidirectional call holds counting as one. A non-positive value disables the bound. Default is 100", Integer.class, 100),
 
   GRPC_REFLECTION_ENABLED("arcadedb.grpc.reflection.enabled", SCOPE.SERVER,
       "Whether the gRPC server reflection service is exposed. Default is true", Boolean.class, true),
@@ -3920,7 +3929,8 @@ public enum GlobalConfiguration {
       "Compression algorithm used when arcadedb.grpc.compression.force is true. Default is 'gzip'", String.class, "gzip"),
 
   GRPC_TX_MAX_IDLE_MS("arcadedb.grpc.tx.maxIdleMs", SCOPE.SERVER,
-      "Milliseconds a gRPC transaction may sit idle before the reaper rolls it back. Default is 300000 (5 minutes)", Long.class,
+      "Milliseconds a gRPC transaction may sit idle before the reaper rolls it back. An InsertStream or InsertBidirectional call "
+          + "that holds a transaction and receives nothing for that long is ended. Default is 300000 (5 minutes)", Long.class,
       300_000L),
 
   GRPC_TX_MAX_AGE_MS("arcadedb.grpc.tx.maxAgeMs", SCOPE.SERVER,

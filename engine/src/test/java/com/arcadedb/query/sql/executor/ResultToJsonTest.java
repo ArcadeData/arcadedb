@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.sql.executor;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
@@ -28,9 +29,14 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetTime;
 import java.time.ZonedDateTime;
+import java.util.Calendar;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -477,5 +483,177 @@ class ResultToJsonTest extends TestHelper {
     try (final ResultSet rs = database.query("sql", sql)) {
       return (JSONArray) rs.next().getProperty("v");
     }
+  }
+
+  // ---- issue #13129: a DATE and a DATETIME of a projection row are written as a record row writes them
+
+  private static final long DAYS = 20455L; // 2026-01-02
+  private static final long MILLIS = 1767323045678L; // 2026-01-02T03:04:05.678Z
+
+  private JSONObject json(final String sql) {
+    try (final ResultSet rs = database.query("sql", sql)) {
+      return rs.next().toJSON();
+    }
+  }
+
+  private JSONObject jsonWith(final String sql, final Map<String, Object> params) {
+    try (final ResultSet rs = database.query("sql", sql, params)) {
+      return rs.next().toJSON();
+    }
+  }
+
+  @Test
+  void aProjectionRowWritesADateAndADateTimeAsTheRecordRowDoes() {
+    database.command("sql", "CREATE DOCUMENT TYPE T13129");
+    database.command("sql", "CREATE PROPERTY T13129.n LONG");
+    database.command("sql", "CREATE PROPERTY T13129.day DATE");
+    database.command("sql", "CREATE PROPERTY T13129.ts DATETIME");
+    database.command("sql", "CREATE PROPERTY T13129.sec DATETIME_SECOND");
+    database.transaction(() -> database.newDocument("T13129").set("n", 0L).set("day", LocalDate.of(2026, 1, 2))
+        .set("ts", LocalDateTime.of(2026, 1, 2, 3, 4, 5, 678_000_000)).set("sec", LocalDateTime.of(2026, 1, 2, 3, 4, 5)).save());
+
+    final JSONObject record = json("SELECT FROM T13129");
+    assertThat(record.getLong("day")).isEqualTo(DAYS);
+    assertThat(record.getLong("ts")).isEqualTo(MILLIS);
+
+    for (final String sql : List.of("SELECT n, day, ts, sec FROM T13129", "SELECT *, 1 AS one FROM T13129")) {
+      final JSONObject projection = json(sql);
+      assertThat(projection.getLong("day")).as(sql).isEqualTo(record.getLong("day"));
+      assertThat(projection.getLong("ts")).as(sql).isEqualTo(record.getLong("ts"));
+      assertThat(projection.getLong("sec")).as(sql).isEqualTo(record.getLong("sec"));
+    }
+  }
+
+  @Test
+  void aProjectionRowWritesADateAsTheRecordRowDoesForEveryDateImplementation() {
+    final LocalDate[] days = { LocalDate.of(2026, 1, 2), LocalDate.of(1969, 12, 31) };
+    int i = 0;
+    for (final Class<?> impl : List.of(LocalDateTime.class, Date.class, Calendar.class)) {
+      ((DatabaseInternal) database).getSerializer().setDateImplementation(impl);
+      for (final LocalDate day : days) {
+        final String type = "TImpl13129_" + (i++);
+        database.command("sql", "CREATE DOCUMENT TYPE " + type);
+        database.command("sql", "CREATE PROPERTY " + type + ".day DATE");
+        database.command("sql", "CREATE PROPERTY " + type + ".ts DATETIME");
+        database.transaction(() -> database.newDocument(type).set("day", day)
+            .set("ts", LocalDateTime.of(day, LocalTime.of(3, 4, 5))).save());
+
+        final JSONObject record = json("SELECT FROM " + type);
+        assertThat(record.getLong("day")).as(impl + " record").isEqualTo(day.toEpochDay());
+        for (final String sql : List.of("SELECT day, ts FROM " + type, "SELECT *, 1 AS one FROM " + type)) {
+          final JSONObject projection = json(sql);
+          assertThat(projection.get("day")).as(impl + " " + sql).isEqualTo(record.get("day"));
+          assertThat(projection.get("ts")).as(impl + " " + sql).isEqualTo(record.get("ts"));
+        }
+      }
+    }
+  }
+
+  @Test
+  void anOuterProjectionKeepsAComputedAliasUntypedEvenWhenItSharesADateColumnName() {
+    database.command("sql", "CREATE DOCUMENT TYPE T13129n");
+    database.command("sql", "CREATE PROPERTY T13129n.day DATE");
+    database.transaction(() -> database.newDocument("T13129n").set("day", LocalDate.of(2026, 1, 2)).save());
+    final LocalDateTime ts = LocalDateTime.of(2026, 1, 2, 3, 4, 5, 678_000_000);
+
+    final JSONObject inner = jsonWith("SELECT *, :ts AS day FROM T13129n", Map.of("ts", ts));
+    final JSONObject outer = jsonWith("SELECT day FROM (SELECT *, :ts AS day FROM T13129n)", Map.of("ts", ts));
+    assertThat(inner.getLong("day")).isEqualTo(MILLIS);
+    assertThat(outer.getLong("day")).isEqualTo(MILLIS);
+
+    // a genuine DATE column read through an outer projection stays epoch days
+    assertThat(json("SELECT day FROM (SELECT * FROM T13129n)").getLong("day")).isEqualTo(DAYS);
+  }
+
+  @Test
+  void anOuterProjectionKeepsARenamedComputedAliasUntyped() {
+    database.command("sql", "CREATE DOCUMENT TYPE T13129r");
+    database.command("sql", "CREATE PROPERTY T13129r.day DATE");
+    database.transaction(() -> database.newDocument("T13129r").set("day", LocalDate.of(2026, 1, 2)).save());
+    final LocalDateTime ts = LocalDateTime.of(2026, 1, 2, 3, 4, 5, 678_000_000);
+
+    final JSONObject outer = jsonWith("SELECT x AS day FROM (SELECT *, :ts AS x FROM T13129r)", Map.of("ts", ts));
+    assertThat(outer.getLong("day")).isEqualTo(MILLIS);
+  }
+
+  @Test
+  void aDatetimeColumnIsEpochMillisInAProjectionRowWhateverClassHoldsIt() {
+    database.command("sql", "CREATE DOCUMENT TYPE T13129d");
+    database.command("sql", "CREATE PROPERTY T13129d.ts DATETIME");
+    database.transaction(() -> database.newDocument("T13129d").set("ts", LocalDateTime.of(2026, 1, 2, 3, 4, 5, 678_000_000)).save());
+
+    for (final Class<?> held : List.of(Date.class, Calendar.class, LocalDateTime.class, ZonedDateTime.class, Instant.class)) {
+      ((DatabaseInternal) database).getSerializer().setDateTimeImplementation(held);
+      final JSONObject record = json("SELECT FROM T13129d");
+      assertThat(record.getLong("ts")).as(held.getSimpleName()).isEqualTo(MILLIS);
+      assertThat(json("SELECT ts FROM T13129d").get("ts")).as(held.getSimpleName()).isEqualTo(record.get("ts"));
+    }
+  }
+
+  @Test
+  void projectionProvenanceIsComposedAcrossNestedProjections() {
+    ((DatabaseInternal) database).getSerializer().setDateImplementation(LocalDateTime.class);
+    database.command("sql", "CREATE DOCUMENT TYPE T13129c");
+    database.command("sql", "CREATE PROPERTY T13129c.day DATE");
+    database.command("sql", "CREATE PROPERTY T13129c.ts DATETIME");
+    database.transaction(() -> database.newDocument("T13129c").set("day", LocalDate.of(2026, 1, 2))
+        .set("ts", LocalDateTime.of(2026, 1, 2, 3, 4, 5, 678_000_000)).save());
+    final Map<String, Object> params = Map.of("ts", LocalDateTime.of(2026, 1, 2, 3, 4, 5, 678_000_000));
+
+    // a non-element input row keeps the declared DATE of its column
+    assertThat(json("SELECT day FROM (SELECT day FROM T13129c)").getLong("day")).isEqualTo(DAYS);
+    // columns copied by * keep the input row's computed marker
+    assertThat(jsonWith("SELECT *, 1 AS one FROM (SELECT *, :ts AS day FROM T13129c)", params).getLong("day")).isEqualTo(MILLIS);
+    // an alias that has a source column takes that column's type, not the declared type of its own name
+    assertThat(json("SELECT day FROM (SELECT *, ts AS day FROM T13129c)").getLong("day")).isEqualTo(MILLIS);
+  }
+
+  @Test
+  void aProjectionRowWritesMicrosAndNanosDatetimeAsEpochMillisWhileTheRecordRowWritesText() {
+    // Pins today's behaviour (issue #13129): a projection row has no per-precision text form for these two types, so it writes the
+    // epoch milliseconds a DATETIME gets, and the record row keeps JsonSerializer's text. A later change must be deliberate.
+    database.command("sql", "CREATE DOCUMENT TYPE T13129p");
+    database.command("sql", "CREATE PROPERTY T13129p.us DATETIME_MICROS");
+    database.command("sql", "CREATE PROPERTY T13129p.ns DATETIME_NANOS");
+    database.transaction(() -> database.newDocument("T13129p").set("us", LocalDateTime.of(2026, 1, 2, 3, 4, 5, 678_000_000))
+        .set("ns", LocalDateTime.of(2026, 1, 2, 3, 4, 5, 678_000_000)).save());
+
+    final JSONObject record = json("SELECT FROM T13129p");
+    final JSONObject projection = json("SELECT us, ns FROM T13129p");
+    assertThat(projection.get("us")).isNotEqualTo(record.get("us"));
+    assertThat(projection.get("ns")).isNotEqualTo(record.get("ns"));
+  }
+
+  @Test
+  void aProjectionRowWritesADateBeforeTheEpochAsNegativeDays() {
+    database.command("sql", "CREATE DOCUMENT TYPE T13129b");
+    database.command("sql", "CREATE PROPERTY T13129b.day DATE");
+    database.command("sql", "CREATE PROPERTY T13129b.ts DATETIME");
+    database.transaction(() -> database.newDocument("T13129b").set("day", LocalDate.of(1969, 12, 31))
+        .set("ts", LocalDateTime.of(1969, 12, 31, 23, 59, 59, 999_000_000)).save());
+
+    final JSONObject record = json("SELECT FROM T13129b");
+    final JSONObject projection = json("SELECT day, ts FROM T13129b");
+    assertThat(record.getLong("day")).isEqualTo(-1L);
+    assertThat(record.getLong("ts")).isEqualTo(-1L);
+    assertThat(projection.getLong("day")).isEqualTo(-1L);
+    assertThat(projection.getLong("ts")).isEqualTo(-1L);
+  }
+
+  @Test
+  void aProjectionRowWritesADateAndADateTimeInAListOrAMapAsTheRecordRowDoes() {
+    database.command("sql", "CREATE DOCUMENT TYPE T13129c");
+    database.command("sql", "CREATE PROPERTY T13129c.days LIST");
+    database.command("sql", "CREATE PROPERTY T13129c.m MAP");
+    final LocalDate day = LocalDate.of(2026, 1, 2);
+    final LocalDateTime ts = LocalDateTime.of(2026, 1, 2, 3, 4, 5, 678_000_000);
+    database.transaction(() -> database.newDocument("T13129c").set("days", List.of(day, ts)).set("m", Map.of("d", day, "t", ts)).save());
+
+    final JSONObject record = json("SELECT FROM T13129c");
+    final JSONObject projection = json("SELECT days, m FROM T13129c");
+    assertThat(projection.getJSONArray("days").toString()).isEqualTo(record.getJSONArray("days").toString());
+    assertThat(projection.getJSONObject("m").toString()).isEqualTo(record.getJSONObject("m").toString());
+    assertThat(projection.getJSONObject("m").getLong("d")).isEqualTo(record.getJSONObject("m").getLong("d"));
+    assertThat(projection.getJSONObject("m").getLong("t")).isEqualTo(MILLIS);
   }
 }

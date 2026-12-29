@@ -495,6 +495,23 @@ public interface HAServerPlugin extends ServerPlugin {
   }
 
   /**
+   * Whether this node accepts its own cluster token from a peer. False only for a token derived from the configured root
+   * password while that password is not the root user's, once every peer of the cluster applies the same rule. An
+   * explicit token is always in force.
+   */
+  default boolean isClusterTokenInForce() {
+    return true;
+  }
+
+  /** {@link #isClusterTokenInForce()} of {@code server}'s HA plugin, looked up as {@link #effectiveClusterToken} does. */
+  static boolean isClusterTokenInForce(final ArcadeDBServer server) {
+    HAServerPlugin ha = server.getHA();
+    if (ha == null)
+      ha = registeredHAPlugin(server);
+    return ha == null || ha.isClusterTokenInForce();
+  }
+
+  /**
    * Called when a request carrying a cluster token that does not match this node's is refused, so the HA implementation
    * can log, rate-limited, where this node's token came from and why the two may differ (issue #10601). {@code caller}
    * is the remote address, for the log line only. The default does nothing.
@@ -932,11 +949,22 @@ public interface HAServerPlugin extends ServerPlugin {
   }
 
   /**
-   * Tells every other node of the cluster to drop its copy of the authentication session {@code token} (issue
-   * #7424). Best effort and bounded in time: a peer that cannot be reached drops the copy on its own at its next
-   * renewal with the issuer, which no longer holds it.
+   * Revokes the authentication session {@code token} on the node that issued it and tells every other node of the
+   * cluster to drop its copy (issue #7424). Bounded in time. The other copy holders are best effort: a peer that cannot
+   * be reached drops the copy on its own at its next renewal with the issuer. The issuing node has to confirm.
+   *
+   * @return {@code false} when another current member issued the token and did not confirm that it dropped the session
    */
-  default void revokeAuthSession(final String token) {
+  default boolean revokeAuthSession(final String token) {
+    return true;
+  }
+
+  /**
+   * The identity of the node {@code issuerServerName} stands for, so that two spellings of one node share its limit on
+   * lookups in flight.
+   */
+  default String authSessionIssuerKey(final String issuerServerName) {
+    return issuerServerName;
   }
 
   /**

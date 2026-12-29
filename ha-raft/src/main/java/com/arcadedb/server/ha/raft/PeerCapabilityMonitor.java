@@ -129,6 +129,12 @@ final class PeerCapabilityMonitor {
   private void scheduledRound() {
     refreshPeerCapabilities();
     try {
+      ha.reviewClusterToken();
+    } catch (final Exception e) {
+      // Never let the scheduled task die, for the reason refreshPeerCapabilities gives for its own catch
+      LogManager.instance().log(ha, Level.WARNING, "Could not review the cluster token of this node: %s", e.getMessage());
+    }
+    try {
       ha.rerunOwedSecuritySeedIfDue();
     } catch (final Exception e) {
       // Never let the scheduled task die, for the reason refreshPeerCapabilities gives for its own catch

@@ -18,6 +18,7 @@
  */
 package com.arcadedb.gremlin;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
 import org.antlr.v4.runtime.tree.ParseTree;
@@ -173,6 +174,9 @@ final class GremlinStatementAnalyzer {
    */
   static List<Traversal.Admin<?, ?>> traversalsOf(final GraphTraversalSource source, final String query,
       final Map<String, Object> parameters) {
+    GremlinTailLimit.check(source.getGraph() instanceof ArcadeGraph graph && graph.getDatabase() instanceof Database database ? database : null,
+        query, parameters);
+
     RuntimeException failure = null;
     int[] choices = new int[0];
     for (int build = 0; build < MAX_BUILDS; build++) {

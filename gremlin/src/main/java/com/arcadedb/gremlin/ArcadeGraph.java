@@ -109,7 +109,8 @@ public class ArcadeGraph implements Graph, Closeable {
   static {
     // ArcadeTraversalStrategies, NOT A PLAIN CLONE: IT KEEPS THE io() PERMISSION STRATEGY, THE ROW CAP OF THE USER'S
     // resultSetLimit, THE TIME LIMIT OF THE REGULAR EXPRESSIONS AND THE TERMINATE/TIME LIMIT CHECK OF THE LOOPS (WITH THE LIMIT ON
-    // THEIR UNROLLING) OUT OF THE CALLER'S REACH (withoutStrategies() IS A SOURCE INSTRUCTION ANY REQUEST CAN CARRY)
+    // THEIR UNROLLING) AND THE LIMITS ON WHAT THE STEPS HOLD ON THE HEAP OUT OF THE CALLER'S REACH (withoutStrategies() IS A SOURCE
+    // INSTRUCTION ANY REQUEST CAN CARRY)
     TraversalStrategies.GlobalCache.registerStrategies(ArcadeGraph.class,
         new ArcadeTraversalStrategies(TraversalStrategies.GlobalCache.getStrategies(Graph.class))//
             .addStrategies(//
@@ -118,6 +119,7 @@ public class ArcadeGraph implements Graph, Closeable {
                 ArcadeRegexStrategy.instance(),//
                 ArcadeLoopGuardStrategy.instance(),//
                 ArcadeRepeatUnrollLimitStrategy.instance(),//
+                ArcadeHeapLimitStrategy.instance(),//
                 new ArcadeTraversalStrategy())//
     );
   }
