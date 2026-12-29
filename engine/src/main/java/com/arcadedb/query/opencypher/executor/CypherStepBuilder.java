@@ -207,6 +207,26 @@ final class CypherStepBuilder {
   }
 
   /**
+   * Whether a write before the run of MATCH clauses that starts at {@code first} can change what one of them reads, so that it has to
+   * be done for every row before the run starts.
+   */
+  private static boolean runNeedsBarrier(final List<ClauseEntry> clauses, final int first, final CypherEagernessAnalyzer eagerness,
+      final Set<String> boundVariables) {
+    final int last = MatchSegment.lastClauseOf(clauses, first);
+    // A name a clause of the run binds is no read of its own in the next one
+    final Set<String> bound = first == last ? boundVariables : new HashSet<>(boundVariables);
+    for (int i = first; i <= last; i++) {
+      final MatchClause match = clauses.get(i).getTypedClause();
+      if (eagerness.needsBarrier(match) || eagerness.needsBarrierForDeletedReads(match, bound)
+          || eagerness.needsBarrierForCreatedReads(match, bound))
+        return true;
+      if (i < last)
+        bound.addAll(MatchSegment.variablesOf(List.of(match)));
+    }
+    return false;
+  }
+
+  /**
    * Plants a {@link RowAtATimeStep} in front of the next write clause after a write that hands its rows out one at a time, when
    * other steps stand between them: each of those buffers a pull batch, which would run the first write for a whole batch of
    * rows before the next write sees the first of them (issue #13120).
@@ -919,9 +939,9 @@ final class CypherStepBuilder {
         currentSegmentMatchClauses.add(matchClause);
         // A property an earlier clause writes must be fully written before this one reads it (issue #8733), and a DELETE before it
         // must have deleted every row before this one scans what is left (issue #14502), and a CREATE, MERGE or CALL subquery before
-        // it must have created what this one reads for every row (issue #14496)
-        if (currentStep != null && (eagerness.needsBarrier(matchClause) || eagerness.needsBarrierForDeletedReads(matchClause, boundVariables)
-            || eagerness.needsBarrierForCreatedReads(matchClause, boundVariables)))
+        // it must have created what this one reads for every row (issue #14496). Asked for the whole run of MATCH clauses this one
+        // starts: the optimizer runs them as one, in an order of its own (#15593)
+        if (currentStep != null && runNeedsBarrier(clausesInOrder, entryIndex, eagerness, boundVariables))
           currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
         eagerness.observeRead(matchClause);
         eagerness.observeClause(entry, currentStep == singleRowSource, boundVariables);
