@@ -319,8 +319,60 @@ class PositionsOfAnotherRaftLogTest {
     again.appliedIndexes.retryCreatedIndexFile();
     assertThat(again.appliedIndexes.isCreatedIndexFilePending()).isFalse();
     assertThat(Files.readString(createdIndex)).contains("acquired");
-    assertThat(Files.readString(serverDir.resolve(".raft").resolve("applied-index"))).doesNotContain("createdIndex");
     assertThat(newStateMachine().appliedIndexes.createdIndex("acquired")).isEqualTo(20L);
+  }
+
+  @Test
+  void theNewerOfTheTwoCopiesOfTheBoundariesIsRead() throws Exception {
+    final ArcadeStateMachine sm = applyHistory();
+    final Path createdIndex = serverDir.resolve(".raft").resolve("created-index");
+    final Path appliedIndex = serverDir.resolve(".raft").resolve("applied-index");
+    makeUnwritable("created-index");
+    sm.appliedIndexes.recordDatabaseCreated(20L, "first");
+    final String withTheOlderCopy = Files.readString(appliedIndex);
+    assertThat(newStateMachine().appliedIndexes.createdIndex("first")).as("read from the copy").isEqualTo(20L);
+
+    // The file is written again, and the process stops with the older copy still beside the positions
+    FileUtils.deleteRecursively(createdIndex.toFile());
+    sm.appliedIndexes.recordDatabaseCreated(21L, "second");
+    assertThat(sm.appliedIndexes.isCreatedIndexFilePending()).isFalse();
+    Files.writeString(appliedIndex, withTheOlderCopy);
+
+    final ArcadeStateMachine again = newStateMachine();
+    assertThat(again.appliedIndexes.createdIndex(DB)).isEqualTo(SECOND);
+    assertThat(again.appliedIndexes.createdIndex("first")).isEqualTo(20L);
+    assertThat(again.appliedIndexes.createdIndex("second")).isEqualTo(21L);
+  }
+
+  @Test
+  void anAcquiredBoundarySurvivesASecondFormatOnTheSameLog() throws Exception {
+    final ArcadeStateMachine again = acquireThenFormatAgain();
+    assertThat(again.appliedIndexes.createdIndex("acquired")).as("of the discarded log until told otherwise").isNull();
+    apply(again, RaftLogEntryCodec.encodeInstallDatabaseEntry(DB), FIRST, LOG_A);
+
+    assertThat(again.appliedIndexes.createdIndex("acquired")).isEqualTo(20L);
+    final ArcadeStateMachine last = newStateMachine();
+    assertThat(last.appliedIndexes.createdIndex("acquired")).isEqualTo(20L);
+    assertThat(last.appliedIndexes.createdIndex(DB)).isEqualTo(SECOND);
+  }
+
+  @Test
+  void anAcquiredBoundaryHidesNoEntryOfTheLogAfterASecondFormat() throws Exception {
+    final ArcadeStateMachine again = acquireThenFormatAgain();
+    apply(again, RaftLogEntryCodec.encodeDropDatabaseEntry("unrelated"), 1L, LOG_B);
+
+    assertThat(again.appliedIndexes.isOfEarlierIncarnation("acquired", 2L)).as("an entry of the new log").isFalse();
+    assertThat(newStateMachine().appliedIndexes.isOfEarlierIncarnation("acquired", 2L)).isFalse();
+  }
+
+  /** The node acquires a database before the first entry of its log, then loses its Raft storage once more. */
+  private ArcadeStateMachine acquireThenFormatAgain() throws Exception {
+    applyHistory();
+    final ArcadeStateMachine acquiring = newStateMachine();
+    acquiring.appliedIndexes.raftStorageFormatted();
+    acquiring.appliedIndexes.recordDatabaseCreated(20L, "acquired");
+    newStateMachine().appliedIndexes.raftStorageFormatted();
+    return newStateMachine();
   }
 
   @Test
@@ -330,6 +382,7 @@ class PositionsOfAnotherRaftLogTest {
 
     final ArcadeStateMachine restarted = newStateMachine();
     assertThatNoException().isThrownBy(() -> restarted.appliedIndexes.raftStorageFormatted());
+    assertThat(restarted.getBootstrapBaseline(DB).fingerprint()).as("the baseline is loaded").isEqualTo("old");
     restarted.writePersistedAppliedIndexForAllDatabases(5L);
     assertThat(restarted.appliedIndexes.arePositionsOfUnverifiedLog()).isFalse();
     assertThat(restarted.baselines.hasBaselineOfThisLog(DB)).isFalse();

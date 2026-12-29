@@ -54,6 +54,9 @@ final class AppliedIndexFile {
    */
   static final String SCHEMA_SESSION_MARKER_PREFIX = "open-schema-session-";
 
+  /** The key of {@link #createdIndexGeneration} in the created-index file: no database can have a name with a separator. */
+  private static final String CREATED_INDEX_GENERATION = "/generation";
+
   private final ArcadeStateMachine sm;
 
   // Persisted applied-index bookkeeping. One ArcadeStateMachine multiplexes every database onto a
@@ -100,6 +103,10 @@ final class AppliedIndexFile {
   // Whether the last change of createdIndexByDb could not be written (issue #11919): the next applied entry writes it again.
   // Until then the created-index file is stale, and the applied-index file carries the boundaries in its place (issue #16213)
   private volatile boolean createdIndexFilePending = false;
+
+  // Counts the changes of createdIndexByDb (issue #16213). Written with the boundaries wherever they go, it tells which of the
+  // created-index file and the copy in the applied-index file is the newer one, whichever write failed. Under appliedIndexFileLock
+  private          long    createdIndexGeneration  = 0L;
 
   // Which writes of the applied-index file are fsynced (issue #11517), both guarded by appliedIndexFileLock: whether
   // the file on disk carries a quarantine or a read floor (so the write that clears them must be durable too), and
@@ -149,7 +156,14 @@ final class AppliedIndexFile {
       if (file == null || !Files.exists(file) && createdIndexByDb.isEmpty())
         return;
       positionsOfUnverifiedLog = true;
-      createdIndexByDbWhileUnverified.clear();
+      if (!createdIndexByDbWhileUnverified.isEmpty()) {
+        // They are of the log being discarded now, so they hold or fall with the positions: kept as boundaries of whatever log
+        // comes next they would hide its entries. Written with the mark, in one step
+        createdIndexByDb.putAll(createdIndexByDbWhileUnverified);
+        createdIndexByDbWhileUnverified.clear();
+        createdIndexGeneration++;
+        createdIndexFilePending = true;
+      }
       if (!persistAppliedIndexFile(true))
         throw new IOException("Cannot format the Raft storage: could not record in '" + file + "' that the applied positions it "
             + "holds are of the log being discarded, and a later start would take them for positions of the new one. Check that "
@@ -187,6 +201,7 @@ final class AppliedIndexFile {
         if (entryIdentity.equals(firstEntryOfLog)) {
           if (!createdIndexByDbWhileUnverified.isEmpty()) {
             createdIndexByDb.putAll(createdIndexByDbWhileUnverified);
+            createdIndexGeneration++;
             persistCreatedIndexFile();
             createdIndexByDbWhileUnverified.clear();
           }
@@ -220,6 +235,7 @@ final class AppliedIndexFile {
       createdIndexByDb.clear();
       createdIndexByDb.putAll(createdIndexByDbWhileUnverified);
       createdIndexByDbWhileUnverified.clear();
+      createdIndexGeneration++;
       persistCreatedIndexFile();
     }
     positionsOfUnverifiedLog = false;
@@ -388,16 +404,21 @@ final class AppliedIndexFile {
       if (previous != null && previous >= index)
         return;
       createdIndexByDb.put(dbName, index);
-      if (createdIndexFilePending)
-        persistBoundariesBesideThePositions(); // the copy there is read first, so it must not lack this one
+      createdIndexGeneration++;
       persistCreatedIndexFile();
+      // Kept beside the positions at once. Not before any position is recorded: the existence of that file closes the
+      // first-formation gate
+      if (createdIndexFilePending && globalAppliedIndex >= 0)
+        persistAppliedIndexFile(true);
     }
   }
 
   /** Forgets the creation boundary of a dropped database (issue #11919), on disk too. Called under appliedIndexFileLock. */
   private void evictCreatedIndex(final String dbName) {
-    if (createdIndexByDb.remove(dbName) != null)
+    if (createdIndexByDb.remove(dbName) != null) {
+      createdIndexGeneration++;
       persistCreatedIndexFile();
+    }
   }
 
   /** Writes the creation boundaries again after a failed write (issue #11919). */
@@ -443,34 +464,20 @@ final class AppliedIndexFile {
     final Path file = getCreatedIndexFile();
     if (file == null)
       return;
-    final JSONObject json = createdIndexesToJSON(createdIndexByDb);
+    final JSONObject json = createdIndexesToJSON(createdIndexByDb).put(CREATED_INDEX_GENERATION, createdIndexGeneration);
     try {
       Files.createDirectories(file.getParent());
       FileUtils.atomicWriteFile(file.toFile(), json.toString());
-      if (createdIndexFilePending) {
-        createdIndexFilePending = false;
-        persistBoundariesBesideThePositions(); // takes the copy out, or the next start would read it instead of this file
-      }
+      createdIndexFilePending = false; // the next applied entry takes the copy out; until then the generation makes it the older one
     } catch (final Exception e) {
       if (!createdIndexFilePending) {
         LogManager.instance().log(sm, Level.WARNING,
             "Could not write %s: %s. Retried with every applied entry; until it succeeds its content is kept in the applied-index "
                 + "file. If that cannot be written either, a restart that replays the log from before a drop may apply the dropped "
                 + "incarnation's entries to the database created after it", file, e.getMessage());
-        createdIndexFilePending = true;
-        persistBoundariesBesideThePositions();
       }
+      createdIndexFilePending = true;
     }
-  }
-
-  /**
-   * Rewrites the applied-index file after {@link #createdIndexFilePending} changed, or the boundaries did while it is set. Not
-   * while the log is being settled, whose unverified mark must stand until the caller's own write, nor before any position is
-   * recorded: the existence of the file closes the first-formation gate.
-   */
-  private void persistBoundariesBesideThePositions() {
-    if (!positionsOfUnverifiedLog && globalAppliedIndex >= 0)
-      persistAppliedIndexFile(true);
   }
 
   /**
@@ -524,6 +531,7 @@ final class AppliedIndexFile {
       if (file == null)
         return; // server not wired yet: do not latch, retry once the path is resolvable
       removeStrayAppliedIndexTempFiles(file);
+      JSONObject createdIndexCopy = null;
       try {
         if (Files.exists(file)) {
           final String content = Files.readString(file).trim();
@@ -534,10 +542,7 @@ final class AppliedIndexFile {
               firstEntryOfLog = json.getString("firstEntry", null);
               positionsOfUnverifiedLog = json.getBoolean("unverifiedLog", false);
               restoreCreatedIndexes(json.getJSONObject("createdWhileUnverified", new JSONObject()), createdIndexByDbWhileUnverified);
-              // Present, even empty, only while the created-index file is stale: it stands for that file
-              createdIndexFilePending = json.has("createdIndex");
-              if (createdIndexFilePending)
-                restoreCreatedIndexes(json.getJSONObject("createdIndex", new JSONObject()), createdIndexByDb);
+              createdIndexCopy = json.getJSONObject("createdIndex", null);
               final JSONObject perDb = json.getJSONObject("db", new JSONObject());
               for (final String name : perDb.keySet())
                 appliedIndexByDb.put(name, perDb.getLong(name, -1));
@@ -559,8 +564,7 @@ final class AppliedIndexFile {
       } catch (final Exception e) {
         LogManager.instance().log(sm, Level.FINE, "Could not read persisted applied index: %s", e.getMessage());
       } finally {
-        if (!createdIndexFilePending)
-          loadCreatedIndexFile();
+        loadCreatedIndexFile(createdIndexCopy);
         // The path was resolvable and we attempted a read: latch even on a parse failure so a corrupt
         // file is not re-read on every apply (it degrades to -1, re-running the idempotent verification).
         // Deliberate coupling: a corrupt file leaving globalAppliedIndex at -1 also makes
@@ -714,7 +718,7 @@ final class AppliedIndexFile {
       if (!createdIndexByDbWhileUnverified.isEmpty())
         json.put("createdWhileUnverified", createdIndexesToJSON(createdIndexByDbWhileUnverified));
       if (createdIndexFilePending)
-        json.put("createdIndex", createdIndexesToJSON(createdIndexByDb));
+        json.put("createdIndex", createdIndexesToJSON(createdIndexByDb).put(CREATED_INDEX_GENERATION, createdIndexGeneration));
       // The quarantine travels in the SAME atomic write as the applied position it qualifies (issue #7735), so a
       // crash can never leave a file that says "applied up to N" without saying "and database X was skipped on the
       // way". Omitted when nothing is quarantined, which is the overwhelmingly common case, so the file shape an
@@ -869,20 +873,28 @@ final class AppliedIndexFile {
    * under appliedIndexFileLock. A missing, empty or unreadable file records no boundary: nothing is skipped for a database
    * until its next create, as before the file existed.
    */
-  private void loadCreatedIndexFile() {
+  private void loadCreatedIndexFile(final JSONObject copyBesideThePositions) {
     final Path file = getCreatedIndexFile();
     if (file == null)
       return;
     removeStrayAppliedIndexTempFiles(file);
+    JSONObject boundaries = null;
     try {
-      if (!Files.exists(file))
-        return;
-      final String content = Files.readString(file).trim();
-      if (content.isEmpty())
-        return;
-      restoreCreatedIndexes(new JSONObject(content), createdIndexByDb);
+      final String content = Files.exists(file) ? Files.readString(file).trim() : "";
+      if (!content.isEmpty())
+        boundaries = new JSONObject(content);
     } catch (final Exception e) {
       LogManager.instance().log(sm, Level.WARNING, "Could not read %s: %s", file, e.getMessage());
+    }
+    // The copy is there when a write of the file failed. A file with no generation is of a build that kept no copy
+    if (copyBesideThePositions != null && (boundaries == null
+        || copyBesideThePositions.getLong(CREATED_INDEX_GENERATION, 0L) > boundaries.getLong(CREATED_INDEX_GENERATION, 0L))) {
+      boundaries = copyBesideThePositions;
+      createdIndexFilePending = true;
+    }
+    if (boundaries != null) {
+      createdIndexGeneration = boundaries.getLong(CREATED_INDEX_GENERATION, 0L);
+      restoreCreatedIndexes(boundaries, createdIndexByDb);
     }
   }
 
@@ -890,7 +902,7 @@ final class AppliedIndexFile {
     for (final String name : json.keySet()) {
       // A null or negative value records no boundary, the same as a database absent from the file
       final long created = json.getLong(name, -1);
-      if (created >= 0)
+      if (created >= 0 && !CREATED_INDEX_GENERATION.equals(name))
         into.put(name, created);
     }
   }
