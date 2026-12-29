@@ -21,6 +21,7 @@ package com.arcadedb.server.http.handler;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryAdmissionException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
@@ -1999,6 +2000,17 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
   ExecutionResponse forwardBatchToLeader(final HttpServerExchange exchange, final HAServerPlugin ha,
       final String databaseName, final ServerSecurityUser user, final String contentType,
       final CountingInputStream body, final boolean streaming) throws Exception {
+
+    // Every forwarded batch names a user, whatever credential came with it, so there is no relayed one to let through here
+    final String forwardRefusal = ha.getForwardRefusal();
+    if (forwardRefusal != null) {
+      // Refused before a byte of the body was read: the upload is declined, not drained first
+      body.close();
+      return new ExecutionResponse(503, new JSONObject()
+          .put("error", "Cannot forward batch to leader: " + forwardRefusal + ". Nothing was loaded")
+          .put("exception", NeedRetryException.class.getName())
+          .toString());
+    }
 
     // A peer already relayed this load to what it believed was the leader and it landed here, on a node that
     // is not the leader either. Relaying it on would send it round the cycle that wrong address created, one

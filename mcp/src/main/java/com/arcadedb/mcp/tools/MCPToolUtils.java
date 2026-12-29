@@ -35,6 +35,8 @@ import com.arcadedb.mcp.MCPToolArgumentException;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.security.LocalSourceAccess;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
@@ -458,6 +460,11 @@ public class MCPToolUtils {
         // Opened by this server around one tool call: an implicit transaction, where CALL { ... } IN TRANSACTIONS runs (issue #11588)
         final TransactionContext current = ((DatabaseInternal) database).getTransaction();
         current.setImplicit(true);
+        // A principal narrowed by the MCP configuration writes in this very transaction on a replica too: a type its statement needs is
+        // then asked to the leader only once this node has checked that the principal may create it
+        final SecurityDatabaseUser user = LocalSourceAccess.currentUser(database);
+        if (user != null && user.isNarrowed())
+          current.setEndedAsOneBlock(true);
         if (transaction[0] != current) {
           transaction[0] = current;
           commitsBefore[0] = current.getCommitCount();

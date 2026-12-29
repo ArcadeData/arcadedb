@@ -94,6 +94,11 @@ public final class SupportPeerQuery {
     HttpClient httpsClient() throws IOException;
 
     HttpClient plainClient();
+
+    /** Why this server cannot ask a peer in the name of a user, or null when it can: {@link HAServerPlugin#getForwardRefusal()}. */
+    default String forwardRefusal() {
+      return null;
+    }
   }
 
   private final Cluster cluster;
@@ -186,6 +191,9 @@ public final class SupportPeerQuery {
         return failed(peer.name(), "not reachable: " + (peer.refusal() == null ? "no address" : peer.refusal()));
       if (token == null || token.isBlank())
         return failed(peer.name(), "the cluster has no token, so a peer cannot be asked on behalf of a user");
+      final String forwardRefusal = cluster.forwardRefusal();
+      if (forwardRefusal != null)
+        return failed(peer.name(), "a peer cannot be asked on behalf of a user: " + forwardRefusal);
 
       String endpoint = peer.httpAddress();
       boolean https = false;
@@ -300,6 +308,12 @@ public final class SupportPeerQuery {
       @Override
       public HttpClient plainClient() {
         return plain.get();
+      }
+
+      @Override
+      public String forwardRefusal() {
+        final HAServerPlugin ha = server.getHA();
+        return ha == null ? null : ha.getForwardRefusal();
       }
     };
   }
