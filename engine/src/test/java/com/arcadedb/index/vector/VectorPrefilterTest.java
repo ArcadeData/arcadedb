@@ -82,7 +82,7 @@ class VectorPrefilterTest {
       assertThat(seen.add(rid)).as("%s: %s is answered once", claim, rid).isTrue();
       assertThat(expectedDistances).as(claim).containsKey(rid);
       assertThat(distance).as("%s: distance of %s", claim, rid).isCloseTo(expectedDistances.get(rid), ROUNDING);
-      assertThat(distance).as("%s: distance at rank %d", claim, i).isCloseTo(expected.get(i).getSecond(), ROUNDING);
+      assertThat(expectedDistances.get(rid)).as("%s: %s at rank %d", claim, rid, i).isCloseTo(expected.get(i).getSecond(), ROUNDING);
     }
   }
 
