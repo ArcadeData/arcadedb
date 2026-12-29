@@ -1462,6 +1462,10 @@ public class ServerControlPlane {
       local.checkWritesAccepted();
     final LocalDatabase.SettingChange change;
     final GlobalConfiguration setting = GlobalConfiguration.findByKey(storedKey);
+    // The rule ALTER DATABASE applies: a server or JVM setting belongs to the whole process, and a password stored this way
+    // ended up in the database's configuration.json (issue #15541). A key nothing declares is still stored as given
+    if (setting != null)
+      setting.checkSettablePerDatabase(storedKey);
     // A directory the engine creates files in is held to the rule ALTER DATABASE applies, before anything is stored
     if (setting != null && setting.isStorageDirectory())
       setting.checkDatabaseStorageDirectory(

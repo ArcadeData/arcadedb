@@ -5658,6 +5658,20 @@ public enum GlobalConfiguration {
   }
 
   /**
+   * Refuses to set this setting on one database when its scope is not {@link SCOPE#DATABASE}, for the commands that do so
+   * ({@code ALTER DATABASE} and {@code set database setting}). Such a setting belongs to the whole process, and
+   * storing it puts whatever it holds, a password included, in the database's {@code configuration.json} (issue #15541). A
+   * check of the command only: a setting replicated by a peer that accepted it is still applied.
+   *
+   * @param name the setting as the caller spelled it, for the message
+   */
+  public void checkSettablePerDatabase(final String name) {
+    if (scope != SCOPE.DATABASE)
+      throw new IllegalArgumentException("Setting '" + name + "' has " + scope + " scope and cannot be set per database"
+          + (scope == SCOPE.SERVER ? ": use SET SERVER SETTING instead" : ""));
+  }
+
+  /**
    * Whether this setting is a security control: it decides what the server may reach or read on behalf of a query, or
    * where on the host it creates files, so changing it needs the administrative {@code updateSecurity} permission and not
    * merely the per-database {@code updateDatabaseSettings} one that is meant for tuning. Declare any new database-scoped
