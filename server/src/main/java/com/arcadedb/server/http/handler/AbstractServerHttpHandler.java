@@ -176,6 +176,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   private static final AttachmentKey<String> FORWARDED_QUERY_ID = AttachmentKey.create(String.class);
   /** Set for a peer's forward that carries {@link LeaderForwardContext#FORWARDED_NO_DEFAULT_LIMIT_HEADER}. */
   static final AttachmentKey<Boolean>      FORWARDED_NO_DEFAULT_LIMIT = AttachmentKey.create(Boolean.class);
+  /** Set for a peer's forward that carries {@link LeaderForwardContext#FORWARDED_STORED_CODE_HEADER}. */
+  static final AttachmentKey<Boolean>      FORWARDED_STORED_CODE      = AttachmentKey.create(Boolean.class);
   /**
    * Set when the principal of this request was resolved from the forwarded-user header under a valid cluster token, rather than
    * from an {@code Authorization} header (issue #15642). Such a caller has no credential another node could check, so a node that
@@ -256,6 +258,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   private static final byte[]     FORWARD_ORDINAL_KEY_TAG = "forward-ordinal".getBytes(StandardCharsets.US_ASCII);
   // Ends that section: non-zero, so its input can never equal an untagged key's, which always ends in a zero byte.
   private static final byte       FORWARD_ORDINAL_KEY_END = (byte) 0x01;
+  // Ends the idempotency key of a command forwarded for stored code: the digest is hexadecimal, so no other key can be equal to it.
+  private static final String     STORED_CODE_KEY_SUFFIX  = "-stored-code";
   // Per-thread SHA-256 for the idempotency key: reused (reset) each call so the request hot path avoids the
   // JCA provider lookup of MessageDigest.getInstance() per request. SHA-256 is JCA-mandated, so init cannot
   // fail in practice; if it ever did the digest would be unusable, so we fail fast.
@@ -925,6 +929,9 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
         // The HTTP default limit is not for a peer's forward whose caller stated none (issue #15996)
         if (exchange.getRequestHeaders().contains(LeaderForwardContext.FORWARDED_NO_DEFAULT_LIMIT_HEADER))
           exchange.putAttachment(FORWARDED_NO_DEFAULT_LIMIT, Boolean.TRUE);
+        // Stored code runs the command on the peer, so it does here
+        if (exchange.getRequestHeaders().contains(LeaderForwardContext.FORWARDED_STORED_CODE_HEADER))
+          exchange.putAttachment(FORWARDED_STORED_CODE, Boolean.TRUE);
         // Which statement of the peer's this request is, so a terminate there reaches the work here (issue #9689). Under
         // the same gate: from a client it would let a request pass itself off as another node's statement
         final String forwardedQuery = exchange.getRequestHeaders().getFirst(LeaderForwardContext.FORWARDED_QUERY_HEADER);
@@ -1164,6 +1171,9 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
         idempotencyKey = buildIdempotencyKey(rawRequestId, exchange.getRequestMethod().toString(),
             exchange.getRelativePath(), rawDatabaseParameter(exchange), payloadAsString,
             idempotencyBodyBytes(exchange), trustedForwardOrdinal);
+        // The answer to a client and the answer to stored code are not each other's replay: the user is not the same there
+        if (exchange.getAttachment(FORWARDED_STORED_CODE) != null)
+          idempotencyKey += STORED_CODE_KEY_SUFFIX;
 
         // The same id, for a SQL write this request forwards to the leader from deep in the engine, where this
         // exchange is out of reach (issue #8323): the leader then runs that write inside its own cache, which is
