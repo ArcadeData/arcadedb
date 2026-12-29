@@ -6814,16 +6814,19 @@ public class TransactionContext implements Transaction {
   /**
    * Releases the pages pinned since {@code mark} was taken by {@link #beginPinRecording()}, so the next read of them is served from
    * the committed state again, and forgets them. The pages pinned before the mark and the pages this transaction modified are kept.
+   *
+   * @return the number of pages released
    */
-  public void releasePinsSince(final int mark) {
+  public int releasePinsSince(final int mark) {
     if (mark < 0 || pinJournal == null || mark > pinJournal.size())
-      return;
+      return 0;
     final int size = pinJournal.size();
     if (mark < size)
       LogManager.instance().log(this, Level.FINE, "Releasing the %d pages pinned by a read that a commit overlapped", null, size - mark);
     for (int i = size - 1; i >= mark; i--)
       immutablePages.remove(pinJournal.get(i));
     pinJournal.subList(mark, size).clear();
+    return size - mark;
   }
 
   /** Ends the recording {@link #beginPinRecording()} started; the journal is dropped with the last one. */
