@@ -61,6 +61,10 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator implements Relations
   private final Schema                              schema;
   /** The property map of the relationship, which the step tests on each edge it finds (#15593); null for none. */
   private final Map<String, Object>                 relationshipProperties;
+  /** Cursor direction for a single-type range seek (true = ASC, false = DESC); set by CypherOptimizer.orderByIndex. */
+  private boolean                                   rangeAscending = true;
+  /** Whether the range seek produces rows in exact ORDER BY index order, allowing OrderByStep elision. */
+  private boolean                                   indexOrdered   = false;
   /**
    * Whether the last execution read a type in place of its seek, shown by {@link #explain} (issue #13966). A flag rather than the
    * step: the operator lives as long as the cached plan, and must not keep the context and the parameters of a finished execution
@@ -120,11 +124,36 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator implements Relations
     if (ids != null)
       return new MatchEdgeByIdStep(ids, edgeTypes, direction, sourceVariable, relationshipVariable, targetVariable, sourceFilter,
           targetFilter, relationshipProperties, context);
-    final MatchEdgeByIndexStep step = new MatchEdgeByIndexStep(seeks, direction, sourceVariable, relationshipVariable, targetVariable,
-        sourceFilter, targetFilter, relationshipProperties, context);
+    final MatchEdgeByIndexStep step = new MatchEdgeByIndexStep(effectiveSeeks(), direction, sourceVariable, relationshipVariable,
+        targetVariable, sourceFilter, targetFilter, relationshipProperties, context);
     answeredByTypeScan = false;
     step.onTypeScan(() -> answeredByTypeScan = true);
     return step;
+  }
+
+  private List<EdgeIndexSeedPlanner.TypeSeek> effectiveSeeks() {
+    if (rangeAscending || seeks == null || seeks.isEmpty())
+      return seeks;
+    final List<EdgeIndexSeedPlanner.TypeSeek> directed = new ArrayList<>(seeks.size());
+    for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks)
+      directed.add(seek.isRange() ? seek.withAscending(false) : seek);
+    return directed;
+  }
+
+  public EdgeIndexSeedPlanner.TypeSeek getSingleRangeSeek() {
+    if (ids != null || seeks == null || seeks.size() != 1)
+      return null;
+    final EdgeIndexSeedPlanner.TypeSeek seek = seeks.getFirst();
+    return seek.isRange() ? seek : null;
+  }
+
+  public void setIndexOrder(final boolean ascending) {
+    this.rangeAscending = ascending;
+    this.indexOrdered = true;
+  }
+
+  public boolean isIndexOrdered() {
+    return indexOrdered;
   }
 
   @Override
@@ -162,7 +191,7 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator implements Relations
       sb.append(MatchEdgeByIdStep.describe(ids, edgeTypes, direction, sourceVariable, relationshipVariable, targetVariable,
           sourceFilter, targetFilter));
     else {
-      sb.append(MatchEdgeByIndexStep.describe(schema, seeks, direction, sourceVariable, relationshipVariable, targetVariable,
+      sb.append(MatchEdgeByIndexStep.describe(schema, effectiveSeeks(), direction, sourceVariable, relationshipVariable, targetVariable,
           sourceFilter, targetFilter));
       if (answeredByTypeScan)
         sb.append(MatchEdgeByIndexStep.TYPE_SCAN_NOTE);

@@ -47,6 +47,7 @@ import com.arcadedb.query.opencypher.executor.RidTextKeys;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.executor.SchemaIndexes;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
+import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
 import com.arcadedb.query.opencypher.temporal.CypherDate;
 import com.arcadedb.query.opencypher.temporal.CypherDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherLocalDateTime;
@@ -55,6 +56,7 @@ import com.arcadedb.query.opencypher.temporal.CypherTime;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
+import com.arcadedb.query.sql.executor.QueryHelper;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -63,6 +65,7 @@ import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
+import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.utility.ScanPressureReporter;
 
 import java.util.ArrayDeque;
@@ -160,6 +163,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
   private volatile boolean answeredByTypeScan;
   /** Told when an execution reads a type in place of its seek, by the plan operator that reports it; null for none. */
   private Runnable typeScanListener;
+  /** Direction override for a single-type range seek when ORDER BY elision requests DESC order. */
+  private boolean  rangeOrderDescending = false;
 
   // Read-only empty row used to evaluate the (row-independent) key value expressions - literals,
   // parameters and functions such as date('...'). Mirrors MatchNodeStep.EMPTY_RESULT.
@@ -180,7 +185,7 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       final Map<String, Object> relationshipProperties, final CommandContext context) {
     super(context);
     for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks)
-      if (seek.propertyNames().length != seek.keyValues().length)
+      if (!seek.isRange() && seek.propertyNames().length != seek.keyValues().length)
         throw new IllegalArgumentException("One key value per covered index column is required");
     this.seeks = seeks;
     this.direction = direction;
@@ -215,6 +220,12 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       private boolean        widened;
       private List<Object[]> seekKeys  = Collections.emptyList();
       private int            seekIndex = 0;
+      /** Resolved range bounds for a range seek, null for equality/IN seeks. */
+      private NodeIndexRangeScan.KeyBounds activeRange;
+      /** Whether a range seek matches all non-null keys (e.g. STARTS WITH ''). */
+      private boolean        activeRangeAllNonNull;
+      /** Whether the current range seek cursor still needs to be opened. */
+      private boolean        rangePending;
       /** Whether the edges of the type are read in place of the seek, whose keys would outnumber them (issue #13966). */
       private boolean                          scanType;
       /** What the current seek reads from: the cursor of its current key, or the scan of its type. */
@@ -247,6 +258,31 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
           seek = seeks.get(typeIndex);
           index = indexOf(seek);
           keyTypes = index instanceof IndexInternal internal ? internal.getKeyTypes() : null;
+          activeRange = null;
+          activeRangeAllNonNull = false;
+          rangePending = false;
+          if (seek.isRange()) {
+            final RangeResolution resolved = resolveRange(seek, index);
+            seekKeys = Collections.emptyList();
+            seekIndex = 0;
+            seen = null;
+            if (resolved.kind() == RangeResolutionKind.EMPTY) {
+              scanType = false;
+              continue;
+            }
+            if (resolved.kind() == RangeResolutionKind.FALLBACK_SCAN) {
+              scanType = true;
+              answeredByTypeScan = true;
+              if (typeScanListener != null)
+                typeScanListener.run();
+              return true;
+            }
+            scanType = false;
+            activeRange = resolved.bounds();
+            activeRangeAllNonNull = resolved.kind() == RangeResolutionKind.ALL_NON_NULL;
+            rangePending = true;
+            return true;
+          }
           seekKeys = resolveSeekKeys(seek.keyValues(), ridTextKeyTypes(seek, keyTypes), seek.edgeType());
           seekIndex = 0;
           if (seekKeys == null) {
@@ -281,12 +317,18 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
         releaseCursor();
         if (entriesReadFirst)
           return nextReadFirstSeek();
-        // A scan is read to its end, then the next type's seek
-        if (seekIndex >= seekKeys.size() && !nextTypeSeek())
+        // A scan or range is read to its end, then the next type's seek
+        if (!rangePending && seekIndex >= seekKeys.size() && !nextTypeSeek())
           return false;
         if (scanType) {
           source = scanOf(seek);
           scanType = false;
+          return true;
+        }
+        if (rangePending) {
+          rangePending = false;
+          cursor = openRangeCursor(guardable(), activeRange, activeRangeAllNonNull, isEffectiveAscending(seek));
+          source = cursor;
           return true;
         }
 
@@ -324,6 +366,13 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
               continue;
             }
             final TypeIndex guardable = guardable();
+            if (rangePending) {
+              rangePending = false;
+              final IndexCursor rangeCursor = openRangeCursor(guardable, activeRange, activeRangeAllNonNull,
+                  isEffectiveAscending(seek));
+              readFirst.add(new ReadFirstSeek(seek, ReadFirstIndexCursor.of(context, "MatchEdgeByIndex", rangeCursor), false));
+              continue;
+            }
             // Whole keys read together are in memory already
             final IndexCursor together = openKeysTogether(guardable);
             readFirst.add(new ReadFirstSeek(seek, together != null ? together : ReadFirstIndexCursor.ofEach(context,
@@ -373,6 +422,34 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
         return guardable != null ?
             guardable.rangeForQuery(true, from, true, to, true) :
             ((RangeIndex) index).range(true, from, true, to, true);
+      }
+
+      private IndexCursor openRangeCursor(final TypeIndex guardable, final NodeIndexRangeScan.KeyBounds bounds,
+          final boolean allNonNull, final boolean ascending) {
+        if (allNonNull) {
+          if (ascending)
+            return guardable != null ? guardable.iteratorForQuery(true, new Object[] { null }, false) :
+                ((RangeIndex) index).iterator(true, new Object[] { null }, false);
+          return guardable != null ? guardable.iteratorForQuery(false) : ((RangeIndex) index).iterator(false);
+        }
+        final Object lower = bounds.lower();
+        final Object upper = bounds.upper();
+        if (!ascending) {
+          final Object[] from = upper != null ? new Object[] { upper } : null;
+          final Object[] to = lower != null ? new Object[] { lower } : null;
+          return guardable != null ?
+              guardable.rangeForQuery(false, from, bounds.upperInclusive(), to, bounds.lowerInclusive()) :
+              ((RangeIndex) index).range(false, from, bounds.upperInclusive(), to, bounds.lowerInclusive());
+        }
+        if (upper == null)
+          return guardable != null ?
+              guardable.iteratorForQuery(true, new Object[] { lower }, bounds.lowerInclusive()) :
+              ((RangeIndex) index).iterator(true, new Object[] { lower }, bounds.lowerInclusive());
+        final Object[] from = lower != null ? new Object[] { lower } : null;
+        final Object[] to = new Object[] { upper };
+        return guardable != null ?
+            guardable.rangeForQuery(true, from, bounds.lowerInclusive(), to, bounds.upperInclusive()) :
+            ((RangeIndex) index).range(true, from, bounds.lowerInclusive(), to, bounds.upperInclusive());
       }
 
       private void fetchMore(final int n) {
@@ -770,6 +847,123 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     this.typeScanListener = listener;
   }
 
+  public EdgeIndexSeedPlanner.TypeSeek getSingleRangeSeek() {
+    if (seeks == null || seeks.size() != 1)
+      return null;
+    final EdgeIndexSeedPlanner.TypeSeek seek = seeks.getFirst();
+    return seek.isRange() ? seek : null;
+  }
+
+  public String getRelationshipVariable() {
+    return relationshipVariable;
+  }
+
+  public void setRangeOrder(final boolean ascending) {
+    this.rangeOrderDescending = !ascending;
+  }
+
+  private boolean isEffectiveAscending(final EdgeIndexSeedPlanner.TypeSeek seek) {
+    return seek.ascending() && !rangeOrderDescending;
+  }
+
+  private enum RangeResolutionKind {
+    BOUNDS, ALL_NON_NULL, EMPTY, FALLBACK_SCAN
+  }
+
+  private record RangeResolution(RangeResolutionKind kind, NodeIndexRangeScan.KeyBounds bounds) {
+    static final RangeResolution EMPTY         = new RangeResolution(RangeResolutionKind.EMPTY, null);
+    static final RangeResolution ALL_NON_NULL  = new RangeResolution(RangeResolutionKind.ALL_NON_NULL, null);
+    static final RangeResolution FALLBACK_SCAN = new RangeResolution(RangeResolutionKind.FALLBACK_SCAN, null);
+  }
+
+  private RangeResolution resolveRange(final EdgeIndexSeedPlanner.TypeSeek seek, final Index index) {
+    if (!(index instanceof TypeIndex typeIndex) || !typeIndex.supportsOrderedIterations())
+      return RangeResolution.FALLBACK_SCAN;
+
+    Object lower = null;
+    boolean lowerInclusive = false;
+    Object upper = null;
+    boolean upperInclusive = false;
+    boolean sawEmptyPrefix = false;
+    boolean sawIncompatible = false;
+
+    for (final EdgeIndexSeedPlanner.RangeBoundExpr bound : seek.rangeBounds()) {
+      final Object value = coerceForIndexKey(evaluator.evaluate(bound.value(), EMPTY_RESULT, context));
+      if (value == null)
+        return RangeResolution.EMPTY;
+      if (!NodeIndexRangeScan.isBoundOfKeyKind(typeIndex, value)) {
+        sawIncompatible = true;
+        continue;
+      }
+      if (bound.prefix()) {
+        if (!(value instanceof String prefix)) {
+          sawIncompatible = true;
+          continue;
+        }
+        if (prefix.isEmpty()) {
+          sawEmptyPrefix = true;
+          continue;
+        }
+        if (isTighterLower(lower, lowerInclusive, prefix, true)) {
+          lower = prefix;
+          lowerInclusive = true;
+        }
+        final String successor = QueryHelper.prefixSuccessor(prefix);
+        if (successor != null && isTighterUpper(upper, upperInclusive, successor, false)) {
+          upper = successor;
+          upperInclusive = false;
+        }
+      } else if (bound.lower()) {
+        if (isTighterLower(lower, lowerInclusive, value, bound.inclusive())) {
+          lower = value;
+          lowerInclusive = bound.inclusive();
+        }
+      } else {
+        if (isTighterUpper(upper, upperInclusive, value, bound.inclusive())) {
+          upper = value;
+          upperInclusive = bound.inclusive();
+        }
+      }
+    }
+
+    if (lower == null && upper == null) {
+      if (sawEmptyPrefix && !sawIncompatible)
+        return RangeResolution.ALL_NON_NULL;
+      return RangeResolution.FALLBACK_SCAN;
+    }
+
+    final NodeIndexRangeScan.KeyBounds bounds = NodeIndexRangeScan.keyBounds(typeIndex, lower, lowerInclusive, upper, upperInclusive);
+    if (bounds == null)
+      return RangeResolution.EMPTY;
+    if (bounds.lower() == null && bounds.upper() == null)
+      return RangeResolution.FALLBACK_SCAN;
+    return new RangeResolution(RangeResolutionKind.BOUNDS, bounds);
+  }
+
+  private static boolean isTighterLower(final Object current, final boolean currentInclusive, final Object candidate,
+      final boolean candidateInclusive) {
+    if (current == null)
+      return true;
+    try {
+      final int cmp = BinaryComparator.compareTo(candidate, current);
+      return cmp > 0 || (cmp == 0 && !candidateInclusive && currentInclusive);
+    } catch (final RuntimeException e) {
+      return false;
+    }
+  }
+
+  private static boolean isTighterUpper(final Object current, final boolean currentInclusive, final Object candidate,
+      final boolean candidateInclusive) {
+    if (current == null)
+      return true;
+    try {
+      final int cmp = BinaryComparator.compareTo(candidate, current);
+      return cmp < 0 || (cmp == 0 && !candidateInclusive && currentInclusive);
+    } catch (final RuntimeException e) {
+      return false;
+    }
+  }
+
   private static void addValue(final Set<Object> values, final Object value) {
     if (value != null)
       values.add(value);
@@ -799,7 +993,14 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
    * with the cost-based plan's {@code EdgeIndexSeek}, which runs this step.
    */
   public String describe(final Schema schema) {
-    return describe(schema, seeks, direction, sourceVariable, relationshipVariable, targetVariable, sourceFilter, targetFilter);
+    final List<EdgeIndexSeedPlanner.TypeSeek> effectiveSeeks;
+    if (rangeOrderDescending && seeks != null && !seeks.isEmpty()) {
+      effectiveSeeks = new ArrayList<>(seeks.size());
+      for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks)
+        effectiveSeeks.add(seek.isRange() ? seek.withAscending(false) : seek);
+    } else
+      effectiveSeeks = seeks;
+    return describe(schema, effectiveSeeks, direction, sourceVariable, relationshipVariable, targetVariable, sourceFilter, targetFilter);
   }
 
   /** The description of a seek with these parts, for an operator that has no step at hand to ask. */
@@ -826,23 +1027,45 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       final List<String> wholeKey = SchemaIndexes.findPropertyNames(schema, seek.indexName());
       final List<String> indexKey = wholeKey != null ? wholeKey : List.of(seek.propertyNames());
       builder.append(" [index: ").append(seek.indexName()).append(" on ").append(String.join(",", indexKey)).append("]");
-      builder.append(" [key: ");
-      for (int i = 0; i < seek.propertyNames().length; i++) {
-        if (i > 0)
-          builder.append(", ");
-        builder.append(seek.propertyNames()[i]);
-        if (seek.keyValues()[i] instanceof InListValues inList) {
-          builder.append(" IN [");
-          for (int j = 0; j < inList.getValues().size(); j++) {
-            if (j > 0)
-              builder.append(", ");
-            builder.append(inList.getValues().get(j).getText());
-          }
-          builder.append("]");
-        } else
-          builder.append(" = ").append(((Expression) seek.keyValues()[i]).getText());
+      if (seek.isRange()) {
+        builder.append(" [range: ");
+        final String prop = seek.propertyNames()[0];
+        final List<EdgeIndexSeedPlanner.RangeBoundExpr> rangeBounds = seek.rangeBounds();
+        for (int i = 0; i < rangeBounds.size(); i++) {
+          if (i > 0)
+            builder.append(" AND ");
+          final EdgeIndexSeedPlanner.RangeBoundExpr b = rangeBounds.get(i);
+          builder.append(prop);
+          if (b.prefix())
+            builder.append(" STARTS WITH ");
+          else if (b.lower())
+            builder.append(b.inclusive() ? " >= " : " > ");
+          else
+            builder.append(b.inclusive() ? " <= " : " < ");
+          builder.append(b.value().getText());
+        }
+        if (!seek.ascending())
+          builder.append(" DESC");
+        builder.append("]");
+      } else {
+        builder.append(" [key: ");
+        for (int i = 0; i < seek.propertyNames().length; i++) {
+          if (i > 0)
+            builder.append(", ");
+          builder.append(seek.propertyNames()[i]);
+          if (seek.keyValues()[i] instanceof InListValues inList) {
+            builder.append(" IN [");
+            for (int j = 0; j < inList.getValues().size(); j++) {
+              if (j > 0)
+                builder.append(", ");
+              builder.append(inList.getValues().get(j).getText());
+            }
+            builder.append("]");
+          } else
+            builder.append(" = ").append(((Expression) seek.keyValues()[i]).getText());
+        }
+        builder.append("]");
       }
-      builder.append("]");
     }
     return builder.toString();
   }

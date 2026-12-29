@@ -1016,6 +1016,28 @@ public class CypherOptimizer {
    */
   private PhysicalOperator orderByIndex(final LogicalPlan logicalPlan, final PhysicalOperator rootOperator,
       final PhysicalOperator anchorOperator, final OrderedProjection projection) {
+    if (anchorOperator instanceof EdgeIndexSeek edgeSeek) {
+      final EdgeIndexSeedPlanner.TypeSeek rangeSeek = edgeSeek.getSingleRangeSeek();
+      final String relVar = edgeSeek.getRelationshipVariable();
+      if (rangeSeek == null || relVar == null || !preservesInputOrder(rootOperator, anchorOperator))
+        return null;
+      final List<String> orderedProperties = new ArrayList<>();
+      final Boolean ascending = orderedPropertiesOf(relVar, orderedProperties, projection);
+      if (ascending == null || orderedProperties.size() != 1 || !orderedProperties.getFirst().equals(rangeSeek.propertyNames()[0]))
+        return null;
+      if (!(database.getSchema().getTypeOrNull(rangeSeek.edgeType()) instanceof EdgeType edgeType))
+        return null;
+      final String prop = orderedProperties.getFirst();
+      final Property schemaProperty = edgeType.getPolymorphicPropertyIfExists(prop);
+      if (schemaProperty == null || !INDEX_ORDERED_KEY_TYPES.contains(schemaProperty.getType()))
+        return null;
+      final TypeIndex scanIndex = edgeType.getPolymorphicIndexByProperties(prop);
+      if (scanIndex == null || SelectExecutionPlanner.keysOrderOtherThanValues(scanIndex))
+        return null;
+      edgeSeek.setIndexOrder(ascending);
+      return rootOperator;
+    }
+
     final String variable;
     final String label;
     if (anchorOperator instanceof NodeIndexRangeScan rangeScan) {
@@ -1758,12 +1780,15 @@ public class CypherOptimizer {
         continue;
 
       final Map<String, Object> predicates = new LinkedHashMap<>();
+      final Map<String, List<EdgeIndexSeedPlanner.RangeBoundExpr>> rangePredicates = new LinkedHashMap<>();
       if (named)
-        for (final WhereClause where : logicalPlan.getWhereFilters())
+        for (final WhereClause where : logicalPlan.getWhereFilters()) {
           EdgeIndexSeedPlanner.collectWherePredicates(relVar, where.getConditionExpression(), predicates);
+          EdgeIndexSeedPlanner.collectWhereRangePredicates(relVar, where.getConditionExpression(), rangePredicates);
+        }
       EdgeIndexSeedPlanner.collectInlinePredicates(relProperties, predicates);
       final List<EdgeIndexSeedPlanner.TypeSeek> seeks = EdgeIndexSeedPlanner.planSeeks(database.getSchema(), rel.getTypes(),
-          predicates);
+          predicates, rangePredicates);
       if (seeks == null) {
         // No index answers the predicates: a scan of the types does when the property map or the WHERE clause requires a property of
         // the relationship, or when the statement only aggregates properties of it

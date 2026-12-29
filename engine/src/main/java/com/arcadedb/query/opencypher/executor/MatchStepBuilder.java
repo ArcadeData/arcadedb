@@ -973,19 +973,22 @@ final class MatchStepBuilder {
     if (!EdgeIndexSeedPlanner.isRowIndependent(relProperties))
       return null;
 
-    // The row-independent equality and IN-list predicates on the relationship. The WHERE clause belongs to this MATCH, so its
-    // FilterPropertiesStep re-validates above the seed
+    // The row-independent equality, IN-list, and range predicates on the relationship. The WHERE clause belongs to this MATCH,
+    // so its FilterPropertiesStep re-validates above the seed
     final BooleanExpression where = matchClause.hasWhereClause() && matchClause.getWhereClause() != null ?
         matchClause.getWhereClause().getConditionExpression() : null;
     final Map<String, Object> predicates = new LinkedHashMap<>();
-    if (namedEdge)
+    final Map<String, List<EdgeIndexSeedPlanner.RangeBoundExpr>> rangePredicates = new LinkedHashMap<>();
+    if (namedEdge) {
       EdgeIndexSeedPlanner.collectWherePredicates(edgeVar, where, predicates);
+      EdgeIndexSeedPlanner.collectWhereRangePredicates(edgeVar, where, rangePredicates);
+    }
     EdgeIndexSeedPlanner.collectInlinePredicates(relProperties, predicates);
-    if (predicates.isEmpty())
+    if (predicates.isEmpty() && rangePredicates.isEmpty())
       return null;
 
     final List<EdgeIndexSeedPlanner.TypeSeek> seeks = EdgeIndexSeedPlanner.planSeeks(context.getDatabase().getSchema(),
-        rel.getTypes(), predicates);
+        rel.getTypes(), predicates, rangePredicates);
     if (seeks == null)
       return null;
 

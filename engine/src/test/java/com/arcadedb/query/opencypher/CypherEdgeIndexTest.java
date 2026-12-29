@@ -1063,4 +1063,182 @@ class CypherEdgeIndexTest {
       }
     }
   }
+
+  /**
+   * Regression tests for GitHub issue #15654: OpenCypher range predicates ({@code >}, {@code >=}, {@code <}, {@code <=},
+   * {@code STARTS WITH}) on indexed edge properties, including keyset pagination with {@code ORDER BY ... LIMIT}.
+   */
+  @Nested
+  class Issue15654EdgeIndexRangeSeek {
+    private Database database;
+
+    @BeforeEach
+    void setUp() {
+      database = new DatabaseFactory("./target/databases/issue-15654-edge-index-range").create();
+      database.getSchema().createVertexType("V");
+      database.getSchema().getType("V").createProperty("k", Type.STRING);
+      database.getSchema().buildTypeIndex("V", new String[] { "k" }).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true).create();
+
+      final EdgeType member = database.getSchema().createEdgeType("MEMBER");
+      member.createProperty("group_key", Type.STRING);
+      member.createProperty("score", Type.INTEGER);
+      member.createProperty("active", Type.BOOLEAN);
+      database.getSchema().buildTypeIndex("MEMBER", new String[] { "group_key" })
+          .withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true).create();
+      database.getSchema().buildTypeIndex("MEMBER", new String[] { "score" })
+          .withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(false).create();
+
+      database.transaction(() -> {
+        final MutableVertex g1 = database.newVertex("V").set("k", "g1").save();
+        final MutableVertex g2 = database.newVertex("V").set("k", "g2").save();
+        for (int i = 0; i < 300; i++) {
+          final String padded = String.format("%04d", i);
+          final MutableVertex u1 = database.newVertex("V").set("k", "u1_" + padded).save();
+          g1.newEdge("MEMBER", u1)
+              .set("group_key", "g1:" + padded)
+              .set("score", i)
+              .set("active", i % 2 == 0)
+              .save();
+          final MutableVertex u2 = database.newVertex("V").set("k", "u2_" + padded).save();
+          g2.newEdge("MEMBER", u2)
+              .set("group_key", "g2:" + padded)
+              .set("score", 1000 + i)
+              .set("active", true)
+              .save();
+        }
+      });
+    }
+
+    @AfterEach
+    void tearDown() {
+      if (database != null)
+        database.drop();
+    }
+
+    @Test
+    void keysetPaginationUsesEdgeIndexRangeAndElidesSort() {
+      final String query =
+          "MATCH (g)-[r:MEMBER]->(u) WHERE r.group_key > 'g1:' AND r.group_key < 'g1;' RETURN u.k AS k ORDER BY r.group_key LIMIT 51";
+
+      final String plan;
+      final List<String> rows = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", "PROFILE " + query)) {
+        while (rs.hasNext())
+          rows.add(rs.next().getProperty("k"));
+        plan = rs.getExecutionPlan().get().prettyPrint(0, 2);
+      }
+
+      assertThat(plan).contains("MATCH EDGE BY INDEX");
+      assertThat(plan).doesNotContain("MATCH EDGE BY TYPE SCAN");
+      assertThat(plan).doesNotContain("ORDER BY");
+      assertThat(rows).hasSize(51);
+      for (int i = 0; i < 51; i++)
+        assertThat(rows.get(i)).isEqualTo(String.format("u1_%04d", i));
+    }
+
+    @Test
+    void descendingOrderByLimitReadsEdgeIndexInReverseWithoutSort() {
+      final String query =
+          "MATCH (g)-[r:MEMBER]->(u) WHERE r.group_key >= 'g1:0010' AND r.group_key <= 'g1:0025' "
+              + "RETURN r.group_key AS gk ORDER BY r.group_key DESC LIMIT 5";
+
+      final String plan;
+      final List<String> rows = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + query)) {
+        plan = rs.getExecutionPlan().get().prettyPrint(0, 2);
+      }
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        while (rs.hasNext())
+          rows.add(rs.next().getProperty("gk"));
+      }
+
+      assertThat(plan).contains("MATCH EDGE BY INDEX").contains("DESC").doesNotContain("ORDER BY");
+      assertThat(rows).containsExactly("g1:0025", "g1:0024", "g1:0023", "g1:0022", "g1:0021");
+    }
+
+    @Test
+    void labelledEndpointsUseEdgeIndexSeekWithParameterRebinding() {
+      final String query =
+          "MATCH (g:V)-[r:MEMBER]->(u:V) WHERE r.group_key >= $lo AND r.group_key < $hi "
+              + "RETURN r.group_key AS gk ORDER BY r.group_key LIMIT 5";
+
+      final String plan;
+      try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + query, Map.of("lo", "g1:0005", "hi", "g1:0010"))) {
+        plan = rs.getExecutionPlan().get().prettyPrint(0, 2);
+      }
+      assertThat(plan).contains("EdgeIndexSeek").doesNotContain("EdgeTypeScan").doesNotContain("ORDER BY");
+
+      final List<String> page1 = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query, Map.of("lo", "g1:0005", "hi", "g1:0010"))) {
+        while (rs.hasNext())
+          page1.add(rs.next().getProperty("gk"));
+      }
+      assertThat(page1).containsExactly("g1:0005", "g1:0006", "g1:0007", "g1:0008", "g1:0009");
+
+      // Re-execute the cached plan with different bounds
+      final List<String> page2 = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query, Map.of("lo", "g2:0100", "hi", "g2:0103"))) {
+        while (rs.hasNext())
+          page2.add(rs.next().getProperty("gk"));
+      }
+      assertThat(page2).containsExactly("g2:0100", "g2:0101", "g2:0102");
+    }
+
+    @Test
+    void startsWithReversedComparisonsResidualFilterAndNumericBounds() {
+      // STARTS WITH combined with keyset cursor >
+      final List<String> prefixRows = new ArrayList<>();
+      final String prefixQuery =
+          "MATCH ()-[r:MEMBER]->() WHERE r.group_key STARTS WITH 'g1:002' AND r.group_key > 'g1:0027' "
+              + "RETURN r.group_key AS gk ORDER BY r.group_key LIMIT 10";
+      try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + prefixQuery)) {
+        assertThat(rs.getExecutionPlan().get().prettyPrint(0, 2)).contains("MATCH EDGE BY INDEX");
+      }
+      try (final ResultSet rs = database.query("opencypher", prefixQuery)) {
+        while (rs.hasNext())
+          prefixRows.add(rs.next().getProperty("gk"));
+      }
+      assertThat(prefixRows).containsExactly("g1:0028", "g1:0029");
+
+      // Residual filter + reversed numeric bounds + fractional double bounds on INTEGER index
+      final List<Integer> scores = new ArrayList<>();
+      final String numQuery =
+          "MATCH ()-[r:MEMBER]->() WHERE 10.5 < r.score AND r.score < 16.5 AND r.active = true "
+              + "RETURN r.score AS s ORDER BY r.score";
+      try (final ResultSet rs = database.query("opencypher", numQuery)) {
+        while (rs.hasNext())
+          scores.add(((Number) rs.next().getProperty("s")).intValue());
+      }
+      assertThat(scores).containsExactly(12, 14, 16);
+
+      // Impossible integer interval between 11.5 and 11.9 -> empty
+      try (final ResultSet rs = database.query("opencypher",
+          "MATCH ()-[r:MEMBER]->() WHERE r.score > 11.5 AND r.score < 11.9 RETURN r")) {
+        assertThat(rs.hasNext()).isFalse();
+      }
+
+      // Null bound -> empty
+      final Map<String, Object> nullParams = new java.util.HashMap<>();
+      nullParams.put("lo", null);
+      try (final ResultSet rs = database.query("opencypher",
+          "MATCH ()-[r:MEMBER]->() WHERE r.group_key > $lo RETURN r", nullParams)) {
+        assertThat(rs.hasNext()).isFalse();
+      }
+    }
+
+    @Test
+    void writeToIndexedPropertyDuringRangeSeekUpdatesEachEdgeOnce() {
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher",
+            "MATCH ()-[r:MEMBER]->() WHERE r.group_key >= 'g1:0000' AND r.group_key < 'g1:0005' "
+                + "SET r.group_key = r.group_key + '_moved' RETURN count(r) AS c")) {
+          assertThat(((Number) rs.next().getProperty("c")).longValue()).isEqualTo(5L);
+        }
+      });
+      try (final ResultSet rs = database.query("opencypher",
+          "MATCH ()-[r:MEMBER]->() WHERE r.group_key STARTS WITH 'g1:000' AND r.group_key ENDS WITH '_moved' RETURN count(r) AS c")) {
+        assertThat(((Number) rs.next().getProperty("c")).longValue()).isEqualTo(5L);
+      }
+    }
+  }
 }
