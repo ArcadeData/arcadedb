@@ -1080,12 +1080,19 @@ public class HashIndexBucket extends PaginatedComponent {
     return metadataPageMissing;
   }
 
-  /**
-   * Whether the metadata page is there now: every index has at least one key column, so a page that declares none was never written.
-   * The page count is asked first, because reading page 0 of an empty file would invent a zeroed page and cache it.
-   */
+  /** Whether the metadata page is there now, whatever the last load found. */
   boolean isMetadataPageWritten() throws IOException {
-    return (getTotalPages() > 0 || file.getSize() > 0) && metaPage().readByte(META_NUMBER_OF_KEYS) != 0;
+    return hasFirstPage() && declaresKeys(metaPage());
+  }
+
+  /** To ask before reading page 0: the read of an empty file would invent a zeroed page and cache it. */
+  private boolean hasFirstPage() throws IOException {
+    return getTotalPages() > 0 || file.getSize() > 0;
+  }
+
+  /** Every index has at least one key column, so a metadata page that declares none was never written. */
+  private static boolean declaresKeys(final BasePage metaPage) {
+    return metaPage.readByte(META_NUMBER_OF_KEYS) != 0;
   }
 
   /**
@@ -1094,7 +1101,9 @@ public class HashIndexBucket extends PaginatedComponent {
    * total entries) are intentionally NOT cached here: see the note on {@link #metaTailOffset}.
    */
   private void loadMetadata() throws IOException {
-    metadataPageMissing = !isMetadataPageWritten();
+    // Not metaPage(): a load must not build the shared view of the page, which is for the lookups (issue #10820)
+    final BasePage metaPage = hasFirstPage() ? database.getTransaction().getPage(new PageId(database, fileId, 0), pageSize) : null;
+    metadataPageMissing = metaPage == null || !declaresKeys(metaPage);
     if (metadataPageMissing) {
       // The schema of a crashed database is loaded before the WAL replay, which can still write the page: the schema is loaded again
       // then (LocalSchema.hasUnavailableIndexCompletedSinceLoad). Nothing is read from a page that was never written: the null
@@ -1111,8 +1120,6 @@ public class HashIndexBucket extends PaginatedComponent {
               + "be rebuilt (REBUILD INDEX, or DROP and recreate it)", null, getName(), fileId);
       return;
     }
-
-    final BasePage metaPage = database.getTransaction().getPage(new PageId(database, fileId, 0), pageSize);
 
     final int rawNumKeys = metaPage.readByte(META_NUMBER_OF_KEYS) & 0xFF;
 
