@@ -40,9 +40,13 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.IllegalFormatException;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
@@ -404,7 +408,10 @@ public class GrpcAdminServiceIT extends BaseGrpcServerTest {
     private static final String ALICE    = "alice15716";
     private static final String PASSWORD = "alice-password";
 
-    private final List<String> audit = Collections.synchronizedList(new ArrayList<>());
+    /** The audit lines alone, to count them. */
+    private final List<String> audit   = Collections.synchronizedList(new ArrayList<>());
+    /** Every record of every level, with its throwable: what must not hold a secret or a name of the document. */
+    private final List<String> records = Collections.synchronizedList(new ArrayList<>());
     private       Logger       previousLogger;
     private       JSONObject   original;
 
@@ -431,6 +438,9 @@ public class GrpcAdminServiceIT extends BaseGrpcServerTest {
       assertThat(document).contains(ALICE, hash).doesNotContain(PASSWORD);
 
       security().dropUser(ALICE);
+      records.clear();
+      adminStub.exportSecurity(exportRequest(credentials()));
+      audit.removeLast();
 
       final ImportSecurityResponse imported = adminStub.importSecurity(importRequest(credentials(), document, "merge"));
 
@@ -442,7 +452,7 @@ public class GrpcAdminServiceIT extends BaseGrpcServerTest {
       assertThat(audit).hasSize(2);
       assertThat(audit.getFirst()).contains("export completed").contains("'root'").contains("127.0.0.1").contains("users 2");
       assertThat(audit.getLast()).contains("import completed (users 1, ").contains("mode merge").contains("includeRoot false");
-      assertThat(audit).noneMatch(line -> line.contains(hash));
+      assertThat(records).noneMatch(line -> line.contains(hash));
     }
 
     @Test
@@ -475,6 +485,9 @@ public class GrpcAdminServiceIT extends BaseGrpcServerTest {
       assertThat(audit).hasSize(2);
       assertThat(audit.getFirst()).contains("export refused (not root)").contains(ALICE).contains("127.0.0.1");
       assertThat(audit.getLast()).contains("import refused (not root)").contains("mode replace");
+      // The failed call keeps its line, without the description
+      assertThat(records).filteredOn(line -> line.contains("gRPC call failed")).hasSize(2)
+          .allSatisfy(line -> assertThat(line).contains("code=PERMISSION_DENIED").doesNotContain("description", "not authorized"));
     }
 
     @Test
@@ -482,6 +495,10 @@ public class GrpcAdminServiceIT extends BaseGrpcServerTest {
       final String document = security().exportSecurity().toString();
       final JSONObject clearText = security().exportSecurity();
       clearText.getJSONArray("users").put(new JSONObject().put("name", "mallory").put("password", "a-secret-value"));
+      clearText.getJSONObject("groups").getJSONObject("databases")
+          .put("db15716", new JSONObject().put("groups", new JSONObject().put("grp15716", "a-secret-value")));
+      clearText.getJSONObject("apiTokens").getJSONArray("tokens")
+          .put(new JSONObject().put("name", "tok15716").put("token", "a-secret-value"));
       final String before = security().exportSecurity().toString();
 
       final String[][] requests = { //
@@ -493,6 +510,7 @@ public class GrpcAdminServiceIT extends BaseGrpcServerTest {
           { clearText.toString(), "replace" } };
       for (final String[] request : requests) {
         audit.clear();
+        records.clear();
         final StatusRuntimeException refusal = assertRefused(
             () -> adminStub.importSecurity(importRequest(credentials(), request[0], request[1])), Status.Code.INVALID_ARGUMENT);
 
@@ -500,8 +518,13 @@ public class GrpcAdminServiceIT extends BaseGrpcServerTest {
         if (!request[1].startsWith("a-secret-value"))
           assertThat(refusal.getStatus().getDescription()).isNotBlank().doesNotContain("a-secret-value");
         assertThat(audit).hasSize(1);
-        assertThat(audit.getFirst()).contains("import refused (bad request)").doesNotContain("a-secret-value", "forged", "mallory",
-            "\n");
+        assertThat(audit.getFirst()).contains("import refused (bad request)").doesNotContain("\n");
+        // The caller is told which entries are wrong: the log is not
+        if (request[0].contains("mallory"))
+          assertThat(refusal.getStatus().getDescription()).contains("mallory", "db15716", "grp15716", "tok15716");
+        assertThat(records).anyMatch(line -> line.contains("gRPC call failed") && line.contains("code=INVALID_ARGUMENT"))
+            .allSatisfy(line -> assertThat(line).doesNotContain("a-secret-value", "forged", "mallory", "db15716", "grp15716",
+                "tok15716"));
       }
       assertThat(security().exportSecurity().toString()).isEqualTo(before);
     }
@@ -514,6 +537,8 @@ public class GrpcAdminServiceIT extends BaseGrpcServerTest {
       assertThat(usersFile.delete()).isTrue();
       // A directory that is not empty cannot be renamed over, whoever runs the test
       assertThat(new File(usersFile, "blocker").mkdirs()).isTrue();
+      final String hash = security().getUser(ALICE).getPassword();
+      records.clear();
       try {
         final StatusRuntimeException failure = assertRefused(
             () -> adminStub.importSecurity(importRequest(credentials(), document, "merge")), Status.Code.UNAVAILABLE);
@@ -523,6 +548,11 @@ public class GrpcAdminServiceIT extends BaseGrpcServerTest {
             .isEqualTo(SecurityImportIncompleteException.class.getName());
         assertThat(audit).hasSize(1);
         assertThat(audit.getFirst()).contains("import incomplete (applied [groups]").contains("not applied [users, API tokens]");
+        final String reason = failure.getStatus().getDescription().substring(
+            failure.getStatus().getDescription().indexOf("Reason: ") + "Reason: ".length());
+        assertThat(reason).isNotBlank();
+        assertThat(records).filteredOn(line -> line.contains(reason)).as("the reason '%s' is logged once", reason).hasSize(1);
+        assertThat(records).noneMatch(line -> line.contains(hash) || line.contains(ALICE));
       } finally {
         FileUtils.deleteRecursively(usersFile);
       }
@@ -599,21 +629,34 @@ public class GrpcAdminServiceIT extends BaseGrpcServerTest {
       return ImportSecurityRequest.newBuilder().setCredentials(credentials).setDocumentJson(document).setMode(mode).build();
     }
 
-    /** Keeps the audit lines and passes nothing else on. */
+    /** Keeps every record and passes nothing on. */
     private final class AuditLogger implements Logger {
       @Override
       public void log(final Object requester, final Level level, final String message, final Throwable e, final String context,
           final Object a1, final Object a2, final Object a3, final Object a4, final Object a5, final Object a6, final Object a7,
           final Object a8, final Object a9, final Object a10, final Object a11, final Object a12, final Object a13, final Object a14,
           final Object a15, final Object a16, final Object a17) {
-        log(requester, level, message, e, context, new Object[] { a1, a2, a3, a4, a5 });
+        log(requester, level, message, e, context,
+            new Object[] { a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17 });
       }
 
       @Override
       public void log(final Object requester, final Level level, final String message, final Throwable e, final String context,
           final Object... args) {
+        String text;
+        try {
+          text = args == null || args.length == 0 ? message : message.formatted(args);
+        } catch (final IllegalFormatException invalid) {
+          text = message + " " + Arrays.toString(args);
+        }
         if (level == Level.INFO && message.startsWith("Security %s "))
-          audit.add(message.formatted(args));
+          audit.add(text);
+        if (e != null) {
+          final StringWriter trace = new StringWriter();
+          e.printStackTrace(new PrintWriter(trace, true));
+          text = text + "\n" + trace;
+        }
+        records.add(text);
       }
 
       @Override

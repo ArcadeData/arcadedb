@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server.security;
 
+import com.arcadedb.exception.CauseChain;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.server.ErrorConcealment;
 
@@ -45,11 +46,13 @@ public class SecurityImportIncompleteException extends RuntimeException {
 
   /**
    * The failure behind an import as a client and the log may read it, on one line: the class and the message, or only the class
-   * when the message quotes a value of the document, which can be a hash.
+   * when a failure anywhere in the cause chain quotes a value of the document, which can be a hash: a wrapper's message may
+   * repeat it.
    */
   public static String describeCause(final Throwable failure) {
     final String type = failure.getClass().getSimpleName();
-    return failure instanceof JSONException || failure instanceof NumberFormatException || failure.getMessage() == null ? type :
+    return failure.getMessage() == null || CauseChain.contains(failure, JSONException.class)
+        || CauseChain.contains(failure, NumberFormatException.class) ? type :
         type + ": " + ErrorConcealment.singleLine(failure.getMessage());
   }
 

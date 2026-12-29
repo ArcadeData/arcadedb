@@ -919,6 +919,27 @@ class SecurityExportImportTest {
     }
   }
 
+  /** A wrapper made with {@code new X(cause)}, or with the cause's message in its own, carries the quoted value along. */
+  @Test
+  void aWrappedParseFailureIsNamedByItsClassAlone() {
+    final JSONException parse = new JSONException("Invalid JSON object format: a-secret-hash");
+    for (final RuntimeException cause : List.of(new RuntimeException(parse),
+        new IllegalStateException("Cannot save: " + parse.getMessage(), parse),
+        new IllegalStateException("Cannot save: a-secret-hash",
+            new RuntimeException(new NumberFormatException("For input string: \"a-secret-hash\""))))) {
+      assertThat(SecurityImportIncompleteException.describeCause(cause)).isEqualTo(cause.getClass().getSimpleName());
+    }
+  }
+
+  @Test
+  void aCyclicCauseChainIsStillDescribed() {
+    final RuntimeException first = new RuntimeException("first");
+    final RuntimeException second = new RuntimeException("second", first);
+    first.initCause(second);
+
+    assertThat(SecurityImportIncompleteException.describeCause(second)).isEqualTo("RuntimeException: second");
+  }
+
   @Test
   void theReasonOfAnIncompleteImportStaysOnOneLine() {
     final SecurityImportIncompleteException failure = new SecurityImportIncompleteException(List.of(), List.of(), List.of("users"),
