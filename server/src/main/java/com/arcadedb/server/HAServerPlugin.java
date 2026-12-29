@@ -919,11 +919,22 @@ public interface HAServerPlugin extends ServerPlugin {
   }
 
   /**
-   * Tells every other node of the cluster to drop its copy of the authentication session {@code token} (issue
-   * #7424). Best effort and bounded in time: a peer that cannot be reached drops the copy on its own at its next
-   * renewal with the issuer, which no longer holds it.
+   * Revokes the authentication session {@code token} on the node that issued it and tells every other node of the
+   * cluster to drop its copy (issue #7424). Bounded in time. The other copy holders are best effort: a peer that cannot
+   * be reached drops the copy on its own at its next renewal with the issuer. The issuing node has to confirm.
+   *
+   * @return {@code false} when another current member issued the token and did not confirm that it dropped the session
    */
-  default void revokeAuthSession(final String token) {
+  default boolean revokeAuthSession(final String token) {
+    return true;
+  }
+
+  /**
+   * The identity of the node {@code issuerServerName} stands for, so that two spellings of one node share its limit on
+   * lookups in flight.
+   */
+  default String authSessionIssuerKey(final String issuerServerName) {
+    return issuerServerName;
   }
 
   /**

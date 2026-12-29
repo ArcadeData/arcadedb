@@ -22,6 +22,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.server.http.ClusterAuthSessionResolver;
 import com.arcadedb.server.http.HttpAuthSession;
 import com.arcadedb.server.http.HttpAuthSessionManager;
+import com.arcadedb.server.http.RetryLaterException;
 import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.server.security.ServerSecurityException;
@@ -317,6 +318,11 @@ class GrpcAuthInterceptor implements ServerInterceptor {
         }
       }
 
+    } catch (final RetryLaterException e) {
+      // The token could not be verified now: not a refusal, so the client keeps it and retries
+      call.close(Status.UNAVAILABLE.withDescription(e.getMessage()), new Metadata());
+      return new ServerCall.Listener<ReqT>() {
+      };
     } catch (final VirtualMachineError e) {
       throw e;
     } catch (final Exception | Error e) {
