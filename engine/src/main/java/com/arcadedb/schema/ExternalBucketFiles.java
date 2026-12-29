@@ -192,25 +192,21 @@ public final class ExternalBucketFiles {
   static boolean isContested(final File file, final Set<File> recorded) {
     final File found = file.getAbsoluteFile().getParentFile();
     for (final File directory : recorded)
-      if (isSameDirectory(directory, found))
+      if (FileUtils.isSameFile(directory, found))
         return false;
-    for (final File directory : recorded)
+    return mayHold(recorded, componentName(file));
+  }
+
+  /** Whether the file of {@code bucketName} is in one of {@code directories}, or can be, since one of them cannot be looked at. */
+  static boolean mayHold(final Set<File> directories, final String bucketName) {
+    for (final File directory : directories)
       if (directory.list() == null) {
         // ONLY A DIRECTORY KNOWN TO BE GONE, FROM A PLACE THAT IS THERE, HAS NO FILES: ONE THAT CANNOT BE LISTED MAY HAVE THEM
         if (!directory.getParentFile().isDirectory() || !Files.notExists(directory.toPath()))
           return true;
-      } else if (!declaredFiles(directory, Set.of(componentName(file))).isEmpty())
+      } else if (!declaredFiles(directory, Set.of(bucketName)).isEmpty())
         return true;
     return false;
-  }
-
-  /** Also when the paths differ, one through a link for example. */
-  private static boolean isSameDirectory(final File first, final File second) {
-    try {
-      return first.equals(second) || first.isDirectory() && Files.isSameFile(first.toPath(), second.toPath());
-    } catch (final IOException e) {
-      return false;
-    }
   }
 
   private static File renamedDirectoryOf(final File file, final String newName) {

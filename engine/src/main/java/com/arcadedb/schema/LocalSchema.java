@@ -8446,9 +8446,9 @@ public class LocalSchema implements Schema {
       if (loaded instanceof LocalBucket bucket && !ExternalBucketFiles.isInDirectory(bucket.getOSFile(), databasePath)
           && !isExternalBucketDirectoryContested(bucket.getOSFile().getAbsoluteFile().getParentFile()))
         directories.add(bucket.getOSFile().getAbsoluteFile().getParentFile());
-    if (missing) {
+    final Set<File> before = ExternalBucketFiles.recordedDirectories(databaseDirectory);
+    if (missing || before != null && mayHoldBucketsWithNoType(before)) {
       // THE BUCKETS THIS OPEN DID NOT FIND ARE STILL WHERE AN EARLIER ONE FOUND THEM
-      final Set<File> before = ExternalBucketFiles.recordedDirectories(databaseDirectory);
       if (before == null && directories.isEmpty())
         return;
       if (before != null)
@@ -8464,6 +8464,17 @@ public class LocalSchema implements Schema {
           "Cannot record where the external buckets of database '%s' are: their files will be left there when it is replaced or deleted while closed",
           e, database.getName());
     }
+  }
+
+  /** A bucket detached from its type keeps its external one, and no type is left to tell that an open did not find it. */
+  private boolean mayHoldBucketsWithNoType(final Set<File> directories) {
+    for (final Bucket loaded : getBuckets()) {
+      final String externalName = InternalBucketNaming.externalPropertyBucketName(loaded.getName());
+      if (getTypeByBucketId(loaded.getFileId()) == null && !existsBucket(externalName)
+          && ExternalBucketFiles.mayHold(directories, externalName))
+        return true;
+    }
+    return false;
   }
 
   /** The setting can name the directory of another database with the same name by now, with files this one loads as its own. */

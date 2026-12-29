@@ -202,16 +202,8 @@ public class FileManager {
     if (extraScanPath != null && !extraScanPath.isEmpty()) {
       final File extraDir = new File(extraScanPath);
       // COMPARED AS THE SAME DIRECTORY, NOT AS THE SAME PATH: ONE CAN BE RELATIVE AND THE OTHER NOT
-      if (extraDir.exists() && extraDir.canRead() && !isSameDirectory(extraDir, dbDirectory))
+      if (extraDir.exists() && extraDir.canRead() && !FileUtils.isSameFile(extraDir, dbDirectory))
         scanDirectoryForComponentFiles(extraDir, supportedFileExt);
-    }
-  }
-
-  private static boolean isSameDirectory(final File one, final File other) {
-    try {
-      return Files.isSameFile(one.toPath(), other.toPath());
-    } catch (final IOException e) {
-      return one.getAbsoluteFile().equals(other.getAbsoluteFile());
     }
   }
 
