@@ -48,6 +48,12 @@ public final class SecurityBackupDocument {
   private static final Pattern TOKEN_HASH     = Pattern.compile("[0-9a-f]{64}");
   /** The only algorithm names quoted back: any other text could be a piece of a clear-text password. */
   private static final Pattern ALGORITHM_NAME = Pattern.compile("PBKDF2WithHmacSHA(1|224|256|384|512|512/224|512/256)");
+  /**
+   * The iterations a password hash may have, unless this server is configured with more: about fifteen times the default.
+   * Every login pays for them, also one with a wrong password, so an unlimited count would let one entry keep a CPU busy for
+   * minutes.
+   */
+  static final         int     MAX_ITERATIONS = 1_000_000;
   /** Added to the name of an entry whose value cannot be parsed, such as a number like 1e5000. */
   private static final String  UNREADABLE     = " holds a number that cannot be read";
 
@@ -63,9 +69,10 @@ public final class SecurityBackupDocument {
    * shape of the document.
    *
    * @param passwordAlgorithm the algorithm this server hashes passwords with: a hash made with another one never matches
+   * @param saltIterations    the iterations this server hashes passwords with
    */
   public static List<String> problems(final JSONObject document, final SecurityImportMode mode,
-      final String passwordAlgorithm) {
+      final String passwordAlgorithm, final int saltIterations) {
     final List<String> problems = new ArrayList<>();
     if (document == null) {
       problems.add("The security document is missing");
@@ -76,7 +83,7 @@ public final class SecurityBackupDocument {
       problems.add("The document 'version' is missing or unknown: this server reads version " + VERSION);
 
     if (value(document, "users") instanceof final JSONArray users)
-      userProblems(users, passwordAlgorithm, problems);
+      userProblems(users, passwordAlgorithm, Math.max(MAX_ITERATIONS, saltIterations), problems);
     else
       problems.add("The section 'users' is missing or is not a JSON array");
 
@@ -227,7 +234,8 @@ public final class SecurityBackupDocument {
     return count;
   }
 
-  private static void userProblems(final JSONArray users, final String passwordAlgorithm, final List<String> problems) {
+  private static void userProblems(final JSONArray users, final String passwordAlgorithm, final int maxIterations,
+      final List<String> problems) {
     final Set<String> names = new HashSet<>();
     for (int i = 0; i < users.length(); i++) {
       String entry = "users[" + i + "]";
@@ -262,7 +270,7 @@ public final class SecurityBackupDocument {
         if (ROOT_USER.equals(name) && (password == null || "".equals(password)))
           problems.add(entry + ": 'root' cannot be imported without a 'password'");
         else if (user.has("password")) {
-          final String problem = passwordProblem(password, passwordAlgorithm);
+          final String problem = passwordProblem(password, passwordAlgorithm, maxIterations);
           if (problem != null)
             problems.add(entry + ": " + problem);
         }
@@ -276,7 +284,7 @@ public final class SecurityBackupDocument {
    * A password is {@code algorithm$iterations$salt$hash}, exactly as {@link ServerSecurity#encodePassword(String)} writes it:
    * {@link ServerSecurity#passwordMatch} hashes with this server's algorithm and compares the whole text.
    */
-  private static String passwordProblem(final Object value, final String passwordAlgorithm) {
+  private static String passwordProblem(final Object value, final String passwordAlgorithm, final int maxIterations) {
     final String notAHash = "'password' is not a password hash as this server encodes it";
     if (!(value instanceof final String password))
       return notAHash;
@@ -285,6 +293,10 @@ public final class SecurityBackupDocument {
     if (parts.length != 4 || !isIterationCount(parts[1]) || !isBase64(parts[2]) || !isBase64(parts[3])
         || Base64.getDecoder().decode(parts[3]).length != ServerSecurity.PASSWORD_DIGEST_BITS / 8)
       return notAHash;
+
+    if (Integer.parseInt(parts[1]) > maxIterations)
+      return "'password' is hashed with more than " + maxIterations + " iterations, which every login would pay for. The limit "
+          + "follows the setting '" + GlobalConfiguration.SERVER_SECURITY_SALT_ITERATIONS.getKey() + "' when that is higher";
 
     if (parts[0].equals(passwordAlgorithm))
       return null;

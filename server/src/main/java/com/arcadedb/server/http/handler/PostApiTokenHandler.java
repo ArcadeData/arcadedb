@@ -138,13 +138,8 @@ public class PostApiTokenHandler extends AbstractServerHttpHandler {
     final ExecutionResponse refusal = checkTransport(exchange.getRequestScheme(), exchange.getSourceAddress(),
         forwardedProtoOf(exchange.getRequestHeaders()),
         parseTrustedProxies(configuration.getValueAsString(GlobalConfiguration.SERVER_API_TOKEN_TRUSTED_PROXIES)),
-        configuration.getValueAsBoolean(GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT), operation);
+        operation.requiresSafeTransport(configuration), operation);
     return refusal != null ? refusalForThisLeg(refusal, operation) : null;
-  }
-
-  /** {@link #refusalForThisLeg(ExecutionResponse, SecretOperation)} for a mint. */
-  static ExecutionResponse refusalForThisLeg(final ExecutionResponse refusal) {
-    return refusalForThisLeg(refusal, SecretOperation.API_TOKEN_MINT);
   }
 
   /**
@@ -166,18 +161,16 @@ public class PostApiTokenHandler extends AbstractServerHttpHandler {
     return new ExecutionResponse(412, new JSONObject().put("error",
         operation.requirement + " over HTTPS or from a loopback client, and this " + operation.request + " would be forwarded to "
             + "the cluster leader over a connection that is neither: " + operation.secret
-            + " would cross the network between the two nodes in the clear. Enable HTTPS between the cluster nodes, send the "
-            + "request to the leader directly, or set " + GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getKey()
-            + "=false to allow it").toString());
+            + " would cross the network between the two nodes in the clear. "
+            + operation.remedies("Enable HTTPS between the cluster nodes", "send the request to the leader directly")).toString());
   }
 
   private static ExecutionResponse forwardedHopRefusal(final SecretOperation operation) {
     return new ExecutionResponse(412, new JSONObject().put("error",
         operation.requirement + " over HTTPS or from a loopback client, and this " + operation.request + " reached the cluster "
             + "leader from another node over a connection that is neither: " + operation.secret
-            + " would cross the network between the two nodes in the clear. Enable HTTPS between the cluster nodes, send the "
-            + "request to the leader directly, or set " + GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getKey()
-            + "=false to allow it").toString());
+            + " would cross the network between the two nodes in the clear. "
+            + operation.remedies("Enable HTTPS between the cluster nodes", "send the request to the leader directly")).toString());
   }
 
   /**
@@ -215,16 +208,15 @@ public class PostApiTokenHandler extends AbstractServerHttpHandler {
       // What is wrong is the connection it arrived on, which is the caller's to fix by reconnecting, not an
       // authorization decision to appeal.
       return new ExecutionResponse(412, new JSONObject().put("error",
-          operation.requirement + " over HTTPS or from a loopback client. Connect over TLS, set "
-              + GlobalConfiguration.SERVER_API_TOKEN_TRUSTED_PROXIES.getKey()
-              + " if a reverse proxy terminates TLS in front of this server, or set "
-              + GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getKey() + "=false to allow it. "
+          operation.requirement + " over HTTPS or from a loopback client. "
+              + operation.remedies("Connect over TLS", "set " + GlobalConfiguration.SERVER_API_TOKEN_TRUSTED_PROXIES.getKey()
+              + " if a reverse proxy terminates TLS in front of this server") + ". "
               + "If the request carries a Forwarded header, every element of it must include proto=https")
           .toString());
 
     LogManager.instance().log(PostApiTokenHandler.class, Level.WARNING,
-        operation.activity + " over an unprotected transport (scheme=%s, peer=%s): " + operation.secret
-            + " is readable on the wire. Set %s=true to refuse this", null, scheme, peer,
+        "Minting an API token over an unprotected transport (scheme=%s, peer=%s): the token is readable on the wire. "
+            + "Set %s=true to refuse this", null, scheme, peer,
         GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getKey());
     return null;
   }

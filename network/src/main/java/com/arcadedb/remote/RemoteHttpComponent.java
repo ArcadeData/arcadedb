@@ -847,7 +847,7 @@ public class RemoteHttpComponent extends RWLockContext {
           lastException = e;
           break;
         }
-        if (controlPlane != null && controlPlane.replacesCredentials())
+        if (controlPlane != null && controlPlane.replacesCredentials() && !provablyRefusedBeforeRunning(e))
           answerBeforeResend = e;
         // THE SERVER'S Retry-After, WHEN IT SENT ONE, IS A FLOOR ON THE CONFIGURED DELAY (ISSUE #8617)
         final long retryDelayMs = Math.max(electionRetryDelayMs, retryAfterPauseMs(e));
@@ -860,17 +860,18 @@ public class RemoteHttpComponent extends RWLockContext {
         LogManager.instance().log(this, Level.WARNING,
             "Server asked to retry, retrying after %dms (retry=%d/%d)...", null, retryDelayMs, retry,
             maxElectionRetries);
+      } catch (final SecurityException e) {
+        if (answerBeforeResend == null)
+          throw e;
+        // The credentials were good for the previous attempt, so that attempt replaced them: its answer is the one that says
+        // what is in force (issue #15716)
+        answerBeforeResend.addSuppressed(e);
+        throw answerBeforeResend;
       } catch (final RuntimeException e) {
         // Propagate any RuntimeException unchanged (issue #4580): a callback-side bug (e.g. NPE), a
         // malformed-response RemoteException, or a typed ArcadeDB exception (DuplicatedKeyException,
         // TransactionException, TimeoutException, SecurityException, RecordNotFoundException, ...) must
         // keep its original type and stack trace instead of being buried as a generic RemoteException.
-        if (answerBeforeResend != null && e instanceof SecurityException) {
-          // The credentials were good for the previous attempt, so that attempt replaced them: its answer is the one that says
-          // what is in force (issue #15716)
-          answerBeforeResend.addSuppressed(e);
-          throw answerBeforeResend;
-        }
         throw e;
       } catch (final Exception e) {
         // Only checked exceptions thrown by the callback reach here: wrap them as a RemoteException.
@@ -883,6 +884,17 @@ public class RemoteHttpComponent extends RWLockContext {
 
     throw new RemoteException(
         "Error on executing remote operation '" + messageLabel + "' (server=" + server + " retry=" + maxRetry + ")", lastException);
+  }
+
+  /** The refusal of a node that did not run the request, nor check its credentials, such as one that installs a snapshot. */
+  private static final class RefusedBeforeRunningException extends NeedRetryException {
+    private RefusedBeforeRunningException(final String message) {
+      super(message);
+    }
+  }
+
+  private static boolean provablyRefusedBeforeRunning(final NeedRetryException e) {
+    return e instanceof RefusedBeforeRunningException;
   }
 
   /**
@@ -1681,7 +1693,7 @@ public class RemoteHttpComponent extends RWLockContext {
       } else if (RETRY_LATER_EXCEPTION.equals(exception)) {
         // A NODE REFUSED THE REQUEST BEFORE RUNNING IT AND SAID HOW LONG TO WAIT, IN exceptionArgs AS WELL AS IN THE
         // Retry-After HEADER, SO THE BACK-OFF SURVIVES A HOP THAT DROPS THE HEADER (ISSUES #8355, #8617)
-        final NeedRetryException retryLater = new NeedRetryException(detail);
+        final NeedRetryException retryLater = new RefusedBeforeRunningException(detail);
         retryLater.setRetryAfterMs(retryAfterMs(exceptionArgs, System.currentTimeMillis()));
         return retryLater;
       }

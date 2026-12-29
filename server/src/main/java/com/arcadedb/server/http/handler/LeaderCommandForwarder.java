@@ -190,7 +190,7 @@ public final class LeaderCommandForwarder {
 
   /**
    * As {@link #forwardIfReplica(HttpServerExchange, ServerSecurityUser, String, String)}, for a request whose {@code body} carries
-   * the secret of {@code operation}: when this server requires a safe transport for secrets, the body is not sent to the leader
+   * the secret of {@code operation}: when that operation requires a safe transport, the body is not sent to the leader
    * over a connection that is not, and the refusal is the answer (issue #15716).
    */
   ExecutionResponse forwardSecretIfReplica(final HttpServerExchange exchange, final ServerSecurityUser user,
@@ -351,7 +351,7 @@ public final class LeaderCommandForwarder {
     }
 
     if (secretBody != null && !dial.https()
-        && httpServer.getServer().getConfiguration().getValueAsBoolean(GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT)
+        && secretBody.requiresSafeTransport(httpServer.getServer().getConfiguration())
         && (leaderUri.getHost() == null || !PostApiTokenHandler.isTransportSafeForSecrets(leaderUri.getScheme(),
         new InetSocketAddress(leaderUri.getHost(), Math.max(0, leaderUri.getPort())))))
       return PostApiTokenHandler.unsafeForwardRefusal(secretBody);

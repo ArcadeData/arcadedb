@@ -40,9 +40,10 @@ import java.util.List;
  */
 public class SecurityAdminApiSpec implements OpenApiContributor {
   private static final String SECURITY_DOCUMENT_TRANSPORT_DESCRIPTION =
-      "Precondition failed - the transport is not confidential. The document carries the password hashes, so with "
-          + "arcadedb.server.apiTokenRequireSecureTransport enabled it follows the rule of the API token creation: HTTPS, a "
-          + "loopback client, or a reverse proxy listed in arcadedb.server.apiTokenTrustedProxies that reports https";
+      "Precondition failed - the transport is not confidential. The document carries the password hashes, so it is "
+          + "accepted and returned only over HTTPS, to a loopback client, or through a reverse proxy listed in "
+          + "arcadedb.server.apiTokenTrustedProxies that reports https. On an HA cluster the hop from a follower to the "
+          + "leader follows the same rule";
 
   @Override
   public void contribute(final OpenAPI openAPI) {

@@ -42,6 +42,7 @@ class SecurityBackupDocumentTest {
   private static final String TOKEN_C   = ApiTokenConfiguration.hashToken("c");
   private static final long   NOW       = 1_000_000L;
   private static final String ALGORITHM = "PBKDF2WithHmacSHA256";
+  private static final int    ITERATIONS = 65_536;
 
   @Test
   void parsesTheImportMode() {
@@ -60,8 +61,8 @@ class SecurityBackupDocumentTest {
     assertThat(document.getJSONArray("users").length()).isEqualTo(1);
     assertThat(document.getJSONObject("groups").has("databases")).isTrue();
     assertThat(document.getJSONObject("apiTokens").has("tokens")).isTrue();
-    assertThat(SecurityBackupDocument.problems(document, MERGE, ALGORITHM)).isEmpty();
-    assertThat(SecurityBackupDocument.problems(document, REPLACE, ALGORITHM)).isEmpty();
+    assertThat(SecurityBackupDocument.problems(document, MERGE, ALGORITHM, ITERATIONS)).isEmpty();
+    assertThat(SecurityBackupDocument.problems(document, REPLACE, ALGORITHM, ITERATIONS)).isEmpty();
   }
 
   // ------------------------------------------------------------------------------------------------------------------- USERS
@@ -287,7 +288,7 @@ class SecurityBackupDocumentTest {
     final JSONObject document = withUsers(new JSONObject().put("name", "bob")
         .put("databases", new JSONObject().put("notRestoredYet", new JSONArray().put("noSuchGroup"))));
 
-    assertThat(SecurityBackupDocument.problems(document, MERGE, ALGORITHM)).isEmpty();
+    assertThat(SecurityBackupDocument.problems(document, MERGE, ALGORITHM, ITERATIONS)).isEmpty();
   }
 
   @Test
@@ -295,7 +296,7 @@ class SecurityBackupDocumentTest {
     final JSONObject absent = new JSONObject().put("name", "root");
     for (final JSONObject root : new JSONObject[] { absent, user("root", HASH).put("password", JSONObject.NULL), user("root", "") })
       for (final SecurityImportMode mode : SecurityImportMode.values())
-        assertThat(SecurityBackupDocument.problems(withUsers(root), mode, ALGORITHM)).singleElement().asString()
+        assertThat(SecurityBackupDocument.problems(withUsers(root), mode, ALGORITHM, ITERATIONS)).singleElement().asString()
             .contains("users[0]", "'root'", "password");
   }
 
@@ -344,7 +345,7 @@ class SecurityBackupDocumentTest {
     final ServerSecurity security = new ServerSecurity(null, new ContextConfiguration(), "./target");
     final String encoded = security.encodePassword("a password");
 
-    assertThat(SecurityBackupDocument.problems(withUsers(user("bob", encoded)), MERGE, ALGORITHM)).isEmpty();
+    assertThat(SecurityBackupDocument.problems(withUsers(user("bob", encoded)), MERGE, ALGORITHM, ITERATIONS)).isEmpty();
   }
 
   @Test
@@ -375,7 +376,7 @@ class SecurityBackupDocumentTest {
     final JSONObject document = valid().put("groups", groupsDocument(1));
     final String before = document.toString();
 
-    assertThat(SecurityBackupDocument.problems(document, REPLACE, ALGORITHM)).isEmpty();
+    assertThat(SecurityBackupDocument.problems(document, REPLACE, ALGORITHM, ITERATIONS)).isEmpty();
     assertThat(document.toString()).isEqualTo(before);
   }
 
@@ -383,8 +384,9 @@ class SecurityBackupDocumentTest {
   void replaceRequiresTheWildcardAdminGroup() {
     final JSONObject document = withGroups(new JSONObject().put("db1", dbEntry("admin", group())));
 
-    assertThat(SecurityBackupDocument.problems(document, MERGE, ALGORITHM)).isEmpty();
-    assertThat(SecurityBackupDocument.problems(document, REPLACE, ALGORITHM)).singleElement().asString().contains("admin", "'*'");
+    assertThat(SecurityBackupDocument.problems(document, MERGE, ALGORITHM, ITERATIONS)).isEmpty();
+    assertThat(SecurityBackupDocument.problems(document, REPLACE, ALGORITHM, ITERATIONS)).singleElement().asString()
+        .contains("admin", "'*'");
   }
 
   @Test
@@ -431,7 +433,7 @@ class SecurityBackupDocumentTest {
     final JSONObject document = SecurityBackupDocument.of(array(user(" bob", "secret")),
         groupsOf(2, new JSONObject().put("db1", dbEntry("g", group("fly")))), tokens(token("ci", "abc")));
 
-    final List<String> problems = SecurityBackupDocument.problems(document, REPLACE, ALGORITHM);
+    final List<String> problems = SecurityBackupDocument.problems(document, REPLACE, ALGORITHM, ITERATIONS);
 
     assertThat(problems).hasSize(5);
     assertThat(String.join("\n", problems)).contains("whitespace", "password", "item 0", "'*'", "tokenHash");
@@ -460,7 +462,7 @@ class SecurityBackupDocumentTest {
 
     for (final JSONObject document : documents)
       for (final SecurityImportMode mode : SecurityImportMode.values())
-        SecurityBackupDocument.problems(document, mode, ALGORITHM);
+        SecurityBackupDocument.problems(document, mode, ALGORITHM, ITERATIONS);
   }
 
   @Test
@@ -515,6 +517,22 @@ class SecurityBackupDocumentTest {
       assertProblem(withUsers(user("bob", password)), "users[0]", "'bob'", "password");
   }
 
+  /** Every login of the user pays for the iterations, so a document cannot ask for any number of them. */
+  @Test
+  void refusesAHashWithTooManyIterations() {
+    final String atTheLimit = HASH.replace("$65536$", "$1000000$");
+    final String overTheLimit = HASH.replace("$65536$", "$1000001$");
+    assertThat(atTheLimit).isNotEqualTo(HASH);
+
+    assertThat(SecurityBackupDocument.problems(withUsers(user("bob", atTheLimit)), MERGE, ALGORITHM, ITERATIONS)).isEmpty();
+    assertProblem(withUsers(user("bob", overTheLimit)), "users[0]", "'bob'", "1000000 iterations",
+        GlobalConfiguration.SERVER_SECURITY_SALT_ITERATIONS.getKey());
+    assertProblem(withUsers(user("bob", HASH.replace("$65536$", "$2147483647$"))), "users[0]", "'bob'", "iterations");
+
+    // A server configured with more takes back what it exports
+    assertThat(SecurityBackupDocument.problems(withUsers(user("bob", overTheLimit)), MERGE, ALGORITHM, 1_000_001)).isEmpty();
+  }
+
   @Test
   void refusesAPasswordHashedWithAnotherAlgorithm() {
     final String other = HASH.replace("SHA256", "SHA512");
@@ -522,7 +540,7 @@ class SecurityBackupDocumentTest {
     for (final String name : new String[] { "bob", "root" })
       assertProblem(withUsers(user(name, other)), "'" + name + "'", "PBKDF2WithHmacSHA512", ALGORITHM, setting);
 
-    assertThat(SecurityBackupDocument.problems(withUsers(user("bob", other)), MERGE, "PBKDF2WithHmacSHA512")).isEmpty();
+    assertThat(SecurityBackupDocument.problems(withUsers(user("bob", other)), MERGE, "PBKDF2WithHmacSHA512", ITERATIONS)).isEmpty();
   }
 
   @Test
@@ -589,9 +607,9 @@ class SecurityBackupDocumentTest {
 
     final JSONObject current = valid();
     for (final JSONObject document : documents) {
-      assertThat(SecurityBackupDocument.problems(document, MERGE, ALGORITHM)).isEmpty();
+      assertThat(SecurityBackupDocument.problems(document, MERGE, ALGORITHM, ITERATIONS)).isEmpty();
       for (final SecurityImportMode mode : SecurityImportMode.values()) {
-        if (!SecurityBackupDocument.problems(document, mode, ALGORITHM).isEmpty())
+        if (!SecurityBackupDocument.problems(document, mode, ALGORITHM, ITERATIONS).isEmpty())
           continue;
         readUsers(SecurityBackupDocument.users(current.getJSONArray("users"), document.getJSONArray("users"), mode, true));
         readGroups(SecurityBackupDocument.groups(current.getJSONObject("groups"), document.getJSONObject("groups"), mode));
@@ -610,7 +628,7 @@ class SecurityBackupDocumentTest {
   private static void assertUnreadable(final String text, final String entry) {
     final JSONObject document = new JSONObject(text.replace('\'', '"'));
     for (final SecurityImportMode mode : SecurityImportMode.values()) {
-      final List<String> problems = SecurityBackupDocument.problems(document, mode, ALGORITHM);
+      final List<String> problems = SecurityBackupDocument.problems(document, mode, ALGORITHM, ITERATIONS);
       assertThat(problems).anySatisfy(problem -> assertThat(problem).contains(entry));
       assertThat(String.join("\n", problems)).doesNotContain("Number token", "Exception");
     }
@@ -661,7 +679,7 @@ class SecurityBackupDocumentTest {
   }
 
   private static List<String> assertProblem(final JSONObject document, final String... fragments) {
-    final List<String> problems = SecurityBackupDocument.problems(document, MERGE, ALGORITHM);
+    final List<String> problems = SecurityBackupDocument.problems(document, MERGE, ALGORITHM, ITERATIONS);
     assertThat(problems).anySatisfy(problem -> assertThat(problem).contains(fragments));
     return problems;
   }

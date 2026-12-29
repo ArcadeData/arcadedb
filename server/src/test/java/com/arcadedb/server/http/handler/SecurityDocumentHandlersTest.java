@@ -36,6 +36,8 @@ import io.undertow.util.Methods;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.net.InetAddress;
@@ -96,65 +98,71 @@ class SecurityDocumentHandlersTest extends BaseGraphServerTest {
 
   // ------------------------------------------------------------------------------------------------------------------ TRANSPORT
 
-  @Test
-  void aCleartextRemoteClientIsRefusedBeforeAnythingIsForwarded() throws Exception {
-    requireSecureTransport(true);
-
-    final String exportRefusal = refusalOf(exporter().execute(exchange("http", remote()), root(), null));
-    final String importRefusal = refusalOf(importer().execute(exchange("http", remote()), root(), new JSONObject()));
+  /** Also with the setting of the token creation off, its default: that one is off for Studio, which does not call these routes. */
+  @ParameterizedTest
+  @ValueSource(booleans = { false, true })
+  void aCleartextRemoteClientIsAlwaysRefusedBeforeAnythingIsForwarded(final boolean requiredForTokens) throws Exception {
+    requireSecureTransportForTokens(requiredForTokens);
+    final List<String> lines = Collections.synchronizedList(new ArrayList<>());
+    final Logger previous = LogManager.instance().getLogger();
+    final String exportRefusal;
+    final String importRefusal;
+    try {
+      LogManager.instance().setLogger(new SecurityLines(lines));
+      exportRefusal = refusalOf(exporter().execute(exchange("http", remote()), root(), null));
+      importRefusal = refusalOf(importer().execute(exchange("http", remote()), root(), new JSONObject()));
+    } finally {
+      LogManager.instance().setLogger(previous);
+    }
 
     assertThat(exportRefusal).startsWith("The security document can only be exported over HTTPS or from a loopback client");
     assertThat(importRefusal).startsWith("The security document can only be imported over HTTPS or from a loopback client");
     assertThat(List.of(exportRefusal, importRefusal)).allSatisfy(refusal -> assertThat(refusal).doesNotContain("token would")
-        .contains(GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getKey())
+        .doesNotContain(GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getKey())
         .contains(GlobalConfiguration.SERVER_API_TOKEN_TRUSTED_PROXIES.getKey()));
     assertThat(relayed).isEmpty();
+    assertThat(lines).hasSize(2);
+    assertThat(lines.getFirst()).startsWith("INFO Security export refused (transport): user 'root'").contains("198.51.100.7");
+    assertThat(lines.getLast()).startsWith("INFO Security import refused (transport): user 'root'").contains("198.51.100.7");
   }
 
   @Test
   void aRefusalOfTheHopBetweenTwoNodesNamesTheHop() throws Exception {
-    requireSecureTransport(true);
     LeaderForwardContext.markAlreadyForwarded();
 
-    assertThat(refusalOf(exporter().execute(exchange("http", remote()), root(), null)))
-        .contains("this export reached the cluster leader from another node").contains("the document would cross the network");
-    assertThat(refusalOf(importer().execute(exchange("http", remote()), root(), new JSONObject())))
-        .contains("this import reached the cluster leader from another node").contains("the document would cross the network");
+    final String exportRefusal = refusalOf(exporter().execute(exchange("http", remote()), root(), null));
+    final String importRefusal = refusalOf(importer().execute(exchange("http", remote()), root(), new JSONObject()));
+
+    assertThat(exportRefusal).contains("this export reached the cluster leader from another node");
+    assertThat(importRefusal).contains("this import reached the cluster leader from another node");
+    assertThat(List.of(exportRefusal, importRefusal)).allSatisfy(refusal -> assertThat(refusal)
+        .contains("the document would cross the network")
+        .doesNotContain(GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getKey()));
   }
 
   /** Refused before the leader is dialed: by the time the leader refuses, the hashes have crossed the network. */
   @Test
   void anImportIsNotSentToTheLeaderOverAnUnsafeConnection() throws Exception {
-    requireSecureTransport(true);
     // Reserved for documentation (RFC 5737): nothing answers there
     getServer(0).setHA(new ReplicaStub("192.0.2.1:2480"));
 
     assertThat(refusalOf(importer().execute(exchange("https", remote()), root(), new JSONObject())))
         .contains("this import would be forwarded to the cluster leader").contains("the document would cross the network")
-        .contains(GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getKey());
+        .doesNotContain(GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getKey());
   }
 
   @Test
-  void anImportIsForwardedToALeaderOnThisHost() throws Exception {
-    requireSecureTransport(true);
-
+  void aSafeTransportGoesOn() throws Exception {
     assertThat(importer().execute(exchange("https", remote()), root(), new JSONObject()).getCode()).isEqualTo(200);
-    assertThat(relayed).hasSize(1);
-  }
-
-  @Test
-  void aSafeTransportOrAServerThatDoesNotRequireOneGoesOn() throws Exception {
-    requireSecureTransport(true);
     assertThat(exporter().execute(exchange("https", remote()), root(), null).getCode()).isEqualTo(200);
-    requireSecureTransport(false);
-    assertThat(exporter().execute(exchange("http", remote()), root(), null).getCode()).isEqualTo(200);
-    assertThat(relayed).hasSize(2);
+    assertThat(exporter().execute(exchange("http", new InetSocketAddress("127.0.0.1", 51234)), root(), null).getCode())
+        .isEqualTo(200);
+    assertThat(relayed).hasSize(3);
   }
 
   /** Whoever is not root learns nothing about the transport, and is not forwarded. */
   @Test
   void rootIsCheckedFirst() {
-    requireSecureTransport(true);
     final ServerSecurityUser other = getServer(0).getSecurity().createUser(new JSONObject().put("name", "alice")
         .put("password", getServer(0).getSecurity().encodePassword("alice-password")).put("databases", new JSONObject()));
     try {
@@ -188,13 +196,24 @@ class SecurityDocumentHandlersTest extends BaseGraphServerTest {
     leaderStatus = 503;
     leaderAnswer = new JSONObject().put("error", "incomplete").put("applied", new JSONArray().put("groups")).toString();
 
-    // Not a document: the leader is the one that says so
-    final HttpResponse<String> answer = send("POST", IMPORT + "?mode=replace&includeRoot=true", "{\"version\":7}");
+    final List<String> lines = Collections.synchronizedList(new ArrayList<>());
+    final Logger previous = LogManager.instance().getLogger();
+    final HttpResponse<String> answer;
+    try {
+      LogManager.instance().setLogger(new SecurityLines(lines));
+      // Not a document: the leader is the one that says so
+      answer = send("POST", IMPORT + "?mode=replace&includeRoot=true", "{\"version\":7}");
+    } finally {
+      LogManager.instance().setLogger(previous);
+    }
 
     assertThat(answer.statusCode()).isEqualTo(503);
     assertThat(answer.body()).isEqualTo(leaderAnswer);
     assertThat(answer.headers().allValues("Cache-Control")).containsExactly("no-store");
     assertThat(relayed).containsExactly("POST " + IMPORT + "?mode=replace&includeRoot=true {\"version\":7}");
+    assertThat(lines).singleElement().asString()
+        .startsWith("INFO Security import forwarded to the leader (status 503): user 'root'")
+        .contains("mode replace").contains("includeRoot true");
   }
 
   // --------------------------------------------------------------------------------------------------------------------- LEADER
@@ -323,7 +342,7 @@ class SecurityDocumentHandlersTest extends BaseGraphServerTest {
     return getServer(0).getSecurity().getUser("root");
   }
 
-  private void requireSecureTransport(final boolean required) {
+  private void requireSecureTransportForTokens(final boolean required) {
     getServer(0).getConfiguration().setValue(GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT, required);
   }
 

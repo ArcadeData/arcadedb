@@ -645,7 +645,7 @@ class ApiTokenTransportTest {
     void aClientLegRefusalIsAnsweredAsIs() {
       final ExecutionResponse refusal = cleartextRemoteRefusal();
 
-      assertThat(PostApiTokenHandler.refusalForThisLeg(refusal)).isSameAs(refusal);
+      assertThat(PostApiTokenHandler.refusalForThisLeg(refusal, SecretOperation.API_TOKEN_MINT)).isSameAs(refusal);
     }
 
     @Test
@@ -653,7 +653,7 @@ class ApiTokenTransportTest {
       final ExecutionResponse clientRefusal = cleartextRemoteRefusal();
       LeaderForwardContext.markAlreadyForwarded();
 
-      final ExecutionResponse refusal = PostApiTokenHandler.refusalForThisLeg(clientRefusal);
+      final ExecutionResponse refusal = PostApiTokenHandler.refusalForThisLeg(clientRefusal, SecretOperation.API_TOKEN_MINT);
 
       assertThat(refusal.getCode()).isEqualTo(412);
       final String error = new JSONObject(refusal.getResponse()).getString("error");
@@ -675,7 +675,8 @@ class ApiTokenTransportTest {
               + "every element of it must include proto=https");
 
       LeaderForwardContext.markAlreadyForwarded();
-      assertThat(new JSONObject(PostApiTokenHandler.refusalForThisLeg(cleartextRemoteRefusal()).getResponse()).getString("error"))
+      assertThat(new JSONObject(PostApiTokenHandler.refusalForThisLeg(cleartextRemoteRefusal(), SecretOperation.API_TOKEN_MINT)
+          .getResponse()).getString("error"))
           .isEqualTo("API tokens can only be minted over HTTPS or from a loopback client, and this mint reached the cluster "
               + "leader from another node over a connection that is neither: the token would cross the network between the two "
               + "nodes in the clear. Enable HTTPS between the cluster nodes, send the request to the leader directly, or set "

@@ -106,7 +106,8 @@ All problems found are returned in one 400, each naming its entry and never quot
 
 - The document `version` is known, and all three sections are present. A missing section is not an empty one.
 - Users: valid name (`UserNameCheck`), readable `databases` (`SecurityDefinitionCheck`), no duplicate name. A `password`,
-  when present, has the format of the server's encoded hash. The password policy cannot be applied to a hash.
+  when present, has the format of the server's encoded hash, and at most 1,000,000 iterations or the configured
+  `arcadedb.server.saltIterations` when that is higher. The password policy cannot be applied to a hash.
 - Groups: usable shape, a version this server can read (an older one is migrated by the existing code), every group
   accepted by `SecurityDefinitionCheck.groupProblem`. In `replace`, the `admin` group of `*` must be present, because the
   server refuses to delete it.
@@ -125,11 +126,12 @@ All problems found are returned in one 400, each naming its entry and never quot
 ## Security
 
 - Root only, on both protocols. Anyone else gets 403 or `PERMISSION_DENIED`.
-- The rule that protects the creation of an API token on an unencrypted connection
-  (`arcadedb.server.apiTokenRequireSecureTransport` on HTTP, the transport interceptor on gRPC) also covers both calls.
+- Both calls always need HTTPS (TLS on gRPC), a loopback client, or a proxy listed in `arcadedb.server.apiTokenTrustedProxies` that
+  reports `https`. Unlike for the creation of an API token, `arcadedb.server.apiTokenRequireSecureTransport` does not turn it off:
+  no existing client depends on these routes (decided in the review of the pull request).
 - The server has no audit log. Every export and import, refused ones included, writes one server log line with the user,
   remote address, mode, `includeRoot` and counts, as backup downloads do.
-- With that setting on, a follower does not send an import to the leader over a connection that is not safe: it answers `412`
+- A follower does not send an import to the leader over a connection that is not safe: it answers `412`
   before the document leaves the node.
 - A statement in flight loses a permission the import revokes, on every node: a user the import does not change keeps its object,
   which is the one the permission refresh reaches.

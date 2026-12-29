@@ -114,7 +114,10 @@ class SecurityExportImportScenarioIT extends ContainersTestTemplate {
     }
 
     final ServerWrapper follower = rebuilt.get((leader + 1) % rebuilt.size());
-    final JSONObject imported = new JSONObject(expect(200, send(follower, "POST", IMPORT + "?mode=replace", ROOT, document)));
+    // These nodes have no TLS between them, so the hashes are not sent from one to the other
+    expect(412, send(follower, "POST", IMPORT + "?mode=replace", ROOT, document));
+    final JSONObject imported = new JSONObject(
+        expect(200, send(rebuilt.get(leader), "POST", IMPORT + "?mode=replace", ROOT, document)));
     assertThat(imported.getJSONObject("result").getInt("users")).as("alice, and not root").isEqualTo(1);
 
     assertUsableOnEveryNode(rebuilt, token, 60);
@@ -185,8 +188,9 @@ class SecurityExportImportScenarioIT extends ContainersTestTemplate {
     final List<GenericContainer<?>> nodes = new ArrayList<>(3);
     for (int i = 0; i < 3; i++) {
       final GenericContainer<?> node = createArcadeContainer("arcadedb-" + i, SERVER_LIST, "majority", network);
-      // The requests come over plain HTTP from the Docker gateway, not from loopback, and the default is to become true
-      node.withEnv("arcadedb.server.apiTokenRequireSecureTransport", "false");
+      // The requests come over plain HTTP from the Docker gateway, not from loopback, which the export and the import always
+      // refuse: the test stands for a proxy that terminates TLS, see send(). The hop between two nodes stays unprotected
+      node.withEnv("arcadedb.server.apiTokenTrustedProxies", "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16");
       nodes.add(node);
     }
     return nodes;
@@ -313,6 +317,7 @@ class SecurityExportImportScenarioIT extends ContainersTestTemplate {
     return HTTP.send(HttpRequest.newBuilder(URI.create("http://" + server.host() + ":" + server.httpPort() + path))
         .timeout(REQUEST_TIMEOUT)
         .header("Authorization", authorization)
+        .header("X-Forwarded-Proto", "https")
         .method(method, body != null ? HttpRequest.BodyPublishers.ofString(body) : HttpRequest.BodyPublishers.noBody())
         .build(), HttpResponse.BodyHandlers.ofString());
   }

@@ -2686,8 +2686,8 @@ public enum GlobalConfiguration {
       Default is false, which keeps the behaviour this route has always had: Studio's own token UI mints over the very \
       same route, so enforcing by default would break every Studio deployment served over plain HTTP from a host that \
       is not the operator's own. When it is false and the transport is unprotected the mint is still logged at WARNING. \
-      The same rule covers `GET /api/v1/server/security/export` and `POST /api/v1/server/security/import`, whose document \
-      carries the password hashes. \
+      `GET /api/v1/server/security/export` and `POST /api/v1/server/security/import`, whose document carries the password \
+      hashes, always require such a connection, whatever this setting is. \
       A TLS-terminating reverse proxy in front of a cleartext listener presents as a remote cleartext peer unless the \
       operator lists it in `arcadedb.server.apiTokenTrustedProxies`: this setting reads the live connection, and the \
       X-Forwarded-Proto and RFC 7239 Forwarded headers only from a peer on that list, never from an arbitrary client \

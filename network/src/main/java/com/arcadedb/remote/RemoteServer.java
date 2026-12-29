@@ -361,7 +361,8 @@ public class RemoteServer extends RemoteHttpComponent {
    * that is not loopback. Off by default, and the only way past the client-side guard; it is the counterpart of
    * {@code RemoteGrpcServer}'s {@code allowInsecureCredentials}. Turning it on does not make the
    * transport safe - it states that something outside this process (an SSH tunnel, a VPN, a service
-   * mesh) already protects it.
+   * mesh) already protects it. For the security document the server applies the same rule itself, so there it only helps where the
+   * server sees a safe connection, such as one that a proxy it trusts vouches for.
    */
   public void setAllowInsecureApiTokenTransport(final boolean allowInsecureApiTokenTransport) {
     this.allowInsecureApiTokenTransport = allowInsecureApiTokenTransport;

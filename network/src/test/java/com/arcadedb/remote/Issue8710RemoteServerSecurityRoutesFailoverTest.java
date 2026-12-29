@@ -295,6 +295,44 @@ class Issue8710RemoteServerSecurityRoutesFailoverTest {
     }
   }
 
+  /**
+   * A node that installs a snapshot refuses the request before it reads the credentials, so nothing was imported: a refusal of the
+   * resend is about the credentials the caller has, and is the answer.
+   */
+  @Test
+  void aRefusalAfterASnapshotInstallIsNotHidden() throws Exception {
+    final String installing = "HTTP/1.1 503 Service Unavailable\r\n" + json(new JSONObject().put("error", "Installing a snapshot")
+        .put("detail", "Installing a snapshot").put("exception", "com.arcadedb.server.http.RetryLaterException"));
+    final String incomplete = "HTTP/1.1 503 Service Unavailable\r\n" + json(new JSONObject().put("error", "Incomplete")
+        .put("detail", "Applied: groups, users")
+        .put("exception", "com.arcadedb.server.security.SecurityImportIncompleteException"));
+    final ContextConfiguration cfg = new ContextConfiguration();
+    cfg.setValue(GlobalConfiguration.HA_CLIENT_ELECTION_RETRY_DELAY_MS, 10L);
+    cfg.setValue(GlobalConfiguration.HA_CLIENT_ELECTION_RETRY_COUNT, 3);
+
+    try (final ScriptedServer server = new ScriptedServer(installing, SECURITY_REFUSAL)) {
+      final RemoteServer client = client(server.port(), cfg);
+      try {
+        assertThatThrownBy(() -> client.importSecurity(new JSONObject(), "merge", true)).isInstanceOf(SecurityException.class);
+        assertThat(server.requestLines()).hasSize(2);
+      } finally {
+        client.close();
+      }
+    }
+
+    // It does not make the client forget an import that did run before it either
+    try (final ScriptedServer server = new ScriptedServer(incomplete, installing, SECURITY_REFUSAL)) {
+      final RemoteServer client = client(server.port(), cfg);
+      try {
+        assertThatThrownBy(() -> client.importSecurity(new JSONObject(), "merge", true)).isInstanceOf(NeedRetryException.class)
+            .hasMessage("Applied: groups, users");
+        assertThat(server.requestLines()).hasSize(3);
+      } finally {
+        client.close();
+      }
+    }
+  }
+
   @Test
   void anImportWithoutADocumentOrAModeIsRefusedWithoutAskingTheServer() {
     final RemoteServer client = client(1, new ContextConfiguration());

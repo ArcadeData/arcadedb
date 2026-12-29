@@ -2865,7 +2865,7 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     }
 
     // The problems of a merge and the one only a replace has
-    final List<String> problems = SecurityBackupDocument.problems(document, SecurityImportMode.REPLACE, algorithm);
+    final List<String> problems = SecurityBackupDocument.problems(document, SecurityImportMode.REPLACE, algorithm, saltIteration);
     if (!problems.isEmpty())
       LogManager.instance().log(this, Level.WARNING,
           "The exported security document holds entries that an import refuses. Correct them on this server and export again: %s",
@@ -2895,7 +2895,7 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     if (mode == null)
       throw new IllegalArgumentException("The import mode is required");
 
-    final List<String> problems = SecurityBackupDocument.problems(document, mode, algorithm);
+    final List<String> problems = SecurityBackupDocument.problems(document, mode, algorithm, saltIteration);
     if (!problems.isEmpty())
       throw new IllegalArgumentException(
           "The security document cannot be imported, nothing was changed: " + String.join("; ", problems));

@@ -272,6 +272,29 @@ class SecurityExportImportIT extends BaseGraphServerTest {
     assertThat(statusOf(session)).isEqualTo(401);
   }
 
+  /**
+   * A replicated list that changes a password closes the login sessions and leaves an open transaction, on the thread that applies
+   * it. The transaction is out of reach of the old password all the same: every request that names it is authenticated.
+   */
+  @Test
+  void anOpenTransactionIsOutOfReachOfAPasswordAReplicatedListReplaced() throws Exception {
+    createAlice();
+    final HttpResponse<String> begin = send("POST", "/api/v1/begin/" + getDatabaseName(), ALICE, null);
+    final String session = begin.headers().firstValue("arcadedb-session-id").orElseThrow();
+    final JSONArray users = new JSONArray(security().getUsersJsonPayload());
+    for (int i = 0; i < users.length(); i++)
+      if ("alice".equals(users.getJSONObject(i).getString("name")))
+        users.getJSONObject(i).put("password", security().encodePassword("another-password"));
+
+    security().applyReplicatedUsers(users.toString());
+
+    final HttpResponse<String> commit = client.send(
+        HttpRequest.newBuilder(URI.create(getServerHttpUrl(0, "/api/v1/commit/" + getDatabaseName())))
+            .header("Authorization", ALICE).header("arcadedb-session-id", session)
+            .POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
+    assertThat(commit.statusCode()).as(commit.body()).isEqualTo(401);
+  }
+
   @Test
   void anIncompleteImportNamesWhatWasApplied() throws Exception {
     createAlice();

@@ -633,6 +633,22 @@ public class GrpcAdminServiceIT extends BaseGrpcServerTest {
       assertThat(audit).hasSize(2).allSatisfy(line -> assertThat(line).contains("refused (transport)"));
     }
 
+    /** Whoever is not root is refused as such, and learns nothing about the transport. */
+    @Test
+    void rootIsCheckedBeforeTheTransport() {
+      createAlice();
+      final DatabaseCredentials alice = DatabaseCredentials.newBuilder().setUsername(ALICE).setPassword(PASSWORD).build();
+      final ArcadeDbGrpcAdminService service = new ArcadeDbGrpcAdminService(getServer(0), new DefaultCredentialsValidator());
+      final List<Throwable> failures = new ArrayList<>();
+
+      service.exportSecurity(exportRequest(alice), collectingFailures(failures));
+      service.importSecurity(importRequest(alice, "{}", "merge"), collectingFailures(failures));
+
+      assertThat(failures).hasSize(2).allSatisfy(
+          failure -> assertThat(Status.fromThrowable(failure).getCode()).isEqualTo(Status.Code.PERMISSION_DENIED));
+      assertThat(audit).hasSize(2).allSatisfy(line -> assertThat(line).contains("refused (not root)"));
+    }
+
     private <T> StreamObserver<T> collectingFailures(final List<Throwable> failures) {
       return new StreamObserver<>() {
         @Override

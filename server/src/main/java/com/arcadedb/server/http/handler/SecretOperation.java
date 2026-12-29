@@ -18,14 +18,17 @@
  */
 package com.arcadedb.server.http.handler;
 
+import com.arcadedb.ContextConfiguration;
+import com.arcadedb.GlobalConfiguration;
+
 /**
  * The operations whose request or answer carries secrets, so that {@link PostApiTokenHandler#transportRefusal} checks the
  * connection first. The check is one; only its wording depends on the operation (issue #15716).
  */
 enum SecretOperation {
-  API_TOKEN_MINT("API tokens can only be minted", "mint", "the token", "Minting an API token"),
-  SECURITY_EXPORT("The security document can only be exported", "export", "the document", "Exporting the security document"),
-  SECURITY_IMPORT("The security document can only be imported", "import", "the document", "Importing a security document");
+  API_TOKEN_MINT("API tokens can only be minted", "mint", "the token", false),
+  SECURITY_EXPORT("The security document can only be exported", "export", "the document", true),
+  SECURITY_IMPORT("The security document can only be imported", "import", "the document", true);
 
   /** The start of a refusal, up to the connections that are accepted. */
   final String requirement;
@@ -33,13 +36,26 @@ enum SecretOperation {
   final String request;
   /** What would be readable on the wire. */
   final String secret;
-  /** The start of the warning about an operation that goes on. */
-  final String activity;
+  /** Whether the operation needs a safe transport whatever {@code arcadedb.server.apiTokenRequireSecureTransport} says. */
+  private final boolean always;
 
-  SecretOperation(final String requirement, final String request, final String secret, final String activity) {
+  SecretOperation(final String requirement, final String request, final String secret, final boolean always) {
     this.requirement = requirement;
     this.request = request;
     this.secret = secret;
-    this.activity = activity;
+    this.always = always;
+  }
+
+  /** Whether this server refuses the operation on a connection that is not safe for secrets. */
+  boolean requiresSafeTransport(final ContextConfiguration configuration) {
+    return always || configuration.getValueAsBoolean(GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT);
+  }
+
+  /** The ways out of a refusal, as a sentence without its full stop: the two given, and the setting that allows it, if any. */
+  String remedies(final String first, final String second) {
+    return always ?
+        first + ", or " + second :
+        first + ", " + second + ", or set " + GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getKey()
+            + "=false to allow it";
   }
 }
