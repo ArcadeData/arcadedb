@@ -29,6 +29,7 @@ import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.LabelCheckExpression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.opencypher.rewriter.ExpressionRewriter;
 import com.arcadedb.query.opencypher.rewriter.ProjectedExpressionSubstituter;
 import com.arcadedb.query.sql.executor.Result;
@@ -274,9 +275,9 @@ class CypherLabelMatchingRegressionTest {
 
     // Regression: #13156
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void aWriteAfterTheMatchDoesNotReachARecordOfAnotherType(final String clauseBefore) {
-      // a CALL in front keeps the statements on the steps; without it the optimizer plans the MATCH
+      // the clause in front keeps the statements on the steps; without it the optimizer plans the MATCH
       final Map<String, Object> params = Map.of("rids", List.of(entityRid));
       database.transaction(() -> {
         database.command("opencypher",

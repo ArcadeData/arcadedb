@@ -34,6 +34,7 @@ import com.arcadedb.query.opencypher.ast.UnionStatement;
 import com.arcadedb.query.opencypher.executor.CypherVariableUsage;
 import com.arcadedb.query.opencypher.executor.LazyRecordLoader;
 import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -749,7 +750,7 @@ class CypherUnionTest {
   @Nested
   class Issue16027RowsOfAnEarlierBranch {
     private static final String DELETE_NODE = "MATCH (d:A {id: 5}) DETACH DELETE d RETURN 1 AS i";
-    private static final String STEPS       = "CALL { RETURN 1 AS one } ";
+    private static final String STEPS       = LegacySteps.FIRST_CLAUSE;
     private static final String NODE        = "{id=5, v=50}";
     private static final String EDGE        = "{w=4}";
 
@@ -936,7 +937,7 @@ class CypherUnionTest {
    */
   @Nested
   class Issue16124RowsHoldingWhatTheirBranchWrote {
-    private static final String STEPS    = "CALL { RETURN 1 AS one } ";
+    private static final String STEPS    = LegacySteps.FIRST_CLAUSE;
     private static final String SET_NODE = "MATCH (d:A) SET d.v = -1 RETURN 1 AS i";
     private static final String SET_EDGE = "MATCH ()-[r:R]->() SET r.w = -1 RETURN 1 AS i";
     private static final String NODE     = "{id=5, v=1}";

@@ -261,7 +261,7 @@ class CypherIndexSeekPlanningTest {
   /**
    * Regression tests for #11576: on the non-optimized path a node pattern that binds only the leading properties of a
    * composite index, {@code (n:T {a: $x})} on {@code T(a, b)}, never used the index and scanned the whole type: the step
-   * required every property of the index. A MATCH after a CALL and an OPTIONAL MATCH run there, as {@code UNWIND $rows AS row
+   * required every property of the index. A MATCH after a write runs there, as {@code UNWIND $rows AS row
    * MATCH ...} did before it looked the node up by the value of the row on the optimizer, by a seek of the same prefix (#15778).
    * The step now reads the range of the bound prefix, and its row filter checks the rest as before. A MERGE matches through a lookup
    * of its own, which required the whole key as well: it reads the prefix too, whole and against one committed state, since an entry
@@ -326,7 +326,7 @@ class CypherIndexSeekPlanningTest {
     @Test
     void aHashIndexDeclinesAPartialKey() {
       createUnbalancedTypes();
-      final String query = "CALL { RETURN 1 AS one } MATCH (n:H {a: $x}) RETURN n.b AS b ORDER BY b";
+      final String query = LegacySteps.FIRST_CLAUSE + "MATCH (n:H {a: $x}) RETURN n.b AS b ORDER BY b";
       assertThat(values(query, Map.of("x", "k1"))).containsExactly(1, 5, 9, 13, 17);
       assertThat(profile(query, Map.of("x", "k1"))).doesNotContain("prefix:");
     }
@@ -335,7 +335,7 @@ class CypherIndexSeekPlanningTest {
     @Test
     void anInheritedIndexDoesNotReturnSiblingRecords() {
       createUnbalancedTypes();
-      final String query = "CALL { RETURN 1 AS one } MATCH (n:C1 {a: $x}) RETURN n.b AS b ORDER BY b";
+      final String query = LegacySteps.FIRST_CLAUSE + "MATCH (n:C1 {a: $x}) RETURN n.b AS b ORDER BY b";
       assertThat(values(query, Map.of("x", "k1"))).containsExactly(1, 5, 9, 13, 17);
       assertThat(profile(query, Map.of("x", "k1"))).contains("prefix: a");
     }
@@ -345,10 +345,10 @@ class CypherIndexSeekPlanningTest {
     void aWholeKeyBeatsAPrefixOfAnotherIndex() {
       createUnbalancedTypes();
       final Map<String, Object> params = Map.of("x", "k3", "y", 1, "id", 7);
-      final String inline = "CALL { RETURN 1 AS one } MATCH (n:U {a: $x, b: $y}) WHERE n.id = $id RETURN n.c AS b";
+      final String inline = LegacySteps.FIRST_CLAUSE + "MATCH (n:U {a: $x, b: $y}) WHERE n.id = $id RETURN n.c AS b";
       assertThat(values(inline, params)).containsExactly(7);
       assertThat(profile(inline, params)).contains("U[id]").doesNotContain("prefix:");
-      final String mixed = "CALL { RETURN 1 AS one } MATCH (n:U {id: $id, a: $x}) RETURN n.c AS b";
+      final String mixed = LegacySteps.FIRST_CLAUSE + "MATCH (n:U {id: $id, a: $x}) RETURN n.c AS b";
       assertThat(values(mixed, params)).containsExactly(7);
       assertThat(profile(mixed, params)).contains("U[id]").doesNotContain("prefix:");
     }
@@ -357,7 +357,7 @@ class CypherIndexSeekPlanningTest {
     @Test
     void aPrefixHoldingManyEntriesIsStreamed() {
       createUnbalancedTypes();
-      final String query = "CALL { RETURN 1 AS one } MATCH (n:W {a: $x}) RETURN n.b AS b ORDER BY b";
+      final String query = LegacySteps.FIRST_CLAUSE + "MATCH (n:W {a: $x}) RETURN n.b AS b ORDER BY b";
       final List<Integer> all = new ArrayList<>();
       for (int i = 0; i < 600; i++)
         all.add(i);
@@ -370,7 +370,7 @@ class CypherIndexSeekPlanningTest {
     @Test
     void prefixLookupsSeekTheCompositeIndex() {
       final Object[][] cases = {
-          { "CALL { RETURN 1 AS one } MATCH (n:T {a: $x}) RETURN n.b AS b ORDER BY b", Map.of("x", "k7") },
+          { LegacySteps.FIRST_CLAUSE + "MATCH (n:T {a: $x}) RETURN n.b AS b ORDER BY b", Map.of("x", "k7") },
           { "OPTIONAL MATCH /*steps*/ (n:T {a: $x}) RETURN n.b AS b ORDER BY b", Map.of("x", "k7") },
           { "UNWIND $xs AS x MATCH (n:T {a: x}) RETURN n.b AS b ORDER BY b", Map.of("xs", List.of("k7")) },
           { "UNWIND $xs AS x MATCH (n:T) WHERE n.a = x RETURN n.b AS b ORDER BY b", Map.of("xs", List.of("k7")) },
@@ -492,7 +492,7 @@ class CypherIndexSeekPlanningTest {
       for (final String label : List.of("X", "S")) {
         final boolean prefixRead = label.equals("S");
         final Map<String, Object> params = Map.of("v", label.toLowerCase(Locale.ROOT));
-        final String ordered = "CALL { RETURN 1 AS one } MATCH (n:" + label + " {a: $v}) RETURN 1 AS b";
+        final String ordered = LegacySteps.FIRST_CLAUSE + "MATCH (n:" + label + " {a: $v}) RETURN 1 AS b";
         assertThat(values(ordered, params)).as(ordered).hasSize(2);
         assertThat(profile(ordered, params).contains("prefix: a")).as(ordered).isEqualTo(prefixRead);
         final String optimized = "MATCH (n:" + label + " {a: $v}) RETURN 1 AS b";
@@ -523,7 +523,7 @@ class CypherIndexSeekPlanningTest {
     // Regression: #11576
     @Test
     void aFullKeyStillUsesTheExactLookup() {
-      final String query = "CALL { RETURN 1 AS one } MATCH (n:T {a: $x, b: $y}) RETURN n.b AS b";
+      final String query = LegacySteps.FIRST_CLAUSE + "MATCH (n:T {a: $x, b: $y}) RETURN n.b AS b";
       assertThat(values(query, Map.of("x", "k7", "y", 57))).containsExactly(57);
       assertThat(profile(query, Map.of("x", "k7", "y", 57))).contains("[index: T[a, b]]");
     }

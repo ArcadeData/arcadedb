@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
@@ -600,7 +601,7 @@ class CypherUnlabelledNodeIndexSeekTest extends TestHelper {
 
   // Regression: #12522
   @ParameterizedTest
-  @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+  @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
   void aWriteOfAnEarlierRowDoesNotFeedTheMatchOfALaterRow(final String clauseBefore) {
     // the same key on more rows than a batch holds (100): the CREATE of the first rows writes vertices the match of the later
     // rows could read if it were seeked again, and a serial execution of the statement reads the database as it was when the
@@ -609,7 +610,7 @@ class CypherUnlabelledNodeIndexSeekTest extends TestHelper {
     final Map<String, Object> params = new HashMap<>();
     params.put("keys", Collections.nCopies(250, "entity-1"));
 
-    // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
+    // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
     database.transaction(() -> database.command("opencypher",
         clauseBefore + "UNWIND $keys AS k MATCH (n {uuid: k}) CREATE (m:Plain {uuid: k})", params));
 
@@ -618,7 +619,7 @@ class CypherUnlabelledNodeIndexSeekTest extends TestHelper {
 
   // Regression: #12522
   @ParameterizedTest
-  @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+  @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
   void aWriteOfAnEarlierRowDoesNotFeedTheMatchOfALaterRowOfALabelledNode(final String clauseBefore) {
     // the reference: the labelled form of the same statement, which has always been seeked for every row
     buildMain(database, true);
@@ -1242,7 +1243,7 @@ class CypherUnlabelledNodeIndexSeekTest extends TestHelper {
 
   // Regression: #12546
   @ParameterizedTest
-  @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+  @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
   void aWriteOfAnEarlierRowDoesNotFeedTheMatchOfALaterRowInList(final String clauseBefore) {
     // the same list on more rows than a batch holds (100): the CREATE of the first rows writes vertices the match of the later
     // rows could read if it were seeked again, and a serial execution of the statement reads the database as it was when the
@@ -1259,7 +1260,7 @@ class CypherUnlabelledNodeIndexSeekTest extends TestHelper {
 
   // Regression: #12546
   @ParameterizedTest
-  @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+  @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
   void aWriteOfAnEarlierRowDoesNotFeedTheMatchOfALaterRowOfAListThatNoRowDecides(final String clauseBefore) {
     // the candidates of a list every row shares are read once and replayed, as the walk they replace was
     buildMainInList(database, true);

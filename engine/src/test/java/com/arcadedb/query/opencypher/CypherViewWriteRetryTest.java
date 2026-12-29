@@ -24,6 +24,7 @@ import com.arcadedb.event.BeforeRecordUpdateListener;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -75,7 +76,7 @@ class CypherViewWriteRetryTest {
       // planned whole
       "MATCH (a:A)-[:R]->(n) SET a.c = COUNT { (a)-[:R]->() }, n.met = true",
       // on the steps
-      "CALL { RETURN 1 AS one } MATCH (a:A) WITH a MATCH (a)-[:R]->(n) WITH a, count(n) AS c SET a.c = c" })
+      LegacySteps.FIRST_CLAUSE + "MATCH (a:A) WITH a MATCH (a)-[:R]->(n) WITH a, count(n) AS c SET a.c = c" })
   void anAttemptAfterAConflictReadsWhatTheOtherTransactionCommitted(final String statement) {
     final GraphAnalyticalView view = GraphAnalyticalView.builder(database).withName("view").withVertexTypes("A").withEdgeTypes("R")
         .withUpdateMode(GraphAnalyticalView.UpdateMode.OFF).withUseWhenStale(false).build();

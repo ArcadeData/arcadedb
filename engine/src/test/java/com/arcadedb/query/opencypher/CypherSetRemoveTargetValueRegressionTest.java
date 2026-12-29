@@ -25,6 +25,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.opencypher.executor.HeldCollectionRefresher;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.AfterEach;
@@ -881,9 +882,9 @@ class CypherSetRemoveTargetValueRegressionTest {
 
     // Regression: #6328
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void theSameNodeReachedAgainOnALaterRowObservesTheRemovalToo(final String clauseBefore) {
-      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       // UNWIND fans the same node out over two rows: the second one must not read the pre-removal snapshot.
       final List<Result> rows = rows(
           clauseBefore + "MATCH (n {name:'a'}) UNWIND [1,2] AS i MATCH (m {name:'a'}) REMOVE n.p RETURN i, m.p AS throughM ORDER BY i");

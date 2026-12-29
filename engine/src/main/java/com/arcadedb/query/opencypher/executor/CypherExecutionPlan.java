@@ -861,6 +861,11 @@ public class CypherExecutionPlan {
     return physicalPlan != null && physicalPlan.hasSegments();
   }
 
+  /** Whether the statement runs on {@link #getPhysicalPlan}, all of it or some of its runs of MATCH clauses. */
+  public boolean runsPhysicalPlan() {
+    return hasSegmentPlans() || canUseOptimizedPhysicalPlan();
+  }
+
   private boolean canUseOptimizedPhysicalPlan() {
     return physicalPlan != null && physicalPlan.getRootOperator() != null
         && !statement.hasUnwindBeforeMatch() && !statement.hasSubquery()

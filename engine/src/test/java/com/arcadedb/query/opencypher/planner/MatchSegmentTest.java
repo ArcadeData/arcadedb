@@ -181,9 +181,22 @@ class MatchSegmentTest extends TestHelper {
         Arguments.of("MATCH p = (a:A)-[:R]->(b) MATCH (b)-[:S]->(c) RETURN p", List.of(segment(0, 1, 2, Set.of(), null))),//
         Arguments.of("MATCH p = (a:A)-[:R*1..2]->(b) WHERE length(p) = 1 MATCH (b)-[:S]->(c) RETURN p",
             List.of(segment(0, 1, 2, Set.of(), null))),//
-        // a clause before the segment whose bindings are not modelled
-        Arguments.of("CALL { MATCH (a:A) RETURN a } MATCH (a)-[:R]->(b) RETURN b",
-            List.of(segment(1, 1, 1, Set.of("a"), LegacyRoute.CALL_OR_FOREACH))));
+        // a CALL that only reads: the names it leaves on the row are known
+        Arguments.of("CALL { MATCH (a:A) RETURN a } MATCH (a)-[:R]->(b) RETURN b", List.of(segment(1, 1, 1, Set.of("a"), null))),//
+        Arguments.of("CALL { MATCH (a:A)-[:R]->(b) RETURN * } MATCH (a)-[:R]->(b) RETURN b", List.of(segment(1, 1, 1, Set.of("a", "b"), null))),//
+        Arguments.of("CALL { MATCH (a:A)-[:R]->(b) RETURN b UNION MATCH (b:B) RETURN b } MATCH (a)-[:R]->(b) RETURN b",
+            List.of(segment(1, 1, 1, Set.of("b"), null))),//
+        Arguments.of("MATCH (a:A) CALL path.subgraphNodes(a, {}) YIELD node AS b MATCH (a)-[:R]->(b) RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a", "b"), null))),//
+        Arguments.of("MATCH (a:A) CALL path.subgraphNodes(a, {}) YIELD * MATCH (a)-[:R]->(node) RETURN node",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a", "node"), null))),//
+        Arguments.of("MATCH (a:A) CALL (a) { RETURN 1 AS x } IN TRANSACTIONS ON ERROR CONTINUE REPORT STATUS AS b MATCH (a)-[:R]->(b) RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a", "b"), null))),//
+        // of a function they are not, whatever comes after it
+        Arguments.of("MATCH (a:A) CALL abs(1) YIELD * MATCH (a)-[:R]->(b) RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.UNKNOWN_COLUMNS_OF_A_CALL))),//
+        Arguments.of("CALL { CALL abs(1) YIELD * RETURN * } WITH 1 AS one MATCH (a:A) RETURN a",
+            List.of(segment(2, 2, 1, Set.of(), LegacyRoute.UNKNOWN_COLUMNS_OF_A_CALL))));
   }
 
   @ParameterizedTest
@@ -254,7 +267,9 @@ class MatchSegmentTest extends TestHelper {
         // what keeps a segment of a statement that only reads on the steps keeps these too
         Arguments.of("UNWIND [1] AS k MATCH (n:A) WHERE n.id > k SET n.x = k", LegacyRoute.RANGE_FROM_THE_INPUT_ROW),//
         Arguments.of("UNWIND [1] AS k MATCH p = (n:A {id: k})-[:R]->(b) SET n.x = k", null),//
-        Arguments.of("UNWIND [1] AS k CALL (k) { CREATE (:B {id: k}) } MATCH (n:A {id: k}) SET n.x = k", LegacyRoute.CALL_OR_FOREACH));
+        Arguments.of("UNWIND [1] AS k CALL (k) { CREATE (:B {id: k}) } MATCH (n:A {id: k}) SET n.x = k", LegacyRoute.MATCH_AFTER_WRITE),//
+        Arguments.of("UNWIND [1] AS k CALL merge.node(['B'], {id: k}) YIELD node MATCH (n:A {id: k}) RETURN n", LegacyRoute.MATCH_AFTER_WRITE),//
+        Arguments.of("UNWIND [1] AS k FOREACH (x IN [k] | CREATE (:B {id: x})) WITH k MATCH (n:A {id: k}) RETURN n", LegacyRoute.MATCH_AFTER_WRITE));
   }
 
   @ParameterizedTest
@@ -322,8 +337,25 @@ class MatchSegmentTest extends TestHelper {
 
   @Test
   void aClauseWhoseReadsAreUnknownReadsEverything() {
-    assertThat(segment("MATCH (a:A) WITH a, 1 AS k MATCH (a)-[r:R]->(b) CALL db.labels() YIELD label RETURN b, label", 1).readLater())
+    assertThat(segment("MATCH (a:A) WITH a, 1 AS k MATCH (a)-[r:R]->(b) CALL (*) { RETURN 1 AS one } RETURN b, one", 1).readLater())
         .containsExactlyInAnyOrder("a", "k", "r", "b");
+  }
+
+  /** A function the WHERE of a SEARCH calls may write, as one of any other WHERE. */
+  @Test
+  void aFunctionInTheWhereOfASearchMayWrite() {
+    final String search = "MATCH (d:Doc) SEARCH d IN (VECTOR INDEX `Doc[vector]` FOR [0.0, 1.0] WHERE %s LIMIT 3) RETURN d";
+    assertThat(parse(search.formatted("lib.unknown(d.i) = 1")).hasUnconfirmedFunctionCall()).isTrue();
+    assertThat(parse(search.formatted("abs(d.i) = 1")).hasUnconfirmedFunctionCall()).isFalse();
+  }
+
+  @Test
+  void aCallReadsItsArgumentsAndABodyWhatItImports() {
+    final String match = "MATCH (a:A) WITH a, 1 AS k MATCH (a)-[r:R]->(b) ";
+    assertThat(segment(match + "CALL db.labels() YIELD label WHERE label <> k RETURN label", 1).readLater()).containsExactly("k");
+    assertThat(segment(match + "CALL algo.bfs(a, 'R', 'OUT', k) YIELD node RETURN node", 1).readLater()).containsExactlyInAnyOrder("a", "k");
+    assertThat(segment(match + "CALL (r) { RETURN r.w AS w } RETURN w, b", 1).readLater()).containsExactlyInAnyOrder("r", "b");
+    assertThat(segment(match + "CALL { WITH r RETURN r.w AS w } RETURN w", 1).readLater()).containsExactly("r");
   }
 
   @Test

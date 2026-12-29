@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -63,7 +64,7 @@ class CypherMatchInputRowsWriteBenchmark extends TestHelper {
   private static final int NODES         = 5_000;
   private static final int DEGREE        = 10;
   /** Keeps a statement on the legacy steps. */
-  private static final String STEPS = "CALL { RETURN 1 AS one } ";
+  private static final String STEPS = LegacySteps.FIRST_CLAUSE;
 
   @Override
   protected void beginTest() {

@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.TestHelper;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.function.StatelessFunction;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -118,9 +119,9 @@ class CypherWhereBeforeFanoutIssue15390Test extends TestHelper {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+  @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
   void aWritingStatementEvaluatesTheConjunctOncePerInputRow(final String clauseBefore) {
-    // a CALL in front keeps the statement on the steps; without it the optimizer plans the second MATCH
+    // the clause in front keeps the statement on the steps; without it the optimizer plans the second MATCH
     database.transaction(() -> probed(SOURCES,
         clauseBefore + "MATCH (w:W) WITH w MATCH (w)-[:L]->(c:C) WHERE " + PROBE + "(w.ok) SET c.seen = true RETURN c.m AS m"));
     try (final ResultSet rs = database.query("opencypher", "MATCH (c:C) WHERE c.seen RETURN count(c) AS c")) {

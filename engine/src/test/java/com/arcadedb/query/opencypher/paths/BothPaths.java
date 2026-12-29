@@ -526,8 +526,12 @@ public final class BothPaths {
   /** Whether the optimizer plans the statement, or for a UNION at least one of its branches. */
   private static boolean isOptimized(final DatabaseInternal database, final CypherStatement statement, final Map<String, Object> parameters,
       final String query, final CypherExecutionPlan plan) {
-    if (plan.getPhysicalPlan() != null)
+    // A plan the statement does not run on would make the comparison one of the steps with themselves
+    if (plan.getPhysicalPlan() != null) {
+      if (!plan.runsPhysicalPlan())
+        throw new IllegalStateException("The optimizer planned the statement, and it runs on the steps: " + query);
       return true;
+    }
     if (!(statement instanceof UnionStatement union))
       return false;
     for (final CypherStatement branch : union.getQueries())

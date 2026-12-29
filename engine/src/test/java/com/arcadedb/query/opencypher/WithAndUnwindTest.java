@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.StallAwareStopwatch;
@@ -478,7 +479,7 @@ class WithAndUnwindTest {
     assertThat(countResult2.next().<Long>getProperty("cnt")).isEqualTo(10L);
     countResult2.close();
 
-    // The optimizer plans both forms above: a CALL in front keeps the WHERE form on the steps, whose MatchNodeStep takes the predicates
+    // The optimizer plans both forms above: LegacySteps.FIRST_CLAUSE keeps the WHERE form on the steps, whose MatchNodeStep takes the predicates
     final List<Map<String, Object>> batch3 = List.of(
         Map.of("src", "20", "dst", "21"),
         Map.of("src", "22", "dst", "23"),
@@ -489,7 +490,7 @@ class WithAndUnwindTest {
 
     database.transaction(() ->
       database.command("opencypher",
-          "CALL { RETURN 1 AS one } UNWIND $batch AS e MATCH (a:BenchNode), (b:BenchNode) WHERE a.uid = e.src AND b.uid = e.dst "
+          LegacySteps.FIRST_CLAUSE + "UNWIND $batch AS e MATCH (a:BenchNode), (b:BenchNode) WHERE a.uid = e.src AND b.uid = e.dst "
               + "CREATE (a)-[:BENCH_EDGE]->(b)",
           Map.of("batch", batch3)));
 

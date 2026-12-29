@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.AfterEach;
@@ -74,7 +75,7 @@ class MatchRelationshipStepProfilingTest {
   void profilingShowsFastPath() {
     // Fast path query: anonymous relationship
     final ResultSet result = database.query("opencypher",
-        "PROFILE CALL { RETURN 1 AS one } MATCH (a:Person {name: 'Alice'})-[:KNOWS]->(b) RETURN b.name AS name");
+        "PROFILE " + LegacySteps.FIRST_CLAUSE + "MATCH (a:Person {name: 'Alice'})-[:KNOWS]->(b) RETURN b.name AS name");
 
     // Consume results
     while (result.hasNext()) {
@@ -97,7 +98,7 @@ class MatchRelationshipStepProfilingTest {
   void profilingShowsStandardPath() {
     // Standard path query: edge variable present
     final ResultSet result = database.query("opencypher",
-        "PROFILE CALL { RETURN 1 AS one } MATCH (a:Person {name: 'Alice'})-[r:KNOWS]->(b) RETURN b.name AS name, r.since AS since");
+        "PROFILE " + LegacySteps.FIRST_CLAUSE + "MATCH (a:Person {name: 'Alice'})-[r:KNOWS]->(b) RETURN b.name AS name, r.since AS since");
 
     // Consume results
     while (result.hasNext()) {
@@ -119,9 +120,9 @@ class MatchRelationshipStepProfilingTest {
   void profilingShowsMixedPath() {
     // Multi-hop query: first hop fast, second hop standard
     final ResultSet result = database.query("opencypher",
-        """
-        PROFILE CALL { RETURN 1 AS one } MATCH (a:Person {name: 'Alice'})-[:KNOWS]->()-[r:KNOWS]->(c) \
-        RETURN c.name AS name, r.since AS since""");
+        "PROFILE " + LegacySteps.FIRST_CLAUSE + """
+            MATCH (a:Person {name: 'Alice'})-[:KNOWS]->()-[r:KNOWS]->(c) \
+            RETURN c.name AS name, r.since AS since""");
 
     // Consume results
     while (result.hasNext()) {
@@ -166,7 +167,7 @@ class MatchRelationshipStepProfilingTest {
   void profilingShowsCountsForMultipleMatches() {
     // Query that traverses multiple relationships
     final ResultSet result = database.query("opencypher",
-        "PROFILE CALL { RETURN 1 AS one } MATCH (a:Person)-[:KNOWS]->(b) RETURN b.name AS name");
+        "PROFILE " + LegacySteps.FIRST_CLAUSE + "MATCH (a:Person)-[:KNOWS]->(b) RETURN b.name AS name");
 
     // Consume results
     while (result.hasNext()) {
@@ -190,7 +191,7 @@ class MatchRelationshipStepProfilingTest {
     // without scanning any edge segments (but MatchNodeStep IS pulled from to
     // ensure predecessor steps like CREATE/FOREACH execute before schema check).
     final ResultSet result = database.query("opencypher",
-        "PROFILE CALL { RETURN 1 AS one } MATCH (a:Person)<-[r:NONEXISTENT]-(b) RETURN a.name, b.name LIMIT 1");
+        "PROFILE " + LegacySteps.FIRST_CLAUSE + "MATCH (a:Person)<-[r:NONEXISTENT]-(b) RETURN a.name, b.name LIMIT 1");
 
     // Should return no results
     int count = 0;
@@ -212,7 +213,7 @@ class MatchRelationshipStepProfilingTest {
   void existingEdgeTypeShowsAccurateProfiling() {
     // Query with existing edge type and edge variable to force MATCH RELATIONSHIP step
     final ResultSet result = database.query("opencypher",
-        "PROFILE CALL { RETURN 1 AS one } MATCH (a:Person)-[r:KNOWS]->(b) RETURN a.name AS name, collect(b.name) AS friends");
+        "PROFILE " + LegacySteps.FIRST_CLAUSE + "MATCH (a:Person)-[r:KNOWS]->(b) RETURN a.name AS name, collect(b.name) AS friends");
 
     while (result.hasNext()) {
       result.next();
@@ -235,7 +236,7 @@ class MatchRelationshipStepProfilingTest {
     // The unlabeled source keeps this on the step-based executor, which is what these markers
     // describe: an inline property map no longer forces it, since the optimizer plans that too.
     final ResultSet result = database.query("opencypher",
-        "PROFILE CALL { RETURN 1 AS one } MATCH (a {name: 'Alice'})-[:KNOWS]->(b:Person) RETURN a.name, count(b) AS cnt");
+        "PROFILE " + LegacySteps.FIRST_CLAUSE + "MATCH (a {name: 'Alice'})-[:KNOWS]->(b:Person) RETURN a.name, count(b) AS cnt");
 
     while (result.hasNext())
       result.next();
@@ -277,7 +278,7 @@ class MatchRelationshipStepProfilingTest {
     // The planner should detect that r is unused and enable fast path.
     // The unlabeled source keeps this on the step-based executor (see singleHopAnonymousUsesFastPath).
     final ResultSet result = database.query("opencypher",
-        "PROFILE CALL { RETURN 1 AS one } MATCH (a {name: 'Alice'})-[r:KNOWS]->(b:Person) RETURN a.name, count(b) AS cnt");
+        "PROFILE " + LegacySteps.FIRST_CLAUSE + "MATCH (a {name: 'Alice'})-[r:KNOWS]->(b:Person) RETURN a.name, count(b) AS cnt");
 
     while (result.hasNext())
       result.next();
@@ -293,7 +294,7 @@ class MatchRelationshipStepProfilingTest {
     // User writes [r:KNOWS] AND references r.since in RETURN — must use standard path.
     // The unlabeled source keeps this on the step-based executor (see singleHopAnonymousUsesFastPath).
     final ResultSet result = database.query("opencypher",
-        "PROFILE CALL { RETURN 1 AS one } MATCH (a {name: 'Alice'})-[r:KNOWS]->(b:Person) RETURN a.name, collect(r.since) AS years");
+        "PROFILE " + LegacySteps.FIRST_CLAUSE + "MATCH (a {name: 'Alice'})-[r:KNOWS]->(b:Person) RETURN a.name, collect(r.since) AS years");
 
     while (result.hasNext())
       result.next();
@@ -336,7 +337,7 @@ class MatchRelationshipStepProfilingTest {
   void multiHopSameTypeUsesStandardPath() {
     // Multi-hop with same edge type — must use standard path for edge uniqueness
     final ResultSet result = database.query("opencypher",
-        "PROFILE CALL { RETURN 1 AS one } MATCH (a:Person)-[:KNOWS]->(b)-[:KNOWS]->(c) RETURN a.name, c.name");
+        "PROFILE " + LegacySteps.FIRST_CLAUSE + "MATCH (a:Person)-[:KNOWS]->(b)-[:KNOWS]->(c) RETURN a.name, c.name");
 
     while (result.hasNext())
       result.next();

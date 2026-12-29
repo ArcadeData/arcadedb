@@ -247,7 +247,7 @@ class DecimalDoubleBoundTest extends TestHelper {
       expected.add(i);
 
     // the steps, which a CALL subquery in front keeps, and the optimizer (#15794) both seek the widened prefix
-    for (final String prefix : new String[] { "CALL { RETURN 1 AS one } ", "" }) {
+    for (final String prefix : new String[] { LegacySteps.FIRST_CLAUSE, "" }) {
       final String all = prefix + "UNWIND [0.3] AS x MATCH (n:CP) WHERE n.m = x RETURN n.id AS id ORDER BY id";
       assertThat(cypherProfile(all)).as("the prefix of the composite index is sought")
           .contains(prefix.isEmpty() ? "IndexNestedLoopJoin" : "prefix: m");
@@ -433,8 +433,8 @@ class DecimalDoubleBoundTest extends TestHelper {
     });
     for (final String type : new String[] { "N", "I", "H" })
       for (final String match : new String[] { "OPTIONAL MATCH (n:%s) WHERE n.m IN [0.3, 0.5]", "UNWIND [[0.3, 0.5]] AS l MATCH (n:%s) WHERE n.m IN l",
-          "CALL { RETURN 1 AS one } UNWIND [[0.3, 0.5]] AS l MATCH (n:%s) WHERE n.m IN l",
-          "CALL { RETURN 1 AS one } UNWIND [[0.3, 0.5, 0.30000000000000004]] AS l MATCH (n:%s) WHERE n.m IN l AND n.m <= 0.5 AND n.id <> 9" })
+          LegacySteps.FIRST_CLAUSE + "UNWIND [[0.3, 0.5]] AS l MATCH (n:%s) WHERE n.m IN l",
+          LegacySteps.FIRST_CLAUSE + "UNWIND [[0.3, 0.5, 0.30000000000000004]] AS l MATCH (n:%s) WHERE n.m IN l AND n.m <= 0.5 AND n.id <> 9" })
         assertThat(cypherIds(match.formatted(type) + " RETURN n.id AS id ORDER BY id")).as(match.formatted(type)).containsExactly(1, 2, 4, 7);
   }
 
@@ -480,7 +480,7 @@ class DecimalDoubleBoundTest extends TestHelper {
     final Object[] parameters = { "p", 0.3d, "q", 0.5d, "l", List.of(0.3d, 0.5d), "mixed", List.of(new BigDecimal("0.5"), 0.3d), "f", 0.1f, "one", 1 };
     SoftAssertions.assertSoftly(softly -> {
       // the optimizer, also for an OPTIONAL MATCH, then the steps, which a CALL subquery in front keeps
-      for (final String prefix : new String[] { "", "OPTIONAL ", "CALL { RETURN 1 AS one } " })
+      for (final String prefix : new String[] { "", "OPTIONAL ", LegacySteps.FIRST_CLAUSE })
         for (final String pattern : new String[] { "(n:%s {m: 0.3})", "(n:%s {m: $p})", "(n:%s) WHERE n.m = 0.3", "(n:%s) WHERE n.m = $p",
             "(n:%s) WHERE $p = n.m", "(n:%s) WHERE n.m IN [0.3]", "(n:%s) WHERE n.m IN [0.3, 0.5]", "(n:%s) WHERE n.m IN $l",
             "(n:%s) WHERE n.m IN $mixed", "(n:%s) WHERE n.m = 0.3 OR n.m = $q", "(n:%s) WHERE n.m = 0.3 OR n.id = 3", "(n:%s {m: $f})",
@@ -505,7 +505,7 @@ class DecimalDoubleBoundTest extends TestHelper {
     database.command("sql", "CREATE VERTEX TYPE HChild EXTENDS HM");
     database.transaction(() -> database.newVertex("HChild").set("id", 100, "m", new BigDecimal("0.30000000000000001"), "j", 1).save());
     SoftAssertions.assertSoftly(softly -> {
-      for (final String prefix : new String[] { "", "OPTIONAL ", "CALL { RETURN 1 AS one } " }) {
+      for (final String prefix : new String[] { "", "OPTIONAL ", LegacySteps.FIRST_CLAUSE }) {
         softly.assertThat(cypherIds(prefix + "MATCH (n:HChild {m: 0.3}) RETURN n.id AS id")).as(prefix + "inherited").containsExactly(100);
         softly.assertThat(cypherIds(prefix + "MATCH (n:HM {m: 0.3}) RETURN n.id AS id ORDER BY id")).as(prefix + "polymorphic")
             .containsExactly(1, 2, 7, 100);
