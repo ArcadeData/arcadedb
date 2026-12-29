@@ -245,24 +245,25 @@ public final class ReturnScope {
   }
 
   /**
-   * The names on the rows a RETURN answers. They are its {@link #returnedColumns} and, for a {@code *}, the outputs of a procedure
-   * called without a YIELD too: they are no variables of the query, but the call leaves them on the row and the {@code *} hands
-   * them on. {@code null} when only the run knows them, or when the branches of a UNION do not leave the same names: those outputs
-   * are no columns, so the branches may differ in them.
+   * The names on the rows a RETURN answers: its {@link #returnedColumns}, or {@code null} when a row may hold others or only the run
+   * knows them. A procedure called without a YIELD binds no variable, but leaves its outputs on the row, and a {@code *} hands them
+   * on. They are on some rows only: not on those of another branch of a UNION, nor on the one an OPTIONAL CALL without a match answers.
    */
   public static List<String> namesOnTheRows(final CypherStatement statement, final ReturnClause returnClause) {
+    if (statement instanceof UnionStatement union)
+      for (final CypherStatement branch : union.getLeafQueries())
+        if (branch.getReturnClause() == null || returnedColumns(branch, branch.getReturnClause(), true) == null)
+          return null;
     return returnedColumns(statement, returnClause, true);
   }
 
   private static List<String> returnedColumns(final CypherStatement statement, final ReturnClause returnClause,
-      final boolean withUnyielded) {
-    if (withUnyielded && statement instanceof UnionStatement union)
-      return namesOnTheRowsOfEveryBranch(union);
+      final boolean namesOnTheRows) {
     final List<ReturnClause.ReturnItem> items = returnClause.getReturnItems();
     final List<String> columns = new ArrayList<>(items.size());
     for (final ReturnClause.ReturnItem item : items) {
       if (item.isStar()) {
-        final Set<String> scope = scopeAtReturn(statement, withUnyielded);
+        final Set<String> scope = scopeAtReturn(statement, namesOnTheRows);
         if (scope == null)
           return null;
         for (final String variable : scope)
@@ -272,19 +273,6 @@ public final class ReturnScope {
         columns.add(item.getOutputName());
     }
     return columns;
-  }
-
-  private static List<String> namesOnTheRowsOfEveryBranch(final UnionStatement union) {
-    List<String> names = null;
-    for (final CypherStatement branch : union.getLeafQueries()) {
-      final ReturnClause branchReturn = branch.getReturnClause();
-      final List<String> branchNames = branchReturn != null ? namesOnTheRows(branch, branchReturn) : null;
-      if (branchNames == null || names != null && !Set.copyOf(names).equals(Set.copyOf(branchNames)))
-        return null;
-      if (names == null)
-        names = branchNames;
-    }
-    return names;
   }
 
   /** What the scope walk of {@link #scopeAtReturn} does after a clause. */
@@ -308,15 +296,15 @@ public final class ReturnScope {
     return scopeAtReturn(statement, false);
   }
 
-  private static Set<String> scopeAtReturn(final CypherStatement statement, final boolean withUnyielded) {
+  private static Set<String> scopeAtReturn(final CypherStatement statement, final boolean namesOnTheRows) {
     if (statement instanceof UnionStatement union)
-      return scopeAtReturn(union.getFirstQuery(), withUnyielded);
+      return scopeAtReturn(union.getFirstQuery(), namesOnTheRows);
     final List<ClauseEntry> clauses = statement.getClausesInOrder();
     if (clauses == null || clauses.isEmpty())
       return null;
     final Set<String> scope = new HashSet<>();
     for (final ClauseEntry entry : clauses) {
-      switch (bindClause(entry, scope, withUnyielded)) {
+      switch (bindClause(entry, scope, namesOnTheRows)) {
       case NEXT -> {
       }
       case DONE -> {
@@ -334,9 +322,10 @@ public final class ReturnScope {
    * Adds the names one clause binds to the scope. A switch expression with no default on purpose: a new
    * {@link ClauseEntry.ClauseType} does not compile until it says what it binds, so {@code RETURN *} cannot silently miss it.
    *
-   * @param withUnyielded whether the outputs of a procedure called without a YIELD count, see {@link #namesOnTheRows}
+   * @param namesOnTheRows whether to answer for the names on the row, see {@link #namesOnTheRows}: unknown past a procedure with
+   *                       outputs called without a YIELD
    */
-  private static ScopeWalk bindClause(final ClauseEntry entry, final Set<String> scope, final boolean withUnyielded) {
+  private static ScopeWalk bindClause(final ClauseEntry entry, final Set<String> scope, final boolean namesOnTheRows) {
     return switch (entry.getType()) {
       case MATCH -> {
         final MatchClause match = entry.getTypedClause();
@@ -384,9 +373,11 @@ public final class ReturnScope {
       case CALL -> {
         // An in-query CALL with no YIELD is a side-effect call: it binds nothing
         final CallClause call = entry.getTypedClause();
-        if (!call.hasYield() && !withUnyielded)
-          yield ScopeWalk.NEXT;
-        final List<String> yielded = call.hasYield() ? yieldedFields(call) : procedureOutputs(call);
+        if (!call.hasYield()) {
+          final List<String> outputs = namesOnTheRows ? procedureOutputs(call) : List.of();
+          yield outputs != null && outputs.isEmpty() ? ScopeWalk.NEXT : ScopeWalk.UNKNOWN;
+        }
+        final List<String> yielded = yieldedFields(call);
         if (yielded == null)
           yield ScopeWalk.UNKNOWN;
         for (final String name : yielded)
@@ -401,7 +392,9 @@ public final class ReturnScope {
         final CypherStatement inner = ((SubqueryClause) entry.getTypedClause()).getInnerStatement();
         if (inner == null || inner.getReturnClause() == null)
           yield ScopeWalk.NEXT;
-        final List<String> returned = returnedColumns(inner, inner.getReturnClause(), withUnyielded);
+        final List<String> returned = namesOnTheRows ?
+            namesOnTheRows(inner, inner.getReturnClause()) :
+            returnedColumns(inner, inner.getReturnClause());
         if (returned == null)
           yield ScopeWalk.UNKNOWN;
         for (final String name : returned)

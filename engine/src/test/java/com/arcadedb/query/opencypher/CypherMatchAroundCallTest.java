@@ -284,6 +284,32 @@ class CypherMatchAroundCallTest extends TestHelper {
     }
   }
 
+  /** An OPTIONAL CALL without a row leaves the columns of its body null, and no output of a procedure called without a YIELD. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "CALL { OPTIONAL CALL { MATCH (a:A {id: 99}) %s RETURN * } RETURN * } MATCH (node:B) RETURN node",
+      "OPTIONAL CALL { MATCH (a:A {id: 99}) %s RETURN * } MATCH (node:B) RETURN node",
+      "OPTIONAL CALL { MATCH (a:A {id: 99}) %s WITH * RETURN * } MATCH (node:B) RETURN node",
+      "MATCH (x:A {id: 0}) OPTIONAL CALL (x) { MATCH (a:A {id: 99}) %s RETURN * } MATCH (node:B) RETURN node" })
+  void anOptionalCallWithoutARow(final String query) {
+    final String statement = query.formatted("CALL path.subgraphNodes(a, {relationshipFilter: 'R>', minLevel: 1, maxLevel: 1})");
+    final Outcome outcome = compare(statement);
+    assertThat(outcome.verdict()).as("%s: %s", statement, outcome.detail()).isIn(Verdict.AGREE, Verdict.NOT_OPTIMIZED);
+    try (final ResultSet rows = database.query("opencypher", statement)) {
+      assertThat(rows.stream()).as(statement).hasSize(8);
+    }
+  }
+
+  /** The same for the procedure itself, whose outputs are null then: a null matches no node. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "MATCH (a:A) OPTIONAL CALL path.subgraphNodes(a, {relationshipFilter: 'S>', minLevel: 1, maxLevel: 1}) MATCH (node:B) RETURN a, node",
+      "MATCH (a:A) OPTIONAL CALL path.subgraphNodes(a, {relationshipFilter: 'S>', minLevel: 1, maxLevel: 1}) YIELD * MATCH (node:B) RETURN a, node" })
+  void anOptionalProcedureWithoutARow(final String query) {
+    final Outcome outcome = compare(query);
+    assertThat(outcome.verdict()).as("%s: %s", query, outcome.detail()).isIn(Verdict.AGREE, Verdict.NOT_OPTIMIZED);
+  }
+
   /** A procedure may answer {@code null} for its outputs instead of an empty list: it has none, and leaves nothing on the row. */
   @ParameterizedTest
   @ValueSource(strings = {
