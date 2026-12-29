@@ -2851,7 +2851,8 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
       document = SecurityBackupDocument.of(usersArrayOf(users), groupsToJSON(), new JSONObject(getApiTokensJsonPayload())).copy();
     }
 
-    final List<String> problems = SecurityBackupDocument.problems(document, SecurityImportMode.MERGE, algorithm);
+    // The problems of a merge and the one only a replace has
+    final List<String> problems = SecurityBackupDocument.problems(document, SecurityImportMode.REPLACE, algorithm);
     if (!problems.isEmpty())
       LogManager.instance().log(this, Level.WARNING,
           "The exported security document holds entries that an import refuses. Correct them on this server and export again: %s",

@@ -2013,15 +2013,31 @@ public class ServerControlPlane {
     } catch (final SecurityImportIncompleteException e) {
       // The groups may be in force all the same, and what the caller needs to know is what is missing
       if (!e.notApplied().contains("groups"))
-        try {
-          refreshPermissionsOf("*");
-        } catch (final RuntimeException refreshFailure) {
-          e.addSuppressed(refreshFailure);
-        }
+        refreshPermissionsAfterImport().forEach(e::addSuppressed);
       throw e;
     }
-    refreshPermissionsOf("*");
+    refreshPermissionsAfterImport();
     return result;
+  }
+
+  /**
+   * As {@link #refreshPermissionsOf} for every open database, except that one that fails is logged and does not stop the others:
+   * the import is in force whatever happens here, and its caller needs the outcome of the import.
+   *
+   * @return the failures
+   */
+  private List<RuntimeException> refreshPermissionsAfterImport() {
+    final List<RuntimeException> failures = new ArrayList<>(0);
+    for (final String databaseName : server.getDatabaseNames())
+      try {
+        server.getSecurity().updateSchema((DatabaseInternal) server.getDatabaseForOperator(databaseName));
+      } catch (final RuntimeException e) {
+        LogManager.instance().log(this, Level.WARNING,
+            "Security was imported, but the permissions of the open database '%s' could not be refreshed: its connected users keep "
+                + "the previous ones until the database is opened again", e, databaseName);
+        failures.add(e);
+      }
+    return failures;
   }
 
   /**

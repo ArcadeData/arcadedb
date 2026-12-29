@@ -46,6 +46,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -420,6 +421,33 @@ class SecurityExportImportTest {
         .hasSuppressedException(server.databaseFailure);
   }
 
+  @Test
+  void aCompletedImportIsReportedAlsoWhenADatabaseCannotBeRefreshed() {
+    aliceConnectedToAnOpenDatabase();
+    final JSONObject document = security.exportSecurity();
+    server.databaseFailure = new IllegalStateException("database not available");
+    server.failingDatabase = "broken";
+
+    server.databasesAskedFor.clear();
+
+    final AtomicReference<SecurityImportResult> result = new AtomicReference<>();
+    final List<String> warnings = warningsOf(() -> result.set(controlPlane.importSecurity(document, "merge", false)));
+
+    assertThat(result.get().users()).isEqualTo(1);
+    assertThat(server.databasesAskedFor).as("the failure on one database does not leave out the next")
+        .containsExactly("broken", DATABASE);
+    assertThat(warnings).hasSize(1);
+    assertThat(warnings.getFirst()).contains("'broken'").doesNotContain("'" + DATABASE + "'");
+  }
+
+  @Test
+  void aGroupChangeStillFailsWhenADatabaseCannotBeRefreshed() {
+    aliceConnectedToAnOpenDatabase();
+    server.databaseFailure = new IllegalStateException("database not available");
+
+    assertThatThrownBy(() -> controlPlane.saveGroup("*", "readers", group())).isSameAs(server.databaseFailure);
+  }
+
   private ServerSecurityDatabaseUser aliceConnectedToAnOpenDatabase() {
     // Not joined: what follows until the import is local. Its apply must not refresh either, or it would hide a missing refresh
     ha = new FixtureHAPlugin(security) {
@@ -716,6 +744,16 @@ class SecurityExportImportTest {
     assertThat(warnings.getFirst()).contains("legacy").contains("broken").doesNotContain("a-secret-text");
   }
 
+  @Test
+  void theExportWarnsAboutWhatOnlyAReplaceWouldRefuse() {
+    security.deleteGroup("*", "admin");
+
+    final List<String> warnings = warningsOf(() -> security.exportSecurity());
+
+    assertThat(warnings).hasSize(1);
+    assertThat(warnings.getFirst()).contains("admin");
+  }
+
   private static List<String> warningsOf(final Runnable action) {
     final List<String> warnings = Collections.synchronizedList(new ArrayList<>());
     final Logger previous = LogManager.instance().getLogger();
@@ -731,7 +769,7 @@ class SecurityExportImportTest {
       @Override
       public void log(final Object requester, final Level level, final String message, final Throwable e, final String context,
           final Object... args) {
-        if (requester instanceof ServerSecurity && level == Level.WARNING)
+        if ((requester instanceof ServerSecurity || requester instanceof ServerControlPlane) && level == Level.WARNING)
           warnings.add(args != null && args.length > 0 ? message.formatted(args) : message);
       }
 
@@ -971,6 +1009,9 @@ class SecurityExportImportTest {
     private HttpServer       httpServer;
     private ServerDatabase   database;
     private RuntimeException databaseFailure;
+    /** The one database that fails, next to the open one; every database does when it is null. */
+    private String           failingDatabase;
+    private final List<String> databasesAskedFor = new ArrayList<>();
     private boolean          askedForSessionsUnderTheMonitor;
 
     private FixtureServer(final ContextConfiguration configuration) {
@@ -991,12 +1032,18 @@ class SecurityExportImportTest {
 
     @Override
     public Set<String> getDatabaseNames() {
-      return database != null ? Set.of(DATABASE) : Set.of();
+      final Set<String> names = new LinkedHashSet<>();
+      if (failingDatabase != null)
+        names.add(failingDatabase);
+      if (database != null)
+        names.add(DATABASE);
+      return names;
     }
 
     @Override
     public ServerDatabase getDatabaseForOperator(final String databaseName) {
-      if (databaseFailure != null)
+      databasesAskedFor.add(databaseName);
+      if (databaseFailure != null && (failingDatabase == null || failingDatabase.equals(databaseName)))
         throw databaseFailure;
       return database;
     }
