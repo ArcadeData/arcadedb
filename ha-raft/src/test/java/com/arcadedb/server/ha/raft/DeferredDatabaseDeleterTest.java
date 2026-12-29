@@ -18,6 +18,8 @@
  */
 package com.arcadedb.server.ha.raft;
 
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.utility.FileUtils;
 import com.arcadedb.server.ArcadeDBServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -72,6 +74,32 @@ class DeferredDatabaseDeleterTest {
     Files.writeString(directory.resolve("schema.json"), "{}");
     Files.writeString(Files.createDirectories(directory.resolve("nested")).resolve("bucket_0.bucket"), "payload");
     return directory;
+  }
+
+  /** Issue #16272: the external buckets kept on another path are found from the staged directory, also after a crash. */
+  @Test
+  void theExternalBucketsOnAnotherPathGoWithTheDatabase() throws Exception {
+    final Path root = Files.createDirectories(databasesDirectory.resolveSibling("tier-" + System.nanoTime()));
+    GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.setValue(root.toString());
+    try {
+      final Path databaseDirectory = createDatabaseDirectory("tiered");
+      Files.writeString(databaseDirectory.resolve("schema.json"), "{\"types\":{\"Doc\":{\"externalBuckets\":{\"Doc_0\":\"Doc_0_ext\"}}}}");
+      final Path tier = Files.createDirectories(root.resolve("tiered"));
+      Files.writeString(tier.resolve("Doc_0_ext.2.65536.v1.bucket"), "payload");
+      final Path foreign = tier.resolve("Other_0_ext.9.65536.v1.bucket");
+      Files.writeString(foreign, "payload");
+
+      final Path staged = deleter.stageForDeletion(databaseDirectory);
+      assertThat(tier.toFile().list()).as("the name is free for a new database").containsExactly(foreign.getFileName().toString());
+      assertThat(root.resolve(staged.getFileName()).resolve("Doc_0_ext.2.65536.v1.bucket")).exists();
+
+      deleter.sweepOrphanedStagingDirectories(databasesDirectory);
+      awaitGone(staged);
+      assertThat(root.toFile().list()).containsExactly("tiered");
+    } finally {
+      GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.reset();
+      FileUtils.deleteRecursively(root.toFile());
+    }
   }
 
   /** Mirrors the production call site: stage under the caller's lock, queue the deletion outside it. */

@@ -19,11 +19,13 @@
 package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.log.LogManager;
+import com.arcadedb.schema.ExternalBucketFiles;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.monitor.PoolMetrics;
 import com.arcadedb.utility.DedicatedThreadPool.PoolStats;
 import com.arcadedb.utility.FileUtils;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.AtomicMoveNotSupportedException;
@@ -125,6 +127,15 @@ class DeferredDatabaseDeleter implements AutoCloseable {
    *                              the database as dropped
    */
   Path stageForDeletion(final Path databaseDirectory) {
+    return stageForDeletion(databaseDirectory, ExternalBucketFiles.list(databaseDirectory.toFile()));
+  }
+
+  /**
+   * As {@link #stageForDeletion(Path)}, with the files of the external buckets the database keeps outside its directory (issue
+   * #16272): they are renamed aside under the name of the staged directory, so the background deletion, or the sweep of the next start,
+   * finds them from it, and a database created again under the same name does not load them.
+   */
+  Path stageForDeletion(final Path databaseDirectory, final List<File> externalFiles) {
     if (!Files.exists(databaseDirectory))
       return null;
 
@@ -140,8 +151,25 @@ class DeferredDatabaseDeleter implements AutoCloseable {
       if (!Files.notExists(databaseDirectory))
         throw new UncheckedIOException(new IOException("Database directory '" + databaseDirectory
             + "' could be neither renamed aside nor deleted: its files are still on disk"));
-    }
+      ExternalBucketFiles.delete(externalFiles);
+    } else
+      stageExternalFiles(staged, externalFiles);
     return staged;
+  }
+
+  private void stageExternalFiles(final Path staged, final List<File> externalFiles) {
+    if (externalFiles.isEmpty())
+      return;
+    try {
+      final List<File> left = new ArrayList<>(ExternalBucketFiles.rename(externalFiles, staged.getFileName().toString()));
+      left.removeAll(ExternalBucketFiles.list(staged.toFile()));
+      // In a directory the configuration of the database does not name any more: the deletion would not find them
+      ExternalBucketFiles.delete(left);
+    } catch (final IOException e) {
+      LogManager.instance().log(this, Level.WARNING,
+          "Cannot stage the external buckets of dropped database directory '%s' for deferred deletion: deleting them inline", e, staged);
+      ExternalBucketFiles.delete(externalFiles);
+    }
   }
 
   /**
@@ -274,6 +302,8 @@ class DeferredDatabaseDeleter implements AutoCloseable {
 
   private static void delete(final Path staged) {
     try {
+      // First: the files in the directory say which these are
+      ExternalBucketFiles.delete(staged.toFile());
       FileUtils.deleteRecursively(staged.toFile());
       LogManager.instance().log(DeferredDatabaseDeleter.class, Level.FINE,
           "Deleted dropped database directory '%s'", staged);

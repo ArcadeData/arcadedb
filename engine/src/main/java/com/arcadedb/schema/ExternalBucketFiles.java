@@ -1,0 +1,275 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.schema;
+
+import com.arcadedb.ContextConfiguration;
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.FileUtils;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.logging.Level;
+
+/**
+ * The files of the external-property buckets a database keeps outside its own directory, under
+ * {@code <arcadedb.externalPropertyBucketPath>/<directory name of the database>}, for a database that is NOT open: they go with
+ * the directory of the database wherever it is renamed or deleted, or a database created or restored under the same name finds them
+ * and does not open (issues #16271 and #16272).
+ * <p>
+ * The directory can hold files of others (it is only named after the database), so a file is taken for one of the database only
+ * when its schema declares the bucket and the database directory has no file for it. And nothing is moved or deleted in a directory the
+ * database is not allowed to use, see {@link GlobalConfiguration#checkDatabaseStorageDirectory(String, String)}: the setting
+ * can come from a restored archive.
+ *
+ * @author Luca Garulli (l.garulli@arcadedata.com)
+ */
+public final class ExternalBucketFiles {
+  private static final String BUCKET_EXTENSION = "." + LocalBucket.BUCKET_EXT;
+
+  private ExternalBucketFiles() {
+  }
+
+  /** The files outside {@code databaseDirectory} that belong to the closed database in it. */
+  public static List<File> list(final File databaseDirectory) {
+    final File directory = directoryOf(databaseDirectory, databaseDirectory.getAbsoluteFile().getName());
+    if (directory == null || !directory.isDirectory() || !isAllowed(directory, databaseDirectory))
+      return Collections.emptyList();
+
+    final Set<String> declared = declaredBuckets(databaseDirectory);
+    if (declared.isEmpty())
+      return Collections.emptyList();
+    for (final File file : bucketFiles(databaseDirectory))
+      declared.remove(componentName(file));
+
+    final List<File> result = new ArrayList<>();
+    for (final File file : bucketFiles(directory))
+      if (declared.contains(componentName(file)))
+        result.add(file);
+    return result;
+  }
+
+  /**
+   * Moves {@code files}, of a database whose directory is being renamed to {@code newName}, beside the directory they are in, under
+   * that name: {@link #delete(File)} of the renamed directory then finds them. All or none.
+   *
+   * @return where the files are now, in the same order
+   */
+  public static List<File> rename(final List<File> files, final String newName) throws IOException {
+    final List<File> moved = new ArrayList<>(files.size());
+    try {
+      for (final File file : files) {
+        final File directory = new File(file.getAbsoluteFile().getParentFile().getParentFile(), newName);
+        Files.createDirectories(directory.toPath());
+        final File target = new File(directory, file.getName());
+        Files.move(file.toPath(), target.toPath());
+        moved.add(target);
+      }
+    } catch (final IOException | RuntimeException e) {
+      for (int i = 0; i < moved.size(); i++)
+        try {
+          Files.move(moved.get(i).toPath(), files.get(i).toPath());
+        } catch (final IOException putBack) {
+          e.addSuppressed(putBack);
+        }
+      deleteEmptyDirectories(moved);
+      throw e;
+    }
+    deleteEmptyDirectories(files);
+    return moved;
+  }
+
+  /** Deletes {@code files} and the directories they leave empty. What cannot be deleted is logged and returned. */
+  public static List<File> delete(final List<File> files) {
+    final List<File> left = new ArrayList<>();
+    for (final File file : files)
+      try {
+        Files.deleteIfExists(file.toPath());
+      } catch (final IOException e) {
+        left.add(file);
+        LogManager.instance().log(ExternalBucketFiles.class, Level.WARNING,
+            "Cannot delete file '%s' of an external bucket: delete it by hand, or a database created with the same name may not open", e,
+            file);
+      }
+    deleteEmptyDirectories(files);
+    return left;
+  }
+
+  /** Deletes the files outside {@code databaseDirectory} that belong to the closed database in it. Called before that directory goes. */
+  public static List<File> delete(final File databaseDirectory) {
+    return delete(list(databaseDirectory));
+  }
+
+  /**
+   * Refuses to put the closed database in {@code incoming} under {@code target} when files left there by another database would be
+   * loaded with it: the ones in the external directory of that name with the file id or the name of a component of the incoming one.
+   *
+   * @param replaced the files that are about to go with the database being replaced
+   *
+   * @throws IOException naming the files in the way
+   */
+  public static void checkNoneInTheWay(final File incoming, final File target, final List<File> replaced) throws IOException {
+    final File directory = directoryOf(incoming, target.getAbsoluteFile().getName());
+    if (directory == null || !directory.isDirectory())
+      return;
+
+    final Set<String> goingAway = new HashSet<>();
+    for (final File file : replaced)
+      goingAway.add(file.getAbsolutePath());
+
+    final Set<String> names = new HashSet<>();
+    final Set<Integer> ids = new HashSet<>();
+    final File[] components = incoming.listFiles();
+    if (components != null)
+      for (final File file : components) {
+        final int id = fileId(file);
+        if (id > -1) {
+          ids.add(id);
+          names.add(componentName(file));
+        }
+      }
+
+    final List<String> inTheWay = new ArrayList<>();
+    for (final File file : bucketFiles(directory))
+      if (!goingAway.contains(file.getAbsolutePath()) && (ids.contains(fileId(file)) || names.contains(componentName(file))))
+        inTheWay.add(file.getName());
+    if (inTheWay.isEmpty())
+      return;
+
+    Collections.sort(inTheWay);
+    throw new IOException("Directory '" + directory + "', where '" + GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.getKey()
+        + "' keeps the external buckets of database '" + target.getName() + "', holds files that do not belong to the database being replaced: "
+        + String.join(", ", inTheWay) + ". The restored database would not open with them: move them away and restore again");
+  }
+
+  /** Whether {@code file} is in {@code directory}, or in a directory inside it. */
+  public static boolean isInDirectory(final File file, final String directory) {
+    return file.toPath().toAbsolutePath().normalize().startsWith(Path.of(directory).toAbsolutePath().normalize());
+  }
+
+  /** Whether a database in {@code databaseDirectory} may have files in {@code directory}, one of its external buckets. */
+  public static boolean isAllowed(final File directory, final File databaseDirectory) {
+    try {
+      GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.checkDatabaseStorageDirectory(directory.getAbsoluteFile().getParent(),
+          databaseDirectory.getAbsolutePath());
+      return true;
+    } catch (final SecurityException e) {
+      LogManager.instance().log(ExternalBucketFiles.class, Level.WARNING,
+          "The files of the external buckets in '%s' are left where they are: %s", null, directory, e.getMessage());
+      return false;
+    }
+  }
+
+  /** Where the database in {@code databaseDirectory} finds its external buckets once named {@code name}, null for its own directory. */
+  private static File directoryOf(final File databaseDirectory, final String name) {
+    final ContextConfiguration configuration = new ContextConfiguration();
+    final File file = new File(databaseDirectory, LocalDatabase.CONFIGURATION_FILE_NAME);
+    if (file.isFile())
+      try {
+        // AS LocalDatabase.open() READS IT, THE SETTINGS THE FILE DOES NOT HAVE FALLING BACK TO THE GLOBAL ONES
+        configuration.fromJSON(FileUtils.readFileAsString(file), "configuration of database '" + databaseDirectory.getName() + "'");
+      } catch (final IOException | RuntimeException e) {
+        LogManager.instance().log(ExternalBucketFiles.class, Level.WARNING,
+            "Cannot read '%s': the server value of '%s' is used to look for the external buckets of the database", e, file,
+            GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.getKey());
+      }
+    final String root = configuration.getValueAsString(GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH);
+    if (root == null || root.isBlank())
+      return null;
+    final File directory = new File(root.trim(), name);
+    // INSIDE THE DATABASE DIRECTORY THEY GO WITH IT
+    return isInDirectory(directory, databaseDirectory.getPath()) ? null : directory;
+  }
+
+  private static Set<String> declaredBuckets(final File databaseDirectory) {
+    for (final String fileName : new String[] { LocalSchema.SCHEMA_FILE_NAME, LocalSchema.SCHEMA_PREV_FILE_NAME }) {
+      final File file = new File(databaseDirectory, fileName);
+      if (!file.isFile() || file.length() == 0)
+        continue;
+      try {
+        final Set<String> result = new HashSet<>();
+        final JSONObject types = LocalSchema.parseSchemaJSON(FileUtils.readFileAsString(file)).getJSONObject(LocalSchema.TYPES);
+        for (final String typeName : types.keySet()) {
+          final JSONObject buckets = types.getJSONObject(typeName).getJSONObject("externalBuckets", null);
+          if (buckets != null)
+            for (final String primary : buckets.keySet())
+              result.add(buckets.getString(primary));
+        }
+        return result;
+      } catch (final IOException | RuntimeException e) {
+        LogManager.instance().log(ExternalBucketFiles.class, Level.WARNING,
+            "Cannot read '%s' to find the external buckets of the database: %s", null, file, e.getMessage());
+      }
+    }
+    return new HashSet<>();
+  }
+
+  private static void deleteEmptyDirectories(final List<File> files) {
+    final Set<File> directories = new HashSet<>();
+    for (final File file : files)
+      directories.add(file.getAbsoluteFile().getParentFile());
+    for (final File directory : directories) {
+      final String[] entries = directory.list();
+      if (entries != null && entries.length == 0)
+        FileUtils.deleteFile(directory);
+    }
+  }
+
+  private static File[] bucketFiles(final File directory) {
+    final File[] files = directory.listFiles((dir, name) -> name.endsWith(BUCKET_EXTENSION));
+    return files != null ? files : new File[0];
+  }
+
+  /** The {@code Doc_0_ext} of {@code Doc_0_ext.7.65536.v2.bucket}. */
+  private static String componentName(final File file) {
+    final String[] parts = parts(file);
+    return parts != null ? parts[0] : file.getName();
+  }
+
+  /** The {@code 7} of {@code Doc_0_ext.7.65536.v2.bucket}, or -1 when the file is not one of a component. */
+  private static int fileId(final File file) {
+    final String[] parts = parts(file);
+    return parts != null ? Integer.parseInt(parts[1]) : -1;
+  }
+
+  /** Name and id of a component file, {@code <name>.<id>.<page size>.v<version>.<extension>}: a name can hold dots. Null for others. */
+  private static String[] parts(final File file) {
+    final String name = file.getName();
+    int end = name.length();
+    for (int i = 0; i < 3; i++) {
+      end = name.lastIndexOf('.', end - 1);
+      if (end < 1)
+        return null;
+    }
+    final int idStart = name.lastIndexOf('.', end - 1);
+    if (idStart < 1 || !name.substring(idStart + 1, end).matches("\\d{1,9}"))
+      return null;
+    return new String[] { name.substring(0, idStart), name.substring(idStart + 1, end) };
+  }
+}

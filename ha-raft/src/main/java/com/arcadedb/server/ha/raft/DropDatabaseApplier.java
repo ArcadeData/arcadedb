@@ -22,17 +22,20 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.server.backup.BackupCoordinator;
 import com.arcadedb.server.ha.raft.ArcadeStateMachine.InstallApplyGate;
 import com.arcadedb.server.monitor.DroppedDatabaseMetrics;
+import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
@@ -175,6 +178,7 @@ final class DropDatabaseApplier {
     // mirroring the snapshot installer's swap - so no concurrent open can reopen the directory in between.
     Path staged = null;
     UncheckedIOException undeleted = null;
+    List<File> externalFiles = null;
     final boolean absent;
     synchronized (sm.server.getDatabasesLock()) {
       final Path databaseDirectory;
@@ -185,6 +189,8 @@ final class DropDatabaseApplier {
         // reopen it while the node is shutting down (issue #9550): the drop is then left for the replay on restart.
         final DatabaseInternal embedded = sm.databaseFor(databaseName).getEmbedded();
         databaseDirectory = Path.of(embedded.getDatabasePath());
+        if (embedded instanceof LocalDatabase local)
+          externalFiles = local.getExternalBucketFilesOutsideDatabase();
         embedded.closeForDrop();
         sm.server.removeDatabase(databaseName);
       } else {
@@ -201,7 +207,9 @@ final class DropDatabaseApplier {
       // releasing the lock first would let a concurrent create of the same name meet a half-deleted one.
       if (databaseDirectory != null)
         try {
-          staged = deferredDatabaseDeleter.stageForDeletion(databaseDirectory);
+          staged = externalFiles != null ?
+              deferredDatabaseDeleter.stageForDeletion(databaseDirectory, externalFiles) :
+              deferredDatabaseDeleter.stageForDeletion(databaseDirectory);
         } catch (final UncheckedIOException e) {
           undeleted = e;
         }

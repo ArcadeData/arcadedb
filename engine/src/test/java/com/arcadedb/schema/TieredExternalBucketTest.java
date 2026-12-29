@@ -1,0 +1,259 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.schema;
+
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.RID;
+import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.exception.ExternalBucketNotFoundException;
+import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.FileUtils;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * External-property buckets kept under {@code arcadedb.externalPropertyBucketPath}: the database opened without that setting (issue
+ * #16270), and dropped (issue #16272).
+ *
+ * @author Luca Garulli (l.garulli@arcadedata.com)
+ */
+class TieredExternalBucketTest {
+  private static final String DATABASE_PATH = "target/databases/TieredExternalBucketTest";
+  private static final String VALUE         = "tiered-payload";
+
+  private Path     root;
+  private Database database;
+  private RID      rid;
+
+  @BeforeEach
+  void createTieredDatabase() throws IOException {
+    FileUtils.deleteRecursively(new File(DATABASE_PATH));
+    root = Files.createTempDirectory("arcadedb-tier-");
+    GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.setValue(root.toString());
+
+    database = new DatabaseFactory(DATABASE_PATH).create();
+    final DocumentType type = database.getSchema().buildDocumentType().withName("Doc").withTotalBuckets(1).create();
+    type.createProperty("name", Type.STRING);
+    type.createProperty("blob", Type.STRING).setExternal(true);
+    database.transaction(() -> rid = database.newDocument("Doc").set("name", "a").set("blob", VALUE).save().getIdentity());
+    assertThat(tieredFiles()).hasSize(1);
+  }
+
+  @AfterEach
+  void dropEverything() {
+    try {
+      if (database != null && database.isOpen()) {
+        if (((DatabaseInternal) database).getMode() == ComponentFile.MODE.READ_ONLY)
+          database.close();
+        else
+          database.drop();
+      }
+      TestHelper.checkActiveDatabases();
+    } finally {
+      GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.reset();
+      FileUtils.deleteRecursively(new File(DATABASE_PATH));
+      FileUtils.deleteRecursively(root.toFile());
+    }
+  }
+
+  @Test
+  void anOpenWithoutThePathCreatesNoBucketAndTheNextOneWithItReadsTheValue() {
+    reopen("", ComponentFile.MODE.READ_WRITE);
+
+    assertThat(externalFilesInDatabaseDirectory()).isEmpty();
+    assertThat(database.lookupByRID(rid, true).asDocument().getString("name")).isEqualTo("a");
+
+    reopen(root.toString(), ComponentFile.MODE.READ_WRITE);
+    assertValueIsReadAndWritten();
+  }
+
+  @Test
+  void aValueOfAMissingBucketIsRefusedInsteadOfReadAsNull() {
+    reopen("", ComponentFile.MODE.READ_WRITE);
+
+    assertThatThrownBy(() -> database.lookupByRID(rid, true).asDocument().get("blob"))
+        .isInstanceOf(ExternalBucketNotFoundException.class).hasMessageContaining("arcadedb.externalPropertyBucketPath");
+    assertThatThrownBy(() -> database.lookupByRID(rid, true).asDocument().toMap())
+        .isInstanceOf(ExternalBucketNotFoundException.class);
+    assertThatThrownBy(() -> {
+      try (final ResultSet result = database.query("sql", "SELECT FROM Doc WHERE blob = 'x'")) {
+        result.hasNext();
+      }
+    }).hasStackTraceContaining(ExternalBucketNotFoundException.class.getName());
+  }
+
+  @Test
+  void aWriteThatNeedsAMissingBucketIsRefused() {
+    reopen("", ComponentFile.MODE.READ_WRITE);
+
+    assertThatThrownBy(() -> database.transaction(() -> database.newDocument("Doc").set("blob", "new").save()))
+        .hasStackTraceContaining(ExternalBucketNotFoundException.class.getName())
+        .hasStackTraceContaining("arcadedb.externalPropertyBucketPath");
+    // THE VALUE OF THE RECORD CANNOT BE CARRIED OVER: THE UPDATE OF ANOTHER PROPERTY MUST NOT LOSE IT
+    assertThatThrownBy(() -> database.transaction(() -> database.lookupByRID(rid, true).asDocument().modify().set("name", "b").save()))
+        .hasStackTraceContaining(ExternalBucketNotFoundException.class.getName());
+
+    reopen(root.toString(), ComponentFile.MODE.READ_WRITE);
+    assertValueIsReadAndWritten();
+  }
+
+  /** The files created meanwhile must not take the id of the missing one, which is only in its name. */
+  @Test
+  void aSchemaChangedWithoutThePathDoesNotTakeTheFileOfTheMissingBucket() {
+    reopen("", ComponentFile.MODE.READ_WRITE);
+    changeTheSchema();
+    reopen("", ComponentFile.MODE.READ_WRITE);
+    database.getSchema().createDocumentType("Second");
+
+    reopen(root.toString(), ComponentFile.MODE.READ_WRITE);
+    assertValueIsReadAndWritten();
+    assertThat(database.countType("Other", false)).isEqualTo(1);
+  }
+
+  /** As above, for a schema saved by a version that did not write the next file id. */
+  @Test
+  void aSchemaWithoutTheNextFileIdKeepsTheIdOfTheMissingBucketToo() throws IOException {
+    database.close();
+    final File schemaFile = new File(DATABASE_PATH, LocalSchema.SCHEMA_FILE_NAME);
+    final JSONObject schema = new JSONObject(FileUtils.readFileAsString(schemaFile));
+    assertThat(schema.remove("nextFileId")).isNotNull();
+    FileUtils.writeFile(schemaFile, schema.toString());
+
+    GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.setValue("");
+    database = new DatabaseFactory(DATABASE_PATH).open();
+    changeTheSchema();
+
+    reopen(root.toString(), ComponentFile.MODE.READ_WRITE);
+    assertValueIsReadAndWritten();
+  }
+
+  @Test
+  void aReadOnlyOpenWithoutThePathWritesNothing() {
+    reopen("", ComponentFile.MODE.READ_ONLY);
+
+    assertThat(externalFilesInDatabaseDirectory()).isEmpty();
+    assertThat(database.lookupByRID(rid, true).asDocument().getString("name")).isEqualTo("a");
+    assertThatThrownBy(() -> database.lookupByRID(rid, true).asDocument().get("blob"))
+        .isInstanceOf(ExternalBucketNotFoundException.class);
+  }
+
+  @Test
+  void aCheckWithFixDeletesNoRecordOfAMissingBucket() {
+    reopen("", ComponentFile.MODE.READ_WRITE);
+    database.command("sql", "CHECK DATABASE FIX").close();
+    assertThat(database.countType("Doc", false)).isEqualTo(1);
+
+    reopen(root.toString(), ComponentFile.MODE.READ_WRITE);
+    assertValueIsReadAndWritten();
+  }
+
+  @Test
+  void aRebuildThatCannotReadTheValuesFailsAndKeepsThem() {
+    reopen("", ComponentFile.MODE.READ_WRITE);
+    database.getSchema().getType("Doc").getProperty("blob").setExternal(false);
+    assertThatThrownBy(() -> database.command("sql", "REBUILD TYPE Doc").close())
+        .hasStackTraceContaining(ExternalBucketNotFoundException.class.getName());
+
+    reopen(root.toString(), ComponentFile.MODE.READ_WRITE);
+    assertThat(database.lookupByRID(rid, true).asDocument().getString("blob")).isEqualTo(VALUE);
+  }
+
+  @Test
+  void aDropDeletesTheFilesOnTheOtherPath() {
+    database.drop();
+    assertThat(root.toFile().list()).isEmpty();
+
+    // THE SAME NAME AGAIN: THE LEFTOVER FILE USED TO TAKE THE ID OF A NEW ONE, AND THE NEXT OPEN FAILED
+    database = new DatabaseFactory(DATABASE_PATH).create();
+    changeTheSchema();
+    reopen(root.toString(), ComponentFile.MODE.READ_WRITE);
+    assertThat(database.countType("Other", false)).isEqualTo(1);
+  }
+
+  @Test
+  void aDropLeavesTheFilesOfOthers() throws IOException {
+    final Path foreign = tierDirectory().toPath().resolve("Foreign_0_ext.99.65536.v2.bucket");
+    Files.write(foreign, new byte[] { 1 });
+    database.drop();
+    assertThat(tierDirectory().list()).containsExactly(foreign.getFileName().toString());
+  }
+
+  @Test
+  void theFilesOfAClosedDatabaseAreFoundAndFollowItsName() throws IOException {
+    database.close();
+    final File directory = new File(DATABASE_PATH);
+    final List<File> files = ExternalBucketFiles.list(directory);
+    assertThat(files).hasSize(1);
+
+    final List<File> moved = ExternalBucketFiles.rename(files, ".aside");
+    assertThat(tierDirectory()).doesNotExist();
+    assertThat(moved.getFirst()).exists().hasParent(new File(root.toFile(), ".aside"));
+
+    ExternalBucketFiles.rename(moved, directory.getName());
+    assertThat(new File(root.toFile(), ".aside")).doesNotExist();
+    reopen(root.toString(), ComponentFile.MODE.READ_WRITE);
+    assertValueIsReadAndWritten();
+  }
+
+  private void assertValueIsReadAndWritten() {
+    assertThat(database.lookupByRID(rid, true).asDocument().getString("blob")).isEqualTo(VALUE);
+    database.transaction(() -> database.lookupByRID(rid, true).asDocument().modify().set("blob", "changed").save());
+    assertThat(database.lookupByRID(rid, true).asDocument().getString("blob")).isEqualTo("changed");
+  }
+
+  private void changeTheSchema() {
+    database.getSchema().buildDocumentType().withName("Other").withTotalBuckets(4).create();
+    database.transaction(() -> database.newDocument("Other").set("k", 1).save());
+  }
+
+  private void reopen(final String path, final ComponentFile.MODE mode) {
+    if (database.isOpen())
+      database.close();
+    GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.setValue(path);
+    database = new DatabaseFactory(DATABASE_PATH).open(mode);
+  }
+
+  private File tierDirectory() {
+    return new File(root.toFile(), new File(DATABASE_PATH).getName());
+  }
+
+  private File[] tieredFiles() {
+    return tierDirectory().listFiles();
+  }
+
+  private static String[] externalFilesInDatabaseDirectory() {
+    return new File(DATABASE_PATH).list((dir, name) -> name.contains("_ext."));
+  }
+}

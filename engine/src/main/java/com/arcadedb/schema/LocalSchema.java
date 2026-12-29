@@ -169,7 +169,7 @@ public class LocalSchema implements Schema {
    * see {@link PendingIndexRebuilds}. Reserved: {@link #setExtension} refuses it.
    */
   public static final String                                 PENDING_INDEX_REBUILD         = "pendingIndexRebuild";
-  private static final String                                TYPES                         = "types";
+  static final         String                                TYPES                         = "types";
   /**
    * Format version of {@link #STATISTICS_FILE_NAME}, written as a reserved top-level key and bumped whenever a
    * value the file carries stops being trustworthy when written by an older build. Version 1 means "the cached
@@ -6486,6 +6486,8 @@ public class LocalSchema implements Schema {
             Collections.emptyMap();
       }
 
+      reserveIdsOfMissingExternalBuckets(root);
+
       // CREATE THE PROPERTIES AFTER ALL THE TYPES HAVE BEEN CREATED TO FIND ALL THE REFERENCES LINKED WITH `TO`
       for (final String typeName : types.keySet()) {
         final JSONObject schemaType = types.getJSONObject(typeName);
@@ -8007,7 +8009,14 @@ public class LocalSchema implements Schema {
     }
 
     // Only past the highest file held (issue #11240): ids of dropped files are never handed out again after a reopen
-    final int nextFileId = database.getFileManager().getNextFileIdPastDroppedFiles();
+    // or when an open can miss a file, one of an external bucket kept elsewhere: its id is not to be taken either (issue #16270)
+    int nextFileId = database.getFileManager().getNextFileIdPastDroppedFiles();
+    if (nextFileId < 0)
+      for (final LocalDocumentType type : typeMap().values())
+        if (type.keepsExternalBucketsElsewhere()) {
+          nextFileId = database.getFileManager().getNextFileId();
+          break;
+        }
     if (nextFileId > -1)
       root.put(NEXT_FILE_ID, nextFileId);
 
@@ -8394,6 +8403,26 @@ public class LocalSchema implements Schema {
 
   /** Key of {@link #formerFileNames}, written only once a file of the database has been renamed. */
   static final String FORMER_FILE_NAMES = "formerFileNames";
+
+  /**
+   * Ids kept free past the last known file when a bucket was not found and the schema does not say which ids were handed out (saved by
+   * a version before issue #16270): the id of the missing file is only in its name.
+   */
+  private static final int IDS_RESERVED_FOR_MISSING_FILES = 1024;
+
+  /**
+   * Keeps the ids of the external buckets the load did not find from being handed out (issue #16270). Before the properties are
+   * restored, which can create the buckets of a type that has none.
+   */
+  private void reserveIdsOfMissingExternalBuckets(final JSONObject root) {
+    for (final LocalDocumentType type : typeMap().values())
+      if (!type.getMissingExternalBuckets().isEmpty()) {
+        final FileManager fileManager = database.getFileManager();
+        fileManager.reserveFileIdsBelow(
+            root.has(NEXT_FILE_ID) ? root.getInt(NEXT_FILE_ID) : fileManager.getNextFileId() + IDS_RESERVED_FOR_MISSING_FILES);
+        return;
+      }
+  }
 
   /** Records that the component file {@code fileId} was named {@code fileName} before a rename, see {@link #formerFileNames}. */
   public void addFormerFileName(final int fileId, final String fileName) {

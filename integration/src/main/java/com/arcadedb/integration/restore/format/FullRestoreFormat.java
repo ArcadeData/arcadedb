@@ -30,6 +30,7 @@ import com.arcadedb.integration.importer.ConsoleLogger;
 import com.arcadedb.integration.restore.RestoreException;
 import com.arcadedb.integration.restore.RestoreSettings;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.schema.ExternalBucketFiles;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
@@ -58,6 +59,7 @@ import java.nio.file.Path;
 import java.security.spec.KeySpec;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -288,23 +290,38 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
    * Moves the staged restore to the target. Without {@code -o} it is one rename that fails if the target appeared while the
    * archive was extracted, rather than replacing it: this restore was accepted because there was nothing there. With {@code -o}
    * the database being replaced is renamed aside first and deleted only after the restored copy took its name, and put back
-   * if that rename fails, so there is no moment at which neither exists on disk.
+   * if that rename fails, so there is no moment at which neither exists on disk. The external buckets it keeps on another path
+   * ({@link ExternalBucketFiles}) go the same way: the restored copy has them all in its directory, and would not open with the old
+   * ones beside it (issue #16271).
    */
   private void moveIntoPlace(final File stagingDirectory, final File databaseDirectory) throws IOException {
     if (settings.overwriteDestination && databaseDirectory.exists()) {
       final File replaced = new File(databaseDirectory.getParentFile(),
           "." + databaseDirectory.getName() + ".replaced-" + System.nanoTime());
-      Files.move(databaseDirectory.toPath(), replaced.toPath());
+      final List<File> externalFiles = ExternalBucketFiles.list(databaseDirectory);
+      ExternalBucketFiles.checkNoneInTheWay(stagingDirectory, databaseDirectory, externalFiles);
+      final List<File> replacedExternalFiles = ExternalBucketFiles.rename(externalFiles, replaced.getName());
       try {
-        Files.move(stagingDirectory.toPath(), databaseDirectory.toPath());
+        Files.move(databaseDirectory.toPath(), replaced.toPath());
+        try {
+          Files.move(stagingDirectory.toPath(), databaseDirectory.toPath());
+        } catch (final IOException | RuntimeException e) {
+          try {
+            Files.move(replaced.toPath(), databaseDirectory.toPath());
+          } catch (final IOException | RuntimeException putBack) {
+            e.addSuppressed(putBack);
+          }
+          throw e;
+        }
       } catch (final IOException | RuntimeException e) {
         try {
-          Files.move(replaced.toPath(), databaseDirectory.toPath());
+          ExternalBucketFiles.rename(replacedExternalFiles, databaseDirectory.getName());
         } catch (final IOException | RuntimeException putBack) {
           e.addSuppressed(putBack);
         }
         throw e;
       }
+      ExternalBucketFiles.delete(replacedExternalFiles);
       FileUtils.deleteRecursively(replaced);
       if (replaced.exists())
         // THE RESTORE SUCCEEDED: WHAT IS LEFT IS ONLY DISK, HIDDEN FROM A SERVER SCAN, BUT NOTHING ELSE WILL EVER REMOVE IT
@@ -313,6 +330,8 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
             settings.databaseDirectory, replaced);
       return;
     }
+
+    ExternalBucketFiles.checkNoneInTheWay(stagingDirectory, databaseDirectory, Collections.emptyList());
 
     // NO REPLACE_EXISTING AND NO ATOMIC_MOVE: WITHOUT THE FIRST THE MOVE REFUSES AN EXISTING TARGET, AND ATOMIC_MOVE WOULD LET
     // rename(2) SILENTLY REPLACE AN EMPTY ONE ON POSIX (SEE ServerControlPlane.swapRestoredDatabase, ISSUE #7441)

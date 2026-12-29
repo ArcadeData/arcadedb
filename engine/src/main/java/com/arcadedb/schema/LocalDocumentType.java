@@ -236,6 +236,11 @@ public class LocalDocumentType implements DocumentType {
   // Map: primary bucket id -> external bucket id. Populated lazily when the first EXTERNAL property is
   // set on the type, and persisted in schema.json under the per-type "externalBuckets" key.
   protected final Map<Integer, Integer>             externalBucketIdByPrimaryBucketId = new ConcurrentHashMap<>();
+  /**
+   * PRIMARY BUCKET ID -> NAME OF THE EXTERNAL BUCKET THE SCHEMA DECLARES FOR IT AND THE LOAD DID NOT FIND (issue #16270): kept, and saved
+   * again, so the bucket is paired once its file is back. Until then no other bucket is created in its place.
+   */
+  private final   Map<Integer, String>              missingExternalBucketByPrimaryBucketId = new ConcurrentHashMap<>();
   // Cached count of OWN properties (not inherited) currently flagged EXTERNAL. Avoids O(N) scans of
   // getPolymorphicProperties() on hot paths (cascadeDeleteExternalValues, addBucketInternal, addSuperType).
   // Maintained by LocalProperty.setExternal, dropProperty, and the schema-load path.
@@ -4131,6 +4136,31 @@ public class LocalDocumentType implements DocumentType {
     return !externalBucketIdByPrimaryBucketId.isEmpty();
   }
 
+  /** The external buckets the schema declares for this type and the load did not find, by name. A copy, empty in a healthy database. */
+  public Collection<String> getMissingExternalBuckets() {
+    return missingExternalBucketByPrimaryBucketId.isEmpty() ?
+        Collections.emptySet() :
+        new TreeSet<>(missingExternalBucketByPrimaryBucketId.values());
+  }
+
+  /** The name of the external bucket declared for the bucket {@code primaryBucketId} and not found by the load, or null. */
+  public String getMissingExternalBucketFor(final int primaryBucketId) {
+    return missingExternalBucketByPrimaryBucketId.get(primaryBucketId);
+  }
+
+  /** The external buckets paired with the buckets of this type. A copy. */
+  public List<LocalBucket> getExternalBuckets() {
+    if (externalBucketIdByPrimaryBucketId.isEmpty())
+      return Collections.emptyList();
+    final List<LocalBucket> result = new ArrayList<>(externalBucketIdByPrimaryBucketId.size());
+    for (final Integer externalBucketId : externalBucketIdByPrimaryBucketId.values()) {
+      final LocalBucket external = schema.getBucketById(externalBucketId, false);
+      if (external != null)
+        result.add(external);
+    }
+    return result;
+  }
+
   public void ensureExternalBuckets() {
     for (final Bucket b : buckets)
       ensureExternalBucketFor((LocalBucket) b);
@@ -4145,6 +4175,18 @@ public class LocalDocumentType implements DocumentType {
   }
 
   private void ensureExternalBucketFor(final LocalBucket primary) {
+    // THE DECLARED BUCKET EXISTS, ITS FILE WAS NOT FOUND: AN EMPTY ONE IN ITS PLACE WOULD READ EVERY VALUE AS null, AND WOULD TAKE THE NAME
+    // AND POSSIBLY THE FILE ID FROM IT, SO THE DATABASE WOULD NOT OPEN ONCE THE FILE IS BACK (issue #16270)
+    if (missingExternalBucketByPrimaryBucketId.containsKey(primary.getFileId()))
+      return;
+    if (schema.getDatabase().getMode() == ComponentFile.MODE.READ_ONLY
+        && !externalBucketIdByPrimaryBucketId.containsKey(primary.getFileId())
+        && schema.lookupBucket(InternalBucketNaming.externalPropertyBucketName(primary.getName())) == null) {
+      // A READ-ONLY OPEN CREATES NO FILE
+      externalBucketNotFound(primary, InternalBucketNaming.externalPropertyBucketName(primary.getName()));
+      return;
+    }
+
     // Atomic check-and-create: two threads racing through ensureExternalBuckets()/addBucketInternal() must not
     // both attempt to allocate the paired _ext bucket and trip schema.createBucket's "already exists" guard.
     final Integer externalBucketId = externalBucketIdByPrimaryBucketId.computeIfAbsent(primary.getFileId(), pid -> {
@@ -4236,6 +4278,8 @@ public class LocalDocumentType implements DocumentType {
               + schema.getDatabase().getName() + "'. Queued record updates have not flushed yet, so the"
               + " count() check could miss records about to land in the bucket and we'd drop it under them."
               + " Commit (or rollback) the active transaction before calling reclaimEmptyExternalBuckets().");
+    // Every record was written again with its values inline, which a value of a bucket that was not found refuses: nothing points to it
+    missingExternalBucketByPrimaryBucketId.clear();
     final List<Integer> toDrop = new ArrayList<>();
     for (final Map.Entry<Integer, Integer> entry : externalBucketIdByPrimaryBucketId.entrySet()) {
       final LocalBucket extBucket = schema.getBucketById(entry.getValue(), false);
@@ -4267,6 +4311,33 @@ public class LocalDocumentType implements DocumentType {
   }
 
   /**
+   * Keeps the declaration of an external bucket whose file was not found. Usually arcadedb.externalPropertyBucketPath is not set, or
+   * names another directory than the one the bucket was created in: the mismatch is reported here, and by every read and write of a
+   * value of the bucket.
+   */
+  private void externalBucketNotFound(final LocalBucket primary, final String externalName) {
+    missingExternalBucketByPrimaryBucketId.put(primary.getFileId(), externalName);
+    LogManager.instance().log(this, Level.SEVERE,
+        """
+        Cannot find external bucket '%s' for type '%s' primary bucket '%s'. If the bucket was tiered to a \
+        secondary path, set 'arcadedb.externalPropertyBucketPath' to the same value used at creation \
+        time before reopening the database. EXTERNAL property reads and writes on this type will fail until fixed.""",
+        null, externalName, name, primary.getName());
+  }
+
+  /** True when a bucket holding EXTERNAL values is not in the directory of the database, or was not found: an open can miss it. */
+  boolean keepsExternalBucketsElsewhere() {
+    if (!missingExternalBucketByPrimaryBucketId.isEmpty())
+      return true;
+    if (externalBucketIdByPrimaryBucketId.isEmpty())
+      return false;
+    for (final LocalBucket external : getExternalBuckets())
+      if (!ExternalBucketFiles.isInDirectory(external.getOSFile(), schema.getDatabase().getDatabasePath()))
+        return true;
+    return false;
+  }
+
+  /**
    * Re-applies EXTERNAL_PROPERTY purpose (transient on {@link LocalBucket}) and rebuilds the map from JSON at
    * load time. After processing the JSON-driven entries, runs a name-based heuristic sweep over this type's
    * primary buckets: for any primary bucket whose paired '<primary>_ext' sibling exists in the schema's
@@ -4278,6 +4349,7 @@ public class LocalDocumentType implements DocumentType {
    */
   void restoreExternalBuckets(final Map<String, String> primaryNameToExternalName) {
     externalBucketIdByPrimaryBucketId.clear();
+    missingExternalBucketByPrimaryBucketId.clear();
     schema.bucketMembershipChanged();
     for (final Map.Entry<String, String> entry : primaryNameToExternalName.entrySet()) {
       final LocalBucket primary = schema.lookupBucket(entry.getKey());
@@ -4289,15 +4361,7 @@ public class LocalDocumentType implements DocumentType {
         continue;
       }
       if (external == null) {
-        // Tiered bucket file not found: usually means arcadedb.externalPropertyBucketPath is unset on this restart
-        // but was set when the bucket was created. Reads of EXTERNAL properties for records in this primary
-        // bucket would silently fail - so we surface the configuration mismatch loudly and explicitly.
-        LogManager.instance().log(this, Level.SEVERE,
-            """
-            Cannot find external bucket '%s' for type '%s' primary bucket '%s'. If the bucket was tiered to a \
-            secondary path, set 'arcadedb.externalPropertyBucketPath' to the same value used at creation \
-            time before reopening the database. EXTERNAL property reads on this type will fail until fixed.""",
-            null, entry.getValue(), name, entry.getKey());
+        externalBucketNotFound(primary, entry.getValue());
         continue;
       }
       external.setPurpose(LocalBucket.Purpose.EXTERNAL_PROPERTY);
@@ -4592,7 +4656,7 @@ public class LocalDocumentType implements DocumentType {
 
     type.put("buckets", buckets);
 
-    if (!externalBucketIdByPrimaryBucketId.isEmpty()) {
+    if (!externalBucketIdByPrimaryBucketId.isEmpty() || !missingExternalBucketByPrimaryBucketId.isEmpty()) {
       // PRIMARY BUCKET NAME -> EXTERNAL BUCKET NAME. NAMES (NOT IDS) ARE PERSISTED FOR HUMAN READABILITY AND
       // BECAUSE FILE IDS CAN BE REMAPPED ON FILE MIGRATION (LocalSchema.migratedFileIds).
       // NAME DEPENDENCY: this serialised mapping is keyed by string. ArcadeDB does not currently expose a
@@ -4611,6 +4675,12 @@ public class LocalDocumentType implements DocumentType {
         final LocalBucket external = schema.getBucketById(e.getValue(), false);
         if (primary != null && external != null)
           extBucketNames.put(primary.getName(), external.getName());
+      }
+      // The ones the load did not find stay declared, or the next save would drop them for good (issue #16270)
+      for (final Map.Entry<Integer, String> e : missingExternalBucketByPrimaryBucketId.entrySet()) {
+        final LocalBucket primary = schema.getBucketById(e.getKey(), false);
+        if (primary != null)
+          extBucketNames.put(primary.getName(), e.getValue());
       }
       type.put("externalBuckets", new JSONObject(extBucketNames));
     }

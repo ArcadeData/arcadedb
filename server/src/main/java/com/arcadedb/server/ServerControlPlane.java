@@ -37,6 +37,7 @@ import com.arcadedb.exception.TransactionCommittedRemotelyException;
 import com.arcadedb.exception.TransactionOutcomeUnknownException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.schema.ExternalBucketFiles;
 import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
@@ -3100,7 +3101,7 @@ public class ServerControlPlane {
           throw e;
         }
       }
-      swapRestoredDatabase(databaseName, finalDir, tempDir, replaceExisting);
+      swapRestoredDatabase(databaseName, finalDir, tempDir, replaceExisting, () -> dropDatabaseForRestore(databaseName));
 
       // A no-op outside HA, and minutes inside it: forceSnapshot makes every replica pull the restored files.
       progress.onProgress(RESTORE_STEP_REPLICATE, 3, RESTORE_STEPS, 0, -1);
@@ -3126,10 +3127,18 @@ public class ServerControlPlane {
    * during an {@code overwrite} restore is destroyed without a word, because replacing whatever is at that name is
    * the entire content of the flag. Reserving the name still keeps every creator that goes through
    * {@link ArcadeDBServer} out of the way; what is unprotected here is only what a reservation cannot see.
+   *
+   * @param dropExisting drops the open database a {@code replaceExisting} restore replaces: across the cluster for a command, on this
+   *                     node only for the startup restore
    */
-  private void swapRestoredDatabase(final String databaseName, final File finalDir, final File tempDir,
-      final boolean replaceExisting) {
+  void swapRestoredDatabase(final String databaseName, final File finalDir, final File tempDir, final boolean replaceExisting,
+      final Runnable dropExisting) {
     try {
+      // The external buckets the replaced database keeps on another path go with it, here or in its drop. What another database left
+      // there would keep the restored one from opening: asked before anything is dropped (issue #16271)
+      final List<File> externalFiles = replaceExisting ? ExternalBucketFiles.list(finalDir) : List.of();
+      ExternalBucketFiles.checkNoneInTheWay(tempDir, finalDir, externalFiles);
+
       // Drop the previous target (HA-aware) BEFORE taking the registry lock and only after a
       // successful restore into tempDir. In HA mode dropDatabase() round-trips through Raft and the
       // apply thread itself acquires databasesLock, so holding that lock here would deadlock; only the
@@ -3140,15 +3149,17 @@ public class ServerControlPlane {
       // therefore one that appeared during the restore - exactly what the guard below refuses to destroy - and
       // dropping it here, outside the lock and before that guard runs, would destroy it first.
       if (replaceExisting && server.existsDatabase(databaseName))
-        dropDatabaseForRestore(databaseName);
+        dropExisting.run();
 
       // Serialise the on-disk swap against concurrent getDatabase / createDatabase so no concurrent
       // open observes the transient half-swapped directory.
       synchronized (server.getDatabasesLock()) {
         if (replaceExisting) {
           // The caller asked for the target to be replaced, so replace it.
-          if (finalDir.exists())
+          if (finalDir.exists()) {
+            ExternalBucketFiles.delete(finalDir);
             FileUtils.deleteRecursively(finalDir);
+          }
 
           try {
             Files.move(tempDir.toPath(), finalDir.toPath(), StandardCopyOption.ATOMIC_MOVE);

@@ -1034,6 +1034,11 @@ public class FileManager {
     return files.isEmpty() ? -1 : files.size();
   }
 
+  /** The id {@link #newFileId()} would hand out now, without reserving it. */
+  public synchronized int getNextFileId() {
+    return files.size();
+  }
+
   /**
    * Reserves every id below {@code nextFileId} as used, so {@link #newFileId()} never hands one out again, whether or not a
    * file holds it now (issue #11240). Read back from the schema at open, see {@link #getNextFileIdPastDroppedFiles()}.
