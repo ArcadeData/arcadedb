@@ -218,7 +218,10 @@ public class ContinuousAggregateBuilder {
     // build waits for the async workers to drain, and they need that lock to commit their batch (issue #10537)
     try (final AsyncQuiesce asyncPaused = databaseInternal.quiesceAsync()) {
       return schema.recordFileChanges(() -> createInFrame(databaseInternal, schema, sourceTypeName, bucketIntervalMs,
-          finalBucketAlias, finalTsColumn));
+          finalBucketAlias, finalTsColumn),
+          () -> 2L * SchemaDocumentSize.TYPE_SIZE + SchemaValueSize.of(query) + SchemaDocumentSize.ofNewType(databaseInternal, name, 0,
+              finalBucketAlias)
+              + SchemaValueSize.of(sourceTypeName) + 4L * SchemaValueSize.of(finalBucketAlias) + SchemaValueSize.of(finalTsColumn));
     }
   }
 

@@ -427,7 +427,12 @@ public class RaftTransactionBroker {
     final int lastHeaderSize = RaftLogEntryCodec.encodeSchemaEntry(dbName, schemaJson, Collections.emptyMap(),
         filesToRemove, Collections.emptyList(), Collections.emptyList(), sealedFileBlobs, moreAfterLast,
         sealedFileChunks, schemaDelta, filesToRename).size();
-    final long walBudget = cap - Math.max(firstHeaderSize, lastHeaderSize);
+    final long sharedWalBudget = cap - Math.max(firstHeaderSize, lastHeaderSize);
+    // A WAL entry too large to share an entry with the schema document leaves it an entry of its own, the last one. Not with sealed
+    // stores to install, which stay with the WAL they were compacted from
+    final boolean schemaAlone = walEntries != null && lastHeaderSize <= cap && (sealedFileBlobs == null || sealedFileBlobs.isEmpty())
+        && (sealedFileChunks == null || sealedFileChunks.isEmpty()) && !fitEach(walEntries, bucketDeltas, sharedWalBudget);
+    final long walBudget = schemaAlone ? cap - firstHeaderSize : sharedWalBudget;
 
     if (walEntries == null || walEntries.isEmpty() || walBudget <= 0)
       // Nothing splittable: the schema JSON, the file maps or the sealed blobs alone blow the cap.
@@ -457,9 +462,7 @@ public class RaftTransactionBroker {
       final Map<Integer, Integer> delta = bucketDeltas != null && i < bucketDeltas.size()
           ? bucketDeltas.get(i)
           : Collections.emptyMap();
-      // Per-WAL framing in the codec: uncompressed length(4) + compressed length(4) + delta count(4)
-      // + 8 bytes per delta pair.
-      final long cost = wal.length + 3L * Integer.BYTES + 2L * Integer.BYTES * delta.size();
+      final long cost = walCost(wal, delta);
       if (!currentWal.isEmpty() && currentBytes + cost > walBudget) {
         walGroups.add(currentWal);
         deltaGroups.add(currentDeltas);
@@ -473,6 +476,10 @@ public class RaftTransactionBroker {
     }
     walGroups.add(currentWal);
     deltaGroups.add(currentDeltas);
+    if (schemaAlone) {
+      walGroups.add(Collections.emptyList());
+      deltaGroups.add(Collections.emptyList());
+    }
 
     final int groups = walGroups.size();
     LogManager.instance().log(RaftTransactionBroker.class, Level.INFO,
@@ -509,6 +516,19 @@ public class RaftTransactionBroker {
     }
 
     return chunks;
+  }
+
+  private static boolean fitEach(final List<byte[]> walEntries, final List<Map<Integer, Integer>> bucketDeltas, final long budget) {
+    for (int i = 0; i < walEntries.size(); i++)
+      if (walCost(walEntries.get(i), bucketDeltas != null && i < bucketDeltas.size() ? bucketDeltas.get(i) : Collections.emptyMap())
+          > budget)
+        return false;
+    return true;
+  }
+
+  /** Per-WAL framing in the codec: uncompressed length(4) + compressed length(4) + delta count(4) + 8 bytes per delta pair. */
+  private static long walCost(final byte[] wal, final Map<Integer, Integer> bucketDelta) {
+    return wal.length + 3L * Integer.BYTES + 2L * Integer.BYTES * bucketDelta.size();
   }
 
   /**

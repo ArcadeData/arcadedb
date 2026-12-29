@@ -148,7 +148,10 @@ public class PluginApiSpec implements OpenApiContributor {
 
             Authentication can be turned off for this route with \
             arcadedb.serverMetrics.prometheus.requireAuthentication=false, which is how most scrape \
-            setups run it. """ + METRICS_REQUIRED);
+            setups run it.
+
+            With authentication on, a caller other than the server administrator gets the series of the \
+            databases and types it may access, and the series that name no database. """ + METRICS_REQUIRED);
 
     final ApiResponse success = new ApiResponse();
     success.setDescription("Metrics in the Prometheus text exposition format");

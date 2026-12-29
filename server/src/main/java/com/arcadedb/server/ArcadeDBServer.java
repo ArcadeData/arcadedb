@@ -77,6 +77,7 @@ import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.LockException;
 import com.arcadedb.utility.SafeHttpFetcher;
 import com.arcadedb.utility.ServerPathUtils;
+import com.arcadedb.utility.UrlRedaction;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Metrics;
@@ -3385,11 +3386,12 @@ public class ArcadeDBServer {
           final String commands = db.substring(credentialEnd + 2, commandsEnd);
 
           final String[] commandParts = commands.split(",");
-          for (final String command : commandParts) {
+          for (int commandIndex = 0; commandIndex < commandParts.length; commandIndex++) {
+            final String command = commandParts[commandIndex];
             final int commandSeparator = command.indexOf(":");
             if (commandSeparator < 0) {
               LogManager.instance().log(this, Level.WARNING, "Error in startup command configuration format: '%s'",
-                  commands);
+                  UrlRedaction.redactStartupCommands(commands));
               break;
             }
             final String commandType = command.substring(0, commandSeparator).toLowerCase(Locale.ENGLISH);
@@ -3443,8 +3445,10 @@ public class ArcadeDBServer {
               break;
 
             default:
+              // the position only: what reads as a name here may be a fragment of a URL that was split on a ','
               LogManager.instance().log(this, Level.SEVERE,
-                  "Unsupported command '%s' in startup command: '%s'", null, commandType, command);
+                  "Unsupported command number %d in the startup commands of database '%s' (supported: import, restore)", null,
+                  commandIndex + 1, dbName);
             }
           }
         } else {

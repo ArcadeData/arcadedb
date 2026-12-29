@@ -847,6 +847,16 @@ public class ServerDatabase implements DatabaseInternal {
   }
 
   @Override
+  public boolean limitsSchemaDocumentSize() {
+    return current().limitsSchemaDocumentSize();
+  }
+
+  @Override
+  public String refuseSchemaDocumentSize(final long size, final long growth, final long sizeBefore, final boolean publishes) {
+    return current().refuseSchemaDocumentSize(size, growth, sizeBefore, publishes);
+  }
+
+  @Override
   public void checkFileRenamesCanBePublished() {
     current().checkFileRenamesCanBePublished();
   }

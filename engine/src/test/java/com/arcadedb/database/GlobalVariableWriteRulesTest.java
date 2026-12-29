@@ -21,6 +21,7 @@ package com.arcadedb.database;
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -138,6 +139,17 @@ class GlobalVariableWriteRulesTest {
     database.setGlobalVariable("v1", null);
     database.setGlobalVariable("one_more", large);
     assertThat(database.getGlobalVariables()).hasSize(accepted + 1);
+  }
+
+  @Test
+  void aValueOfAnyKindIsMeasuredAndKept() {
+    final String text = "a".repeat(100_000);
+    final JSONObject json = new JSONObject().put("text", text);
+    final MutableDocument document = database.newDocument("Doc").set("text", text);
+    for (final Object value : new Object[] { text, json, document, new long[100_000], List.of(text, json, document), Map.of("k", text) }) {
+      database.setGlobalVariable("any", value);
+      assertThat(database.getGlobalVariable("any")).isNotNull();
+    }
   }
 
   @Test

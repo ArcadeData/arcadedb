@@ -100,7 +100,7 @@ public abstract class AbstractBinaryHttpHandler extends DatabaseAbstractHandler 
   @Override
   protected String parseRequestPayload(final HttpServerExchange e) {
     if (!e.isInIoThread() && !e.isBlocking())
-      e.startBlocking();
+      RequestBodyBlockingExchange.start(e);
 
     // The shared bounded reader, so arcadedb.server.httpBodyContentMaxSize bounds this route's body too - it
     // used to be read through Receiver.receiveFullBytes, which enforces no cap on a body that declares no

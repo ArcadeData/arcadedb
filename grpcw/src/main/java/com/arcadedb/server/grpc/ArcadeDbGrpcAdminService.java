@@ -449,8 +449,9 @@ public class ArcadeDbGrpcAdminService extends ArcadeDbAdminServiceGrpc.ArcadeDbA
       // This reproduces the ACCESS-CONTROL half of checkAuthorizationOnDatabase and not its other half,
       // which binds the authenticated principal onto the database's DatabaseContext so the engine's
       // per-type ACL layer enforces (GHSA-c23x-pqcj-7hfm). Safe here, and only here, because progress is
-      // answered from the OperationProgressRegistry: no database is opened, no record or type is read, so
-      // there is no per-type decision for a bound principal to inform. DO NOT copy this shape into a gRPC
+      // answered from the OperationProgressRegistry: no database is opened and no record is read, and
+      // the one per-type decision progress needs is taken by getProgress(), which is given the user. DO NOT
+      // copy this shape into a gRPC
       // handler that touches data - that handler needs the binding too, or it reopens that advisory.
       //
       // The null arm is unreachable today - authenticate() either returns a user or throws - and is kept
@@ -462,7 +463,7 @@ public class ArcadeDbGrpcAdminService extends ArcadeDbAdminServiceGrpc.ArcadeDbA
             "User '" + user.getName() + "' is not allowed to access database '" + database + "'");
 
       final GetProgressResponse.Builder builder = GetProgressResponse.newBuilder();
-      for (final OperationProgress operation : controlPlane.getProgress(database))
+      for (final OperationProgress operation : controlPlane.getProgress(database, user))
         builder.addOperations(toProgressInfo(operation));
       return builder.build();
     });

@@ -85,6 +85,19 @@ public interface HAServerPlugin extends ServerPlugin {
   boolean isLeader();
 
   /**
+   * Why this server cannot send a request to another server of the cluster in the name of a user, or {@code null} when it can. A
+   * server that left the cluster or was removed from it receives no change of the user list any more, so the users it knows are not the
+   * cluster's: a request goes to a server of the cluster instead, which authenticates the user itself.
+   * <p>
+   * Asked before every request that names a user next to the cluster token, and before this server answers for a session it opened. The
+   * caller refuses with a {@link com.arcadedb.exception.NeedRetryException} that carries the answer. {@code null} when this HA
+   * implementation has no such state, or cannot tell.
+   */
+  default String getForwardRefusal() {
+    return null;
+  }
+
+  /**
    * Asked by {@code ArcadeDBServer.getDatabase} on the leader before it reopens a closed copy carrying the
    * {@code ArcadeDBServer.UNVERIFIED_CLOSED_COPY_FILE} marker (issue #8605): the copy was closed on this node while it
    * was a follower, a resync could not verify it, and reopening it as the leader makes it the cluster's copy - the one

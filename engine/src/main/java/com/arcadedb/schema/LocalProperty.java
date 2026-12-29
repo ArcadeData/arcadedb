@@ -31,6 +31,7 @@ import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.*;
 import java.util.function.BiConsumer;
+import java.util.function.LongSupplier;
 import java.util.logging.Level;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
@@ -75,6 +76,50 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
    */
   private void publish(final Runnable change) {
     owner.getSchema().getEmbedded().recordChange(change);
+  }
+
+  /** @param documentGrowth see the method of the same argument in {@link LocalSchema} */
+  private void publish(final Runnable change, final LongSupplier documentGrowth) {
+    owner.getSchema().getEmbedded().recordChange(change, documentGrowth);
+  }
+
+  /** What replacing a text attribute adds to the schema document. Either text is {@code null} when the attribute is not set. */
+  private static long growthOfText(final String text, final String previous) {
+    return SchemaValueSize.of(text) - SchemaValueSize.of(previous);
+  }
+
+  /** What replacing the default {@code previous} by {@code replacement} adds to the schema document. */
+  private static long growthOfDefault(final DefaultValue replacement, final DefaultValue previous) {
+    return SchemaValueSize.ofEntry("default", definedValue(replacement)) + SchemaValueSize.ofEntry(DEFAULT_CREATOR, replacement.creator())
+        - SchemaValueSize.ofEntry("default", definedValue(previous)) - SchemaValueSize.ofEntry(DEFAULT_CREATOR, previous.creator());
+  }
+
+  private static Object definedValue(final DefaultValue value) {
+    return value.value() == DEFAULT_NOT_SET ? null : value.value();
+  }
+
+  /**
+   * Refuses, naming it, a default or a custom value the schema would not accept again (one a database already held, see
+   * {@link SchemaValueSize}), or a schema document with no room for it: asked before the property is dropped to be created again from
+   * its declaration.
+   */
+  public void requireValuesCanBeSetAgain() {
+    SchemaValueSize.requireWithinLimit("the default value of property '" + owner.getName() + "." + name + "'", null,
+        definedValue(defaultValue), null);
+    for (final Map.Entry<String, Object> entry : custom.entrySet())
+      requireCustomValueSize(entry.getKey(), entry.getValue(), null);
+    owner.getSchema().getEmbedded().requireRoomInDocument(2L * SchemaDocumentSize.PROPERTY_SIZE + SchemaValueSize.of(name));
+  }
+
+  private void requireDefaultValueSize(final Object value) {
+    if (!owner.getSchema().getEmbedded().isReadingFromFile() && value != DEFAULT_NOT_SET)
+      SchemaValueSize.requireWithinLimit("the default value of property '" + owner.getName() + "." + name + "'", null, value,
+          definedValue(this.defaultValue));
+  }
+
+  private void requireCustomValueSize(final String key, final Object value, final Object previous) {
+    SchemaValueSize.requireWithinLimit("the custom value '" + key + "' of property '" + owner.getName() + "." + name + "'", key, value,
+        previous);
   }
 
   /**
@@ -145,6 +190,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     // Not for the load: a value a schema file already holds is restored as it is, whatever its nesting
     if (!owner.getSchema().getEmbedded().isReadingFromFile() && SchemaValueNesting.isTooDeep(convertedValue))
       throw SchemaValueNesting.refusal("the default value of property '" + owner.getName() + "." + name + "'");
+    requireDefaultValueSize(convertedValue);
 
     if (convertedValue != DEFAULT_NOT_SET && Property.fillsInAValue(convertedValue))
       checkTimeSeriesAttributeHonoured("DEFAULT", "no write path of a TIMESERIES type fills in an absent column: the line protocol, "
@@ -186,12 +232,13 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
         // and again under the write lock, against the bounds and the pattern as they are now: a concurrent ALTER PROPERTY of
         // one of them checked itself against the default this one replaces (#9976, #14482)
         requireDefaultWithin(candidate, min, max, usableRegexp());
+        requireDefaultValueSize(convertedValue);
 
         // One publication, so no reader can see the new value with the old (or no) compiled expression.
         this.defaultValue = candidate;
         ownerType.setPropertyHasDefault(name, convertedValue != DEFAULT_NOT_SET);
         return null;
-      });
+      }, () -> growthOfDefault(candidate, this.defaultValue));
     }
     forgetUnrestoredAttribute("default");
     return this;
@@ -223,7 +270,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
                 + LocalDocumentType.otherKindReason(otherKind));
         }
         this.ofType = newOfType;
-      });
+      }, () -> growthOfText(newOfType, this.ofType));
     }
     forgetUnrestoredAttribute("of");
     return this;
@@ -391,7 +438,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
           this.external = external;
           localOwner.ownExternalPropertyCount.decrementAndGet();
         }
-      });
+      }, () -> external ? localOwner.sizeOfMissingExternalBuckets() : 0L);
     }
     forgetUnrestoredAttribute("external");
     return this;
@@ -435,7 +482,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
         checkBound(max, "Maximum");
         requireDefaultWithin(defaultValue, null, max, null);
         this.max = max;
-      });
+      }, () -> growthOfText(max, this.max));
     }
     forgetUnrestoredAttribute("max");
     return this;
@@ -455,7 +502,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
         checkBound(min, "Minimum");
         requireDefaultWithin(defaultValue, min, null, null);
         this.min = min;
-      });
+      }, () -> growthOfText(min, this.min));
     }
     forgetUnrestoredAttribute("min");
     return this;
@@ -517,7 +564,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
         // and so may the default the pattern is checked against
         requireDefaultWithin(defaultValue, null, null, usable);
         this.regexp = compiled;
-      });
+      }, () -> growthOfText(regexp, getRegexp()));
     }
     forgetUnrestoredAttribute("regexp");
     return this;
@@ -633,8 +680,16 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
       forgetUnrestoredCustomValue(key);
       return current;
     }
+    if (!owner.getSchema().getEmbedded().isReadingFromFile())
+      requireCustomValueSize(key, value, current);
 
-    final Object previous = owner.getSchema().getEmbedded().recordFileChanges(() -> replaceCustomValue(key, value));
+    final Object previous = owner.getSchema().getEmbedded().recordFileChanges(() -> {
+          // Again under the lock: the value it replaces may be another one by now
+          if (!owner.getSchema().getEmbedded().isReadingFromFile())
+            requireCustomValueSize(key, value, custom.get(key));
+          return replaceCustomValue(key, value);
+        },
+        () -> SchemaValueSize.ofEntry(key, value) - SchemaValueSize.ofEntry(key, custom.get(key)));
     forgetUnrestoredCustomValue(key);
     return previous;
   }
@@ -662,15 +717,17 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
       return;
     }
     // Not for the load: a value a schema file already holds is restored as it is, whatever its nesting
-    final boolean checkNesting = !owner.getSchema().getEmbedded().isReadingFromFile();
+    final boolean checkValue = !owner.getSchema().getEmbedded().isReadingFromFile();
 
     Set<String> refused = null;
     for (final Map.Entry<String, Object> entry : values.entrySet()) {
       final String key = entry.getKey();
       try {
         checkTimeSeriesRoleNotCustomised(key, entry.getValue());
-        if (checkNesting && SchemaValueNesting.isTooDeep(entry.getValue()))
+        if (checkValue && SchemaValueNesting.isTooDeep(entry.getValue()))
           throw SchemaValueNesting.refusal("the custom value '" + key + "' of property '" + owner.getName() + "." + name + "'");
+        if (checkValue)
+          requireCustomValueSize(key, entry.getValue(), custom.get(key));
       } catch (final RuntimeException e) {
         if (onRefused == null)
           throw e;
@@ -703,9 +760,12 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     if (changed)
       try {
         owner.getSchema().getEmbedded().recordFileChanges(() -> {
+          if (checkValue)
+            for (final Map.Entry<String, Object> entry : accepted.entrySet())
+              requireCustomValueSize(entry.getKey(), entry.getValue(), custom.get(entry.getKey()));
           replaceCustomValues(accepted);
           return null;
-        });
+        }, () -> growthOfCustomValues(custom, accepted));
       } catch (final RuntimeException e) {
         refuseAll(accepted.keySet(), e, onRefused);
         return;

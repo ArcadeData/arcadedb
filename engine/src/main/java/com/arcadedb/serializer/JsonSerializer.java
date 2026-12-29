@@ -919,7 +919,7 @@ public class JsonSerializer {
 
   static String countedText(final String text, final JsonEncodingBudget budget) {
     if (budget != null)
-      budget.text(text.length());
+      budget.text(text);
     return text;
   }
 
@@ -1273,7 +1273,7 @@ public class JsonSerializer {
       budget.numbers(Array.getLength(value));
     // an iterator can be read only once, by the code that writes it
     else if (value != null && !(value instanceof Iterator<?>) && isWrittenAsItsText(value))
-      budget.text(value.toString().length());
+      budget.text(value.toString());
   }
 
   private static void countMembers(final Map<?, ?> members, final boolean recordsAsLinks, final JsonEncodingBudget budget) {

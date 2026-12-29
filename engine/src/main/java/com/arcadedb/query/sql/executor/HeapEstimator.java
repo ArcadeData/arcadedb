@@ -26,6 +26,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.LongRangeList;
 import com.arcadedb.utility.MultiIterator;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
@@ -50,25 +51,20 @@ import java.util.Set;
 /**
  * Estimates the heap a value held by a query buffer takes, for the {@link QueryHeapBudget} (issue #8591).
  * <p>
- * An estimate, cheap by design rather than exact: the sizes are those of a 64-bit JVM with compressed references, a
- * string is counted as Latin-1, a record as its serialized buffer plus the objects that wrap it, and a collection or a
- * map larger than {@link #SAMPLED_ELEMENTS} is extrapolated from its first elements. A container is counted for what it
- * holds at any depth: down to {@link #MAX_DEPTH} the first {@link #SAMPLED_ELEMENTS} elements of each are estimated, below that
- * the first one only, so the cost of an estimate stays linear in the depth of the value rather than growing with each level,
- * and from {@link #MAX_WALK_DEPTH} the first element of each list, map or array is followed in a loop instead of a recursion.
- * The keys of a result row or a map are the property names every row shares, so only the entries that hold them are counted,
- * not the names themselves. An estimate is capped at {@link #MAX_ESTIMATE}: the size of a deeply nested value that is shared
- * many times over is far beyond what a long can count, and it must not wrap around to a small or negative number.
+ * An estimate rather than an exact size: the sizes are those of a 64-bit JVM with compressed references, a string is counted as
+ * Latin-1, a record as its serialized buffer plus the objects that wrap it. Every element of a collection, map or array is counted
+ * for its own size, at any depth, so a large value counts wherever it is. The walk is as long as the value has parts: a part the
+ * value holds more than once is walked and counted once (see {@link Shared}), and the walk does not recurse with the nesting of the
+ * value. The keys of a result row or a map are the property names every row shares, so only the entries that hold them are counted,
+ * not the names themselves.
  * <p>
  * A record several rows hold is counted once per row, so the estimate errs on the high side for rows that repeat a
  * record (the start node of an expansion); rows of distinct records - the ones that fill a heap - are counted as
  * they are. A large collection, map or array is the exception where the operation that buffers the rows counts through a
  * {@link Shared}, as {@link OperationHeapLimit} does: the one object every row holds is counted once (issue #11812).
- * {@link #estimate(Object)} on its own counts every reference in full.
  * <p>
  * It reads a value through its ordinary accessors, so a row that is not a {@link ResultInternal} may load its record
- * to answer a property and a lazy collection may count or iterate its elements: the operations estimate the first
- * elements they hold and then one in several (see {@link OperationHeapLimit}), which keeps that cost to a sample.
+ * to answer a property and a lazy collection may count or iterate its elements.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -80,23 +76,26 @@ public final class HeapEstimator {
   /** The smallest object: a header and a field. */
   public static final int OBJECT_BYTES     = 16;
 
-  static final         int SAMPLED_ELEMENTS      = 16;
-  /** Down to this depth the first {@link #SAMPLED_ELEMENTS} elements of a container are estimated, below it {@link #DEEP_SAMPLED_ELEMENTS}. */
-  static final         int MAX_DEPTH             = 4;
-  /** The elements of a container estimated below {@link #MAX_DEPTH}: one per level, so the walk of a nested value is a chain, not a tree. */
-  static final         int DEEP_SAMPLED_ELEMENTS = 1;
+  /** A collection, map or array of more elements than this is remembered by a {@link Shared}. */
+  static final         int SMALL_ELEMENTS       = 16;
   /**
-   * From this depth a value is not walked by recursion: the first element of each nested list, map or array is followed in a loop. A
-   * result row or a record built in memory met from this depth is counted for its fixed size only, and what it holds is not followed
-   * (a record read from storage counts its serialized buffer, as it does at any depth).
+   * From this depth a small container that holds more than one element is walked once by one walk, and counted for the size found then
+   * wherever it is met again: the parts of a nested value may be shared at every level, and following each reference to them would take a
+   * time exponential in the levels. It is counted at each position it takes, as the clauses that read a value read it there.
    */
-  static final         int MAX_WALK_DEPTH        = 32;
-  /** The levels the loop that follows the nesting past {@link #MAX_WALK_DEPTH} goes down, which bounds what one estimate of a shared value costs. */
-  static final         int MAX_CHAIN_STEPS       = 1 << 13;
-  /** What an estimate is capped at (a petabyte): above it the sum of what is estimated could overflow a long. */
-  static final        long MAX_ESTIMATE          = 1L << 50;
+  static final         int SHARED_DEPTH         = 3;
+  /** From this depth every small container is walked from the list of the ones to walk, and counted once: the recursion goes no deeper. */
+  static final         int MAX_WALK_DEPTH       = 128;
+  // A small container counted for more than this at the positions it takes makes the estimate the largest one: a sum of more could wrap around
+  private static final long MAX_NESTED          = 1L << 36;
+  // A map that held more nested containers than this in one walk is not kept for the next one
+  private static final int NESTED_KEPT          = 32;
+  /** What an estimate is capped at (a petabyte): the sizes a value declares could add up to more than a long counts. */
+  static final        long MAX_ESTIMATE         = 1L << 50;
   /** A primitive array is remembered by a {@link Shared} from this many bytes: the entry that remembers it must be small beside it. */
-  static final         int SHARED_ARRAY_BYTES    = 1024;
+  static final         int SHARED_ARRAY_BYTES   = 1024;
+  /** A string is remembered from this many characters. */
+  static final         int SHARED_STRING_LENGTH = 16 * 1024;
   // A String object and the header of its byte array
   private static final int STRING_BYTES     = 40;
   /** A ResultInternal and the LinkedHashMap it keeps its properties in, with its table and its key set. */
@@ -108,7 +107,7 @@ public final class HeapEstimator {
   private static final int LIST_BYTES       = 40;
   // A TraverseHops (HEADER, HEAD, ARRAY, FLAG) AND THE Hop IT ADDS (HEADER, PREVIOUS, IDENTITY, SIZE)
   static final         int TRAVERSE_HOPS_BYTES = 24 + 24;
-  private static final int MAP_BYTES        = 64;
+  static final         int MAP_BYTES        = 64;
   private static final int ARRAY_BYTES      = 16;
   /** From this depth the tree of a JSON value is not followed: the stack that wrote it is what bounds it, and the walk must not need more. */
   private static final int MAX_JSON_DEPTH   = 256;
@@ -119,27 +118,19 @@ public final class HeapEstimator {
   }
 
   /**
-   * The large collections, maps and arrays the elements of one buffer hold, so that the elements that share one are
+   * The large collections, maps, arrays and strings the elements of one buffer hold, so that the elements that share one are
    * charged for it once (issue #11812): a list collected once and carried by every row of an UNWIND was counted again for
    * each row, and an ORDER BY over a few hundred such rows was refused for asking more than the whole budget although it holds the list
-   * once. Only the containers above {@link #SAMPLED_ELEMENTS} elements are remembered, and the primitive arrays from
-   * {@link #SHARED_ARRAY_BYTES}: the small ones are cheap to count again, and the large ones are what an overcount is made of.
+   * once. Remembered are the containers above {@link #SMALL_ELEMENTS} elements, the primitive arrays from
+   * {@link #SHARED_ARRAY_BYTES} and the strings from {@link #SHARED_STRING_LENGTH}: the small ones are cheap to count again, and the
+   * large ones are what an overcount is made of.
    * <p>
-   * A container is remembered at the depth it was met. What a walk counts of it depends on how deep it starts - the first
-   * {@link #SAMPLED_ELEMENTS} elements of what it holds down to {@link #MAX_DEPTH}, one element a level below - so the charge made
-   * for a container met three levels down must not stand for the same container held directly by another row. A sighting at another
-   * depth is another entry: a container held at one depth by every row, the usual case, is charged once, and one held at several is
-   * charged once for each. Only the containers met at a depth under {@link #MAX_WALK_DEPTH} are remembered: from there on they
-   * are counted as they are, by every element that holds them.
-   * <p>
-   * Each container is remembered with the elements that hold it, so a buffer that lets an element go ({@link #remove}) gives
-   * back a container with the last element that held it, and forgets it then. The bytes charged for a container are kept with it
-   * and given back as they were charged; what is walked again at {@link #remove} is the element, and the large containers nested in
-   * the container, to take away the holders they had. A container met below the sampled levels inside a small list, map or array that
-   * stands for more elements than it samples is not remembered, but counted as it is by every row that holds it: what it was charged
-   * for all those elements is then given back as it was charged. A container that changed while an element held it can therefore give back a
-   * different amount than it was charged (the operation never gives back more than it charged), so a buffer is not to change a
-   * container it holds.
+   * Each container is remembered with the number of its holders, the elements and the other remembered containers that refer to it,
+   * and with the bytes charged for it alone. A buffer that lets an element go ({@link #remove}) gives back a container with its last
+   * holder, and forgets it then: what is walked again is the element and the containers that go with it. A container that changed while
+   * an element held it can therefore give back a different amount than it was charged (the operation never gives back more than it
+   * charged), so a buffer is not to change a container it holds. Containers that hold each other in a cycle always have a holder, and
+   * are given back with everything else when the buffer goes.
    * <p>
    * The containers are held by strong references until the last element holding each is removed or the owner drops this object:
    * whoever owns one must let go of it when its buffer goes (an operation does, in {@link OperationHeapLimit#release()}).
@@ -147,37 +138,56 @@ public final class HeapEstimator {
    * Not thread-safe, as the operation that owns it is not.
    */
   public static final class Shared {
-    // Created at the first large container: most operations never meet one. One map per depth a container is met at
-    private IdentityHashMap<Object, Held>[] held;
-    // The bytes charged so far to the containers met for the first time, each counted once, nested ones included
-    private long    heldBytes;
-    // The bytes of the containers a sampled element met first that a later sampled element turned out to share
-    private long    sharedSampleBytes;
-    // The number of the current walk: which walk met a container first
-    private int     walks;
-    private boolean sample;
-    // The container met for the first time that the current walk is inside of, null at the top of the element
-    private Held    firstSighted;
-    private boolean releasing;
-    // Inside the walk that takes the holders of a forgotten container away from the containers nested in it
-    private boolean forgetting;
-    private long    releasedBytes;
+    // Null, or where the size of a large container is remembered beyond this object
+    private final MeasuredSizes                 sizes;
+    // Whether a small container held at many positions is counted once, or at each of them
+    private final boolean                       once;
+    // Created at the first large container: most operations never meet one
+    private       IdentityHashMap<Object, Held> held;
+    // The large containers met and not walked yet
+    private       ArrayList<Held>               toWalk;
+    // The small nested containers met by the walk of the element, or of the large container, being counted, and the ones to walk yet
+    private       IdentityHashMap<Object, Long> nested;
+    private       ArrayList<Object>             nestedToWalk;
+    private       boolean                       releasing;
+    private       boolean                       tooLarge;
+    // The bytes of the containers whose size was known, or that are given back, in the current call
+    private       long                          knownBytes;
+    // The elements of the containers walked
+    private       long                          walked;
+
+    public Shared() {
+      this(null, false);
+    }
+
+    /**
+     * @param sizes remembers the size of the large containers across the values that are measured one by one, so that one held by many
+     *              of them is walked once, or null. Only to {@link #add} to: nothing is removed from a registry made with it. A known size
+     *              includes the parts of the container, which are counted again when another value holds them too
+     * @param once  whether a small container a value holds at many positions is counted once, for a value an expression builds: it is not
+     *              buffered yet
+     */
+    Shared(final MeasuredSizes sizes, final boolean once) {
+      this.sizes = sizes;
+      this.once = once;
+    }
 
     /**
      * The estimated heap {@code value} takes, counting a large container an element held already as the reference to it,
      * and remembering the large containers met for the first time.
      */
     public long add(final Object value) {
-      return walk(value, false);
-    }
-
-    /**
-     * {@link #add(Object)} for an element whose estimate stands for the elements that are not estimated. A container it
-     * meets first is part of what it holds on its own until another sampled element shares it: then its bytes move to
-     * {@link #sharedSampleBytes()}.
-     */
-    public long addSample(final Object value) {
-      return walk(value, true);
+      if (sizes != null && !sizes.isEmpty() && (value instanceof Collection<?> || value instanceof Map<?, ?>)) {
+        final int elements = sizeOf(value);
+        final long known = sizes.get(value, elements);
+        if (known >= 0L) {
+          if (elements < MeasuredSizes.MIN_ELEMENTS)
+            // A small value that took a long walk, spared this time: what holds it takes as long, and is worth remembering too
+            walked += MeasuredSizes.MIN_ELEMENTS;
+          return remembers(value) ? REFERENCE_BYTES : known;
+        }
+      }
+      return total(estimate(value, 0, this));
     }
 
     /**
@@ -186,159 +196,160 @@ public final class HeapEstimator {
      */
     public long remove(final Object value) {
       releasing = true;
-      firstSighted = null;
-      releasedBytes = 0L;
       try {
-        return estimate(value, 0, this) + releasedBytes;
+        return total(estimate(value, 0, this));
       } finally {
         releasing = false;
       }
     }
 
-    /**
-     * The bytes of the containers a sampled element met for the first time and a later sampled element held as well: no
-     * part of what one element holds on its own, as the elements that share one are charged for it once.
-     */
-    public long sharedSampleBytes() {
-      return sharedSampleBytes;
-    }
-
     /** The number of large containers remembered now, those some element still holds. */
     int containers() {
-      int containers = 0;
-      if (held != null)
-        for (final IdentityHashMap<Object, Held> atDepth : held)
-          if (atDepth != null)
-            containers += atDepth.size();
-      return containers;
+      return held == null ? 0 : held.size();
     }
 
-    @SuppressWarnings("unchecked")
-    private IdentityHashMap<Object, Held> heldAt(final int depth) {
+    /** The number of elements the containers walked so far hold, or would have been walked if their size was not known. */
+    long walkedElements() {
+      return walked;
+    }
+
+    /** Remembers {@code container}, whose size is known, and answers whether it was remembered already. */
+    private boolean remembers(final Object container) {
       if (held == null)
-        held = new IdentityHashMap[MAX_WALK_DEPTH];
-      IdentityHashMap<Object, Held> atDepth = held[depth];
-      if (atDepth == null)
-        held[depth] = atDepth = new IdentityHashMap<>();
-      return atDepth;
+        held = new IdentityHashMap<>();
+      return held.put(container, Held.MEASURED) != null;
     }
 
-    private long walk(final Object value, final boolean sample) {
-      ++walks;
-      this.sample = sample;
-      firstSighted = null;
-      return estimate(value, 0, this);
-    }
-
-    private long hold(final Object container, final int depth) {
-      final IdentityHashMap<Object, Held> atDepth = heldAt(depth);
-      final Held known = atDepth.get(container);
-      if (known != null) {
-        ++known.holders;
-        if (sample) {
-          if (known.walk != walks)
-            moveToShared(known);
-          else if (firstSighted != null && firstSighted != known)
-            // Met earlier in this same walk, by another path: the container this one is inside of holds it too, so the elements
-            // that share that container later share it as well, and it leaves what the first element holds on its own with it
-            firstSighted.addNested(known);
+    /** What {@code own} refers to added to it: the nested containers left to walk, then the large ones met for the first time. */
+    private long total(final long own) {
+      long bytes = withNested(own);
+      if (toWalk != null)
+        // Walking a container may add others to the list
+        while (!toWalk.isEmpty()) {
+          final Held next = toWalk.removeLast();
+          final long contents = withNested(contents(next.container, 0, this)) - REFERENCE_BYTES;
+          if (!releasing) {
+            next.bytes = contents;
+            bytes += contents;
+          }
         }
-        return REFERENCE_BYTES;
+      bytes += knownBytes;
+      knownBytes = 0L;
+      if (tooLarge) {
+        tooLarge = false;
+        return MAX_ESTIMATE;
       }
-      final Held entry = new Held(depth, walks);
-      atDepth.put(container, entry);
-      final Held parent = firstSighted;
-      if (parent != null)
-        parent.addNested(entry);
-      final long before = heldBytes;
-      firstSighted = entry;
-      final long bytes = contents(container, depth, this);
-      firstSighted = parent;
-      // The containers nested in this one met for the first time are charged on their own: this one is charged the rest
-      final long charged = bytes - REFERENCE_BYTES;
-      entry.bytes = charged - (heldBytes - before);
-      heldBytes = before + charged;
-      if (sample)
-        // Its own bytes only: a nested container met for the first time keeps its own, so a later sample that shares only that
-        // one moves it out of the sampled average as well (issue #11812)
-        entry.sampleBytes = entry.bytes;
+      return Math.min(bytes, MAX_ESTIMATE);
+    }
+
+    private long withNested(final long own) {
+      if (nested == null || nested.isEmpty())
+        return own;
+      long bytes = own;
+      while (nestedToWalk != null && !nestedToWalk.isEmpty())
+        bytes += contents(nestedToWalk.removeLast(), 0, this);
+      // The next walk counts what it meets on its own: the bytes of a container do not depend on what was walked before it
+      if (nested.size() > NESTED_KEPT)
+        // Clearing a map takes the time of its table, which never shrinks
+        nested = null;
+      else
+        nested.clear();
       return bytes;
     }
 
-    /**
-     * A container a sampled element met first is shared by a later sampled element: it, and the containers met for the first
-     * time inside it, which the later element holds through it, leave what the first element holds on its own. Once: the
-     * containers inside one another may hold each other, and a container already moved is not walked again.
-     */
-    private void moveToShared(final Held container) {
-      sharedSampleBytes += container.sampleBytes;
-      container.sampleBytes = 0L;
-      final List<Held> inside = container.nested;
-      container.nested = null;
-      if (inside != null)
-        for (final Held nested : inside)
-          moveToShared(nested);
+    /** A small container met deep in the value: walked once in the current walk, whatever the number of references to it. */
+    private long referNested(final Object container, final int depth) {
+      if (nested == null)
+        nested = new IdentityHashMap<>();
+      // Known before it is walked, for a container that holds itself
+      final Long known = nested.putIfAbsent(container, 0L);
+      if (known != null)
+        return known;
+
+      if (depth >= MAX_WALK_DEPTH) {
+        if (nestedToWalk == null)
+          nestedToWalk = new ArrayList<>();
+        nestedToWalk.add(container);
+        return 0L;
+      }
+
+      long bytes = contents(container, depth, this);
+      if (!once) {
+        if (bytes > MAX_NESTED) {
+          tooLarge = true;
+          bytes = MAX_NESTED;
+        }
+        nested.put(container, bytes);
+      }
+      return bytes;
     }
 
-    private long release(final Object container, final int depth) {
-      final IdentityHashMap<Object, Held> atDepth = held == null ? null : held[depth];
-      final Held known = atDepth == null ? null : atDepth.get(container);
-      if (known == null) {
-        // Not met when it was added, or forgotten since: it was charged in full
-        releasedBytes += contents(container, depth, null) - REFERENCE_BYTES;
-        return REFERENCE_BYTES;
-      }
-      if (--known.holders > 0)
-        return REFERENCE_BYTES;
-      atDepth.remove(container);
-      releasedBytes += known.bytes;
-      // The containers it holds lose it as a holder, walked as they were when it was met
-      final boolean wasForgetting = forgetting;
-      forgetting = true;
-      try {
-        contents(container, known.depth, this);
-      } finally {
-        forgetting = wasForgetting;
+    /** One more reference to {@code container}, or one less: its content is counted with the first, and given back with the last. */
+    private long refer(final Object container, final int size) {
+      if (releasing)
+        dereference(container);
+      else {
+        if (held == null)
+          held = new IdentityHashMap<>();
+        final Held known = held.get(container);
+        if (known != null) {
+          if (known.container != null)
+            ++known.holders;
+        } else if (sizes != null && size >= MeasuredSizes.MIN_ELEMENTS) {
+          held.put(container, Held.MEASURED);
+          knownBytes += sizes.measure(container, size) - REFERENCE_BYTES;
+        } else {
+          final Held first = new Held(container);
+          held.put(container, first);
+          walkLater(first);
+        }
       }
       return REFERENCE_BYTES;
     }
 
-    /**
-     * Whether the walk is at the top of an element: not inside a container this registry is remembering or forgetting, whose
-     * bytes carry what the containers it holds were charged.
-     */
-    private boolean atTopOfElement() {
-      return firstSighted == null && !forgetting;
+    private void dereference(final Object container) {
+      final Held known = held == null ? null : held.get(container);
+      if (known == null)
+        // Not met when it was added, or forgotten since: it was charged in full
+        knownBytes += new Shared().add(container) - REFERENCE_BYTES;
+      else if (--known.holders == 0) {
+        held.remove(container);
+        knownBytes += known.bytes;
+        // The containers it holds lose it as a holder
+        walkLater(known);
+      }
+    }
+
+    private void walkLater(final Held container) {
+      if (toWalk == null)
+        toWalk = new ArrayList<>();
+      toWalk.add(container);
     }
   }
 
-  /**
-   * A large container a buffer holds, with the bytes charged to it alone, the number of holders, and the large containers met
-   * for the first time inside it.
-   */
+  /** A large container a buffer holds, with the bytes charged to it alone and the number of holders. */
   private static final class Held {
-    private final int  depth;
-    private final int  walk;
-    private int        holders = 1;
-    private long       bytes;
-    private long       sampleBytes;
-    private List<Held> nested;
+    /** Stands for every container whose size came from a {@link MeasuredSizes}, whose holders are not counted. */
+    private static final Held MEASURED = new Held(null);
 
-    private Held(final int depth, final int walk) {
-      this.depth = depth;
-      this.walk = walk;
-    }
+    private final Object container;
+    private       int    holders = 1;
+    private       long   bytes;
 
-    private void addNested(final Held container) {
-      if (nested == null)
-        nested = new ArrayList<>(2);
-      nested.add(container);
+    private Held(final Object container) {
+      this.container = container;
     }
   }
 
-  /** The estimated heap {@code value} takes, what it references included. */
+  /** The estimated heap {@code value} takes, what it references included, each large part it holds more than once counted once. */
   public static long estimate(final Object value) {
-    return estimate(value, 0, null);
+    return isSmallScalar(value) ? estimate(value, 0, null) : new Shared().add(value);
+  }
+
+  /** Whether {@code value} holds no other value, so that estimating it needs no registry. */
+  static boolean isSmallScalar(final Object value) {
+    return value == null || value instanceof Number || value instanceof Boolean || value instanceof String string
+        && string.length() < SHARED_STRING_LENGTH;
   }
 
   /**
@@ -355,7 +366,7 @@ public final class HeapEstimator {
   public static long estimateEveryElement(final Object value, final long stopAt) {
     if (value == null || value instanceof String || value instanceof Boolean || value instanceof Integer || value instanceof Long)
       // WHAT A VARIABLE USUALLY IS: NOTHING TO VISIT, NO STACK TO ALLOCATE
-      return estimate(value, 0, null);
+      return estimate(value);
 
     final ArrayDeque<Iterator<?>> pending = new ArrayDeque<>();
     long bytes = estimateHolder(value, pending);
@@ -432,13 +443,13 @@ public final class HeapEstimator {
     }
     if (value instanceof MutableDocument document)
       // ITS PROPERTIES ARE OBJECTS OF THEIR OWN, BESIDE THE BUFFER IT MAY HAVE
-      return estimate(value, 0, null) + estimateHolder(document.propertiesAsMap(), pending);
+      return estimate(value) + estimateHolder(document.propertiesAsMap(), pending);
     if (value instanceof BigInteger integer)
       return 64L + integer.bitLength() / 8;
     if (value instanceof BigDecimal decimal)
       return 64L + decimal.unscaledValue().bitLength() / 8;
     // NO ELEMENT TO VISIT
-    return estimate(value, 0, null);
+    return estimate(value);
   }
 
   /**
@@ -489,196 +500,94 @@ public final class HeapEstimator {
     if (value == null || value instanceof Boolean)
       // NULL, OR ONE OF THE TWO SHARED BOOLEANS
       return 0L;
-    if (value instanceof String string)
-      return STRING_BYTES + string.length();
+    if (value instanceof String string) {
+      final int length = string.length();
+      return length < SHARED_STRING_LENGTH ? STRING_BYTES + length : shared.refer(string, 0);
+    }
+    if (value instanceof Long || value instanceof Double)
+      return 24L;
     if (value instanceof Integer || value instanceof Float || value instanceof Short || value instanceof Byte
         || value instanceof Character)
       return OBJECT_BYTES;
-    if (value instanceof Long || value instanceof Double)
-      return 24L;
 
     if (value instanceof ResultInternal result)
-      return estimateResult(result, depth, shared);
+      return nested(result, 2, depth, shared);
     if (value instanceof Document document)
       return estimateDocument(document, depth, shared);
     if (value instanceof RID)
       return 24L;
     if (value instanceof Result result)
-      return estimateOtherResult(result, depth, shared);
+      return nested(result, 2, depth, shared);
+    if (value instanceof JSONObject json)
+      return shared.refer(json, json.length());
+    if (value instanceof JSONArray json)
+      return shared.refer(json, json.length());
+    if (value instanceof TraverseHops hops)
+      return traverseHopsBytes(hops);
+    if (value instanceof RidSet rids)
+      return rids.getAllocatedBytes();
     if (value instanceof Collection<?> collection)
-      return countedOnce(collection, collection.size(), depth, shared);
+      return container(collection, collection.size(), depth, shared);
     if (value instanceof Map<?, ?> map)
-      return countedOnce(map, map.size(), depth, shared);
+      return container(map, map.size(), depth, shared);
     if (value instanceof TraversalPath path)
       // Its two lists, with the content its nodes and relationships loaded. Not remembered by the registry, whatever their size: the
       // path hands out a new view of them at each call
       return OBJECT_BYTES + contents(path.getVertices(), depth, shared) + contents(path.getEdges(), depth, shared);
-    if (value instanceof byte[] bytes)
-      return primitiveArrayCountedOnce(bytes, ARRAY_BYTES + (long) bytes.length, depth, shared);
     if (value instanceof Object[] array)
-      return countedOnce(array, array.length, depth, shared);
-    if (value instanceof float[] floats)
-      return primitiveArrayCountedOnce(floats, ARRAY_BYTES + 4L * floats.length, depth, shared);
-    if (value instanceof int[] ints)
-      return primitiveArrayCountedOnce(ints, ARRAY_BYTES + 4L * ints.length, depth, shared);
-    if (value instanceof long[] longs)
-      return primitiveArrayCountedOnce(longs, ARRAY_BYTES + 8L * longs.length, depth, shared);
-    if (value instanceof double[] doubles)
-      return primitiveArrayCountedOnce(doubles, ARRAY_BYTES + 8L * doubles.length, depth, shared);
+      return container(array, array.length, depth, shared);
+    if (value instanceof byte[] || value instanceof float[] || value instanceof int[] || value instanceof long[]
+        || value instanceof double[]) {
+      final long bytes = primitiveArrayBytes(value);
+      return bytes < SHARED_ARRAY_BYTES ? bytes : shared.refer(value, 0);
+    }
     if (value instanceof CharSequence chars)
       return STRING_BYTES + 2L * chars.length();
-    if (value instanceof BigDecimal || value instanceof BigInteger)
-      return 64L;
+    if (value instanceof BigDecimal decimal)
+      return 64L + decimal.unscaledValue().bitLength() / 8;
+    if (value instanceof BigInteger integer)
+      return 64L + integer.bitLength() / 8;
     if (value instanceof Temporal || value instanceof Date)
       // A LocalDateTime holds a LocalDate and a LocalTime, a zoned one a zone on top: the common temporals average here
       return 48L;
     return 32L;
   }
 
-  /** The estimate of a container: in full the first time {@code shared} meets a large one, as a reference afterwards. */
-  private static long countedOnce(final Object container, final int size, final int depth, final Shared shared) {
-    if (depth >= MAX_WALK_DEPTH)
-      return estimateChain(container);
-    if (shared == null || size <= SAMPLED_ELEMENTS)
-      return contents(container, depth, shared);
-    return shared.releasing ? shared.release(container, depth) : shared.hold(container, depth);
+  /** A container: counted where it is met when it is small, once for all its holders otherwise. */
+  private static long container(final Object container, final int size, final int depth, final Shared shared) {
+    return size > SMALL_ELEMENTS ? shared.refer(container, size) : nested(container, size, depth, shared);
   }
 
-  /** The estimate of a primitive array of {@code bytes}: in full the first time {@code shared} meets a big one, as a reference afterwards. */
-  private static long primitiveArrayCountedOnce(final Object array, final long bytes, final int depth, final Shared shared) {
-    if (shared == null || depth >= MAX_WALK_DEPTH || bytes < SHARED_ARRAY_BYTES)
-      return bytes;
-    return shared.releasing ? shared.release(array, depth) : shared.hold(array, depth);
+  /** A value that holds others, counted where it is met down to the depth where sharing one at every level would add up. */
+  private static long nested(final Object value, final int size, final int depth, final Shared shared) {
+    return depth >= MAX_WALK_DEPTH || depth >= SHARED_DEPTH && size > 1 ?
+        shared.referNested(value, depth) :
+        contents(value, depth, shared);
   }
 
-  /** How many of the elements of a container met at {@code depth} are estimated, the others being charged the average of those. */
-  private static int sampleSize(final int depth) {
-    if (depth < MAX_DEPTH)
-      return SAMPLED_ELEMENTS;
-    return depth < MAX_WALK_DEPTH ? DEEP_SAMPLED_ELEMENTS : 0;
-  }
-
-  /**
-   * The registry the sampled elements of a container met at {@code depth} are estimated with. A container below {@link #MAX_DEPTH}
-   * that holds more than it samples stands for all of its elements, and a container its sampled element holds is charged once for
-   * each of them: what a registry would give back for that container, with the last row that holds it, is not what the row that
-   * met it first was charged, whichever rows came between. So what such a container holds is counted as it is, every time and
-   * by every row, and not remembered: an add and the remove of the same value then agree, whatever else the registry holds.
-   * Inside a container the registry remembers or forgets, the charge for the elements it stands for is part of that container's
-   * own bytes, and the containers it holds are remembered as before.
-   */
-  private static Shared sharedForSampled(final Shared shared, final int depth, final long size, final int sample) {
-    return shared != null && depth >= MAX_DEPTH && size > sample && shared.atTopOfElement() ? null : shared;
-  }
-
-  /**
-   * What {@code sampled}, the estimate of {@code counted} elements, stands for when the container holds {@code size}: capped at
-   * {@link #MAX_ESTIMATE}, as the product of the sizes of a few nested containers is beyond a long.
-   */
-  private static long extrapolate(final long sampled, final long size, final int counted) {
-    if (counted == 0)
-      return 0L;
-    final long scaled = Long.numberOfLeadingZeros(sampled) + Long.numberOfLeadingZeros(size) < 65 ?
-        saturatedMultiply(sampled / counted, size) :
-        sampled * size / counted;
-    return Math.min(scaled, MAX_ESTIMATE);
-  }
-
-  /** {@code a * b}, for two non-negative numbers, capped at {@link #MAX_ESTIMATE}. */
-  private static long saturatedMultiply(final long a, final long b) {
-    // Both numbers are at least 2^(63 - leading zeros): below 65 leading zeros between them the product is at least 2^62
-    if (Long.numberOfLeadingZeros(a) + Long.numberOfLeadingZeros(b) < 65)
-      return MAX_ESTIMATE;
-    return Math.min(a * b, MAX_ESTIMATE);
-  }
-
-  /**
-   * The estimate of a list, map or array met from {@link #MAX_WALK_DEPTH} down, the first element of each followed in a loop: a
-   * value nested to any depth is charged for the levels it has, and the walk neither recurses nor looks at more than one element a
-   * level, as the walk above it does below {@link #MAX_DEPTH}. A level counts its own slots, as many times as the levels above it
-   * have elements it stands for, and the slots of a map key that is a list, map or array. What is held at the end of the chain, or at
-   * {@link #MAX_CHAIN_STEPS} levels, is counted as it is.
-   */
-  private static long estimateChain(final Object start) {
-    long bytes = 0L;
-    // The number of elements of this level the first one stands for: the product of the sizes of the levels above
-    long weight = 1L;
-    Object node = start;
-    // A value that holds itself is a cycle of the chain: it is met again at the checkpoint, which moves on at every power of two
-    Object checkpoint = start;
-    int sinceCheckpoint = 0;
-    int window = 1;
-    for (int step = 0; step < MAX_CHAIN_STEPS && bytes < MAX_ESTIMATE; step++) {
-      long own;
-      final long size;
-      final Object first;
-      if (node instanceof Collection<?> collection) {
-        size = collection.size();
-        own = LIST_BYTES + (collection instanceof Set ? HASH_ENTRY_BYTES : REFERENCE_BYTES) * size;
-        first = size == 0L ? null : firstOf(collection);
-      } else if (node instanceof Map<?, ?> map) {
-        size = map.size();
-        own = MAP_BYTES + HASH_ENTRY_BYTES * size;
-        if (size == 0L)
-          first = null;
-        else {
-          final Iterator<? extends Map.Entry<?, ?>> entries = map.entrySet().iterator();
-          final Map.Entry<?, ?> entry = entries.hasNext() ? entries.next() : null;
-          first = entry == null ? null : entry.getValue();
-          if (entry != null && !(entry.getKey() instanceof String))
-            // The key of each entry, as the walk above counts them: not followed, a container key counts as its own slots
-            own += saturatedMultiply(size, keyBytes(entry.getKey()));
-        }
-      } else if (node instanceof Object[] array) {
-        size = array.length;
-        own = ARRAY_BYTES + REFERENCE_BYTES * size;
-        first = size == 0L ? null : array[0];
-      } else
-        // Not a container: what it is, down to its own size
-        return Math.min(MAX_ESTIMATE, bytes + saturatedMultiply(weight, estimate(node, MAX_WALK_DEPTH, null)));
-
-      bytes += saturatedMultiply(weight, own);
-      if (first == null)
-        break;
-      weight = saturatedMultiply(weight, size);
-      node = first;
-      if (node == checkpoint) // NOPMD: by identity, a value that holds itself is met again as the same object
-        break;
-      sinceCheckpoint++;
-      if (sinceCheckpoint == window) {
-        checkpoint = node;
-        window <<= 1;
-        sinceCheckpoint = 0;
-      }
-    }
-    return Math.min(bytes, MAX_ESTIMATE);
-  }
-
-  /** The heap a key that is not a string takes, from {@link #MAX_WALK_DEPTH}: a list, map or array by its own slots, what it holds not followed. */
-  private static long keyBytes(final Object key) {
-    if (key instanceof Collection<?> collection)
-      return LIST_BYTES + (collection instanceof Set ? HASH_ENTRY_BYTES : REFERENCE_BYTES) * (long) collection.size();
-    if (key instanceof Map<?, ?> map)
-      return MAP_BYTES + (long) HASH_ENTRY_BYTES * map.size();
-    if (key instanceof Object[] array)
-      return ARRAY_BYTES + (long) REFERENCE_BYTES * array.length;
-    return estimate(key, MAX_WALK_DEPTH, null);
-  }
-
-  private static Object firstOf(final Collection<?> collection) {
-    if (collection instanceof List<?> list && collection instanceof RandomAccess)
-      return list.get(0);
-    final Iterator<?> iterator = collection.iterator();
-    return iterator.hasNext() ? iterator.next() : null;
+  private static int sizeOf(final Object container) {
+    return container instanceof Collection<?> collection ? collection.size() : ((Map<?, ?>) container).size();
   }
 
   private static long contents(final Object container, final int depth, final Shared shared) {
+    if (container instanceof ResultInternal result)
+      return estimateResult(result, depth, shared);
+    if (container instanceof Document document)
+      return estimateProperties(document, depth, shared);
+    if (container instanceof Result result)
+      return estimateOtherResult(result, depth, shared);
+    if (container instanceof JSONObject json)
+      return estimateJson(json);
+    if (container instanceof JSONArray json)
+      return estimateJson(json);
     if (container instanceof Collection<?> collection)
       return estimateCollection(collection, depth, shared);
     if (container instanceof Map<?, ?> map)
       return MAP_BYTES + estimateEntries(map, depth, shared);
     if (container instanceof Object[] array)
       return estimateArray(array, depth, shared);
+    if (container instanceof String string)
+      return STRING_BYTES + string.length();
     return primitiveArrayBytes(container);
   }
 
@@ -703,7 +612,8 @@ public final class HeapEstimator {
    * once a caller read it by position.
    */
   static long estimateTraverseEntry(final ResultInternal entry) {
-    long bytes = estimateResultWithoutMetadata(entry, 0, null);
+    final Shared shared = new Shared();
+    long bytes = shared.total(estimateResultWithoutMetadata(entry, 0, shared));
     if (entry.metadata == null || entry.metadata.isEmpty())
       return bytes;
     bytes += MAP_BYTES + (long) HASH_ENTRY_BYTES * entry.metadata.size();
@@ -711,16 +621,19 @@ public final class HeapEstimator {
       final String key = metadata.getKey();
       if (metadata.getValue() instanceof TraverseHops hops && ("$path".equals(key) || "$stack".equals(key))) {
         // THE HOPS BEFORE THE LAST ONE ARE THE PARENT ROW'S, SHARED: THE ROW ADDS ITS LIST AND ONE HOP (#14292)
-        bytes += TRAVERSE_HOPS_BYTES;
-        final int cached = hops.cachedSlots();
-        if (cached > 0)
-          bytes += ARRAY_BYTES + (long) REFERENCE_BYTES * cached;
+        bytes += traverseHopsBytes(hops);
       } else if (metadata.getValue() instanceof List<?> identities && ("$path".equals(key) || "$stack".equals(key)))
         bytes += LIST_BYTES + (long) REFERENCE_BYTES * identities.size();
       else
-        bytes += estimate(metadata.getValue(), 1, null);
+        bytes += shared.add(metadata.getValue());
     }
     return bytes;
+  }
+
+  /** The list and the hop a row adds, plus the array the list keeps once a caller read it by position. */
+  private static long traverseHopsBytes(final TraverseHops hops) {
+    final int cached = hops.cachedSlots();
+    return cached == 0 ? TRAVERSE_HOPS_BYTES : TRAVERSE_HOPS_BYTES + ARRAY_BYTES + (long) REFERENCE_BYTES * cached;
   }
 
   private static long estimateResult(final ResultInternal result, final int depth, final Shared shared) {
@@ -745,42 +658,18 @@ public final class HeapEstimator {
   }
 
   private static long estimateOtherResult(final Result result, final int depth, final Shared shared) {
-    long bytes = OBJECT_BYTES;
     if (result.isElement())
-      bytes += result.getElement().map(document -> estimateDocument(document, depth, shared)).orElse(0L);
-    else {
-      final Set<String> names = result.getPropertyNames();
-      final int sample = sampleSize(depth);
-      final Shared sampledShared = sharedForSampled(shared, depth, names.size(), sample);
-      int counted = 0;
-      long sampled = 0L;
-      for (final String name : names) {
-        if (counted == sample)
-          break;
-        sampled += REFERENCE_BYTES + estimate(result.getProperty(name), depth + 1, sampledShared);
-        ++counted;
-      }
-      bytes += extrapolate(sampled, names.size(), counted);
-    }
+      return OBJECT_BYTES + result.getElement().map(document -> estimateDocument(document, depth, shared)).orElse(0L);
+    long bytes = OBJECT_BYTES;
+    for (final String name : result.getPropertyNames())
+      bytes += REFERENCE_BYTES + estimate(result.getProperty(name), depth + 1, shared);
     return bytes;
   }
 
   private static long estimateDocument(final Document document, final int depth, final Shared shared) {
-    if (document instanceof MutableDocument mutable && mutable.getBuffer() == null) {
+    if (document instanceof MutableDocument mutable && mutable.getBuffer() == null)
       // A DOCUMENT BUILT IN MEMORY, NOT SERIALIZED YET: ITS PROPERTIES ARE WHAT IT HOLDS
-      final Set<String> names = mutable.getPropertyNames();
-      final int sample = sampleSize(depth);
-      final Shared sampledShared = sharedForSampled(shared, depth, names.size(), sample);
-      int counted = 0;
-      long sampled = 0L;
-      for (final String name : names) {
-        if (counted == sample)
-          break;
-        sampled += HASH_ENTRY_BYTES + estimate(mutable.get(name), depth + 1, sampledShared);
-        ++counted;
-      }
-      return RECORD_BYTES + MAP_BYTES + extrapolate(sampled, names.size(), counted);
-    }
+      return nested(mutable, 2, depth, shared);
     if (document instanceof BaseRecord record) {
       final Binary buffer = record.getBuffer();
       return RECORD_BYTES + (buffer != null ? buffer.size() : 0);
@@ -788,38 +677,36 @@ public final class HeapEstimator {
     return RECORD_BYTES;
   }
 
+  private static long estimateProperties(final Document document, final int depth, final Shared shared) {
+    return RECORD_BYTES + MAP_BYTES + estimateEntries(document.propertiesAsMap(), depth, shared);
+  }
+
   private static long estimateCollection(final Collection<?> collection, final int depth, final Shared shared) {
     final int size = collection.size();
-    if (size == 0)
-      return LIST_BYTES;
-    final int sample = sampleSize(depth);
-    final Shared sampledShared = sharedForSampled(shared, depth, size, sample);
-    long sampled = 0L;
-    int counted = 0;
-    if (collection instanceof List<?> list && collection instanceof RandomAccess) {
-      counted = Math.min(size, sample);
-      for (int i = 0; i < counted; i++)
-        sampled += estimate(list.get(i), depth + 1, sampledShared);
-    } else if (sample > 0) {
-      final Iterator<?> iterator = collection.iterator();
-      while (counted < sample && iterator.hasNext()) {
-        sampled += estimate(iterator.next(), depth + 1, sampledShared);
-        ++counted;
-      }
-    }
+    if (collection instanceof LongRangeList)
+      // COMPUTED ON DEMAND, SO THERE IS NOTHING TO WALK: COUNTED AS THE LIST A STEP THAT COPIES IT HOLDS
+      return LIST_BYTES + (REFERENCE_BYTES + 24L) * size;
+    shared.walked += size;
     // A SET HOLDS EVERY ELEMENT IN A HASH ENTRY, A LIST IN AN ARRAY SLOT
-    final long perSlot = collection instanceof Set ? HASH_ENTRY_BYTES : REFERENCE_BYTES;
-    return LIST_BYTES + perSlot * size + extrapolate(sampled, size, counted);
+    long bytes = LIST_BYTES + (collection instanceof Set ? (long) HASH_ENTRY_BYTES : REFERENCE_BYTES) * size;
+    if (collection instanceof List<?> list && collection instanceof RandomAccess)
+      for (int i = 0; i < size; i++) {
+        final Object element = list.get(i);
+        // A long list is usually one of numbers
+        bytes += element instanceof Long || element instanceof Double ? 24L : estimate(element, depth + 1, shared);
+      }
+    else
+      for (final Object element : collection)
+        bytes += estimate(element, depth + 1, shared);
+    return bytes;
   }
 
   private static long estimateArray(final Object[] array, final int depth, final Shared shared) {
-    final int sample = sampleSize(depth);
-    final int counted = Math.min(array.length, sample);
-    final Shared sampledShared = sharedForSampled(shared, depth, array.length, sample);
-    long sampled = 0L;
-    for (int i = 0; i < counted; i++)
-      sampled += estimate(array[i], depth + 1, sampledShared);
-    return ARRAY_BYTES + (long) REFERENCE_BYTES * array.length + extrapolate(sampled, array.length, counted);
+    shared.walked += array.length;
+    long bytes = ARRAY_BYTES + (long) REFERENCE_BYTES * array.length;
+    for (final Object element : array)
+      bytes += estimate(element, depth + 1, shared);
+    return bytes;
   }
 
   /** The entries of a map and the values they hold; the keys are counted only when they are not strings. */
@@ -827,19 +714,14 @@ public final class HeapEstimator {
     final int size = map.size();
     if (size == 0)
       return 0L;
-    final int sample = sampleSize(depth);
-    final Shared sampledShared = sharedForSampled(shared, depth, size, sample);
-    long sampled = 0L;
-    int counted = 0;
+    shared.walked += size;
+    long bytes = (long) HASH_ENTRY_BYTES * size;
     for (final Map.Entry<?, ?> entry : map.entrySet()) {
-      if (counted == sample)
-        break;
       final Object key = entry.getKey();
       if (!(key instanceof String))
-        sampled += estimate(key, depth + 1, sampledShared);
-      sampled += estimate(entry.getValue(), depth + 1, sampledShared);
-      ++counted;
+        bytes += estimate(key, depth + 1, shared);
+      bytes += estimate(entry.getValue(), depth + 1, shared);
     }
-    return (long) HASH_ENTRY_BYTES * size + extrapolate(sampled, size, counted);
+    return bytes;
   }
 }

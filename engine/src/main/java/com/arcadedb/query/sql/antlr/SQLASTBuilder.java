@@ -25,6 +25,7 @@ import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.function.FunctionRegistry;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
@@ -3374,7 +3375,9 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
         final String token = ctx.getStart().getText();
         final int colon = token.indexOf(':');
         item.leftIdentifier = new Identifier(token.substring(0, colon));
-        item.right = new SQLAntlrParser(null).parseExpression(token.substring(colon + 1));
+        final String value = token.substring(colon + 1);
+        // a part of a text accepted already, whatever the limit of the database it was accepted for
+        item.right = StatementLengthLimit.allowing(value, () -> new SQLAntlrParser(null).parseExpression(value));
         return item;
       } else if (ctx.MAXDEPTH() != null) {
         // the keyword is case-insensitive but the option consumers look the key up as spelled: normalise it

@@ -50,9 +50,19 @@ public class ListExpression implements Expression {
    */
   public Object evaluateWith(final SubEvaluator subEvaluator, final CommandContext context) {
     final List<Object> values = new ArrayList<>(elements.size());
-    for (final Expression element : elements)
-      values.add(subEvaluator.evaluate(element));
-    ExpressionHeapLimit.checkLiteral(context, "list literal", values);
+    ExpressionHeapLimit limit = null;
+    try {
+      for (final Expression element : elements) {
+        final Object value = subEvaluator.evaluate(element);
+        values.add(value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "list literal", elements.size(), values, value);
+      }
+      if (limit != null)
+        limit.completeLiteral(values);
+    } finally {
+      if (limit != null)
+        limit.release();
+    }
     return values;
   }
 

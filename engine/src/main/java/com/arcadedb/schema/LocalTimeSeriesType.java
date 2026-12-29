@@ -754,7 +754,8 @@ public class LocalTimeSeriesType extends LocalDocumentType implements TimeSeries
   public void setDownsamplingTiers(final List<DownsamplingTier> tiers) {
     checkForSchemaMutation();
     final List<DownsamplingTier> newTiers = tiers != null ? List.copyOf(tiers) : List.of();
-    getSchema().getEmbedded().recordChange(() -> this.downsamplingTiers = newTiers);
+    getSchema().getEmbedded().recordChange(() -> this.downsamplingTiers = newTiers,
+        () -> SchemaDocumentSize.PROPERTY_SIZE * (newTiers.size() - this.downsamplingTiers.size()));
   }
 
   @Override

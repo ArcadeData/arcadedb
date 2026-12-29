@@ -598,7 +598,7 @@ public class RebuildIndexStatement extends DDLStatement {
           } else {
             created[0] = database.getSchema()
                 .buildBucketIndex(declaringTypeName, bucketName,
-                    propertyNames.toArray(new String[propertyNames.size()])).withType(type).withUnique(unique)
+                    propertyNames.toArray(new String[propertyNames.size()])).withType(type).withPuttingBack(true).withUnique(unique)
                 .withPageSize(pageSize).withCallback(buildCallback).withBatchSize(batchSize).withMaxAttempts(maxAttempts)
                 .withNullStrategy(strategy)
                 .withMetadata(rebuildMetadata)

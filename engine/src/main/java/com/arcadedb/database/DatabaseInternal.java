@@ -494,6 +494,29 @@ public interface DatabaseInternal extends Database {
   <RET> RET recordFileChanges(final Callable<Object> callback);
 
   /**
+   * Whether this database limits the size of its schema document, see {@link #refuseSchemaDocumentSize}. An embedded database does
+   * not: it writes the document to its own directory only.
+   */
+  default boolean limitsSchemaDocumentSize() {
+    return false;
+  }
+
+  /**
+   * Asked inside a {@link #recordFileChanges} frame before the schema change is applied. A replicated database sends the document to
+   * the other nodes in one entry, whose size has a maximum.
+   *
+   * @param size       the size of the schema document, in bytes
+   * @param growth     the bytes the change adds to it, negative when it removes some
+   * @param sizeBefore the size of the document when the outermost frame started: a change that does not exceed it does not grow it
+   * @param publishes  whether the frame is the outermost one, the one that publishes the change
+   *
+   * @return why the change is refused, or {@code null} to let it run
+   */
+  default String refuseSchemaDocumentSize(final long size, final long growth, final long sizeBefore, final boolean publishes) {
+    return null;
+  }
+
+  /**
    * Refuses, before a single file is moved, a schema change that renames component files when this database could not
    * publish the renames (issue #9762). A type rename moves its files inside the {@link #recordFileChanges} frame that publishes
    * them (issue #15037), so a refusal of that frame finds nothing moved either: this check answers the common refusal before the
