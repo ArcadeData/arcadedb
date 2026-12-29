@@ -36,6 +36,7 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.IPAddressBlocklist;
 import com.arcadedb.utility.SafeHttpFetcher;
+import com.arcadedb.utility.UrlRedaction;
 
 import java.io.*;
 
@@ -337,7 +338,8 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
     final File randomAccessArchive = settings.encryptionKey == null ? inputSource.randomAccessArchive() : null;
     final boolean parallel = threads > 0 && randomAccessArchive != null;
 
-    logger.logLine(0, "Executing full restore of database from file '%s' to '%s' (%s)...", settings.inputFileURL,
+    logger.logLine(0, "Executing full restore of database from file '%s' to '%s' (%s)...",
+        UrlRedaction.redact(settings.inputFileURL),
         settings.databaseDirectory, parallel ? threads + " threads" : "single threaded");
 
     final ParallelZipExtractor.ExtractStats stats = parallel ?
@@ -382,7 +384,8 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
         reason.append(t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
       }
       final RestoreException refusal = new RestoreException(
-          "Restore of '%s' aborted: the content of the archive cannot be opened as a database (%s)".formatted(settings.inputFileURL,
+          "Restore of '%s' aborted: the content of the archive cannot be opened as a database (%s)".formatted(
+              UrlRedaction.redact(settings.inputFileURL),
               reason));
       refusal.addSuppressed(e);
       throw refusal;
@@ -431,7 +434,7 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
     throw new RestoreException(
         ("Restore of '%s' aborted: the archive carries no usable '%s' (nor the '%s' ArcadeDB falls back to), so "
             + "the restored directory would not be recognised as a database. It was produced by a backup that "
-            + "skipped the file and reported success").formatted(settings.inputFileURL,
+            + "skipped the file and reported success").formatted(UrlRedaction.redact(settings.inputFileURL),
             LocalSchema.SCHEMA_FILE_NAME, LocalSchema.SCHEMA_PREV_FILE_NAME));
   }
 
@@ -533,7 +536,8 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
 
     if (!missing.isEmpty())
       throw new RestoreException(("Restore of '%s' aborted: the archive carries no page file for the bucket(s) %s that its schema "
-          + "declares, so the restored database would lose their records").formatted(settings.inputFileURL, missing));
+          + "declares, so the restored database would lose their records").formatted(
+          UrlRedaction.redact(settings.inputFileURL), missing));
   }
 
   private static boolean isUsable(final File file) {
@@ -745,7 +749,7 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
     final File file = new File(path);
     if (!file.exists())
       throw new RestoreException("The backup file '%s' does not exist (local path=%s)".formatted(//
-          settings.inputFileURL, new File(".").getAbsolutePath()));
+          UrlRedaction.redact(settings.inputFileURL), new File(".").getAbsolutePath()));
 
     return new RestoreInputSource(file, null, file.length());
   }

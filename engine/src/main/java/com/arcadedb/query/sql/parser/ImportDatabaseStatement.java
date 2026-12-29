@@ -39,6 +39,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.security.SecurityDatabaseUser.DATABASE_ACCESS;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.UrlRedaction;
 
 import java.io.FileNotFoundException;
 import java.lang.reflect.InvocationTargetException;
@@ -180,10 +181,11 @@ public class ImportDatabaseStatement extends SimpleExecStatement {
           // A source that does not exist - a local path nothing is at, a remote URL answering 404 - is the caller's to correct,
           // not a server fault (issue #11803): refused as a bad argument, naming what could not be found
           final Throwable missing = missingSource(cause);
-          if (missing != null)
-            throw new IllegalArgumentException(
-                "Error on importing database: the source " + (url != null ? "'" + url.getUrlString() + "' " : "") + "was not found ("
-                    + missing.getMessage() + ")", cause);
+          if (missing != null) {
+            final String source = url != null ? "'" + UrlRedaction.redact(url.getUrlString()) + "' " : "";
+            throw new IllegalArgumentException("Error on importing database: the source " + source + "was not found ("
+                + UrlRedaction.redact(missing.getMessage()) + ")", cause);
+          }
           throw new CommandExecutionException("Error on importing database", cause);
         }
       } finally {

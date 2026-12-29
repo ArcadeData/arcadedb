@@ -32,6 +32,7 @@ import com.arcadedb.utility.Callable;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.IPAddressBlocklist;
 import com.arcadedb.utility.SystemVariableResolver;
+import com.arcadedb.utility.UrlRedaction;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -5426,7 +5427,9 @@ public enum GlobalConfiguration {
       return "*****";
 
     if (this == SERVER_DEFAULT_DATABASES && value instanceof String databases && !databases.isEmpty())
-      return redactDefaultDatabaseCredentials(databases);
+      // the URLs of the {commands} segments lose their user information and query string too. BEFORE the credentials, because a
+      // URL may hold the characters the entries are split on, and reading it as entries removes what marks where it ends
+      return redactDefaultDatabaseCredentials(redactCommandUrls(databases));
 
     if (value instanceof Class<?> clazz)
       return clazz.getName();
@@ -5435,11 +5438,35 @@ public enum GlobalConfiguration {
   }
 
   /**
+   * Masks the URLs of the {@code {commands}} segments, and of nothing else: in a credential block the URL rules would remove
+   * the field separators {@link #redactDefaultDatabaseCredentials} finds the password by.
+   */
+  private static String redactCommandUrls(final String databases) {
+    int block = databases.indexOf("]{");
+    if (block < 0)
+      return databases;
+
+    final StringBuilder redacted = new StringBuilder(databases.length());
+    int copied = 0;
+    while (block >= 0) {
+      final int begin = block + 2;
+      int end = databases.indexOf('}', begin);
+      if (end < 0)
+        end = databases.length();
+      redacted.append(databases, copied, begin).append(UrlRedaction.redactStartupCommands(databases.substring(begin, end)));
+      copied = end;
+      block = databases.indexOf("]{", end);
+    }
+    return redacted.append(databases, copied, databases.length()).toString();
+  }
+
+  /**
    * Replaces the password of every {@code db[user:password[:group],...]} credential in a
    * {@code arcadedb.server.defaultDatabases} value, and NOTHING else: the database names, every separator, the
    * user names, the group each user is granted and any trailing {@code {commands}} segment are copied through
    * exactly as written. What an operator needs from this report is which databases exist and who may reach them
-   * with which role; the password is the only field that cannot be shown.
+   * with which role; the password is the only field of this block that cannot be shown. The URLs of the commands segment
+   * are masked before this runs, by {@link #redactCommandUrls}.
    * <p>
    * That is why this copies by default and replaces one span, rather than splitting the value up and
    * reassembling it: reassembly silently normalises what it did not think to preserve - a trailing {@code ';'},
