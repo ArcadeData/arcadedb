@@ -165,6 +165,9 @@ class SchemaDocumentSizeHATest extends BaseRaftHATest {
 
     requireHealthy(leaderIndex);
     assertThat(findLeaderIndex()).isEqualTo(leaderIndex);
+    // The change is committed when it returns, and the follower applies it a moment later
+    for (int i = 0; i < getServerCount(); i++)
+      assertThat(awaitReplicationIsCompleted(i)).as("server %d caught up", i).isTrue();
     testEachServer(serverIndex -> assertThat(getServerDatabase(serverIndex, getDatabaseName()).getSchema().getType("Doc").getCustomKeys())
         .as("server %d", serverIndex).containsExactly("b"));
   }
