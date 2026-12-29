@@ -21,6 +21,7 @@ package com.arcadedb.utility;
 import com.arcadedb.log.LogManager;
 
 import java.util.*;
+import java.util.function.ToIntFunction;
 import java.util.logging.Level;
 
 /**
@@ -30,6 +31,9 @@ import java.util.logging.Level;
  * <p>
  * This design avoids frequent single-entry evictions and is optimized for scenarios where
  * batch cleanup is more efficient than incremental eviction.
+ * <p>
+ * The entries can be bounded by their total weight too, read off the key when an entry comes in or leaves and never on a hit: an
+ * eviction then also brings the weight down to 75% of the maximum, or to what leaves room for the new entry.
  * <p>
  * Note: This implementation is NOT thread-safe. Wrap with Collections.synchronizedMap()
  * or use external synchronization for concurrent access.
@@ -42,8 +46,23 @@ public class MostUsedCache<K, V> extends AbstractMap<K, V> {
   private int maxSize;
   private int targetSizeAfterEviction;
   private final HashMap<K, CacheEntry<V>> cache;
+  private final ToIntFunction<K> weigher;
+  private final long maxWeight;
+  private long weight;
 
+  /** A cache bounded by its number of entries only. */
   public MostUsedCache(final int maxSize) {
+    this(maxSize, Long.MAX_VALUE, key -> 0);
+  }
+
+  /**
+   * @param maxSize   the most entries to hold, less than 1 for no limit
+   * @param maxWeight the most the weights of the entries add up to: an entry heavier than this is not cached
+   * @param weigher   the weight of an entry by its key: not negative, and always the same for equal keys
+   */
+  public MostUsedCache(final int maxSize, final long maxWeight, final ToIntFunction<K> weigher) {
+    this.weigher = weigher;
+    this.maxWeight = Math.max(0, maxWeight);
     this.maxSize = maxSize;
     this.targetSizeAfterEviction = targetSizeAfterEviction(maxSize);
     this.cache = maxSize > 0 ? new HashMap<>((int) (maxSize / 0.75f) + 1) : new HashMap<>();
@@ -71,23 +90,32 @@ public class MostUsedCache<K, V> extends AbstractMap<K, V> {
       return oldValue;
     } else {
       // Add new entry
-      if (maxSize > 0 && cache.size() >= maxSize)
-        evictEntries();
+      final int entryWeight = weigher.applyAsInt(key);
+      if (entryWeight > maxWeight)
+        return null;
+      if (maxSize > 0 && cache.size() >= maxSize || weight > maxWeight - entryWeight)
+        evictEntries(entryWeight);
 
       cache.put(key, new CacheEntry<>(value));
+      weight += entryWeight;
       return null;
     }
   }
 
   @Override
+  @SuppressWarnings("unchecked")
   public V remove(final Object key) {
     final CacheEntry<V> entry = cache.remove(key);
-    return entry != null ? entry.value : null;
+    if (entry == null)
+      return null;
+    weight -= weigher.applyAsInt((K) key);
+    return entry.value;
   }
 
   @Override
   public void clear() {
     cache.clear();
+    weight = 0;
   }
 
   /**
@@ -95,7 +123,7 @@ public class MostUsedCache<K, V> extends AbstractMap<K, V> {
    * safe, like the rest of this class: call it under the lock the other accesses take.
    */
   public void resize(final int maxSize) {
-    cache.clear();
+    clear();
     this.maxSize = maxSize;
     this.targetSizeAfterEviction = targetSizeAfterEviction(maxSize);
   }
@@ -112,6 +140,11 @@ public class MostUsedCache<K, V> extends AbstractMap<K, V> {
   @Override
   public int size() {
     return cache.size();
+  }
+
+  /** What the weights of the entries add up to, 0 for a cache bounded by its number of entries only. */
+  public long weight() {
+    return weight;
   }
 
   @Override
@@ -131,17 +164,18 @@ public class MostUsedCache<K, V> extends AbstractMap<K, V> {
 
   /**
    * Performs batch eviction, removing the least frequently accessed entries.
-   * Keeps the top 75% most frequently accessed entries.
+   * Keeps the top 75% most frequently accessed entries, as long as their weight leaves room for the new entry.
    */
-  private void evictEntries() {
+  private void evictEntries(final int newEntryWeight) {
     if (cache.isEmpty())
       return;
 
     // Create list of entries sorted by access count (descending)
     final List<Map.Entry<K, CacheEntry<V>>> entries = new ArrayList<>(cache.entrySet());
 
-    LogManager.instance().log(this, Level.FINE, "Cache reached max size of %d. Performing eviction to reduce to %d entries",
-            maxSize, targetSizeAfterEviction);
+    LogManager.instance().log(this, Level.FINE,
+        "Cache reached max size of %d entries or max weight of %d. Performing eviction to reduce to %d entries", maxSize, maxWeight,
+        targetSizeAfterEviction);
 
     // Sort by access count in descending order (most accessed first)
     entries.sort((e1, e2) -> Long.compare(e2.getValue().accessCount, e1.getValue().accessCount));
@@ -149,10 +183,16 @@ public class MostUsedCache<K, V> extends AbstractMap<K, V> {
     // Clear the cache
     cache.clear();
 
-    // Keep only the top entries (most frequently accessed)
-    final int keepCount = Math.min(targetSizeAfterEviction, entries.size());
-    for (int i = 0; i < keepCount; i++) {
+    // Keep only the top entries (most frequently accessed), passing over one too heavy for what is left of the weight
+    final int keepCount = maxSize > 0 ? Math.min(targetSizeAfterEviction, entries.size()) : entries.size();
+    final long keepWeight = Math.min(maxWeight - maxWeight / 4, maxWeight - newEntryWeight);
+    weight = 0;
+    for (int i = 0; i < entries.size() && cache.size() < keepCount; i++) {
       final Map.Entry<K, CacheEntry<V>> entry = entries.get(i);
+      final int entryWeight = weigher.applyAsInt(entry.getKey());
+      if (weight + entryWeight > keepWeight)
+        continue;
+      weight += entryWeight;
       // Reset access count to prevent overflow and give newer entries a chance
       entry.getValue().accessCount = entry.getValue().accessCount / 2;
       cache.put(entry.getKey(), entry.getValue());

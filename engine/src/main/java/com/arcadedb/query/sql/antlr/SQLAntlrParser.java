@@ -21,6 +21,7 @@ package com.arcadedb.query.sql.antlr;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.sql.grammar.SQLLexer;
 import com.arcadedb.query.sql.grammar.SQLParser;
@@ -107,6 +108,7 @@ public record SQLAntlrParser(Database database) {
    * @throws CommandSQLParsingException if the SQL is invalid
    */
   public ParsedTree parseWithTree(final String sqlText, final CommonTokenStream lexed) throws CommandSQLParsingException {
+    StatementLengthLimit.checkSql(database, sqlText);
     try {
       final SQLErrorListener errorListener = new SQLErrorListener(sqlText);
 
@@ -159,7 +161,7 @@ public record SQLAntlrParser(Database database) {
       // Build AST
       // The parser has read the whole text (the rule ends in EOF), so every token is in the stream: a bulk text is known before
       // the tree is built, and the builder keeps each statement it creates out of the plan cache (issue #12605)
-      final boolean bulk = holdsMoreLiteralsThanAShape(tokens);
+      final boolean bulk = isKeptOutOfCaches(sqlText, tokens);
       final SQLASTBuilder builder = new SQLASTBuilder(bulk);
       final Statement stmt = (Statement) builder.visit(parseTree);
 
@@ -189,6 +191,7 @@ public record SQLAntlrParser(Database database) {
    * @throws CommandSQLParsingException if any statement is invalid
    */
   public List<Statement> parseScript(final String sqlScript) throws CommandSQLParsingException {
+    StatementLengthLimit.checkSql(database, sqlScript);
     try {
       // Create lexer
       final CharStream input = CharStreams.fromString(sqlScript);
@@ -227,8 +230,8 @@ public record SQLAntlrParser(Database database) {
       // Build AST
       // A script is parsed on every execution, never through the statement cache, so the plan cache is the only one its
       // statements can reach. The literals are counted over the whole script, so a bulk script keeps all of its statements out,
-      // nested ones included, as the builder creates them (issue #12605)
-      final boolean bulk = holdsMoreLiteralsThanAShape(tokens);
+      // nested ones included, as the builder creates them (issue #12605). A long script too: the plans are keyed by its text
+      final boolean bulk = isKeptOutOfCaches(sqlScript, tokens);
       final SQLASTBuilder builder = new SQLASTBuilder(bulk);
       final List<Statement> statements = (List<Statement>) builder.visit(parseTree);
 
@@ -260,6 +263,7 @@ public record SQLAntlrParser(Database database) {
    * @throws CommandSQLParsingException if the expression is invalid
    */
   public Expression parseExpression(final String exprText) throws CommandSQLParsingException {
+    StatementLengthLimit.checkSql(database, exprText);
     try {
       // Create lexer
       final CharStream input = CharStreams.fromString(exprText);
@@ -315,6 +319,7 @@ public record SQLAntlrParser(Database database) {
    * @throws CommandSQLParsingException if the condition is invalid
    */
   public WhereClause parseCondition(final String conditionText) throws CommandSQLParsingException {
+    StatementLengthLimit.checkSql(database, conditionText);
     try {
       // Create lexer
       final CharStream input = CharStreams.fromString(conditionText);
@@ -373,12 +378,14 @@ public record SQLAntlrParser(Database database) {
   }
 
   /**
-   * Whether the text holds more literals than a shape records, counted as the SQL literal scan counts them (see
-   * {@link LiteralParameterizer#holdsMoreLiteralsThanAShape}). Such a text is the data of a bulk write written in: its statement
-   * is kept out of the statement cache (issue #12350) and its plans out of the plan cache (issue #12605).
+   * Whether the text is longer than {@link LiteralParameterizer#MAX_CACHED_TEXT_LENGTH}, or holds more literals than a shape
+   * records, counted as the SQL literal scan counts them (see {@link LiteralParameterizer#holdsMoreLiteralsThanAShape}). The
+   * statement of such a text is kept out of the statement cache (issue #12350) and its plans out of the plan cache
+   * (issue #12605).
    */
-  private static boolean holdsMoreLiteralsThanAShape(final CommonTokenStream tokens) {
-    return LiteralParameterizer.holdsMoreLiteralsThanAShape(tokens.getTokens(), SQLLiteralParameterizer::isCandidate);
+  private static boolean isKeptOutOfCaches(final String text, final CommonTokenStream tokens) {
+    return text.length() > LiteralParameterizer.MAX_CACHED_TEXT_LENGTH
+        || LiteralParameterizer.holdsMoreLiteralsThanAShape(tokens.getTokens(), SQLLiteralParameterizer::isCandidate);
   }
 
   /**

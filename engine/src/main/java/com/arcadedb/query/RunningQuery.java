@@ -56,6 +56,10 @@ import java.util.logging.Level;
  * the polyglot pool - opens the entry with {@link RunningQueryRegistry#open} and {@link #bind() binds} it wherever and
  * whenever the statement's work runs. Work no flag can reach - a guest language loop, a statement forwarded to another
  * server - registers a {@link #onTerminate(Runnable) termination listener} that stops it by its own means.
+ * <p>
+ * <b>Work that outlives the statement that started it</b> - a command accepted for asynchronous execution, a background
+ * job - runs under an entry of its own, {@link #openDetached() opened from} the one of that statement, which ends with the
+ * request it came in.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -98,6 +102,8 @@ public final class RunningQuery implements AutoCloseable {
   /** The statement's text, for a protocol that would pay to build it on every request: computed only when listed. */
   private volatile Supplier<String>  textSupplier;
   private volatile String            terminatedBy;
+  /** Whether the termination is the one of the removal of the user: a name in {@link #terminatedBy} may be spelled like it. */
+  private volatile boolean           userRemoved;
   /** Which client connection runs the statement, in the protocol's own terms (a Postgres backend pid, a Bolt connection). */
   private volatile String            connectionId;
   private volatile String            clientAddress;
@@ -205,10 +211,24 @@ public final class RunningQuery implements AutoCloseable {
    * @return {@code false} if the statement had already been asked to stop
    */
   public boolean terminate(final String by) {
+    return terminate(by, false);
+  }
+
+  /**
+   * {@link #terminate(String)} because the user of the statement was removed: {@link #isUserRemoved()} answers {@code true} from
+   * then on.
+   */
+  public boolean terminateForUserRemoval() {
+    return terminate(RunningQueryRegistry.USER_REMOVAL, true);
+  }
+
+  private boolean terminate(final String by, final boolean forUserRemoval) {
     final List<Runnable> listeners;
     synchronized (this) {
       if (terminatedBy != null)
         return false;
+      // First, so whoever reads who terminated the statement reads why too
+      userRemoved = forUserRemoval;
       terminatedBy = by != null ? by : "unknown";
       listeners = terminationListeners;
       terminationListeners = null;
@@ -299,8 +319,35 @@ public final class RunningQuery implements AutoCloseable {
     }
   }
 
+  /**
+   * Opens the entry of work this statement hands over without waiting for it: same database, user, protocol, tag, client and
+   * text, an id of its own, and no transaction session, because the work does not run in the transaction of the submitter.
+   * This statement may have ended already. A termination of this statement does not reach the work, which is listed and
+   * terminated by its own id.
+   * <p>
+   * The entry is not published on the calling thread: whoever runs the work {@link #bind() binds} it there, and
+   * {@link #close() closes} it once the work is over, or was dropped without running.
+   */
+  public RunningQuery openDetached() {
+    final RunningQuery detached = registry.open(database, user, protocol, null, tag, new Client(connectionId, clientAddress));
+    detached.language = language;
+    detached.text = text;
+    detached.textSupplier = textSupplier;
+    return detached;
+  }
+
+  /** Whether the entry was opened after {@code nanoTime}, a reading of {@link System#nanoTime()}. */
+  public boolean isOpenedAfter(final long nanoTime) {
+    return startedNanos - nanoTime > 0;
+  }
+
   public boolean isTerminated() {
     return terminatedBy != null;
+  }
+
+  /** Whether the statement was asked to stop because its user was removed. */
+  public boolean isUserRemoved() {
+    return userRemoved;
   }
 
   /** Fails the statement if it was asked to stop. {@code what} names the work that noticed, for the message. */

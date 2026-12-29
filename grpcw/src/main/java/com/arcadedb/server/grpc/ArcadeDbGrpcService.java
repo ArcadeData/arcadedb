@@ -4339,7 +4339,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             // caller can reconcile instead of re-sending a load that is partly in the database already. The
             // abandoned batch is still the one holding the flushed-edge count, and abandon() writes no edge of its own.
             final Metadata trailers = partialCommitTrailer(abandoned, counts, tempIdMap, startedAt);
-            out.onError(graphBatchLoadError(failure, trailers, ha(), conceal));
+            out.onError(graphBatchLoadError(entry.failureFor(failure), trailers, ha(), conceal));
           }
           // Requested while the chunk ran: the load ends here. endTerminated sets errorSent, so no chunk is asked for below
           if (entry.isTerminated())
@@ -4424,7 +4424,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           // close() is where the deferred incoming edges are connected, so a failure here can leave edges
           // buffered that the counters must not claim: the batch is asked what it actually flushed.
           final Metadata trailers = partialCommitTrailer(batchRef.get(), counts, tempIdMap, startedAt);
-          out.onError(graphBatchLoadError(e, trailers, ha(), conceal));
+          out.onError(graphBatchLoadError(entry.failureFor(e), trailers, ha(), conceal));
           closeQuietly(batchRef.getAndSet(null), dbRef.get(), principal[0], streamUser[0]);
         } finally {
           if (principalScope != null)
@@ -6018,7 +6018,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                   // A failed commit may have left the transaction open
                   ctx.closeQuietly();
                   releaseSlot.run();
-                  out.onError(mapError(e, "commit"));
+                  out.onError(mapError(entry.failureFor(e), "commit"));
                 } finally {
                   closeSession.run();
                   // Issue #5041: COMMIT (success or failure) is terminal - stop the per-stream
@@ -6034,7 +6034,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           } catch (Exception unexpected) {
             // defensive: fail fast on unexpected exceptions
             closeSession.run();
-            out.onError(mapError(unexpected, "insertBidirectional"));
+            out.onError(mapError(entry.failureFor(unexpected), "insertBidirectional"));
             // Issue #5041: an unexpected failure is terminal - stop the per-stream executor so its
             // thread does not leak after the error is delivered to the client.
             streamExecutor.shutdown();

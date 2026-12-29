@@ -1235,8 +1235,6 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
     if (numberToReturn > 0) {
       final int kept = (int) Math.min(Integer.MAX_VALUE, (long) skip + numberToReturn);
       final MongoSortOrder.TopEntries<Object> top = new MongoSortOrder.TopEntries<>(sortOrder, kept);
-      // every row is estimated: a row that leaves gives back what it was charged, whatever its size
-      heap.estimateEachElement();
       long position = 0;
       long held = 0;
       while (rows.hasNext()) {

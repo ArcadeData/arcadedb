@@ -85,6 +85,19 @@ public interface HAServerPlugin extends ServerPlugin {
   boolean isLeader();
 
   /**
+   * Why this server cannot send a request to another server of the cluster in the name of a user, or {@code null} when it can. A
+   * server that left the cluster or was removed from it receives no change of the user list any more, so the users it knows are not the
+   * cluster's: a request goes to a server of the cluster instead, which authenticates the user itself.
+   * <p>
+   * Asked before every request that names a user next to the cluster token, and before this server answers for a session it opened. The
+   * caller refuses with a {@link com.arcadedb.exception.NeedRetryException} that carries the answer. {@code null} when this HA
+   * implementation has no such state, or cannot tell.
+   */
+  default String getForwardRefusal() {
+    return null;
+  }
+
+  /**
    * Asked by {@code ArcadeDBServer.getDatabase} on the leader before it reopens a closed copy carrying the
    * {@code ArcadeDBServer.UNVERIFIED_CLOSED_COPY_FILE} marker (issue #8605): the copy was closed on this node while it
    * was a follower, a resync could not verify it, and reopening it as the leader makes it the cluster's copy - the one
@@ -919,11 +932,22 @@ public interface HAServerPlugin extends ServerPlugin {
   }
 
   /**
-   * Tells every other node of the cluster to drop its copy of the authentication session {@code token} (issue
-   * #7424). Best effort and bounded in time: a peer that cannot be reached drops the copy on its own at its next
-   * renewal with the issuer, which no longer holds it.
+   * Revokes the authentication session {@code token} on the node that issued it and tells every other node of the
+   * cluster to drop its copy (issue #7424). Bounded in time. The other copy holders are best effort: a peer that cannot
+   * be reached drops the copy on its own at its next renewal with the issuer. The issuing node has to confirm.
+   *
+   * @return {@code false} when another current member issued the token and did not confirm that it dropped the session
    */
-  default void revokeAuthSession(final String token) {
+  default boolean revokeAuthSession(final String token) {
+    return true;
+  }
+
+  /**
+   * The identity of the node {@code issuerServerName} stands for, so that two spellings of one node share its limit on
+   * lookups in flight.
+   */
+  default String authSessionIssuerKey(final String issuerServerName) {
+    return issuerServerName;
   }
 
   /**

@@ -24,6 +24,8 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
+import com.arcadedb.query.RunningQueryRegistry;
+import com.arcadedb.query.opencypher.procedures.periodic.PeriodicJobs;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityManager;
 import com.arcadedb.serializer.json.JSONArray;
@@ -61,6 +63,7 @@ import java.security.spec.KeySpec;
 import java.util.*;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
@@ -206,6 +209,36 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
 
   private final        ThreadPoolExecutor                 permissionsRefreshExecutor = createPermissionsRefreshExecutor();
 
+  /** How many removed users are remembered before the ones removed more than {@link #REMOVED_USER_MEMORY_MS} ago are forgotten. */
+  private static final int                                REMOVED_USERS_KEPT         = 1_024;
+  /** Longer than a request takes from the moment its user is read to the one its statement is listed. */
+  private static final long                               REMOVED_USER_MEMORY_MS     = 3_600_000L;
+
+  /**
+   * The users and the API tokens removed from this node, by the name their statements are listed under, with the time of the
+   * removal: what {@link #isRemovedUser} answers from. A name in use again is told from a removed one by looking it up, so
+   * nothing has to be taken out of here when a user is created.
+   */
+  private final        Map<String, Removal>               removedUsers               = new ConcurrentHashMap<>();
+
+  /** When a user was removed: the wall clock its memory is bounded by, and the {@link System#nanoTime()} its work is told by. */
+  private record Removal(long atMillis, long atNanos) {
+  }
+
+  /**
+   * Single daemon worker that stops the statements of the users a replicated or a reloaded document removed. The Raft
+   * state-machine apply thread must never do it itself: a termination tells the listeners of the statement, and work that is
+   * not this class's may be slow. Core 0, so an idle server carries no thread, and an unbounded queue, because no request may be
+   * dropped or run by the submitter, and there is one small task per change that removes a user. A task refused after
+   * {@link #stopService()} is dropped: the server is closing the databases the statements run on.
+   */
+  private final        ThreadPoolExecutor                 userRemovalExecutor        = new ThreadPoolExecutor(0, 1, 30L,
+      TimeUnit.SECONDS, new LinkedBlockingQueue<>(), r -> {
+    final Thread thread = new Thread(r, "arcadedb-security-user-removal");
+    thread.setDaemon(true);
+    return thread;
+  }, new ThreadPoolExecutor.DiscardPolicy());
+
   /**
    * Serialises {@link #updateSchema}, so the document a refresh read and the permissions it publishes cannot be
    * separated by another refresh. See that method for why an unsynchronised read-then-publish is a lost update on
@@ -244,6 +277,7 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     });
 
     apiTokenConfig = new ApiTokenConfiguration(configPath);
+    apiTokenConfig.onTokensRemoved(names -> scheduleStopWorkOf(names.stream().map(name -> UserNameCheck.RESERVED_NAME_PREFIX + name).toList()));
 
     replicatedFingerprints = new ReplicatedSecurityFingerprintRepository(configPath);
 
@@ -546,6 +580,8 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     // exactly one behaviour: an already-running walk finishes, nothing else starts.
     permissionsRefreshExecutor.shutdown();
     permissionsRefreshExecutor.getQueue().clear();
+    userRemovalExecutor.shutdown();
+    userRemovalExecutor.getQueue().clear();
 
     // And then WAIT for the walk that was already running, briefly. ArcadeDBServer.stopInternal() calls this
     // method immediately before the loop that closes every ServerDatabase, so without this the worker would still
@@ -864,13 +900,18 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
    */
   public boolean dropUserLocally(final String userName) {
     refuseDroppingRoot(userName);
+    final long removedAt;
     synchronized (this) {
       if (!users.containsKey(userName))
         return false;
       // Persist before publishing, as in createUser()/updateUser(): a failed save must not leave a user
       // removed in memory and still present on disk, which a restart would resurrect.
       persistAndPublishLocalChange(userName, null, null);
+      // In the same step: a user created again under this name, and what it runs, come after it
+      removedAt = rememberRemoval(userName);
     }
+    // Before the sessions: the rollback of a session waits for the statement running in it
+    stopWorkOf(userName, removedAt);
     // Invalidate the dropped principal's live HTTP transaction sessions so a recreated same-name principal
     // cannot adopt (and commit) the prior principal's still-open session. Done OUTSIDE the security monitor:
     // session.cancel() waits (unbounded, by design) on the per-session lock for any in-flight command, and
@@ -1105,7 +1146,12 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
 
     // Same rationale (and the same OUTSIDE-the-monitor placement) as dropUser(): a recreated same-name
     // principal must not adopt the prior principal's still-open transaction session. Local only - the peers
-    // apply the replicated user list on their state machine thread, which must never block on a session lock.
+    // apply the replicated user list on their state machine thread, which must never block on a session lock. The
+    // statements first: the rollback of a session waits for the one running in it. The time of the removal is the one the
+    // installation of the replicated list recorded: a later one would take in the work of a user created again since.
+    final Removal removal = removedUsers.get(userName);
+    if (removal != null)
+      stopWorkOf(userName, removal.atNanos());
     invalidateHttpSessions(userName);
     return true;
   }
@@ -1147,17 +1193,92 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
   }
 
   /**
+   * Whether {@code name}, a user or an API token as its statements are listed, was removed from this node and does not exist
+   * again. A name this node never knew is not a removed one. Asked for every statement: one lookup in a map that is empty on a
+   * server that removed nobody.
+   */
+  public boolean isRemovedUser(final String name) {
+    if (!removedUsers.containsKey(name))
+      return false;
+    return name.startsWith(UserNameCheck.RESERVED_NAME_PREFIX) ?
+        apiTokenConfig.getTokenByName(name.substring(UserNameCheck.RESERVED_NAME_PREFIX.length())) == null :
+        !users.containsKey(name);
+  }
+
+  /**
+   * Remembers that {@code name} was removed. Called once the list without it is in force. Never blocks.
+   *
+   * @return the {@link System#nanoTime()} of the removal: {@link #isRemovedUser} covers the statements opened from then on, and
+   * {@link #stopWorkOf} the ones opened before
+   */
+  private long rememberRemoval(final String name) {
+    final long now = System.currentTimeMillis();
+    if (removedUsers.size() >= REMOVED_USERS_KEPT)
+      removedUsers.values().removeIf(removal -> now - removal.atMillis() > REMOVED_USER_MEMORY_MS);
+    final Removal removal = new Removal(now, System.nanoTime());
+    removedUsers.put(name, removal);
+    return removal.atNanos();
+  }
+
+  /**
+   * Asks everything {@code name} has running or queued on this node to stop: its statements, whatever protocol they came in on
+   * and whether or not a client waits for them, and its background jobs. Does not wait for them to end. A statement or a job
+   * opened after {@code removedAt} is left alone: it may belong to a user created since under the same name.
+   */
+  private void stopWorkOf(final String name, final long removedAt) {
+    final RunningQueryRegistry registry = server != null ? server.getRunningQueries() : null;
+    if (registry == null)
+      return;
+    // The jobs first: a run that ends because it is terminated must not find its job still scheduled to repeat
+    final int jobs = PeriodicJobs.cancelJobsOf(registry, name, removedAt);
+    final int statements = registry.terminateStatementsOf(name, removedAt);
+    if (jobs > 0 || statements > 0)
+      LogManager.instance().log(this, Level.INFO, "User '%s' was removed: %d running statements and %d background jobs asked to stop",
+          name, statements, jobs);
+  }
+
+  /** {@link #stopWorkOf} on {@link #userRemovalExecutor}, for a thread that may not do it itself. Never blocks. */
+  private void scheduleStopWorkOf(final List<String> names) {
+    if (server == null || names.isEmpty())
+      return;
+    long removedAt = 0L;
+    for (final String name : names)
+      removedAt = rememberRemoval(name);
+    final long last = removedAt;
+    userRemovalExecutor.execute(() -> {
+      for (final String name : names)
+        try {
+          stopWorkOf(name, last);
+        } catch (final Exception e) {
+          LogManager.instance().log(this, Level.SEVERE, "Error on stopping the statements of the removed user '%s'", e, name);
+        }
+    });
+  }
+
+  /** Load of {@link #userRemovalExecutor}, published as the {@code pool=security_user_removal} executor row. */
+  public PoolStats getUserRemovalPoolStats() {
+    return PoolMetrics.statsOf(userRemovalExecutor);
+  }
+
+  /**
    * Drops the authentication sessions of every principal that the replicated user list removed or whose
-   * password it changed. Called on each peer after {@link #applyReplicatedUsers} has installed the new list,
+   * password it changed, and has the statements of the removed ones stopped by another thread.
+   * Called on each peer after {@link #applyReplicatedUsers} has installed the new list,
    * so a cluster-wide drop or password change revokes the login tokens a peer had already issued rather than
    * leaving them valid until they idle-expire.
    * <p>
-   * Only the authentication sessions are touched here: unlike {@code HttpSessionManager.removeSessionsForUser},
+   * Of the sessions, only the authentication ones are touched here: unlike {@code HttpSessionManager.removeSessionsForUser},
    * {@code HttpAuthSessionManager.removeSessionsForUser} does no blocking work, so it is safe on the Raft
    * state-machine apply thread, which must never wait on a session lock.
    */
   private void invalidateAuthSessionsOfRevokedPrincipals(final Map<String, ServerSecurityUser> previousUsers,
       final Map<String, ServerSecurityUser> currentUsers) {
+    final List<String> removed = new ArrayList<>();
+    for (final String name : previousUsers.keySet())
+      if (!currentUsers.containsKey(name))
+        removed.add(name);
+    scheduleStopWorkOf(removed);
+
     final HttpServer httpServer = server != null ? server.getHttpServer() : null;
     if (httpServer == null)
       return;

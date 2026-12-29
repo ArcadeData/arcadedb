@@ -268,6 +268,7 @@ public class ExpressionEvaluator {
         resultList.add(value);
         limit.add(resultList.size(), value);
       }
+      limit.completeList(resultList);
     } finally {
       limit.release();
     }

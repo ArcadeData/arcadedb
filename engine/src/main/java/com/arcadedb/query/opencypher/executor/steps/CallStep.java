@@ -448,8 +448,7 @@ public class CallStep extends AbstractExecutionStep {
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
     if (heldRowsLimit == null)
       heldRowsLimit = OperationHeapLimit.of(context, "procedure call rows ahead of a write");
-    // On their own: the size of most elements is the average of one in many, and a sample taken at a fixed pace over the two kinds
-    // of row in turn would only ever meet one of them
+    // Charged to an operation of their own, under the limits of the rows the calls answer
     final OperationHeapLimit inputRowsLimit = heldRowsLimit.child("input rows of a procedure call");
     try {
       long rowsHeld = 0;

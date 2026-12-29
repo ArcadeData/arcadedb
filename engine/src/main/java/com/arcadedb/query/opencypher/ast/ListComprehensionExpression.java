@@ -106,6 +106,7 @@ public class ListComprehensionExpression implements Expression {
         resultList.add(value);
         limit.add(resultList.size(), value);
       }
+      limit.completeList(resultList);
     } finally {
       limit.release();
     }

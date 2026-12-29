@@ -22,6 +22,7 @@ import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.method.DefaultSQLMethodFactory;
 import com.arcadedb.query.sql.parser.AlterTypeStatement;
+import com.arcadedb.query.sql.parser.BackupDatabaseStatement;
 import com.arcadedb.query.sql.parser.CaseAlternative;
 import com.arcadedb.query.sql.parser.CreateIndexStatement;
 import com.arcadedb.query.sql.parser.CreateTimeSeriesTypeStatement;
@@ -333,7 +334,8 @@ public final class SqlAstInspector {
   /**
    * Whether the fragments can be evaluated on several threads at once, each on its own copy of them (issue #8523):
    * every call in them is one the engine ships - a user-defined function, a function library or a polyglot script
-   * promises nothing about concurrent use - and every nested statement is read-only.
+   * promises nothing about concurrent use - and every nested statement is read-only and writes no file (a nested
+   * {@code BACKUP DATABASE} stays on the calling thread, whose {@code LocalOnlyScope} it asks).
    */
   public static boolean isParallelSafe(final Object... fragments) {
     for (final Object fragment : fragments)
@@ -344,7 +346,7 @@ public final class SqlAstInspector {
 
   private static boolean isParallelSafeNode(final SimpleNode node) {
     if (node instanceof Statement statement)
-      return statement.isIdempotent();
+      return statement.isIdempotent() && !(statement instanceof BackupDatabaseStatement);
 
     if (node instanceof FunctionCall call) {
       if (call.getName() == null)

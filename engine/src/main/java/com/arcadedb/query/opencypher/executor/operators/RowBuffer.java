@@ -82,6 +82,8 @@ public final class RowBuffer {
    * hash table to the same one - so the buffer keeps its own share, which is what it adjusts and gives back.
    */
   private long     chargedBytes;
+  /** The large values the compact rows share, each charged with the first row that holds it. */
+  private HeapEstimator.Shared shared;
 
   // Compact form, column by column. A column's arrays are allocated the first time it holds that kind of value.
   private boolean  compact = false;
@@ -236,6 +238,7 @@ public final class RowBuffer {
   public void clear() {
     limit.release(chargedBytes);
     chargedBytes = 0L;
+    shared = null;
     rows = new Result[16];
     size = 0;
     compact = false;
@@ -258,6 +261,7 @@ public final class RowBuffer {
     capacity = 0;
     ensureCapacity(size + (size >> 1) + 1);
 
+    shared = new HeapEstimator.Shared();
     long compactBytes = 0L;
     for (int i = 0; i < size; i++) {
       compactBytes += store(i, rows[i]);
@@ -281,7 +285,7 @@ public final class RowBuffer {
       if (irregularRows == null)
         irregularRows = new HashMap<>();
       irregularRows.put(index, row);
-      return HeapEstimator.HASH_ENTRY_BYTES + HeapEstimator.estimate(row);
+      return HeapEstimator.HASH_ENTRY_BYTES + shared.add(row);
     }
 
     long bytes = 0L;
@@ -297,7 +301,7 @@ public final class RowBuffer {
           if (objects[column] == null)
             objects[column] = new Object[capacity];
           objects[column][index] = value;
-          bytes += HeapEstimator.REFERENCE_BYTES + HeapEstimator.estimate(value);
+          bytes += HeapEstimator.REFERENCE_BYTES + shared.add(value);
         }
       }
     }

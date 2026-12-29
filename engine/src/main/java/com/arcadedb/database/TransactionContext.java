@@ -1505,7 +1505,8 @@ public class TransactionContext implements Transaction {
     mergedEdgeMarkedCount = (int) mark;
   }
 
-  int getAfterCommitCallbackCount() {
+  /** How many callbacks a commit would run: a transaction that changed nothing can still owe some. */
+  public int getAfterCommitCallbackCount() {
     return afterCommitCallbacks != null ? afterCommitCallbacks.size() : 0;
   }
 
