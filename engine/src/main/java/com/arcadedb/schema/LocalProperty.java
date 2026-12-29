@@ -53,6 +53,11 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
   // see keepUnrestoredAttributes(): null on every property the load restored whole
   private volatile JSONObject unrestoredAttributes;
 
+  // The sequences TransactionManager#constraintDeclared gave the declaration of this property and the last MANDATORY, NOTNULL, MIN, MAX or
+  // REGEXP set on it (issue #14770), 0 when that was before the database was opened. Written under the schema's write lock
+  private volatile long declaredAt;
+  private volatile long constrainedAt;
+
   public LocalProperty(final LocalDocumentType owner, final String name, final Type type) {
     super(owner, name, type, owner.schema.dictionaryIdOfPropertyName(name));
   }
@@ -76,6 +81,59 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
    */
   private void publish(final Runnable change) {
     owner.getSchema().getEmbedded().recordChange(change);
+  }
+
+  /**
+   * Called once the property is visible in its type. The transactions still open that wrote records of the type cannot be seen from here:
+   * each of them holds what it wrote to this declaration at its commit (issue #14770). Nothing to do while the schema is read from its
+   * file, see {@link #takeDeclarationSequences}.
+   */
+  void declared() {
+    if (!owner.getSchema().getEmbedded().isReadingFromFile())
+      declaredAt = nextDeclarationSequence();
+  }
+
+  /** As {@link #declared()}, for a constraint set on the property. One taken away asks nothing of the open transactions. */
+  private void constrained(final boolean set) {
+    if (set && !owner.getSchema().getEmbedded().isReadingFromFile())
+      constrainedAt = nextDeclarationSequence();
+  }
+
+  private long nextDeclarationSequence() {
+    return ((DatabaseInternal) owner.getSchema().getEmbedded().getDatabase()).getTransactionManager().constraintDeclared();
+  }
+
+  /** The sequence of the declaration of this property, see {@code TransactionManager#constraintDeclared()}. */
+  public long getDeclaredAt() {
+    return declaredAt;
+  }
+
+  /** The sequence of the last constraint set on this property, see {@code TransactionManager#constraintDeclared()}. */
+  public long getConstrainedAt() {
+    return constrainedAt;
+  }
+
+  /** Whether a value this property admits is one {@code previous}, its instance before a schema reload, can refuse, or the reverse. */
+  boolean declaresOtherThan(final LocalProperty previous) {
+    return previous == null || isOfAnotherKind(previous) || isConstrainedUnlike(previous);
+  }
+
+  /**
+   * Takes over what {@code previous}, the instance of this property a schema reload replaces, knows of its declaration, and gives
+   * {@code sequence} to what the reload changed: a replica receives a schema change this way (issue #14770).
+   */
+  void takeDeclarationSequences(final LocalProperty previous, final long sequence) {
+    declaredAt = previous == null || isOfAnotherKind(previous) ? sequence : previous.declaredAt;
+    constrainedAt = previous == null || isConstrainedUnlike(previous) ? sequence : previous.constrainedAt;
+  }
+
+  private boolean isOfAnotherKind(final LocalProperty previous) {
+    return type != previous.type || !Objects.equals(ofType, previous.ofType);
+  }
+
+  private boolean isConstrainedUnlike(final LocalProperty previous) {
+    return mandatory != previous.mandatory || notNull != previous.notNull || !Objects.equals(min, previous.min)
+        || !Objects.equals(max, previous.max) || !Objects.equals(getRegexp(), previous.getRegexp());
   }
 
   /** @param documentGrowth see the method of the same argument in {@link LocalSchema} */
@@ -384,6 +442,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
         if (mandatory)
           ((LocalDocumentType) owner).checkNoLightweightEdgeTypeBelow(this, "MANDATORY");
         this.mandatory = mandatory;
+        constrained(mandatory);
       });
     forgetUnrestoredAttribute("mandatory");
     return this;
@@ -397,7 +456,10 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     checkForSchemaMutation();
     final boolean changed = !Objects.equals(this.notNull, notNull);
     if (changed)
-      publish(() -> this.notNull = notNull);
+      publish(() -> {
+        this.notNull = notNull;
+        constrained(notNull);
+      });
     forgetUnrestoredAttribute("notNull");
     return this;
   }
@@ -482,6 +544,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
         checkBound(max, "Maximum");
         requireDefaultWithin(defaultValue, null, max, null);
         this.max = max;
+        constrained(max != null);
       }, () -> growthOfText(max, this.max));
     }
     forgetUnrestoredAttribute("max");
@@ -502,6 +565,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
         checkBound(min, "Minimum");
         requireDefaultWithin(defaultValue, min, null, null);
         this.min = min;
+        constrained(min != null);
       }, () -> growthOfText(min, this.min));
     }
     forgetUnrestoredAttribute("min");
@@ -564,6 +628,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
         // and so may the default the pattern is checked against
         requireDefaultWithin(defaultValue, null, null, usable);
         this.regexp = compiled;
+        constrained(compiled != null);
       }, () -> growthOfText(regexp, getRegexp()));
     }
     forgetUnrestoredAttribute("regexp");
