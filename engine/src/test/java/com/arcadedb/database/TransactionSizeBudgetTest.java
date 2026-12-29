@@ -153,6 +153,26 @@ class TransactionSizeBudgetTest extends TestHelper {
   }
 
   @Test
+  void aRecordThatShrinksAndGrowsStaysCountedForItsSize() {
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(64L);
+    final String large = "x".repeat(100_000);
+
+    database.begin();
+    final MutableDocument record = database.newVertex("Notes").set("text", large).save();
+    record.set("text", "x").save();
+    record.set("text", large).save();
+    final long held = ((DatabaseInternal) database).getTransaction().getHeldHeapBytes();
+    assertThat(held).isGreaterThan(large.length());
+    for (int i = 0; i < 1_000; i++) {
+      record.set("text", "x").save();
+      record.set("text", large).save();
+    }
+    assertThat(((DatabaseInternal) database).getTransaction().getHeldHeapBytes()).isEqualTo(held);
+    database.rollback();
+    assertThat(QueryHeapBudget.getReservedBytes()).isZero();
+  }
+
+  @Test
   void aWriteRefusedOutsideAStatementLeavesATransactionToRollBack() {
     GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(8L);
 

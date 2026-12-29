@@ -69,6 +69,11 @@ class PostgresSessionHeapIT extends PostgresWireProtocolTestBase {
   // A wildcard: only the rows name the columns, so the whole result is read before the first row goes out. About 4 MB
   private static final String QUERY     = "SELECT FROM " + TYPE;
 
+  // Enough to read the large row and to hold its update until the commit, not to encode it. Both are estimates made of the size of the
+  // row, not of what the heap does: the update asks for less than 2350 KB, the encoding (4 copies of the text, less the 256 KB a
+  // connection holds unreserved) for 2478 KB
+  private static final long   ROOM_TO_WRITE_THE_LARGE_ROW = 2400 * 1024;
+
   private long baseline;
 
   @BeforeEach
@@ -157,6 +162,8 @@ class PostgresSessionHeapIT extends PostgresWireProtocolTestBase {
   @Test
   void theRecordsAnIndexFindsAreChargedAsTheOnesOfAScan() throws Exception {
     final Database database = getServerDatabase(0, getDatabaseName());
+    // The rows are written with the default budget: what the transaction holds is charged too, and this test is about the reads
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.reset();
     database.transaction(() -> {
       final DocumentType type = database.getSchema().createVertexType("HeldVertex");
       type.createProperty("id", Type.INTEGER);
@@ -167,6 +174,7 @@ class PostgresSessionHeapIT extends PostgresWireProtocolTestBase {
       for (int i = 0; i < ROWS; i++)
         root.newEdge("HeldEdge", database.newVertex("HeldVertex").set("id", i).set("payload", "x".repeat(100_000)).save());
     });
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(baseline / MB + BUDGET_MB);
     withConnection((out, in) -> {
       for (final String query : List.of("SELECT FROM HeldVertex", "SELECT FROM HeldVertex WHERE id >= 0",
           "SELECT expand(out('HeldEdge')) FROM HeldRoot", "SELECT @this AS v FROM HeldVertex WHERE id >= 0",
@@ -342,8 +350,12 @@ class PostgresSessionHeapIT extends PostgresWireProtocolTestBase {
       } while (!types(response).contains('E') && prepared < 10_000);
       assertRefused(response);
 
+      // The write needs room of its own, and holds more than the whole budget once it shrinks: the commit asks for nothing
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(baseline / MB + BUDGET_MB);
       simple(out, in, "BEGIN");
       assertThat(types(simple(out, in, "UPDATE Large SET touched = true"))).doesNotContain('E');
+      assertThat(QueryHeapBudget.getReservedBytes() - baseline).isGreaterThan(MB);
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1);
       // More of them than the room a refused statement may leave
       for (final String name : List.of("C1", "C2", "C3", "")) {
         sendParse(out, name, "COMMIT");
@@ -381,7 +393,7 @@ class PostgresSessionHeapIT extends PostgresWireProtocolTestBase {
   @Test
   void theWritesOfAMessageWhoseLastRowIsRefusedAreRolledBack() throws Exception {
     createLargeRow();
-    withConnection((out, in) -> withoutRoomToEncodeTheLargeRow(() -> {
+    withConnection((out, in) -> withRoomLeft(ROOM_TO_WRITE_THE_LARGE_ROW, () -> {
       final List<WireMessage> refused = simple(out, in, "UPDATE Large SET touched = true; SELECT FROM Large");
       assertThat(types(refused)).as("refused while it is encoded").contains('T', 'E').doesNotContain('D');
       assertThat(errorField(refused, 'C')).isEqualTo("53200");
@@ -396,7 +408,7 @@ class PostgresSessionHeapIT extends PostgresWireProtocolTestBase {
   @Test
   void aWriteThatIsAppliedIsNotAnsweredAsOneToRunAgain() throws Exception {
     createLargeRow();
-    withConnection((out, in) -> withoutRoomToEncodeTheLargeRow(() -> {
+    withConnection((out, in) -> withRoomLeft(ROOM_TO_WRITE_THE_LARGE_ROW, () -> {
       assertThat(errorField(simple(out, in, "SELECT FROM Large"), 'C')).isEqualTo("53200");
       assertThat(errorField(simple(out, in, "UPDATE Large SET touched = true RETURN AFTER"), 'C')).isEqualTo("53200");
       assertThat(touched()).isEqualTo(1);
@@ -412,6 +424,27 @@ class PostgresSessionHeapIT extends PostgresWireProtocolTestBase {
     }));
   }
 
+  /** A write refused the heap for what its transaction holds is not applied: that one is answered 40001, and can be run again. */
+  @Test
+  void aWriteThatIsRefusedIsAnsweredAsOneToRunAgainAndIsNotApplied() throws Exception {
+    createLargeRow();
+    withConnection((out, in) -> {
+      withRoomLeft(MB / 2, () -> {
+        for (final String update : List.of("UPDATE Large SET touched = true", "UPDATE Large SET touched = true RETURN AFTER")) {
+          assertThat(errorField(simple(out, in, update), 'C')).as(update).isEqualTo("40001");
+          assertThat(touched()).as(update).isZero();
+        }
+        simple(out, in, "BEGIN");
+        assertThat(errorField(simple(out, in, "UPDATE Large SET touched = true"), 'C')).isEqualTo("40001");
+        simple(out, in, "COMMIT");
+        assertThat(touched()).isZero();
+      });
+      assertReleased();
+      assertThat(types(simple(out, in, "UPDATE Large SET touched = true"))).contains('C').doesNotContain('E');
+      assertThat(touched()).isEqualTo(1);
+    });
+  }
+
   private void createLargeRow() {
     final Database database = getServerDatabase(0, getDatabaseName());
     database.transaction(() -> {
@@ -424,10 +457,10 @@ class PostgresSessionHeapIT extends PostgresWireProtocolTestBase {
     void run() throws Exception;
   }
 
-  /** Other queries hold all the budget but 2MB: the large row can be read, and there is no room to encode it. */
-  private static void withoutRoomToEncodeTheLargeRow(final Requests requests) throws Exception {
+  /** Other queries hold all the budget but {@code room} bytes. */
+  private static void withRoomLeft(final long room, final Requests requests) throws Exception {
     final QueryHeapTracker others = new QueryHeapTracker();
-    others.charge(QueryHeapTracker.UNRESERVED_BYTES + QueryHeapBudget.getLimitBytes() - QueryHeapBudget.getReservedBytes() - 2 * MB,
+    others.charge(QueryHeapTracker.UNRESERVED_BYTES + QueryHeapBudget.getLimitBytes() - QueryHeapBudget.getReservedBytes() - room,
         "other queries");
     try {
       requests.run();

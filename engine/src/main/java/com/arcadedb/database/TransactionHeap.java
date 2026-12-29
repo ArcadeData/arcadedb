@@ -96,6 +96,7 @@ final class TransactionHeap {
     final long pending = held - forwarded;
     if (pending < FORWARD_BYTES) {
       if (pending <= -FORWARD_BYTES) {
+        // Something was forwarded, so the tracker is there
         tracker.release(-pending);
         forwarded = held;
       }
@@ -107,8 +108,8 @@ final class TransactionHeap {
       held -= bytes;
       // The tracker words its refusal for the buffer of a query: no LIMIT makes a transaction hold less
       return new HeapLimitExceededException("The transaction is too large: the pages, records and index entries it keeps in heap until "
-          + "its commit, with the buffers of its statement, would take more than the whole budget of " + FileUtils.getSizeAsString(QueryHeapBudget.getLimitBytes())
-          + ". Commit in smaller batches (in OpenCypher, CALL { ... } IN TRANSACTIONS) or set "
+          + "its commit, with the buffers of its statement, would take more than the whole budget of "
+          + FileUtils.getSizeAsString(QueryHeapBudget.getLimitBytes()) + ". Commit in smaller batches (in OpenCypher, CALL { ... } IN TRANSACTIONS) or set "
           + GlobalConfiguration.QUERY_MAX_HEAP_RAM.getKey() + " to increase the budget");
     } catch (final RuntimeException e) {
       held -= bytes;
