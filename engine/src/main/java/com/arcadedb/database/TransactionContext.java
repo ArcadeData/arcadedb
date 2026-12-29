@@ -503,7 +503,7 @@ public class TransactionContext implements Transaction {
   // this transaction's writes to the buckets it covers an entry each, made up at the commit
   private       long                                 indexRegistrationSequenceAtBegin;
   // #10588: the indexes an index build already queued this transaction's writes for, which the commit must not queue again
-  private       Set<String>                          indexesReconciled;
+  private       Set<Long>                            indexesReconciled;
   // #10588: for each bucket this transaction has written to, the index registration sequence when it first wrote there. An index
   // bound after that write owes the write an entry; one bound before it does not. lastNotedBucket spares the lookup for a run of
   // writes into one bucket, the common case; it is reset wherever the map is (begin() and reset(), which a rollback reaches)
@@ -7820,11 +7820,14 @@ public class TransactionContext implements Transaction {
    * Records that the entries of the index for what this transaction wrote were queued on it by an index build that joined the
    * transaction (issue #10588), so its commit does not queue them a second time: the pass is one read of the committed and the
    * pending version of every record written to the bucket.
+   * <p>
+   * The index is known by the sequence its registration took, not by its name: a rename (the compaction of a vector index makes one)
+   * keeps the sequence.
    */
-  public void indexReconciled(final String indexName) {
+  public void indexReconciled(final long registrationSequence) {
     if (indexesReconciled == null)
       indexesReconciled = new HashSet<>();
-    indexesReconciled.add(indexName);
+    indexesReconciled.add(registrationSequence);
   }
 
   /**
@@ -7856,9 +7859,9 @@ public class TransactionContext implements Transaction {
     return sequenceAtFirstWrite >= 0L && sequenceAtFirstWrite < registrationSequence;
   }
 
-  /** Whether {@link #indexReconciled} was called for the index since this transaction began. */
-  public boolean isIndexReconciled(final String indexName) {
-    return indexesReconciled != null && indexesReconciled.contains(indexName);
+  /** Whether {@link #indexReconciled} was called for the index bound at {@code registrationSequence} since this transaction began. */
+  public boolean isIndexReconciled(final long registrationSequence) {
+    return indexesReconciled != null && indexesReconciled.contains(registrationSequence);
   }
 
   /**
@@ -7876,9 +7879,10 @@ public class TransactionContext implements Transaction {
    * would answer by the committed values, so it must not be used until then.
    */
   public boolean isIndexHidden(final IndexInternal index) {
-    return mayHideIndexes()
-        && wroteToBucketBefore(index.getAssociatedBucketId(), database.getTransactionManager().getIndexRegisteredAt(index.getName()))
-        && !isIndexReconciled(index.getName());
+    if (!mayHideIndexes())
+      return false;
+    final long registeredAt = database.getTransactionManager().getIndexRegisteredAt(index.getName());
+    return wroteToBucketBefore(index.getAssociatedBucketId(), registeredAt) && !isIndexReconciled(registeredAt);
   }
 
   /**

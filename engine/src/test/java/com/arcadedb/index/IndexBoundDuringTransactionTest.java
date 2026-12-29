@@ -38,6 +38,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -377,6 +378,41 @@ class IndexBoundDuringTransactionTest extends TestHelper {
     assertRefused(() -> ids("opencypher",
         "CALL db.index.vector.queryNodes('T[v]', 10, [1.0, 0.0, 0.0, 0.0]) YIELD node RETURN node.id AS id"));
     assertRefused(() -> database.select().fromType("T").nearestTo("v", vector, 10).documents());
+  }
+
+  /** The compaction of a vector index renames it: the index the transaction created itself stays readable, and commits. */
+  @Test
+  void theIndexTheTransactionCreatedIsUsedAfterItsRename() throws Exception {
+    createRecords();
+    database.command("sql", "CREATE PROPERTY T.v ARRAY_OF_FLOATS").close();
+    final String search = "SELECT id FROM (SELECT expand(vectorNeighbors('T[v]', [1.0, 0.0, 0.0, 0.0], 10)))";
+    // committed vectors, or there is nothing to compact
+    database.transaction(() -> database.command("sql", "INSERT INTO T SET id = 7, v = [0.0, 1.0, 0.0, 0.0]").close());
+    database.begin();
+    database.command("sql", "INSERT INTO T SET id = 2, v = [1.0, 0.0, 0.0, 0.0]").close();
+    database.command("sql", "CREATE INDEX ON T (v) LSM_VECTOR METADATA {dimensions: 4, similarity: 'COSINE'}").close();
+    assertThat(ids("sql", search)).containsExactlyInAnyOrder(2, 7);
+
+    final TypeIndex index = (TypeIndex) database.getSchema().getIndexByName("T[v]");
+    final List<String> names = bucketIndexNames(index);
+    onTheOtherSession(() -> {
+      for (final IndexInternal bucketIndex : index.getIndexesOnBuckets())
+        try {
+          assertThat(bucketIndex.scheduleCompaction()).isTrue();
+          bucketIndex.compact();
+        } catch (final Exception e) {
+          throw new IllegalStateException(e);
+        }
+    });
+    assertThat(bucketIndexNames(index)).as("the compaction renames the index").isNotEqualTo(names);
+
+    assertThat(ids("sql", search)).containsExactlyInAnyOrder(2, 7);
+    database.commit();
+    assertThat(ids("sql", search)).containsExactlyInAnyOrder(2, 7);
+  }
+
+  private static List<String> bucketIndexNames(final TypeIndex index) {
+    return Arrays.stream(index.getIndexesOnBuckets()).map(IndexInternal::getName).toList();
   }
 
   /** The refusal is the conflict a retry loop runs the transaction again on. */

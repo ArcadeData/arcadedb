@@ -5124,7 +5124,7 @@ public class LocalSchema implements Schema {
     for (final Map.Entry<String, Long> registration : database.getTransactionManager().getIndexesRegisteredSince(sequence).entrySet()) {
       final String indexName = registration.getKey();
       final IndexInternal index = lookupIndex(indexName);
-      if (index == null || index.getAssociatedBucketId() < 0 || tx.isIndexReconciled(indexName))
+      if (index == null || index.getAssociatedBucketId() < 0 || tx.isIndexReconciled(registration.getValue()))
         continue;
 
       // Owed an entry only for what was written before the index was bound: a bucket the transaction first wrote to after it had
