@@ -886,6 +886,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
       final WorkGuard guard) {
     if (resumes >= maxResumes || servedOverflow || isRepeatableRead(database) && !pageReleased && !firstResumeFor(rid)) {
       ++lostEntries;
+      // servedOfKey is there: orderedRow asked wasServedInOrder for this record
       if (unsettledEntries++ == 0)
         LogManager.instance().log(this, Level.WARNING, "Ordered read of index '%s' dropped record %s, which a concurrent commit moved to "
                 + "another key (index reopened %d times, %d records served): the answer is in order but may miss records written during "
@@ -1003,9 +1004,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
    */
   private boolean startReread(final CommandContext context, final FetchFromIndexStep indexStep, final WorkGuard guard) {
     keyLostEntries = false;
-    // One entry at most under a whole unique key: read again also when not every record served is remembered
-    final boolean tooManyServed = servedOverflow && !(Boolean.TRUE.equals(orderedRead) && indexStep.isIndexUnique());
-    if (rereadsOfKey >= MAX_REREADS_PER_KEY || tooManyServed) {
+    if (rereadsOfKey >= MAX_REREADS_PER_KEY || servedOverflow) {
       LogManager.instance().log(this, Level.FINE, "Key %s of index '%s' lost %d entries to commits while it was read and is not read "
               + "again (read again %d times, %d records served): the records that replaced them are not looked for", null, streamKey,
           indexStep.indexName, pendingLosses, rereadsOfKey, servedOfKey.size());

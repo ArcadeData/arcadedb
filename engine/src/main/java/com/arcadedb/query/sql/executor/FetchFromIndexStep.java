@@ -174,6 +174,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   private         FullTextKeyCheck                               fullTextCheck;
   /** The key the next run of the step starts from, see {@link #resumeFrom}: null for a run that reads the whole search. */
   private         Object[]                                       resumeKey;
+  // The seeks of a search that makes several, whose lower bounds are the keys looked up when it is a point lookup (issue #16020)
+  private         List<Object[][]>                               listedSeeks;
   /** Package-private for the same reason as {@link #nextCursors}. */
   IndexCursor                                                    cursor;
   private         MultiIterator<Map.Entry<Object, Identifiable>> customIterator;
@@ -403,8 +405,16 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   boolean isFoundBySearch(final Document record, final Object[] entryKey) {
     if (condition == null)
       return true;
-    return isPointLookup() ? mayHoldEntryKey(record, (Object[]) lookupKeyOf(entryKey))
-        : new SeekCheck(condition, additionalRangeCondition).matches(record, context);
+    if (!isPointLookup())
+      return new SeekCheck(condition, additionalRangeCondition).matches(record, context);
+    if (mayHoldEntryKey(record, (Object[]) lookupKeyOf(entryKey)))
+      return true;
+    // a commit can move a record from one key of an IN to another one
+    if (listedSeeks != null)
+      for (final Object[][] seek : listedSeeks)
+        if (seek[0] != null && mayHoldEntryKey(record, seek[0]))
+          return true;
+    return false;
   }
 
   /**
@@ -1143,8 +1153,10 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       seeks.add(seek);
     }
 
-    if (seeks.size() > 1)
+    if (seeks.size() > 1) {
       sortSeeksInIndexOrder(seeks);
+      listedSeeks = seeks;
+    }
     // a widened seek reads the keys around its bound, which another seek of the list can read too, an exact one included
     widenedEntries = widenedSeeks > 0 && seeks.size() > 1 ? new RidHashSet() : null;
 
@@ -2363,6 +2375,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     nextEntry = null;
     nextEntryScore = 0f;
     resumeKey = null;
+    listedSeeks = null;
   }
 
   @Override

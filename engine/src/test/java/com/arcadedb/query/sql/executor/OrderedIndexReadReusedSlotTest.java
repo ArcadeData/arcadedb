@@ -282,6 +282,78 @@ class OrderedIndexReadReusedSlotTest extends TestHelper {
     assertThat(run.step.getUnsettledEntries()).isEqualTo(1);
   }
 
+  /** PROFILE tells how often the index was reopened, and a plan that is reset reads everything again: nothing of the first read is left. */
+  @ParameterizedTest
+  @EnumSource(value = Shape.class, names = { "PREFIX", "RANGE" })
+  void aResumedReadIsProfiledAndCanBeReset(final Shape shape) throws Exception {
+    createJobs("UNIQUE");
+    final Run run = pull(shape.sql(true), 1, null, () -> move(MIDDLE, JOBS * 10 + 5), 0, null);
+    assertThat(run.step.getResumes()).isEqualTo(1);
+
+    final CommandContext context = run.step.getContext();
+    context.setProfiling(true);
+    assertThat(run.step.prettyPrint(0, 2)).contains("index reopened 1 times after the last key served");
+    context.setProfiling(false);
+
+    final List<Integer> moved = jobs();
+    moved.set(MIDDLE - 1, JOBS * 10 + 5);
+    run.plan.reset(context);
+    assertThat(run.step.getResumes()).isZero();
+    final List<Integer> again = new ArrayList<>();
+    for (ResultSet rows = run.plan.fetchNext(100); rows.hasNext(); rows = run.plan.fetchNext(100))
+      while (rows.hasNext())
+        again.add(rows.next().getProperty("n"));
+    assertThat(again).isEqualTo(sorted(moved, true));
+  }
+
+  /** A record a commit moves to another key of the list is served there, once, in the queue read first and in the one read last. */
+  @ParameterizedTest
+  @MethodSource("directionsOfAList")
+  void aRecordMovedToAnotherKeyOfTheListIsServedThere(final boolean asc, final TRANSACTION_ISOLATION_LEVEL level) throws Exception {
+    createJobs("UNIQUE");
+    database.transaction(() -> database.command("sql", "UPDATE Job SET q = 3 WHERE id % 2 = 0"));
+    final int even = MIDDLE;
+    final int odd = MIDDLE + 1;
+
+    final String sql = Shape.PREFIX_OF_A_LIST.sql(asc);
+    final Run run = read(sql, level, 1, () -> {
+      inAnotherThread(() -> database.command("sql", "UPDATE Job SET q = 3, n = 3015 WHERE id = ?", odd));
+      inAnotherThread(() -> database.command("sql", "UPDATE Job SET q = 2, n = 3016 WHERE id = ?", even));
+    });
+
+    final List<Integer> expected = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql", sql)) {
+      while (rs.hasNext())
+        expected.add(rs.next().getProperty("id"));
+    }
+    assertThat(expected).hasSize(JOBS);
+    assertThat(run.ids).isEqualTo(expected);
+    assertThat(run.step.getResumes()).isPositive();
+  }
+
+  private static Stream<Arguments> directionsOfAList() {
+    return reads().filter(read -> read.get()[0] == Shape.PREFIX_OF_A_LIST).map(read -> Arguments.of(read.get()[1], read.get()[2]));
+  }
+
+  /** A deleted job whose key a record already served took: past the records the read remembers, nothing tells it was served. */
+  @ParameterizedTest
+  @MethodSource("directions")
+  void aRecordServedAndNotRememberedIsNotServedAgain(final Shape shape, final boolean asc, final TRANSACTION_ISOLATION_LEVEL level)
+      throws Exception {
+    createJobs("UNIQUE");
+    final int served = asc ? 55 : JOBS - 54;
+    final Run run = read(shape.sql(asc), level, 60, step -> step.trackedRidsPerKey = 50, () -> {
+      inAnotherThread(() -> database.command("sql", "DELETE FROM Job WHERE id = ?", MIDDLE));
+      move(served, MIDDLE * 10);
+    }, 0, null);
+
+    final List<Integer> expected = jobs();
+    expected.remove((Integer) (MIDDLE * 10));
+    assertThat(run.ids).doesNotHaveDuplicates();
+    assertThat(run.ns).isEqualTo(sorted(expected, asc));
+    assertThat(run.step.getUnsettledEntries()).isEqualTo(1);
+  }
+
   /** The records a SKIP passed over without loading them count as served. */
   @ParameterizedTest
   @EnumSource(TRANSACTION_ISOLATION_LEVEL.class)
@@ -441,7 +513,7 @@ class OrderedIndexReadReusedSlotTest extends TestHelper {
     return shape == Shape.WHOLE_INDEX && asc && level == TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ;
   }
 
-  private record Run(List<Integer> ids, List<Integer> ns, GetValueFromIndexEntryStep step) {
+  private record Run(List<Integer> ids, List<Integer> ns, GetValueFromIndexEntryStep step, InternalExecutionPlan plan) {
   }
 
   private interface Setup {
@@ -485,7 +557,7 @@ class OrderedIndexReadReusedSlotTest extends TestHelper {
         if (ids.size() == rowsBeforeSecond && second != null)
           second.run();
       }
-      return new Run(ids, ns, step);
+      return new Run(ids, ns, step, (InternalExecutionPlan) rs.getExecutionPlan().orElseThrow());
     }
   }
 
