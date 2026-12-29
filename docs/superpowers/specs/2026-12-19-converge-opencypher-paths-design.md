@@ -239,7 +239,14 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
 
    Two answers changed. With a node that gets its second label in the statement, as in `CREATE (:A:N)-[:S]->(:M) WITH 1 AS o MATCH (x:A)-[:S]->(y)<-[:S]-(z:N)`, the steps used one relationship for both hops the first time the statement ran. The optimizer does not. And where the row holds a node the statement deleted, and the pattern of the later `MATCH` finds nothing from it, the steps could fail with a `DeletedEntityException` as they read a property of the node first. The optimizer answers no row.
 
-   Still on the steps: a run after a `CALL { } IN TRANSACTIONS` that writes (`MATCH_AFTER_COMMITTED_BATCHES`), as each batch commits before the run reads for its rows. A `MATCH` before a body that writes (`WRITES_IN_A_BODY`) and a statement with several `MERGE` are step 5c.
+   Still on the steps: a run after a `CALL { } IN TRANSACTIONS` that writes (`MATCH_AFTER_COMMITTED_BATCHES`), as each batch commits before the run reads for its rows.
+
+   **Done in step 5c:** a run before a `CALL { }` or a `FOREACH` that writes, or in a statement that calls a user-defined function, is planned by the optimizer, and so are the runs of a statement with several `MERGE`, or a `MERGE` and a `DELETE`. `WRITES_IN_A_BODY` is gone, and `SEVERAL_MERGES_OR_MERGE_WITH_DELETE` is now only the reason a whole statement is planned by its runs. The step builder already weighed what a body writes against what is read before it, so a planned run gets the barriers its steps had. What it needed besides:
+   - a clause that calls a user-defined function counts as a write of anything for a run after it: a barrier stands before that run, and the run reads no Graph Analytical View. Nothing changes for a statement with no `MATCH` after the call.
+
+   One answer changed: a run after a function that writes could read a value from before the function ran for a later row, on the steps too.
+
+   This ends item 7. Still on the steps from it: a run after a `CALL { } IN TRANSACTIONS` that writes (`MATCH_AFTER_COMMITTED_BATCHES`).
 8. Inline node `WHERE` and dynamic labels (line 315).
 9. Quantified path patterns (line 303). Deletes `QuantifiedPathStep`.
 10. `shortestPath`/`allShortestPaths` (line 279). Deletes `ShortestPathStep`.
