@@ -49,6 +49,7 @@ import com.arcadedb.utility.DedicatedThreadPool.PoolStats;
 import org.apache.ratis.client.RaftClient;
 import org.apache.ratis.proto.RaftProtos;
 import org.apache.ratis.proto.RaftProtos.LogEntryProto;
+import org.apache.ratis.proto.RaftProtos.StateMachineLogEntryProto;
 import org.apache.ratis.protocol.ClientId;
 import org.apache.ratis.protocol.Message;
 import org.apache.ratis.protocol.RaftClientRequest;
@@ -79,6 +80,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -1642,6 +1644,16 @@ public class ArcadeStateMachine extends BaseStateMachine {
     return Thread.currentThread() == applyThread;
   }
 
+  /**
+   * What tells a log entry from the one at the same index of any other log (issue #16213): Ratis stamps an entry with the random
+   * id of the client that submitted it, and replicates it unchanged to every node.
+   */
+  private static String identityOf(final LogEntryProto entry) {
+    final StateMachineLogEntryProto logged = entry.getStateMachineLogEntry();
+    return entry.getTerm() + ":" + entry.getIndex() + ":" + HexFormat.of().formatHex(logged.getClientId().toByteArray()) + ":"
+        + logged.getCallId();
+  }
+
   @Override
   public CompletableFuture<Message> applyTransaction(final TransactionContext trx) {
     final LogEntryProto entry = trx.getLogEntry();
@@ -1690,6 +1702,11 @@ public class ArcadeStateMachine extends BaseStateMachine {
         return CompletableFuture.failedFuture(new ReplicationException(
             "Unknown Raft log entry type at index " + index + "; node halted to prevent silent divergence"));
       }
+
+      // Before anything reads an applied position or a creation boundary: after the Raft storage was formatted, this entry
+      // tells whether the ones on record are of this log (issue #16213)
+      if (appliedIndexes.isLogToBeVerified())
+        appliedIndexes.verifyLogOfPositions(identityOf(entry));
 
       final boolean originatedLocally = context instanceof AppendedEntry appended ?
           appended.originatedLocally() :
@@ -3586,10 +3603,38 @@ public class ArcadeStateMachine extends BaseStateMachine {
     HALog.log(this, HALog.DETAILED, "Applying tx %d to database '%s' (pages=%d)",
         walTx.txId, decoded.databaseName(), walTx.pages.length);
 
+    // What it throws is what quarantines the database (see applyWithRetry)
+    refusePagesOfAFileNeverSeen(db, decoded.databaseName(), walTx, entryIndex);
+
     try {
       db.getTransactionManager().applyChanges(walTx, decoded.bucketRecordDelta(), decoded.corpusDeltas(), false);
     } catch (final WALVersionGapException e) {
       throw divergedOnWalVersionGap(decoded.databaseName(), walTx.txId, entryIndex, e);
+    }
+  }
+
+  /**
+   * Refuses a transaction with a page of a file this copy never had (issue #16213). A page of a missing file is skipped by the
+   * engine, because the file was dropped or compacted into another since. That leaves its id among the ones the file manager
+   * handed out, and the schema keeps it reserved across a reopen. An id past all of them is a file whose schema entry never
+   * reached this copy: skipping its pages is a silent divergence, so the database is quarantined and resynced instead. Not
+   * asked of an entry a previous session applied: a copy written before ids were reserved can have forgotten a dropped one.
+   */
+  private void refusePagesOfAFileNeverSeen(final DatabaseInternal db, final String databaseName,
+      final WALFile.WALTransaction walTx, final long entryIndex) {
+    int nextFileId = -1; // the bound costs a copy of the file table: read once, and only for a page of a missing file
+    for (final WALFile.WALPage page : walTx.pages) {
+      if (db.getFileManager().existsFile(page.fileId) || db.getSchema().getEmbedded().getMigratedFileId(page.fileId) != null)
+        continue;
+      if (nextFileId < 0) {
+        if (appliedIndexes.appliedByPreviousSession(databaseName, entryIndex))
+          return;
+        nextFileId = db.getFileManager().getFiles().size();
+      }
+      if (page.fileId >= nextFileId)
+        throw new IllegalStateException("Transaction " + walTx.txId + " at log index " + entryIndex + " writes to file " + page.fileId
+            + " of database '" + databaseName + "', which this node never received: the schema change that created it was not applied "
+            + "here, so the local copy has diverged");
     }
   }
 
@@ -4407,6 +4452,9 @@ public class ArcadeStateMachine extends BaseStateMachine {
   boolean hasNeverAppliedApplicationEntry() {
     if (lastAppliedIndex.get() >= 0)
       return false;
+    // The file is the one of the log a formatted Raft storage held (issue #16213): it says nothing about this one
+    if (appliedIndexes.arePositionsOfUnverifiedLog())
+      return true;
     final Path appliedIndexFile = appliedIndexes.getAppliedIndexFile();
     if (appliedIndexFile != null && Files.exists(appliedIndexFile))
       return false;

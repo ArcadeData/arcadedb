@@ -25,7 +25,10 @@ import com.arcadedb.exception.DatabaseLinkException;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.event.BeforeRecordUpdateListener;
+import com.arcadedb.exception.LinkedCommitIncompleteException;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.RecordVetoedException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.EdgeSegment;
 import com.arcadedb.graph.GhostEdgeReporter;
@@ -849,7 +852,7 @@ class CrossDatabaseTwoSidedEdgesTest {
     orders.transaction(() -> orders.newDocument("Fired").set("a", 0).save());
     orders.command("sql", "CREATE TRIGGER onContains AFTER DELETE ON TYPE Contains EXECUTE SQL 'INSERT INTO Fired SET a = 1'").close();
     failAt(FailPoints.COMMIT_BEFORE_WAL, 2);
-    products.transaction(() -> bike.asVertex().delete(), false, 1);
+    assertThatThrownBy(() -> products.transaction(() -> bike.asVertex().delete(), false, 1)).isInstanceOf(LinkedCommitIncompleteException.class);
     FailPoints.disarmAll();
     assertThat(orders.countType("Contains", true)).as("not completed yet").isEqualTo(1);
     products.transaction(() -> assertThat(DatabaseLinks.newRID(products, "orders", order).asVertex()).isNotNull());
@@ -1343,8 +1346,9 @@ class CrossDatabaseTwoSidedEdgesTest {
   void aFailureAfterTheSourceIsCommittedIsRepairedAtTheNextUse() {
     registerPropertyNames();
     failAt(FailPoints.COMMIT_BEFORE_WAL, 2);
-    final RID edge = connect();
+    final RID edge = connectIncomplete();
     FailPoints.disarmAll();
+    assertThat(orders.isTransactionActive()).isFalse();
     assertThat(orders.countType("Contains", true)).isEqualTo(1);
     orders.transaction(() -> linkedBike().asVertex());
     assertConnected(orders, products, edge);
@@ -1356,7 +1360,7 @@ class CrossDatabaseTwoSidedEdgesTest {
   void aFailureWhileCompletingDoesNotStopTheReads() {
     registerPropertyNames();
     failAt(FailPoints.COMMIT_BEFORE_WAL, 2);
-    final RID edge = connect();
+    final RID edge = connectIncomplete();
     FailPoints.arm(FailPoints.COMMIT_BEFORE_WAL, FailPoints.THROW);
     try {
       assertThat(linkedBike().asVertex().getString("name")).isEqualTo("bike");
@@ -1370,6 +1374,146 @@ class CrossDatabaseTwoSidedEdgesTest {
     products = new DatabaseFactory(ROOT + "/live/products").open();
     assertConnected(orders, products, edge);
     assertThat(pendingNotes(orders)).isZero();
+  }
+
+  /** Another database took the name of the linked one: nothing can be completed there, and the note waits for the one the edge is into (#16109). */
+  @ParameterizedTest
+  @CsvSource({ "false", "true" })
+  void theNoteWaitsForTheDatabaseItIsAbout(final boolean replacementIsLinked) {
+    registerPropertyNames();
+    failAt(FailPoints.COMMIT_BEFORE_WAL, 2);
+    final RID edge = connectIncomplete();
+    FailPoints.disarmAll();
+    products.close();
+    assertThat(new File(ROOT + "/live/products").renameTo(new File(ROOT + "/aside"))).isTrue();
+
+    products = new DatabaseFactory(ROOT + "/live/products").create();
+    products.getSchema().createVertexType("Other");
+    if (replacementIsLinked)
+      DatabaseLinks.createUnidirectional(products, "orders");
+    orders.close();
+    orders = new DatabaseFactory(ROOT + "/live/orders").open();
+    assertThat(pendingNotes(orders)).isEqualTo(1);
+    assertThat(orders.countType("Contains", true)).as("an edge is not deleted for a vertex another copy does not have").isEqualTo(1);
+    products.drop();
+
+    assertThat(new File(ROOT + "/aside").renameTo(new File(ROOT + "/live/products"))).isTrue();
+    products = new DatabaseFactory(ROOT + "/live/products").open();
+    assertConnected(orders, products, edge);
+    assertThat(pendingNotes(orders)).isZero();
+  }
+
+  /** The database in the place of the linked one gets its link after the note was read: the commit is completed then, not at the next open. */
+  @Test
+  void aNewLinkBackCompletesTheCommitThatWaitedForIt() {
+    registerPropertyNames();
+    failAt(FailPoints.COMMIT_BEFORE_WAL, 2);
+    final RID edge = connectIncomplete();
+    FailPoints.disarmAll();
+    final JSONObject links = products.getSchema().getExtension(DatabaseLinkTable.EXTENSION);
+    products.getSchema().setExtension(DatabaseLinkTable.EXTENSION, null);
+    assertThat(linkedBike().asVertex().getString("name")).isEqualTo("bike");
+    assertThat(pointers(products)).isEmpty();
+    assertThat(pendingNotes(orders)).isEqualTo(1);
+
+    DatabaseLinks.createUnidirectional(products, "orders");
+    assertThat(products.getSchema().getExtension(DatabaseLinkTable.EXTENSION).toString()).isEqualTo(links.toString());
+    linkedBike().asVertex();
+    assertConnected(orders, products, edge);
+    assertThat(pendingNotes(orders)).isZero();
+  }
+
+  /** The note of a commit that went through is still there, and the linked database comes back from a copy older than the vertex (#16109). */
+  @Test
+  void anOlderCopyOfTheLinkedDatabaseDeletesNoEdge() throws Exception {
+    products.close();
+    FileUtils.copyDirectory(new File(ROOT + "/live/products"), new File(ROOT + "/older"));
+    products = new DatabaseFactory(ROOT + "/live/products").open();
+    products.transaction(() -> bike = products.newVertex("Product").set("name", "newer").save().getIdentity());
+    final RID edge = connect();
+    assertThat(pendingNotes(orders)).isEqualTo(1);
+
+    products.close();
+    FileUtils.deleteRecursively(new File(ROOT + "/live/products"));
+    FileUtils.copyDirectory(new File(ROOT + "/older"), new File(ROOT + "/live/products"));
+    products = new DatabaseFactory(ROOT + "/live/products").open();
+    assertThat(orders.countType("Contains", true)).isEqualTo(1);
+    orders.transaction(() -> assertThat(orders.lookupByRID(edge, true).asEdge().getIn()).isEqualTo(linkedBike()));
+
+    // WHOEVER KNOWS THAT THE VERTEX IS NOT COMING BACK ASKS FOR IT
+    orders.command("sql", "CHECK DATABASE FIX").close();
+    assertThat(orders.countType("Contains", true)).isZero();
+    orders.close();
+    orders = new DatabaseFactory(ROOT + "/live/orders").open();
+    assertThat(pendingNotes(orders)).isZero();
+  }
+
+  /** The edges of a dropped link can still be deleted, by a commit over the two databases that a crash can interrupt too (#16109). */
+  @ParameterizedTest
+  @CsvSource({ "orders", "products" })
+  void aDeleteThroughDroppedLinksIsCompletedWhenTheDatabasesAreOpened(final String first) throws Exception {
+    registerPropertyNames();
+    final RID edge = connect();
+    DatabaseLinks.drop(orders, "products");
+    DatabaseLinks.drop(products, "orders");
+    crashAt("commit.afterWal", 1, () -> orders.transaction(() -> edge.asEdge().delete()));
+    try (final Reopened copy = new Reopened(first)) {
+      assertThat(copy.orders.countType("Contains", true)).isZero();
+      assertThat(pointers(copy.products)).isEmpty();
+      assertThat(pendingNotes(copy.orders)).isZero();
+    }
+  }
+
+  /** The records of a type of the user would be read as notes, with the rights of the engine (#16109). */
+  @Test
+  void aTypeOfTheUserWithTheNameOfTheNotesRefusesTheLink() {
+    final Database makers = new DatabaseFactory(ROOT + "/live/makers").create();
+    try {
+      final String name = LinkedCommit.PENDING_TYPE;
+      for (final String[] taken : new String[][] { //
+          { "CREATE DOCUMENT TYPE " + name, "INSERT INTO " + name + " SET database = 'products', time = 1, changes = '>1:0>1:0>'" }, //
+          { "CREATE VERTEX TYPE " + name }, //
+          { "CREATE DOCUMENT TYPE " + name, "CREATE PROPERTY " + name + ".changes INTEGER" }, //
+          { "CREATE DOCUMENT TYPE Parent", "CREATE DOCUMENT TYPE " + name + " EXTENDS Parent" }, //
+          { "CREATE DOCUMENT TYPE Mine", "ALTER TYPE Mine ALIASES " + name } }) {
+        for (final String sql : taken)
+          makers.transaction(() -> makers.command("sql", sql).close());
+        for (final Database[] ends : new Database[][] { { makers, orders }, { orders, makers } })
+          assertThatThrownBy(() -> DatabaseLinks.create(ends[0], ends[1].getName())).as(String.join("; ", taken)).isInstanceOf(SchemaException.class)
+              .hasMessageContaining(name).hasMessageContaining("makers");
+        assertThat(DatabaseLinks.hasLinks(makers)).isFalse();
+        assertThat(DatabaseLinks.list(orders)).as("nothing was created on the other side").hasSize(1);
+
+        // A USER GETS OUT OF IT WITH NO HELP
+        final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(makers.getDatabasePath());
+        context.setCurrentUser(new OwnDatabaseOnly());
+        try {
+          makers.command("sql", "DROP TYPE " + (makers.getSchema().getType(name).getName()) + " UNSAFE").close();
+        } finally {
+          context.setCurrentUser(null);
+        }
+        if (makers.getSchema().existsType("Parent"))
+          makers.getSchema().dropType("Parent");
+      }
+      // AN EMPTY PLAIN ONE IS WHAT THE ENGINE CREATES
+      makers.getSchema().createDocumentType(name);
+      assertThat(DatabaseLinks.create(makers, "orders").id()).isEqualTo(1);
+    } finally {
+      makers.drop();
+    }
+  }
+
+  /** The same error thrown by the callbacks of two databases keeps none of the others from running (#16109). */
+  @Test
+  void theSameErrorOfTwoCallbacksStopsNoOther() {
+    final AssertionError same = new AssertionError("callback");
+    final AtomicInteger runs = new AtomicInteger();
+    final Runnable failing = () -> {
+      runs.incrementAndGet();
+      throw same;
+    };
+    assertThatThrownBy(() -> LinkedCommit.runOwed((DatabaseInternal) orders, List.of(failing, failing, runs::incrementAndGet))).isSameAs(same);
+    assertThat(runs.get()).isEqualTo(3);
   }
 
   @Test
@@ -1419,6 +1563,14 @@ class CrossDatabaseTwoSidedEdgesTest {
   private RID connect(final Object... properties) {
     final RID[] edge = new RID[1];
     orders.transaction(() -> edge[0] = order.asVertex().newEdge("Contains", linkedBike(), properties).getIdentity(), false, 1);
+    return edge[0];
+  }
+
+  /** The commit of the edge fails in the other database: the caller is told that it is committed, so it does not write the edge again. */
+  private RID connectIncomplete() {
+    final RID[] edge = new RID[1];
+    assertThatThrownBy(() -> orders.transaction(() -> edge[0] = order.asVertex().newEdge("Contains", linkedBike()).getIdentity()))
+        .isInstanceOf(LinkedCommitIncompleteException.class).isNotInstanceOf(NeedRetryException.class).hasMessageContaining("products");
     return edge[0];
   }
 

@@ -1525,7 +1525,7 @@ public class GraphImporter implements AutoCloseable {
         }
 
         count[0]++;
-        if (count[0] % COMMIT_EVERY_ROWS == 0) {
+        if (count[0] % COMMIT_EVERY_ROWS == 0 || ImporterTransactions.isBatchLarge(ownTx[0])) {
           // The flag is cleared before the call and restored when the commit fails without resolving the
           // transaction, which a refusal raised before the commit starts does (issue #11046)
           ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);

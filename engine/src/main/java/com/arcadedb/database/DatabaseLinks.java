@@ -40,6 +40,7 @@ import com.arcadedb.serializer.json.JSONObject;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -166,6 +167,7 @@ public final class DatabaseLinks {
     if (database.getSchema().getEmbedded().isReplicatedNode() && !served.isReplicated())
       throw new DatabaseLinkException("Database '" + database.getName() + "' is not part of the cluster yet. Please retry");
     served.checkDatabaseLinksCanBeCreated();
+    LinkedCommit.checkPendingTypeIsTheEngines(database);
     numberFor(database, targetDatabaseName);
   }
 
@@ -215,6 +217,7 @@ public final class DatabaseLinks {
       }
 
       final int id = numberFor(source, targetDatabaseName);
+      LinkedCommit.checkPendingTypeIsTheEngines(source);
       // THE COMMITS OVER THE TWO DATABASES WRITE IT
       LinkedCommit.createPendingType(source);
       final JSONObject extension = current != null ?
@@ -224,6 +227,8 @@ public final class DatabaseLinks {
       extension.getJSONObject(DatabaseLinkTable.LINKS).put(targetDatabaseName, id);
       extension.getJSONObject(DatabaseLinkTable.DROPPED).remove(targetDatabaseName);
       source.getSchema().setExtension(DatabaseLinkTable.EXTENSION, extension);
+      if (openDatabase(source, targetDatabaseName) instanceof DatabaseInternal target)
+        LinkedCommit.linked(source, target);
       return new Creation(new DatabaseLink(id, targetDatabaseName), true);
     });
   }
@@ -441,6 +446,33 @@ public final class DatabaseLinks {
       return inside.add(value) && containerHoldsLinkedRID(value, inside);
     }
     return value instanceof Identifiable identifiable && isLinked(identifiable.getIdentity());
+  }
+
+  /**
+   * {@link #holdsLinkedRID} for a row of a database with no links: neither the records nor what is lazy in the row are read, only their values.
+   * What is left is what the query, or a parameter of it, names.
+   */
+  public static boolean namesLinkedRID(final Object value) {
+    return switch (value) {
+      case null -> false;
+      case RID rid -> isLinked(rid);
+      case Result result -> {
+        if (!result.isElement())
+          for (final String name : result.getPropertyNames())
+            if (namesLinkedRID(result.getProperty(name)))
+              yield true;
+        yield false;
+      }
+      case Map<?, ?> map -> namesLinkedRID(map.values());
+      case Collection<?> collection -> {
+        for (final Object item : collection)
+          if (namesLinkedRID(item))
+            yield true;
+        yield false;
+      }
+      case Object[] array -> namesLinkedRID(Arrays.asList(array));
+      default -> false;
+    };
   }
 
   private static boolean isLinked(final RID rid) {
@@ -755,9 +787,17 @@ public final class DatabaseLinks {
     if (!hasLinks(database) || database.isReplicated() || database.getSchema().getEmbedded().isReplicatedNode()
         || database.getWriteRefusal() != null)
       return;
-    for (final DatabaseLink link : list(database))
+    // THE DROPPED ONES TOO: THEIR EDGES CAN BE DELETED, BY A COMMIT THAT WRITES BOTH DATABASES
+    for (final DatabaseLink link : listEver(database))
       if (targetOrNull(database, link.database()) instanceof DatabaseInternal target)
         LinkedCommit.settle(database, target);
+  }
+
+  /** The open instance of the database {@code linked} is in, null when it is not open or the link does not exist: to tell whether it is still the same later. */
+  public static DatabaseInternal openTargetOf(final DatabaseInternal source, final RID linked) {
+    final String name = databaseNameOrNull(source, RID.linkOf(linked.getBucketId()));
+    final DatabaseInternal target = name != null ? openDatabase(source, name) : null;
+    return target != null ? target.getEmbedded() : null;
   }
 
   static DatabaseLinkException noLinkBack(final Database source, final Database target) {

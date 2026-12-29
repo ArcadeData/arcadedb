@@ -35,8 +35,11 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** {@code CHECK DATABASE} on the edges between linked databases (issue #15819), and what happens to the copy of a linked database. */
 class CrossDatabaseLinkCheckTest {
@@ -254,6 +257,40 @@ class CrossDatabaseLinkCheckTest {
       context.setCurrentUser(null);
     }
     assertThat(incoming()).isZero();
+  }
+
+  /**
+   * What is missing is looked at again under the lock of the repair, and can be something else by then: the grant asked is the one of the
+   * database that gets written, whatever was found before (#16109).
+   */
+  @Test
+  void theGrantIsAskedForTheRepairThatIsMade() {
+    final RID edge = connect("Contains");
+    products.transaction(() -> {
+      final MutableVertex vertex = bike.asVertex().modify();
+      vertex.setInEdgesHeadChunk(null);
+      vertex.save();
+    });
+    final LinkedCommit.CrossEdge broken = new LinkedCommit.CrossEdge((DatabaseInternal) orders, (DatabaseInternal) products,
+        new RID(edge.getBucketId(), edge.getPosition()), new RID(bike.getBucketId(), bike.getPosition()), true);
+    final List<DatabaseInternal> asked = new ArrayList<>();
+    assertThatThrownBy(() -> LinkedCommit.repair(broken, written -> {
+      asked.add(written);
+      throw new SecurityException("not granted");
+    })).isInstanceOf(SecurityException.class);
+    assertThat(asked).containsExactly((DatabaseInternal) products);
+    assertThat(incoming()).isZero();
+
+    asked.clear();
+    assertThat(LinkedCommit.repair(broken, asked::add)).isTrue();
+    assertThat(incoming()).isEqualTo(1);
+    assertThat(LinkedCommit.repair(broken, asked::add)).as("nothing to write, nothing to ask").isTrue();
+    assertThat(asked).hasSize(1);
+
+    products.transaction(() -> products.getSchema().getBucketById(bike.getBucketId()).deleteRecord(bike));
+    asked.clear();
+    assertThat(LinkedCommit.repair(broken, asked::add)).isTrue();
+    assertThat(asked).containsExactly((DatabaseInternal) orders);
   }
 
   /** Whether a record of a bucket the user may not read exists, or lists an edge, is not told. */

@@ -4758,7 +4758,7 @@ public class LocalSchema implements Schema {
 
   public void dropType(final String typeName) {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
-    LinkedCommit.checkNotPendingType(database, typeName);
+    LinkedCommit.checkNotPendingTypeInUse(database, typeName);
 
     // A RENAME OF THE TYPE MOVES ITS FILES OUTSIDE THE WRITE LOCK, SO THE ONLY LOCK THAT KEEPS A DROP FROM RUNNING IN THE MIDDLE OF THOSE
     // MOVES IS THE ONE OF THE TYPE: A DROP THAT DID TORE DOWN THE TYPE AND ITS BUCKETS, AND THE RENAME THEN PUBLISHED THE TYPE UNDER THE NEW
@@ -5124,7 +5124,7 @@ public class LocalSchema implements Schema {
     for (final Map.Entry<String, Long> registration : database.getTransactionManager().getIndexesRegisteredSince(sequence).entrySet()) {
       final String indexName = registration.getKey();
       final IndexInternal index = lookupIndex(indexName);
-      if (index == null || index.getAssociatedBucketId() < 0 || tx.isIndexReconciled(indexName))
+      if (index == null || index.getAssociatedBucketId() < 0 || tx.isIndexReconciled(registration.getValue()))
         continue;
 
       // Owed an entry only for what was written before the index was bound: a bucket the transaction first wrote to after it had
@@ -5161,6 +5161,16 @@ public class LocalSchema implements Schema {
 
     for (final IndexInternal index : owed)
       IndexBuildCallerChanges.apply(database, tx, index, null, 0L);
+  }
+
+  /** Whether one of the indexes bound after {@code sequence} is hidden from the transaction, see {@link TransactionContext#isIndexHidden}. */
+  public boolean isAnyIndexHiddenFrom(final TransactionContext tx, final long sequence) {
+    for (final String indexName : database.getTransactionManager().getIndexesRegisteredSince(sequence).keySet()) {
+      final IndexInternal index = lookupIndex(indexName);
+      if (index != null && tx.isIndexHidden(index))
+        return true;
+    }
+    return false;
   }
 
   /**
@@ -8306,6 +8316,25 @@ public class LocalSchema implements Schema {
   private static void setFunctionCreator(final Object member, final String creator) {
     if (member instanceof final FunctionMemberWithCreator withCreator)
       withCreator.setCreator(creator);
+  }
+
+  /**
+   * Takes the creators of the default values out of {@code schema}, a schema document that comes from another server, as
+   * {@link #removeFunctionCreators} does for the functions.
+   *
+   * @return the names of the properties that had one, as {@code type.property}
+   */
+  public static Set<String> removeDefaultCreators(final JSONObject schema) {
+    final Set<String> changed = new TreeSet<>();
+    if (schema.get(TYPES, null) instanceof final JSONObject types)
+      for (final String typeName : types.keySet())
+        if (types.get(typeName, null) instanceof final JSONObject type
+            && type.get("properties", null) instanceof final JSONObject properties)
+          for (final String propertyName : properties.keySet())
+            if (properties.get(propertyName, null) instanceof final JSONObject property
+                && property.remove(AbstractProperty.DEFAULT_CREATOR) != null)
+              changed.add(typeName + "." + propertyName);
+    return changed;
   }
 
   /**

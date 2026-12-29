@@ -64,6 +64,7 @@ import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.GraphBatchInProgressException;
 import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.InvalidDatabaseInstanceException;
+import com.arcadedb.exception.LinkedCommitIncompleteException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -1095,6 +1096,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
           markModified();
         } else
           stats.readTx.incrementAndGet();
+      } catch (final LinkedCommitIncompleteException e) {
+        // COMMITTED HERE, WHATEVER A LINKED DATABASE MISSES
+        stats.writeTx.incrementAndGet();
+        markModified();
+        throw e;
       } finally {
         // A COMMIT REFUSED BEFORE IT STARTED (ROLLBACK-ONLY AFTER A STATEMENT THAT COULD NOT BE TAKEN BACK, A TERMINATED QUERY, A NODE
         // THAT CANNOT TAKE WRITES) LEAVES THE TRANSACTION BEGUN, FOR THE CALLER TO ROLL BACK (TransactionContext.commit1stPhase). A
@@ -1598,9 +1604,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (idx == null)
       throw new IllegalArgumentException(
           "No index has been created on type '" + type.getName() + "' properties " + Arrays.toString(keyNames));
-    // An index a concurrent DDL has taken away, or is still populating, is no index yet (#9331): isReadyForQueries() is
+    // An index a concurrent DDL has taken away, or is still populating, is no index yet (#9331): isBuiltForQueries() is
     // false for both and getType() of the former is null, which a bare dereference would turn into a NullPointerException
-    final Schema.INDEX_TYPE indexType = idx.isReadyForQueries() ? idx.getType() : null;
+    // the transaction of this thread is not asked: the lookup can be another thread's
+    final Schema.INDEX_TYPE indexType = idx.isBuiltForQueries() ? idx.getType() : null;
     if (indexType == null && !idx.isDropped() && !idx.isComplete())
       // there is no scan to fall back on here: an index missing a bucket's sub-index would answer short (#11303)
       throw new IllegalArgumentException(
@@ -1634,6 +1641,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       final DocumentType t = schema.getType(type);
 
       final TypeIndex idx = requireKeyIndex(t, keyNames);
+      // nor is there a scan when the index misses what this transaction wrote (#14689)
+      idx.requireVisibleToTransaction();
 
       // the entries and their records are read against one committed state: a commit that deletes and re-creates the key
       // cannot make it vanish, appear twice or name a record that is gone by the time the caller loads it (#9397). And the
@@ -1889,6 +1898,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       ((RecordInternal) record).setIdentity(bucket.createRecord(record, discardRecordAfter));
 
       final TransactionContext transaction = getTransaction();
+      // TRACK USER DOCUMENTS (NOT INTERNAL RECORDS LIKE EDGE SEGMENTS) SO A ROLLBACK CAN RESET THEIR IDENTITY AND ALLOW
+      // A CLEAN RE-INSERT INSTEAD OF AN UPDATE OF A MISSING RECORD (ISSUE #4562). First of all: the record cache can refuse the record
+      if (record instanceof MutableDocument)
+        transaction.registerNewRecord(record);
       transaction.updateRecordInCache(record);
       transaction.updateBucketRecordDelta(bucket.getFileId(), +1);
 
@@ -1898,11 +1911,6 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       // directory (super-node promotion, #5156). See TransactionContext.
       if (record instanceof MutableEdgeSegment || record instanceof StripeDirectory)
         transaction.poisonEdgeAppendPage(record.getIdentity());
-
-      // TRACK USER DOCUMENTS (NOT INTERNAL RECORDS LIKE EDGE SEGMENTS) SO A ROLLBACK CAN RESET THEIR IDENTITY AND ALLOW
-      // A CLEAN RE-INSERT INSTEAD OF AN UPDATE OF A MISSING RECORD (ISSUE #4562).
-      if (record instanceof MutableDocument)
-        transaction.registerNewRecord(record);
 
       if (record instanceof MutableDocument doc) {
         // THE CREATE IS ATOMIC WITHIN THE TRANSACTION (issue #7467). Everything above has already written the
@@ -2139,6 +2147,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     final RID rid = bucket.restoreRecordAtPosition(position, record);
 
     final TransactionContext transaction = getTransaction();
+    // The record did not exist before this transaction, so for a rollback it is a NEW record: keep it out of
+    // the reload loop and reset its identity to provisional (#4562, #4940) rather than leaving a dangling RID
+    // on the caller's object. Registered BEFORE all that can refuse it, as createRecordNoLock does: the cache, which asks for the
+    // heap the record takes, and the indexing below, which can throw inline (issue #7467).
+    if (record instanceof MutableDocument)
+      transaction.registerNewRecord(record);
     transaction.updateRecordInCache(record);
     // #6069: restoreRecordAtPosition does the physical page write only, so fold the same +1 on the cached bucket
     // record-count delta that count(*) reads and a normal create applies.
@@ -2154,18 +2168,6 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       transaction.poisonEdgeAppendPage(record.getIdentity());
 
     if (record instanceof MutableDocument doc) {
-      // The record did not exist before this transaction, so for a rollback it is a NEW record: keep it out of
-      // the reload loop and reset its identity to provisional (#4562, #4940) rather than leaving a dangling RID
-      // on the caller's object.
-      //
-      // Registered BEFORE indexing, matching createRecordNoLock's order: indexer.createDocument can throw inline
-      // (Index.put -> checkIsValid on a dropped/invalidated index, or convertKeys on a key it cannot coerce), and
-      // registering after would skip the rollback identity reset on exactly those paths. The unique constraint
-      // reaches the same call too: against COMMITTED state it is decided at commit, but against a key THIS
-      // transaction has already queued it is decided inline - which is what two RESTOREs of one key in one
-      // transaction do (issue #7467, claude-review on PR #7936).
-      transaction.registerNewRecord(record);
-
       // #6120: the index entries. Without this the restored record is returned by a full scan but not by any
       // index-resolved query, and a UNIQUE index never learns the key came back - so a later restore or insert
       // could hand the same key to a second record unchallenged. Deliberately the same call createRecordNoLock
@@ -4477,10 +4479,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    * #6114: atomic, like {@code LocalSchema.update()}. The truncate-then-write this replaces left configuration.json
    * observably partial for the duration of the write, which the full backup's lock-free t0 capture of the two
    * configuration files cannot tolerate - it reads the file by name, with no lock excluding this writer.
+   * <p>
+   * Readable by other users only when it holds no secret, see {@link DatabaseConfigurationFile} (issue #15541).
    */
   public void saveConfiguration() throws IOException {
     synchronized (configurationFileLock) {
-      FileUtils.atomicWriteFile(configurationFile, configuration.toJSON());
+      DatabaseConfigurationFile.write(configurationFile, configuration.toJSON());
     }
   }
 
@@ -4666,7 +4670,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       for (int i = 0; i < removed.length(); i++)
         savedSettings.remove(removed.getString(i));
       saved.put("configuration", savedSettings);
-      FileUtils.atomicWriteFile(configurationFile, saved.toString());
+      DatabaseConfigurationFile.write(configurationFile, saved.toString());
     }
   }
 

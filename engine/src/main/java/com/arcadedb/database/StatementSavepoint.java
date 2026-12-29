@@ -108,6 +108,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
   private int     linkedChangesMark;
   private int     reservationMark;
   private int     callbackMark;
+  private long    heldHeapMark;
   private long    mergedEdgeMark;
   private int     indexJournalMark;
   private long    unidirectionalSequence;
@@ -170,6 +171,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     linkedChangesMark = tx.getLinkedChangesCount();
     reservationMark = tx.getInsertReservationCount();
     callbackMark = tx.getAfterCommitCallbackCount();
+    heldHeapMark = tx.getHeldHeapBytes();
     mergedEdgeMark = tx.getMergedEdgeMark();
     unidirectionalSequence = tx.getUnidirectionalSequence();
     scanEpoch = tx.getUnidirectionalScanEpoch();
@@ -280,14 +282,17 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     return true;
   }
 
-  /** {@code modifiedRecordsCache.put(rid, record)} replaced {@code previous}, which is null when there was none. */
-  void modifiedCachePut(final RID rid, final Record previous, final Record record) {
-    add(OP_MODIFIED_CACHE, rid, previous, record, 0, 0);
+  /**
+   * {@code modifiedRecordsCache.put(rid, record)} replaced {@code previous}, which is null when there was none and was accounted for
+   * {@code charged} bytes of heap otherwise.
+   */
+  void modifiedCachePut(final RID rid, final Record previous, final Record record, final int charged) {
+    add(OP_MODIFIED_CACHE, rid, previous, record, charged, 0);
   }
 
   /** {@code modifiedRecordsCache.remove(rid)} removed {@code previous}. */
   void modifiedCacheRemoved(final RID rid, final Record previous) {
-    add(OP_MODIFIED_CACHE, rid, previous, null, 0, 0);
+    add(OP_MODIFIED_CACHE, rid, previous, null, TransactionHeap.chargedOf(previous), 0);
   }
 
   /**
@@ -295,19 +300,19 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
    * what that statement did to the record until the commit writes it: a statement that mutates that very instance and fails leaves
    * it half changed with nothing to restore it from.
    */
-  void updatedPut(final RID rid, final Record previous, final Record record) {
+  void updatedPut(final RID rid, final Record previous, final Record record, final int charged) {
     if (queuedInStatement == null)
       queuedInStatement = new RidHashSet(64);
     if (queuedInStatement.add(rid) && previous != null && previous == record && (snapshotted == null || !snapshotted.contains(rid))) {
       markUnrestorable("the statement changed again the record " + rid + ", updated by an earlier statement of the transaction");
       readQueuedRecord = true;
     }
-    add(OP_UPDATED, rid, previous, null, 0, 0);
+    add(OP_UPDATED, rid, previous, null, charged, 0);
   }
 
   /** {@code updatedRecords.remove(rid)} removed {@code previous}. */
   void updatedRemoved(final RID rid, final Record previous) {
-    add(OP_UPDATED, rid, previous, null, 0, 0);
+    add(OP_UPDATED, rid, previous, null, TransactionHeap.chargedOf(previous), 0);
   }
 
   /**
@@ -555,11 +560,11 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
       switch (ops[i]) {
       case OP_MODIFIED_CACHE -> {
         final Record previous = (Record) b[i];
-        tx.restoreModifiedRecord((RID) a[i], previous);
+        tx.restoreModifiedRecord((RID) a[i], previous, (int) n[i]);
         if (previous != null && previous == c[i])
           mutatedInPlace.add(previous);
       }
-      case OP_UPDATED -> tx.restoreUpdatedRecord((RID) a[i], (Record) b[i]);
+      case OP_UPDATED -> tx.restoreUpdatedRecord((RID) a[i], (Record) b[i], (int) n[i]);
       case OP_DELETED_ADDED -> {
         if (deleted == null)
           deleted = new RidHashSet(16);
@@ -613,7 +618,8 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     if (unidirectional != null)
       tx.restoreUnidirectionalTargets(unidirectional);
 
-    tx.restoreAppendOnlyState(newRecordsMark, reservationMark, callbackMark, completedRecordWrites, unidirectionalSequence);
+    tx.restoreAppendOnlyState(newRecordsMark, reservationMark, callbackMark, completedRecordWrites, unidirectionalSequence,
+        heldHeapMark);
     tx.truncateLinkedChanges(linkedChangesMark);
     tx.restoreMergedEdges(mergedEdgeMark);
     tx.restoreUnidirectionalScan(scanEpoch, scannedBuckets);

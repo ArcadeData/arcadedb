@@ -87,6 +87,8 @@ public class RedisIndexKeys {
         continue;
       }
       requireReadable(database, index);
+      // Created after the transaction this runs in wrote to its type (issue #14689): no attempt made in it can answer, a retry of it does
+      TypeIndex.requireVisibleToTransaction(index);
       try {
         // A name can also resolve to a single index rather than a type index - a manual index, or one bucket's. That one has no
         // sub-indexes a drop could take away one at a time, so its read is whole or fails, and a failure under a concurrent drop

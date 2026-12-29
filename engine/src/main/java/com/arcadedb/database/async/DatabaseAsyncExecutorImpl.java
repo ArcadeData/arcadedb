@@ -322,6 +322,7 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
   private volatile OkCallback    onOkCallback;
   private volatile ErrorCallback onErrorCallback;
   private final    AtomicLong    counterScheduledTasks = new AtomicLong();
+  private final    CreateIncomingEdgesAsyncTask.LightweightTwins lightweightTwins = new CreateIncomingEdgesAsyncTask.LightweightTwins();
   // #11201: moved by every waitCompletion() call as it begins, and stamped on every task a thread that is not a worker schedules
   // (DatabaseAsyncTask.getRootEpoch()). A task whose root epoch is below a wait's own was submitted before that wait began, and
   // so were the cascades it starts, which inherit it.
@@ -460,7 +461,8 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
         tx.addAfterCommitCallback(() -> committedIncomingEdges.addAll(created));
         pending = created;
       }
-      pending.add(new CreateIncomingEdgesAsyncTask.IncomingEdge(edge, callback, currentRootEpoch, captureCurrentUser()));
+      pending.add(new CreateIncomingEdgesAsyncTask.IncomingEdge(edge, callback, currentRootEpoch, captureCurrentUser(),
+          edge.getIdentity().getPosition() < 0 ? lightweightTwins.add(edge) : null));
     }
 
     /**
@@ -999,7 +1001,9 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
 
           count++;
 
-          if (database.isTransactionActive() && count % commitEvery == 0)
+          // The batches of all the workers are open at once, so each one ends early on its share of what one load may hold
+          if (database.isTransactionActive() && (count % commitEvery == 0 || database.getTransaction()
+              .isBatchLarge(TransactionContext.LOAD_BUDGET_PARTS / 2 * parallelLevel)))
             // #6470/#7615: the executor-wide onOk() callback is the durability signal for this batch - unlike a
             // record op's own success callback (which reports the write applied to the still-open batch, not yet
             // that it is durable), this fires only once the commit has actually happened. Before #6470 it fired

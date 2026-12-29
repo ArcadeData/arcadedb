@@ -663,9 +663,9 @@ function importSampleDatabase(name, path, format, fromModal) {
   var isRestore = (format === "arcadedb");
 
   $(overlay).html(
-    '<div class="spinner-border text-primary" style="width: 3rem; height: 3rem;"></div>' +
+    '<div class="import-progress"><div class="spinner-border text-primary" style="width: 3rem; height: 3rem;"></div>' +
     '<h5 id="importProgressTitle" style="margin-top: 16px; font-weight: 600;">Importing ' + escapeHtml(name) + '...</h5>' +
-    '<p id="importProgressMsg" style="color: var(--text-secondary, #888);">Connecting to server...</p>'
+    '<p id="importProgressMsg" style="color: var(--text-secondary, #888);">Connecting to server...</p></div>'
   ).css("display", "flex");
 
   var onComplete = function() {

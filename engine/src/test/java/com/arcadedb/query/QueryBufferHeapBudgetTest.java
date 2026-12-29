@@ -338,6 +338,8 @@ class QueryBufferHeapBudgetTest extends TestHelper {
     }
     assertThat(countRows("opencypher", "MATCH (p:P) WHERE p.f = 1 RETURN p")).as("rolled back").isZero();
 
+    // The rows and the records the transaction updates share the budget
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(baseline / MB + 64);
     database.transaction(() -> database.command("opencypher", query).close());
     assertThat(countRows("opencypher", "MATCH (p:P) WHERE p.f = 1 RETURN p")).isEqualTo(ROWS);
     assertThat(QueryHeapBudget.getReservedBytes()).isLessThanOrEqualTo(baseline);

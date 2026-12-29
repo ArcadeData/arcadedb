@@ -138,9 +138,10 @@ public abstract class SuspendedCursor {
       return false;
     }
     try {
-      long reclaimable = QueryHeapBudget.getAvailableBytes();
-      if (reclaimable >= bytes)
+      if (QueryHeapBudget.getAvailableBytes() >= bytes)
         return true;
+      // Less than nothing when the budget was made smaller than what is reserved: that has to be given back first
+      long reclaimable = QueryHeapBudget.getLimitBytes() - QueryHeapBudget.getReservedBytes();
 
       final Thread current = Thread.currentThread();
       final List<Candidate> candidates = new ArrayList<>();
@@ -156,11 +157,12 @@ public abstract class SuspendedCursor {
 
       candidates.sort((a, b) -> Long.signum(a.suspendedAtNanos - b.suspendedAtNanos));
       for (final Candidate candidate : candidates) {
-        candidate.cursor.close(State.RECLAIMED);
+        // Asked before each one: another query can have ended meanwhile
         if (QueryHeapBudget.getAvailableBytes() >= bytes)
           return true;
+        candidate.cursor.close(State.RECLAIMED);
       }
-      return false;
+      return QueryHeapBudget.getAvailableBytes() >= bytes;
     } finally {
       RECLAIM_LOCK.unlock();
     }

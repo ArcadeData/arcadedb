@@ -63,6 +63,8 @@ class CypherChainedCallStreamingTest extends TestHelper {
   private static final String HEAP_GAUGE    = "probe15499.gauge";
   private static final String WRITE_PROBE   = "probe15808.write";
   private static final int    ROWS_PER_CALL = 3;
+  /** Makes the rows a call holds outweigh what its transaction holds for the record the call writes: both take from the same budget. */
+  private static final String FILLER        = "x".repeat(8_000);
 
   /** Answers, in {@link #ROWS_PER_CALL} rows, how many {@code Made} nodes it found, and counts the streams it has open. */
   private static class MadeProbe implements CypherProcedure {
@@ -166,7 +168,7 @@ class CypherChainedCallStreamingTest extends TestHelper {
         LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(pauseMillis));
       mostOpenStreams = Math.max(mostOpenStreams, ++openStreams);
       context.getDatabase().newVertex("Made").save();
-      return Stream.of(1, 2, 3).<Result>map(i -> new ResultInternal().setProperty("made", (long) calls)).onClose(() -> --openStreams);
+      return Stream.of(1, 2, 3).<Result>map(i -> new ResultInternal().setProperty("made", FILLER)).onClose(() -> --openStreams);
     }
   }
 
@@ -424,7 +426,7 @@ class CypherChainedCallStreamingTest extends TestHelper {
 
   @Test
   void theRelationshipsOfARefusedMergeAreNotWritten() {
-    createPairs(6_000);
+    createPairs(1_000);
     database.getSchema().createEdgeType("LINKED");
     final Map<String, Object> pairs = Map.of("pairs", pairs());
     QueryHeapBudgetTestSupport.awaitNoReservationLeft();
@@ -470,8 +472,9 @@ class CypherChainedCallStreamingTest extends TestHelper {
     assertThat(QueryHeapBudget.getReservedBytes()).isZero();
     GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1L);
 
-    assertRefusedByTheBudget(
-        () -> database.command("opencypher", "UNWIND range(1, 20000) AS i CALL probe15808.write() RETURN sum(i) AS c").close());
+    assertRefusedByTheBudget(() -> database.command("opencypher",
+        "UNWIND range(1, 20000) AS i WITH i, $text AS text CALL probe15808.write() RETURN sum(i) AS c, count(text) AS texts",
+        Map.of("text", FILLER)).close());
     assertThat(database.countType("Made", true)).isEqualTo(50L);
   }
 
@@ -500,12 +503,12 @@ class CypherChainedCallStreamingTest extends TestHelper {
   void aLimitDoesNotStopTheCallsThatWrite() {
     QueryHeapBudgetTestSupport.awaitNoReservationLeft();
     try (final ResultSet rs = database.command("opencypher",
-        "UNWIND range(1, 5000) AS i CALL probe15808.write() YIELD made RETURN i, made LIMIT 4")) {
+        "UNWIND range(1, 1000) AS i CALL probe15808.write() YIELD made RETURN i, made LIMIT 4")) {
       assertThat(rs.stream().map(row -> row.<Number>getProperty("i").longValue())).containsExactly(1L, 1L, 1L, 2L);
     }
-    assertThat(writeProbe.calls).isEqualTo(5000);
+    assertThat(writeProbe.calls).isEqualTo(1000);
     assertThat(writeProbe.openStreams).isZero();
-    assertThat(database.countType("Made", true)).isEqualTo(5000L);
+    assertThat(database.countType("Made", true)).isEqualTo(1000L);
     // The LIMIT left most of the held rows unread
     assertThat(QueryHeapBudget.getReservedBytes()).isZero();
   }
@@ -582,7 +585,8 @@ class CypherChainedCallStreamingTest extends TestHelper {
   }
 
   private void createPairs(final int pairs) {
-    database.command("opencypher", "UNWIND range(1, $n) AS i CREATE (:Node {id: i}), (:Node {id: -i})", Map.of("n", pairs)).close();
+    database.command("opencypher", "UNWIND range(1, $n) AS i CREATE (:Node {id: i, text: $text}), (:Node {id: -i, text: $text})",
+        Map.of("n", pairs, "text", FILLER)).close();
   }
 
   private List<Map<String, Object>> pairs() {

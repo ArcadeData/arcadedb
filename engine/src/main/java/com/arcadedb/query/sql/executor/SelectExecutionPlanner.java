@@ -511,7 +511,9 @@ public class SelectExecutionPlanner {
       final DmlSourcePlanKey keyHolder, final CommandContext context) {
     final DatabaseInternal db = context.getDatabase();
     final long epoch = db.getExecutionPlanCache().getInvalidationEpoch();
-    final String key = context.isProfiling() ? null : keyHolder.resolve(target, whereClause, timeout, epoch);
+    // bypassed: not asked, or the statement would count a plan that is not stored for this transaction as one that never is
+    final String key = context.isProfiling() || db.getExecutionPlanCache().isBypassed() ? null :
+        keyHolder.resolve(target, whereClause, timeout, epoch);
     if (key == null)
       return new SelectExecutionPlanner(DmlSourcePlanKey.newSource(target, whereClause, timeout, null)).createExecutionPlan(context,
           false);
@@ -2696,6 +2698,8 @@ public class SelectExecutionPlanner {
     final Index index = context.getDatabase().getSchema().getIndexByName(indexName);
     if (index == null)
       throw new SchemaException("Index not found: " + indexName);
+    // The statement reads the index itself: there is no scan to answer instead (issue #14689)
+    TypeIndex.requireVisibleToTransaction(index);
     if (index instanceof RangeIndex rangeIndex)
       return rangeIndex;
     throw new CommandSemanticException("Index " + indexName + " cannot be used as a target: it does not allow iteration");
@@ -6250,7 +6254,7 @@ public class SelectExecutionPlanner {
         if (nullStrategy == LSMTreeIndexAbstract.NULL_STRATEGY.INDEX || cannotHoldNull(typez, indexFields.getFirst(), info)) {
           // NULLs are indexed or there are none, just use the index directly
           plan.chain(new FetchFromIndexValuesStep((RangeIndex) idx, isAsc, context));
-          plan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds));
+          plan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds, null, null, true));
         } else {
           // NULLs are NOT in the index (SKIP or ERROR strategy)
           // We need to fetch records with NULL values separately and merge them with index results
@@ -6259,7 +6263,7 @@ public class SelectExecutionPlanner {
           // Create sub-plan for fetching from index (sorted values)
           final SelectExecutionPlan indexPlan = new SelectExecutionPlan(context, 0);
           indexPlan.chain(new FetchFromIndexValuesStep((RangeIndex) idx, isAsc, context));
-          indexPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds));
+          indexPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds, null, null, true));
 
           // Create sub-plan for fetching records where the indexed property IS NULL
           final SelectExecutionPlan nullPlan = new SelectExecutionPlan(context, 0);
@@ -7109,7 +7113,7 @@ public class SelectExecutionPlanner {
       final GetValueFromIndexEntryStep.ScanFallback looseScan = looseScanFor(desc, clazz, filterClusters);
       result.add(new GetValueFromIndexEntryStep(context, filterClusterIds,
           looseScan != null || indexOrderApplied ? looseScan : scanFallbackFor(desc, clazz, filterClusters, info, context),
-          readsEveryEntry(info, indexOrderApplied) ? planIndexIntersection(desc, clazz, info, context) : null));
+          readsEveryEntry(info, indexOrderApplied) ? planIndexIntersection(desc, clazz, info, context) : null, indexOrderApplied));
       if (desc.requiresDistinctStep()) {
         result.add(new DistinctExecutionStep(context));
       }

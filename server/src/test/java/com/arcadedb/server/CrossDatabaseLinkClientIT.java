@@ -129,10 +129,52 @@ class CrossDatabaseLinkClientIT extends BaseGraphServerTest {
   @Test
   void aRefusedCommandWritesNothing() throws Exception {
     final String sql = "INSERT INTO Audit SET item = " + linked;
-    assertThat(command(sql, false, null).statusCode()).isEqualTo(400);
+    final HttpResponse<String> refused = command(sql, false, null);
+    assertThat(refused.statusCode()).isEqualTo(400);
+    assertThat(refused.body()).doesNotContain("stays committed");
     assertThat(source.countType("Audit", false)).isZero();
     assertThat(command(sql, true, null).statusCode()).isEqualTo(200);
     assertThat(source.countType("Audit", false)).isEqualTo(1);
+  }
+
+  /** What a script commits by itself is not taken back by the refusal of its answer, which has to say so (#16109). */
+  @Test
+  void theRefusalTellsWhatTheScriptCommittedByItself() throws Exception {
+    int committed = 0;
+    for (final Boolean autoCommit : new Boolean[] { null, false })
+      for (final String declared : new String[] { null, UndeclaredLinkedRIDs.REFUSE_TYPED }) {
+        final String as = autoCommit + " " + declared;
+        final HttpResponse<String> refused = script("BEGIN; INSERT INTO Audit SET note = 'a'; COMMIT; SELECT @in AS i FROM Contains;", autoCommit, declared);
+        assertThat(refused.statusCode()).as(as).isEqualTo(400);
+        assertThat(refused.body()).as(as).contains(HEADER).contains("stays committed").doesNotContain(linked.toString());
+        assertThat(source.countType("Audit", false)).as(as).isEqualTo(++committed);
+
+        // NOTHING WAS COMMITTED: NOTHING IS SAID
+        final HttpResponse<String> read = script("LET a = SELECT FROM Audit; SELECT @in AS i FROM Contains;", autoCommit, declared);
+        assertThat(read.body()).as(as).contains(HEADER).doesNotContain("stays committed");
+      }
+  }
+
+  private HttpResponse<String> script(final String script, final Boolean autoCommit, final String declared) throws Exception {
+    final JSONObject payload = new JSONObject().put("language", "sqlscript").put("command", script);
+    if (autoCommit != null)
+      payload.put("autoCommit", autoCommit);
+    final HttpRequest.Builder request = request(getDatabaseName(), payload, null);
+    if (declared != null)
+      request.header(HEADER, declared);
+    return HttpClient.newHttpClient().send(request.build(), HttpResponse.BodyHandlers.ofString());
+  }
+
+  /** The query names the RID: that the database has no link, so no record of it holds one, does not matter (#16109). */
+  @Test
+  void aTypedClientIsRefusedARidTheQueryNames() throws Exception {
+    assertThat(DatabaseLinks.hasLinks(target)).isFalse();
+    for (final String accept : new String[] { null, "application/x-ndjson" }) {
+      for (final String sql : new String[] { "SELECT #1:2:3 AS item", "SELECT [#1:2:3] AS items", "SELECT {'a': [#1:2:3]} AS items" })
+        assertThat(typedOn(TARGET, sql, accept).body()).as(sql + accept).contains(HEADER);
+      for (final String sql : new String[] { "SELECT '#1:2:3' AS item", "SELECT #2:3 AS item", "SELECT FROM Bike", "SELECT outE('Has') AS e FROM Bike" })
+        assertThat(typedOn(TARGET, sql, accept).body()).as(sql + accept).doesNotContain(HEADER).doesNotContain("\"error\"");
+    }
   }
 
   @Test
@@ -196,7 +238,11 @@ class CrossDatabaseLinkClientIT extends BaseGraphServerTest {
   }
 
   private HttpResponse<String> typed(final String sql, final String accept) throws Exception {
-    return HttpClient.newHttpClient().send(request(getDatabaseName(), sql, accept).header(HEADER, UndeclaredLinkedRIDs.REFUSE_TYPED).build(),
+    return typedOn(getDatabaseName(), sql, accept);
+  }
+
+  private HttpResponse<String> typedOn(final String database, final String sql, final String accept) throws Exception {
+    return HttpClient.newHttpClient().send(request(database, sql, accept).header(HEADER, UndeclaredLinkedRIDs.REFUSE_TYPED).build(),
         HttpResponse.BodyHandlers.ofString());
   }
 

@@ -21,6 +21,7 @@ package com.arcadedb.server.ha.raft;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseConfigurationFile;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.ProtocolContext;
@@ -2786,6 +2787,11 @@ public final class SnapshotInstaller {
         if (Files.isSymbolicLink(targetFile))
           throw new ReplicationException("Symlink detected at extraction target: " + targetFile);
 
+        // configuration.json may hold a secret: nobody else can open it until its content is known to hold none (issue #15541)
+        final boolean configurationFile = DatabaseConfigurationFile.isConfigurationFile(entryName);
+        if (configurationFile)
+          DatabaseConfigurationFile.createForExtraction(targetFile.toFile());
+
         final long compressedStart = rawCounter.getCount();
         final CRC32 crc = new CRC32();
         try (final FileOutputStream fos = new FileOutputStream(targetFile.toFile());
@@ -2811,6 +2817,8 @@ public final class SnapshotInstaller {
 
           extracted.put(entryName, new long[] { uncompressedBytes, crc.getValue() });
         }
+        if (configurationFile)
+          DatabaseConfigurationFile.shareExtractedFile(targetFile.toFile());
         zipIn.closeEntry();
       }
     }
