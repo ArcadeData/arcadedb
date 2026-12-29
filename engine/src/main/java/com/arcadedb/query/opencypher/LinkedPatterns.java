@@ -75,8 +75,9 @@ public final class LinkedPatterns {
 
   /**
    * Whether the vertices a node of the pattern matches are in a linked database: it has labels this database does not have, or it is the
-   * source of a relationship stored elsewhere. An unlabelled node is taken for one when the other end of an untyped, or undirected,
-   * relationship has a label of this database.
+   * source of a relationship stored elsewhere. An unlabelled node is taken for one when the other end of the relationship has a label of this
+   * database, also when this database has the edge type: a linked one can have a type of the same name (issue #16237). That is not looked up,
+   * because a plan is kept while the types of a linked database change, and is shared by users who do not have the same grants there.
    *
    * @param direction the direction of the relationship seen from the node
    */
@@ -87,10 +88,9 @@ public final class LinkedPatterns {
       return true;
     if (direction == Direction.IN)
       return false;
-    final boolean storedElsewhere = areStoredElsewhere(schema, edgeTypes);
-    if (storedElsewhere && direction == Direction.OUT)
+    if (direction == Direction.OUT && areStoredElsewhere(schema, edgeTypes))
       return true;
-    return (storedElsewhere || edgeTypes == null || edgeTypes.isEmpty()) && unlabelled && hasAnyType(schema, otherLabels);
+    return unlabelled && hasAnyType(schema, otherLabels);
   }
 
   /**
