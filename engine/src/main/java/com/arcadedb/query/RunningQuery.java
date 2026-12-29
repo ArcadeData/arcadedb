@@ -27,6 +27,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 
@@ -117,6 +118,8 @@ public final class RunningQuery implements AutoCloseable {
   private volatile boolean           terminationObserved;
   /** Whether what the statement wrote was rolled back after it ended, with the transaction session it ran in. */
   private volatile boolean           rolledBack;
+  /** What the buffers of the statement hold reserved from the heap budget of the queries. */
+  private final    AtomicLong        reservedHeap = new AtomicLong();
 
   RunningQuery(final RunningQueryRegistry registry, final long id, final String database, final String user,
       final String protocol, final String sessionId, final String tag) {
@@ -537,6 +540,16 @@ public final class RunningQuery implements AutoCloseable {
 
   public String getForwardedTo() {
     return forwardedTo;
+  }
+
+  /** The buffers of the statement reserved {@code bytes} more of the heap budget, or gave them back when negative. */
+  public void addReservedHeap(final long bytes) {
+    reservedHeap.addAndGet(bytes);
+  }
+
+  /** What the buffers of the statement hold reserved from the heap budget, in bytes. Past its end too, until its result is closed. */
+  public long getReservedHeap() {
+    return reservedHeap.get();
   }
 
   public long getStartedAt() {
