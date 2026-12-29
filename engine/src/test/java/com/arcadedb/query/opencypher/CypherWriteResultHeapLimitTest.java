@@ -46,6 +46,7 @@ class CypherWriteResultHeapLimitTest extends TestHelper {
   private static final int    BIG_ROWS      = 3_000;
   private static final String FILLER        = "x".repeat(400);
   private static final long   BUDGET_MB     = 1L;
+  private static final long   WRITES_MB     = 6L;
   private static final String LIMIT_SETTING = GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getKey();
   private static final String CREATE_ROWS   = "UNWIND range(1, %d) AS i CREATE (:W {k: i}) RETURN i";
   private static final String CREATE_BIG    = "MATCH (p:P) CREATE (:W {k: p.id}) RETURN p.name AS name";
@@ -168,7 +169,8 @@ class CypherWriteResultHeapLimitTest extends TestHelper {
   void aWriteStatementThatAnswersNoRowHoldsNoneOfTheHeapBudget() {
     QueryHeapBudgetTestSupport.awaitNoReservationLeft();
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, -1L);
-    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(BUDGET_MB);
+    // Room for what the transaction writes, not for the rows next to it
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(WRITES_MB);
 
     assertThat(drain("MATCH (p:P) CREATE (:W {name: p.name})")).isZero();
     assertThat(countOf("W")).isEqualTo(BIG_ROWS);

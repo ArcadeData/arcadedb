@@ -30,6 +30,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * The heap the buffers of one query hold, and what it reserved for them from the {@link QueryHeapBudget} shared by
@@ -71,6 +72,11 @@ public final class QueryHeapTracker {
   private       Cleaner.Cleanable cleanable;
   // What the variables of a script hold charged, so that a new value of one takes the place of the previous one
   private       Map<String, Long> variables;
+  // The tracker of the transaction the query writes in, asked when the query reserves: null when it is not known
+  private final Supplier<QueryHeapTracker> transaction;
+  // What the other side of the same work holds: the transaction of this query, or the query that writes in this transaction. The
+  // reservation and not its tracker, so that an abandoned query is still found unreachable
+  private volatile Reservation    companion;
   private       MeasuredSizes     measuredSizes;
   // The list and map literals being built that are accounted, in the order they were started
   private       List<ExpressionHeapLimit> literals;
@@ -103,12 +109,17 @@ public final class QueryHeapTracker {
   }
 
   public QueryHeapTracker() {
-    this(null);
+    this(null, null);
   }
 
-  /** @param statement the statement whose buffers are tracked, which adds up what its trackers reserve; null for none */
-  QueryHeapTracker(final RunningQuery statement) {
-    reservation = new Reservation(statement);
+  /**
+   * @param statement   the statement whose buffers are tracked, which adds up what its trackers reserve; null for none
+   * @param transaction answers the tracker of the transaction the calling thread writes in, or null. A query and its transaction are
+   *                    one work: when the two together need more than the whole budget, no other query can make room for them
+   */
+  QueryHeapTracker(final RunningQuery statement, final Supplier<QueryHeapTracker> transaction) {
+    this.reservation = new Reservation(statement);
+    this.transaction = transaction;
   }
 
   /**
@@ -133,7 +144,7 @@ public final class QueryHeapTracker {
       final long limit = QueryHeapBudget.getLimitBytes();
       final long reserved = reservation.bytes;
       // OUTSIDE THE MONITOR: A CURSOR THAT IS CLOSED TO MAKE ROOM GIVES BACK ITS OWN RESERVATION, AND CLOSING IT TAKES A WHILE
-      if (reserved + missing > limit || !SuspendedCursor.reclaim(missing)) {
+      if (heldByTheSameWork(reserved) + missing > limit || !SuspendedCursor.reclaim(missing)) {
         QueryHeapBudget.refused();
         throw refusal(missing, reserved, limit, operation);
       }
@@ -260,6 +271,11 @@ public final class QueryHeapTracker {
   private boolean reserve(final long missing) {
     final long limit = QueryHeapBudget.getLimitBytes();
     final long reserved = reservation.bytes;
+    final QueryHeapTracker writes = transaction != null ? transaction.get() : null;
+    if (writes != null) {
+      companion = writes.reservation;
+      writes.companion = reservation;
+    }
     final long chunk = Math.max(missing, Math.max(MIN_CHUNK_BYTES, reserved >> 4));
     long granted = chunk;
     if (!QueryHeapBudget.tryReserve(chunk, limit)) {
@@ -276,14 +292,20 @@ public final class QueryHeapTracker {
     return true;
   }
 
+  /** What this tracker holds, {@code reserved}, with what its transaction, or the query that writes in it, holds. */
+  private long heldByTheSameWork(final long reserved) {
+    final Reservation other = companion;
+    return other != null ? reserved + other.bytes : reserved;
+  }
+
   private CommandExecutionException refusal(final long missing, final long reserved, final long limit, final String operation) {
     final String setting = GlobalConfiguration.QUERY_MAX_HEAP_RAM.getKey();
-    if (reserved + missing > limit)
+    if (heldByTheSameWork(reserved) + missing > limit)
       // NOTHING THE OTHER QUERIES RELEASE CAN MAKE ROOM FOR THIS ONE: RETRYING IT IS POINTLESS. A LIMIT OF THE HEAP THE QUERY MAY
       // HOLD, AS THE ELEMENT CAP IS, SO NO CALLER READS IT AS AN ORDINARY FAILURE OF WHAT IT RAN (OPTIONAL CALL, #10160)
       return new HeapLimitExceededException(
           "Query heap budget exceeded: the in-heap " + operation + " needs " + FileUtils.getSizeAsString(missing)
-              + " more, and its query would hold more than the whole budget of " + FileUtils.getSizeAsString(limit)
+              + " more, and its query, with what its transaction holds, would take more than the whole budget of " + FileUtils.getSizeAsString(limit)
               + " the buffers of all the running queries share. Reduce what the query buffers in heap (a LIMIT, a more "
               + "selective filter, an index on the ORDER BY) or set " + setting + " to increase the budget");
 

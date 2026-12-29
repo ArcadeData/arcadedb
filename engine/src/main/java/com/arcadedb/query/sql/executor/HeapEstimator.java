@@ -40,6 +40,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Date;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
@@ -427,7 +428,8 @@ public final class HeapEstimator {
       if (result.element != null)
         bytes += estimateHolder(result.element, pending);
       if (result.value != null)
-        bytes += estimateHolder(result.value, pending);
+        // Another result, in a chain as long as whoever made it liked: left to the walk, which bounds it
+        pending.push(Collections.singletonList(result.value).iterator());
       return bytes;
     }
     if (value instanceof Result result && !result.isElement()) {

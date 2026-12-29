@@ -1130,6 +1130,10 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     // Persistent mode (HA_RAFT_PERSIST_STORAGE=true) is used in tests that restart nodes
     // within a single test run, so the Raft log survives across stop/start calls.
     final boolean persistStorage = RaftStorageFiles.resolvePersistStorage(configuration);
+    // This start formats the storage (see startupOption below): the applied positions kept beside the databases may be of
+    // another log (issue #16213). Before the storage is discarded
+    if (!persistStorage || !storageFiles.hasExistingRaftStorage())
+      stateMachine.appliedIndexes.raftStorageFormatted();
     if (!persistStorage)
       RaftStorageFiles.discardNonPersistentRaftStorage(storageDir);
     RaftServerConfigKeys.setStorageDir(properties, Collections.singletonList(storageDir));

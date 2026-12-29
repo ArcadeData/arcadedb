@@ -3584,10 +3584,14 @@ body.col-resizing * {
 
 /* ===== Login Page ===== */
 
+#loginPage {
+  height: 100%;
+  overflow-y: auto;
+}
+
 .login-page {
   display: flex;
-  width: 100vw;
-  height: 100vh;
+  min-height: 100%;
   overflow: hidden;
 }
 
@@ -3603,6 +3607,13 @@ body.col-resizing * {
   justify-content: center;
   overflow: hidden;
   min-width: 0;
+}
+
+/* Balances the footer: the content is centered on a tall screen, and the footer goes below it on a short one instead of
+   over it (issue #16238) */
+.login-brand-panel::before {
+  content: "";
+  flex: 1 1 0;
 }
 
 .login-network-canvas {
@@ -3731,15 +3742,14 @@ body.col-resizing * {
 
 /* Brand Footer */
 .login-brand-footer {
-  position: absolute;
-  bottom: 20px;
-  left: 0;
-  right: 0;
+  position: relative;
+  flex: 1 1 0;
   text-align: center;
   z-index: 3;
   display: flex;
   flex-direction: column;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
 }
 
@@ -3775,6 +3785,7 @@ body.col-resizing * {
 }
 
 .login-brand-copyright {
+  margin-bottom: 20px;
   font-size: 0.65rem;
   color: rgba(255, 255, 255, 0.25);
   letter-spacing: 0.2px;
@@ -3997,8 +4008,11 @@ body.col-resizing * {
 
   .login-brand-panel {
     flex: none;
-    height: 240px;
-    min-height: 200px;
+    min-height: 240px;
+  }
+
+  .login-brand-panel::before {
+    display: none;
   }
 
   .login-brand-content {
@@ -4316,16 +4330,34 @@ body.col-resizing * {
   font-size: 0.85rem;
 }
 
-#quickStartOverlay {
+#quickStartOverlay,
+#importDatasetOverlay {
   display: none;
   position: absolute;
   inset: 0;
-  background: var(--bg-page, rgba(255, 255, 255, 0.97));
   z-index: 10;
   align-items: center;
   justify-content: center;
   flex-direction: column;
   text-align: center;
+}
+
+#quickStartOverlay {
+  background: var(--bg-page, rgba(255, 255, 255, 0.97));
+}
+
+#importDatasetOverlay {
+  background: var(--modal-bg);
+  border-radius: 8px;
+}
+
+/* The dataset dialog grows with its cards and scrolls as a whole, so the center of the overlay can be off the screen:
+   the progress stays in the visible part (issue #16247) */
+.import-progress {
+  position: sticky;
+  top: 20vh;
+  bottom: 20vh;
+  margin: auto;
 }
 
 /* Ultra-compact: even smaller at very short heights */

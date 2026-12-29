@@ -25,6 +25,7 @@ import com.arcadedb.database.CallerUser;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionRetryPolicy;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.EdgeLinkedList;
@@ -35,11 +36,15 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.Pair;
 import com.arcadedb.utility.RetryBackoff;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.logging.Level;
 
 /**
@@ -54,16 +59,66 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
   /** Failures in a row, other than a destination that is gone, after which the next edges get one attempt each: the database is refusing. */
   private static final int MAX_FAILURES_IN_A_ROW = 3;
 
-  /** Lightweight edges have no record, and a RID with a negative position: these are all that tells those of one source apart. */
-  private record LightweightKey(RID destination, int bucketId) {
+  /**
+   * All that identifies a lightweight edge, which has no record and a RID with a negative position: twins share it. One instance stands
+   * for all the twins that wait for their IN side, see {@link LightweightTwins}.
+   */
+  static final class LightweightKey {
+    private final    RID     source;
+    private final    RID     destination;
+    private final    int     bucketId;
+    /** Whether a twin was created while another one was waiting. Never goes back to false. */
+    private volatile boolean twins;
+
+    private LightweightKey(final RID source, final RID destination, final int bucketId) {
+      this.source = source;
+      this.destination = destination;
+      this.bucketId = bucketId;
+    }
+
+    @Override
+    public boolean equals(final Object o) {
+      return o instanceof LightweightKey other && bucketId == other.bucketId && source.equals(other.source)
+          && destination.equals(other.destination);
+    }
+
+    @Override
+    public int hashCode() {
+      return 31 * (31 * source.hashCode() + destination.hashCode()) + bucketId;
+    }
+  }
+
+  /**
+   * Finds out which of the lightweight edges that wait for their IN side have a twin that waits too. Those can be wired by different
+   * tasks, and then an entry in the list of the source does not tell whose it is once one of them was deleted. Held weakly: a key goes
+   * with its last edge, also when that was rolled back or its task never ran.
+   */
+  static final class LightweightTwins {
+    private final Map<LightweightKey, WeakReference<LightweightKey>> waiting = new WeakHashMap<>();
+
+    /** To be called before the edge is committed, so that whoever finds its entry in the list of the source finds the key marked. */
+    LightweightKey add(final Edge edge) {
+      final LightweightKey key = new LightweightKey(edge.getOut(), edge.getIn(), edge.getIdentity().getBucketId());
+      synchronized (waiting) {
+        final WeakReference<LightweightKey> reference = waiting.get(key);
+        final LightweightKey twin = reference != null ? reference.get() : null;
+        if (twin != null) {
+          twin.twins = true;
+          return twin;
+        }
+        waiting.put(key, new WeakReference<>(key));
+        return key;
+      }
+    }
   }
 
   /**
    * @param rootEpoch the one of the task that created the edge, for what its callback schedules
    * @param submitter who asked for the edge, null when no user was bound: its wiring and its callback are the work of that user. Kept by
    *                  edge, as a group can hold those of several users
+   * @param lightweight null for an edge that has a record
    */
-  record IncomingEdge(Edge edge, NewEdgeCallback callback, long rootEpoch, SecurityDatabaseUser submitter) {
+  record IncomingEdge(Edge edge, NewEdgeCallback callback, long rootEpoch, SecurityDatabaseUser submitter, LightweightKey lightweight) {
   }
 
   private final List<IncomingEdge> edges;
@@ -192,22 +247,34 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
   private void findDeleted(final DatabaseInternal database, final int from, final int to, final boolean[] skipped) {
     // LIGHTWEIGHT EDGES BY SOURCE: THEIR POSITIONS IN THE GROUP
     Map<RID, Map<LightweightKey, List<Integer>>> lightweight = null;
+    Map<LightweightKey, Twins> twins = null;
     for (int i = from; i < to; ++i) {
-      final Edge edge = edges.get(i).edge;
-      if (edge.getIdentity().getPosition() >= 0)
-        skipped[i] = !isStored(database, edge);
+      final IncomingEdge incoming = edges.get(i);
+      if (incoming.lightweight == null)
+        skipped[i] = !isStored(database, incoming.edge);
       else {
         skipped[i] = true;
+        if (incoming.lightweight.twins) {
+          if (twins == null)
+            twins = new HashMap<>();
+          twins.computeIfAbsent(incoming.lightweight, k -> new Twins()).positions.add(i);
+        }
         if (lightweight == null)
           lightweight = new HashMap<>();
-        lightweight.computeIfAbsent(edge.getOut(), k -> new HashMap<>())
-            .computeIfAbsent(new LightweightKey(edge.getIn(), edge.getIdentity().getBucketId()), k -> new ArrayList<>()).add(i);
+        lightweight.computeIfAbsent(incoming.lightweight.source, k -> new HashMap<>())
+            .computeIfAbsent(incoming.lightweight, k -> new ArrayList<>()).add(i);
       }
     }
 
-    if (lightweight != null)
-      for (final Map.Entry<RID, Map<LightweightKey, List<Integer>>> entry : lightweight.entrySet())
-        findStoredLightweight(database, entry.getKey(), entry.getValue(), skipped);
+    if (lightweight == null)
+      return;
+
+    if (twins != null)
+      countIncoming(database, twins, false);
+    for (final Map.Entry<RID, Map<LightweightKey, List<Integer>>> entry : lightweight.entrySet())
+      findStoredLightweight(database, entry.getKey(), entry.getValue(), twins, skipped);
+    if (twins != null)
+      findStoredTwins(database, twins, skipped);
   }
 
   /** Read from the bucket and not with a lookup, which calls the read listeners: one that hides the edge would pass for a delete. */
@@ -225,40 +292,103 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
 
   /**
    * A lightweight edge has no record: it is there as long as its source lists it. One walk for all the edges of a source, from the newest
-   * entry until the last of them is found, so it does not depend on the degree of the vertex unless one was deleted. The source is read
-   * from the bucket for the same reason as in {@link #isStored}.
+   * entry until the last of them is found, so it does not depend on the degree of the vertex unless one was deleted or has a twin that
+   * waits: those are only counted here, which takes the whole walk.
    */
   private static void findStoredLightweight(final DatabaseInternal database, final RID source,
-      final Map<LightweightKey, List<Integer>> pending, final boolean[] skipped) {
-    final EdgeLinkedList outgoing;
-    try {
-      final Binary content = database.getSchema().getBucketById(source.getBucketId()).getRecord(source);
-      if (!(database.getRecordFactory().newImmutableRecord(database, database.getSchema().getTypeByBucketId(source.getBucketId()), source,
-          content, null) instanceof VertexInternal vertex))
-        return;
-      // THE STRICT READERS, HERE AND FOR THE ENTRIES: A LIST THAT CANNOT BE READ RIGHT NOW IS A CONFLICT TO RETRY, NOT A LIST WITHOUT THESE EDGES
-      outgoing = database.getGraphEngine().getEdgeHeadChunkForWrite(vertex, Vertex.DIRECTION.OUT);
-    } catch (final RecordNotFoundException e) {
-      return;
-    }
+      final Map<LightweightKey, List<Integer>> pending, final Map<LightweightKey, Twins> twins, final boolean[] skipped) {
+    final EdgeLinkedList outgoing = edgeListOf(database, source, Vertex.DIRECTION.OUT);
     if (outgoing == null)
       return;
 
     int left = 0;
-    for (final List<Integer> positions : pending.values())
-      left += positions.size();
+    boolean whole = false;
+    for (final Map.Entry<LightweightKey, List<Integer>> entry : pending.entrySet())
+      // ASKED OF THE MAP AND NOT OF THE KEY, WHICH MAY HAVE GOT A TWIN SINCE
+      if (twins != null && twins.containsKey(entry.getKey()))
+        whole = true;
+      else
+        left += entry.getValue().size();
 
     final Iterator<Pair<RID, RID>> entries = outgoing.wholeEntryIterator();
-    while (left > 0 && entries.hasNext()) {
+    while ((whole || left > 0) && entries.hasNext()) {
       final Pair<RID, RID> entry = entries.next();
       if (entry.getFirst().getPosition() >= 0)
         continue;
-      final List<Integer> positions = pending.get(new LightweightKey(entry.getSecond(), entry.getFirst().getBucketId()));
+      final LightweightKey key = new LightweightKey(source, entry.getSecond(), entry.getFirst().getBucketId());
+      final Twins twin = whole ? twins.get(key) : null;
+      if (twin != null) {
+        ++twin.outgoing;
+        continue;
+      }
+      final List<Integer> positions = pending.get(key);
       if (positions != null && !positions.isEmpty()) {
         // ONE ENTRY STANDS FOR ONE EDGE: TWINS ARE STORED ONCE EACH
         skipped[positions.removeLast()] = false;
         --left;
       }
+    }
+  }
+
+  /** The edges of the group that share one {@link LightweightKey}, and how many of it each side lists. */
+  private static final class Twins {
+    private final List<Integer> positions = new ArrayList<>();
+    private       int           outgoing;
+    private       int           incoming;
+    private       int           incomingAgain;
+  }
+
+  /**
+   * With twins that wait in other tasks, or in this one when it wires one edge at a time, an entry of the source can be the one another
+   * task has already wired: as many are owed as the source lists and the destination does not. The destination is counted before and after
+   * the source, as a commit that changes both between the two walks would make an edge look wired, or one too many look owed.
+   */
+  private static void findStoredTwins(final DatabaseInternal database, final Map<LightweightKey, Twins> twins, final boolean[] skipped) {
+    countIncoming(database, twins, true);
+    for (final Map.Entry<LightweightKey, Twins> entry : twins.entrySet()) {
+      final Twins twin = entry.getValue();
+      if (twin.incoming != twin.incomingAgain)
+        throw new ConcurrentModificationException(
+            "The lightweight edges " + entry.getKey().source + "->" + entry.getKey().destination + " changed while they were counted");
+      for (int i = Math.min(twin.positions.size(), twin.outgoing - twin.incoming); i > 0; --i)
+        skipped[twin.positions.removeLast()] = false;
+    }
+  }
+
+  /** One walk per destination, however many of its edges have twins. */
+  private static void countIncoming(final DatabaseInternal database, final Map<LightweightKey, Twins> twins, final boolean again) {
+    final Set<RID> destinations = new HashSet<>();
+    for (final LightweightKey twin : twins.keySet())
+      if (destinations.add(twin.destination)) {
+        // A DESTINATION THAT IS GONE LISTS NOTHING: THE WIRING FINDS OUT
+        final EdgeLinkedList incoming = edgeListOf(database, twin.destination, Vertex.DIRECTION.IN);
+        if (incoming == null)
+          continue;
+        for (final Iterator<Pair<RID, RID>> entries = incoming.wholeEntryIterator(); entries.hasNext(); ) {
+          final Pair<RID, RID> entry = entries.next();
+          if (entry.getFirst().getPosition() >= 0)
+            continue;
+          final Twins listed = twins.get(new LightweightKey(entry.getSecond(), twin.destination, entry.getFirst().getBucketId()));
+          if (listed != null)
+            if (again)
+              ++listed.incomingAgain;
+            else
+              ++listed.incoming;
+        }
+      }
+  }
+
+  /** Null when there is none. The vertex is read from the bucket for the same reason as in {@link #isStored}. */
+  private static EdgeLinkedList edgeListOf(final DatabaseInternal database, final RID rid, final Vertex.DIRECTION direction) {
+    try {
+      final Binary content = database.getSchema().getBucketById(rid.getBucketId()).getRecord(rid);
+      if (!(database.getRecordFactory().newImmutableRecord(database, database.getSchema().getTypeByBucketId(rid.getBucketId()), rid,
+          content, null) instanceof VertexInternal vertex))
+        return null;
+      // THE STRICT READERS, HERE AND FOR THE ENTRIES: A LIST THAT CANNOT BE READ RIGHT NOW IS A CONFLICT TO RETRY, NOT A LIST WITHOUT THESE EDGES
+      return database.getGraphEngine().getEdgeHeadChunkForWrite(vertex, direction);
+    } catch (final RecordNotFoundException e) {
+      return null;
     }
   }
 

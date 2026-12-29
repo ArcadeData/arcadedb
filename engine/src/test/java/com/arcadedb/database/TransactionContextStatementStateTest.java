@@ -84,6 +84,9 @@ class TransactionContextStatementStateTest {
     CLASSIFICATION.put("insertReservationBuckets", MARKED);
     CLASSIFICATION.put("insertReservationPages", MARKED);
     CLASSIFICATION.put("insertReservationSlots", MARKED);
+    // The heap the transaction is accounted for: one count, cut back to what it was when the statement began. What a record is accounted
+    // for on its own is journaled with the record
+    CLASSIFICATION.put("heap", MARKED);
     CLASSIFICATION.put("immutableRecordsCache", REBUILT);
     CLASSIFICATION.put("newRecordRIDs", REBUILT);
     CLASSIFICATION.put("unidirectionalEdgeChanges", REBUILT);
@@ -161,6 +164,8 @@ class TransactionContextStatementStateTest {
     CLASSIFICATION.put("requester", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("statement", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("pooledStatement", NOT_STATEMENT_STATE);
+    // Only where an appending transaction looks for room first: the page is read before it is used, see LocalBucket.findAvailableSpace
+    CLASSIFICATION.put("lastAppendedPage", NOT_STATEMENT_STATE);
     // The array of the page image a commit-time rebase just dropped, set and cleared inside that rebase: it exists only while the commit
     // runs, when no statement is open (a rebase with one open leaves it null), so a statement taken back never meets it
     CLASSIFICATION.put("spareBuffer", NOT_STATEMENT_STATE);

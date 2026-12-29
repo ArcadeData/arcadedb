@@ -544,6 +544,61 @@ class AsyncNewEdgeTest extends TestHelper {
     assertCheckDatabaseClean();
   }
 
+  /** Twins have the same identity, and those of two batches are wired by two tasks: one entry left in the source is one edge. */
+  @Test
+  @Timeout(120)
+  void aTwinOfAnotherBatchDeletedBeforeTheIncomingSidesAreWiredGetsNone() throws Exception {
+    createCrossSlotSchema();
+    async.setCommitEvery(1);
+    database.command("sql", "CREATE EDGE TYPE L LIGHTWEIGHT").close();
+    final RID a = newVertexInSlot(0);
+    final RID b = newVertexInSlot(1);
+    final AtomicInteger reported = new AtomicInteger();
+
+    final CountDownLatch release = hold(1);
+    for (int i = 0; i < 3; i++)
+      async.newEdge(a.asVertex(), "L", b, true, (edge, createdSource, createdDestination) -> reported.incrementAndGet());
+    while (a.asVertex().countEdges(Vertex.DIRECTION.OUT, "L") < 3)
+      Thread.sleep(20);
+    database.transaction(() -> a.asVertex().getEdges(Vertex.DIRECTION.OUT, "L").iterator().next().delete());
+    release.countDown();
+    async.waitCompletion();
+
+    assertThat(a.asVertex().countEdges(Vertex.DIRECTION.OUT, "L")).isEqualTo(2L);
+    assertThat(b.asVertex().countEdges(Vertex.DIRECTION.IN, "L")).isEqualTo(2L);
+    assertThat(reported.get()).as("a deleted edge is not reported").isEqualTo(2);
+    assertCheckDatabaseClean();
+  }
+
+  /** A group with an edge that cannot be wired is wired one edge at a time, each in a transaction that finds the same entry. */
+  @Test
+  @Timeout(120)
+  void aTwinDeletedMeanwhileGetsNoneWhenTheEdgesAreWiredOneByOne() throws Exception {
+    createCrossSlotSchema();
+    database.command("sql", "CREATE EDGE TYPE L LIGHTWEIGHT").close();
+    final RID a = newVertexInSlot(0);
+    final RID b = newVertexInSlot(1);
+    final RID gone = newVertexInSlot(1);
+    async.onError((ErrorCallback) e -> {
+    });
+
+    final CountDownLatch release = hold(1);
+    for (final RID to : List.of(b, b, b))
+      async.newEdge(a.asVertex(), "L", to, true, null);
+    async.newEdge(a.asVertex(), "F", gone, false, null);
+    waitForCommittedEdges(1);
+    database.transaction(() -> {
+      a.asVertex().getEdges(Vertex.DIRECTION.OUT, "L").iterator().next().delete();
+      gone.asVertex().delete();
+    });
+    release.countDown();
+    async.waitCompletion();
+
+    assertThat(a.asVertex().countEdges(Vertex.DIRECTION.OUT, "L")).isEqualTo(2L);
+    assertThat(b.asVertex().countEdges(Vertex.DIRECTION.IN, "L")).isEqualTo(2L);
+    assertCheckDatabaseClean();
+  }
+
   // Regression: #15856
   @Test
   @Timeout(120)

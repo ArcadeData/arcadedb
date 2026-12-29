@@ -58,6 +58,12 @@ final class BootstrapBaselines {
 
   private volatile boolean bootstrapBaselinesLoaded   = false;
 
+  /**
+   * The databases whose baseline on record was committed in another Raft log than the one this node is on (issue #16213). In
+   * memory only: it is asked while a first-formation pass is under way, and a restart after the first entry of the log is past it.
+   */
+  private final Set<String> baselinesOfAnotherLog = ConcurrentHashMap.newKeySet();
+
   final Object  bootstrapBaselinesFileLock = new Object();
 
   /**
@@ -165,6 +171,24 @@ final class BootstrapBaselines {
     }
   }
 
+  /** The log this node is on is not the one the baselines on record were committed in (issue #16213). */
+  void markAllOfAnotherLog() {
+    synchronized (bootstrapBaselinesFileLock) {
+      ensureBootstrapBaselinesLoaded();
+      baselinesOfAnotherLog.addAll(bootstrapBaselines.keySet());
+    }
+  }
+
+  /**
+   * Whether the baseline of {@code dbName} committed in the log this node is on reached it (issue #16213). While that log is not
+   * told apart from the previous one, no baseline on record counts. The order of the two checks matters: the baselines are marked
+   * before the positions stop being unverified.
+   */
+  boolean hasBaselineOfThisLog(final String dbName) {
+    return bootstrapBaselines.containsKey(dbName) && !sm.appliedIndexes.arePositionsOfUnverifiedLog()
+        && !baselinesOfAnotherLog.contains(dbName);
+  }
+
   /**
    * Records {@code baseline} for {@code dbName} and durably persists the baselines, all under
    * {@link #bootstrapBaselinesFileLock} so the in-memory mutation and the file write are one atomic
@@ -175,6 +199,7 @@ final class BootstrapBaselines {
     synchronized (bootstrapBaselinesFileLock) {
       ensureBootstrapBaselinesLoaded();
       bootstrapBaselines.put(dbName, baseline);
+      baselinesOfAnotherLog.remove(dbName);
       persistBootstrapBaselinesFile();
     }
   }

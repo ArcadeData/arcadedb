@@ -32,6 +32,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -53,6 +54,9 @@ final class AppliedIndexFile {
    * (see {@link #openSchemaSession}).
    */
   static final String SCHEMA_SESSION_MARKER_PREFIX = "open-schema-session-";
+
+  /** The key of {@link #createdIndexGeneration} in the created-index file: no database can have a name with a separator. */
+  private static final String CREATED_INDEX_GENERATION = "/generation";
 
   private final ArcadeStateMachine sm;
 
@@ -97,8 +101,13 @@ final class AppliedIndexFile {
   // another cluster must not keep a .raft directory from the old one (the applied-index file there has the same exposure).
   private final Map<String, Long> createdIndexByDb = new ConcurrentHashMap<>();
 
-  // Whether the last change of createdIndexByDb could not be written (issue #11919): the next applied entry writes it again
+  // Whether the last change of createdIndexByDb could not be written (issue #11919): the next applied entry writes it again.
+  // Until then the created-index file is stale, and the applied-index file carries the boundaries in its place (issue #16213)
   private volatile boolean createdIndexFilePending = false;
+
+  // Counts the changes of createdIndexByDb (issue #16213). Written with the boundaries wherever they go, it tells which of the
+  // created-index file and the copy in the applied-index file is the newer one, whichever write failed. Under appliedIndexFileLock
+  private          long    createdIndexGeneration  = 0L;
 
   // Which writes of the applied-index file are fsynced (issue #11517), both guarded by appliedIndexFileLock: whether
   // the file on disk carries a quarantine or a read floor (so the write that clears them must be durable too), and
@@ -111,8 +120,138 @@ final class AppliedIndexFile {
   // failed. Replaced under appliedIndexFileLock, read without it
   private volatile Set<String>               quarantinedOnDisk                 = Set.of();
 
+  // The Raft storage was formatted under the positions on record (issue #16213), so they may be of another log. While it is set
+  // every reader is told that nothing is known, and it is on disk with them: a restart before the log is told apart must not
+  // read them as positions of the log it recovers. Written under appliedIndexFileLock, read without it
+  private volatile boolean                   positionsOfUnverifiedLog          = false;
+
+  // The first application entry of the log the positions are of, which tells that log from any other, or null when this node
+  // did not see its log from the beginning. Under appliedIndexFileLock for writes
+  private volatile String                    firstEntryOfLog                   = null;
+
+  // The creation boundaries recorded while the positions are unverified (issue #16213): a database acquired from the leader
+  // before the first entry of the log. They are of the log this node is on now, whatever that entry says about the others, so
+  // they are read at once and join createdIndexByDb when it is settled. Under appliedIndexFileLock for writes
+  private final    Map<String, Long>         createdIndexByDbWhileUnverified   = new ConcurrentHashMap<>();
+
   AppliedIndexFile(final ArcadeStateMachine sm) {
     this.sm = sm;
+  }
+
+  /**
+   * The Raft storage of this node is about to be formatted (issue #16213): emptied by the operator, on a volume of its own, not
+   * kept across starts, or discarded by a divergence reformat. The files under {@code .raft} are beside the databases, so they
+   * outlive it, and an index means nothing without the log it counts. The log this node gets next is either a new one, or the
+   * one the positions are of, sent again by the leader. The first application entry applied tells
+   * ({@link #verifyLogOfPositions}); until then the positions are neither trusted nor lost.
+   * <p>
+   * Called before the storage goes, so a crash in between cannot leave a new storage beside positions that pass for its own.
+   *
+   * @throws IOException when the positions could not be marked on disk: the caller must not format the storage, since the next
+   *                     start would find a storage, format nothing and trust them
+   */
+  void raftStorageFormatted() throws IOException {
+    synchronized (appliedIndexFileLock) {
+      ensureAppliedIndexLoaded();
+      final Path file = getAppliedIndexFile();
+      if (file == null || !Files.exists(file) && createdIndexByDb.isEmpty())
+        return;
+      positionsOfUnverifiedLog = true;
+      if (!createdIndexByDbWhileUnverified.isEmpty()) {
+        // They are of the log being discarded now, so they hold or fall with the positions: kept as boundaries of whatever log
+        // comes next they would hide its entries. Written with the mark, in one step
+        createdIndexByDb.putAll(createdIndexByDbWhileUnverified);
+        createdIndexByDbWhileUnverified.clear();
+        createdIndexGeneration++;
+        createdIndexFilePending = true;
+      }
+      if (!persistAppliedIndexFile(true))
+        throw new IOException("Cannot format the Raft storage: could not record in '" + file + "' that the applied positions it "
+            + "holds are of the log being discarded, and a later start would take them for positions of the new one. Check that "
+            + "the directory is writable and has free space");
+    }
+  }
+
+  /** Whether the positions on record may be of another log than the one this node is on, see {@link #raftStorageFormatted()}. */
+  boolean arePositionsOfUnverifiedLog() {
+    ensureAppliedIndexLoaded();
+    return positionsOfUnverifiedLog;
+  }
+
+  /**
+   * Whether the entry about to be applied is the first application entry of its log this node sees from the beginning, i.e.
+   * whether {@link #verifyLogOfPositions} has to be called with it. Two field reads for every other entry.
+   */
+  boolean isLogToBeVerified() {
+    ensureAppliedIndexLoaded();
+    return positionsOfUnverifiedLog || firstEntryOfLog == null && globalAppliedIndex < 0 && sm.lastAppliedIndex.get() < 0;
+  }
+
+  /**
+   * Settles which log the positions on record are of, with the first application entry applied since the Raft storage was
+   * formatted (issue #16213). The entry the positions were counted from means the leader is sending the same log again: they
+   * hold, and so does everything decided on them. Any other entry, or no entry on record (a node that joined by a snapshot, a
+   * file written before this one was recorded), means they cannot be told from the positions of another log, and they are
+   * forgotten: the entries are then applied in full, as on a copy this node never applied anything to, which the versions of
+   * the pages and the names of the files make safe. Trusting them wrongly skips committed schema changes silently.
+   */
+  void verifyLogOfPositions(final String entryIdentity) {
+    synchronized (appliedIndexFileLock) {
+      ensureAppliedIndexLoaded();
+      if (positionsOfUnverifiedLog) {
+        if (entryIdentity.equals(firstEntryOfLog)) {
+          if (!createdIndexByDbWhileUnverified.isEmpty()) {
+            createdIndexByDb.putAll(createdIndexByDbWhileUnverified);
+            createdIndexGeneration++;
+            persistCreatedIndexFile();
+            createdIndexByDbWhileUnverified.clear();
+          }
+          positionsOfUnverifiedLog = false;
+          return;
+        }
+        forgetPositionsOfAnotherLog();
+      }
+      firstEntryOfLog = entryIdentity;
+    }
+  }
+
+  /**
+   * Forgets positions that may be of another log. Called under appliedIndexFileLock. The caller writes applied-index next, and
+   * a crash before that leaves the unverified mark on disk, so the positions are judged again.
+   */
+  private void forgetPositionsOfAnotherLog() {
+    LogManager.instance().log(sm, Level.WARNING,
+        "The Raft storage of this node was formatted while '%s' kept the applied positions of a previous Raft log (up to index %d, "
+            + "databases %s): they do not describe the current log and are discarded (issue #16213)", getAppliedIndexFile(),
+        globalAppliedIndex, appliedIndexByDb);
+    // Before the positions stop being unverified, so a bootstrap pass never takes a baseline of the other log for a current one
+    sm.baselines.markAllOfAnotherLog();
+    globalAppliedIndex = -1;
+    appliedIndexByDb.clear();
+    appliedIndexByDbOfPreviousSession.clear();
+    firstEntryOfLog = null;
+    // A quarantine stands whatever the log: the copy is what is damaged. Its read floor is a position, and none is known
+    sm.staleDatabaseAppliedFloors.replaceAll((name, floor) -> 0L);
+    if (!createdIndexByDb.isEmpty() || !createdIndexByDbWhileUnverified.isEmpty()) {
+      createdIndexByDb.clear();
+      createdIndexByDb.putAll(createdIndexByDbWhileUnverified);
+      createdIndexByDbWhileUnverified.clear();
+      createdIndexGeneration++;
+      persistCreatedIndexFile();
+    }
+    positionsOfUnverifiedLog = false;
+  }
+
+  /**
+   * Loads the file for a writer of positions, under appliedIndexFileLock. One written while those on record are unverified comes
+   * from an install of the whole node: the log continues from there, so its first entry never comes and nothing can tell the
+   * others apart any more. An install of ONE database records a creation boundary only and leaves the others alone, see
+   * {@link #recordDatabaseCreated}.
+   */
+  void ensureAppliedIndexLoadedForWrite() {
+    ensureAppliedIndexLoaded();
+    if (positionsOfUnverifiedLog)
+      forgetPositionsOfAnotherLog();
   }
 
   /**
@@ -123,7 +262,7 @@ final class AppliedIndexFile {
    */
   long readPersistedAppliedIndex() {
     ensureAppliedIndexLoaded();
-    return globalAppliedIndex;
+    return positionsOfUnverifiedLog ? -1 : globalAppliedIndex;
   }
 
   /**
@@ -148,6 +287,8 @@ final class AppliedIndexFile {
     if (dbName == null)
       return -1;
     ensureAppliedIndexLoaded();
+    if (positionsOfUnverifiedLog)
+      return -1;
     final Long v = appliedIndexByDb.get(dbName);
     return v != null ? v : -1;
   }
@@ -165,6 +306,8 @@ final class AppliedIndexFile {
     if (dbName == null)
       return false;
     ensureAppliedIndexLoaded();
+    if (positionsOfUnverifiedLog)
+      return false;
     final Long applied = appliedIndexByDbOfPreviousSession.get(dbName);
     return applied != null && entryIndex <= applied;
   }
@@ -189,7 +332,7 @@ final class AppliedIndexFile {
    */
   void writePersistedAppliedIndex(final long index, final String dbName) {
     synchronized (appliedIndexFileLock) {
-      ensureAppliedIndexLoaded();
+      ensureAppliedIndexLoadedForWrite();
       globalAppliedIndex = index;
       if (dbName != null)
         appliedIndexByDb.put(dbName, index);
@@ -205,7 +348,7 @@ final class AppliedIndexFile {
     if (dbName == null || dbName.isEmpty())
       return;
     synchronized (appliedIndexFileLock) {
-      ensureAppliedIndexLoaded();
+      ensureAppliedIndexLoadedForWrite();
       if (drop) {
         appliedIndexByDb.remove(dbName);
         evictCreatedIndex(dbName);
@@ -225,7 +368,7 @@ final class AppliedIndexFile {
    */
   void writePersistedAppliedIndexDroppingDatabase(final long index, final String dbName) {
     synchronized (appliedIndexFileLock) {
-      ensureAppliedIndexLoaded();
+      ensureAppliedIndexLoadedForWrite();
       globalAppliedIndex = index;
       if (dbName != null) {
         appliedIndexByDb.remove(dbName);
@@ -243,22 +386,40 @@ final class AppliedIndexFile {
    * the boundary has to survive whatever restart replays the drop before it. A failed write keeps the boundary in memory,
    * where it already protects this run, and is written again by the next applied entry (see
    * {@link #retryCreatedIndexFile()}).
+   * <p>
+   * While the positions are unverified (issue #16213) the boundary is kept apart, in the applied-index file: it says nothing about
+   * the other databases, whose positions and boundaries may still turn out to be of this log.
    */
   void recordDatabaseCreated(final long index, final String dbName) {
     synchronized (appliedIndexFileLock) {
       ensureAppliedIndexLoaded();
+      if (positionsOfUnverifiedLog) {
+        createdIndexByDbWhileUnverified.merge(dbName, index, Math::max);
+        if (!persistAppliedIndexFile(true))
+          LogManager.instance().log(sm, Level.WARNING,
+              "Could not write the creation boundary of database '%s' to '%s': until the next applied entry writes it, a restart may "
+                  + "apply entries of the log that the copy already holds", dbName, getAppliedIndexFile());
+        return;
+      }
       final Long previous = createdIndexByDb.get(dbName);
       if (previous != null && previous >= index)
         return;
       createdIndexByDb.put(dbName, index);
+      createdIndexGeneration++;
       persistCreatedIndexFile();
+      // Kept beside the positions at once. Not before any position is recorded: the existence of that file closes the
+      // first-formation gate
+      if (createdIndexFilePending && globalAppliedIndex >= 0)
+        persistAppliedIndexFile(true);
     }
   }
 
   /** Forgets the creation boundary of a dropped database (issue #11919), on disk too. Called under appliedIndexFileLock. */
   private void evictCreatedIndex(final String dbName) {
-    if (createdIndexByDb.remove(dbName) != null)
+    if (createdIndexByDb.remove(dbName) != null) {
+      createdIndexGeneration++;
       persistCreatedIndexFile();
+    }
   }
 
   /** Writes the creation boundaries again after a failed write (issue #11919). */
@@ -281,21 +442,22 @@ final class AppliedIndexFile {
    * entry, and so do the entries between an acquired copy's install boundary and the index the leader served it at.
    */
   boolean isOfEarlierIncarnation(final String dbName, final long index) {
-    ensureAppliedIndexLoaded();
-    final Long created = createdIndexByDb.get(dbName);
+    final Long created = createdIndex(dbName);
     return created != null && index < created;
   }
 
   /** The creation boundary of {@code dbName}, or null when none is recorded (issue #11919). */
   Long createdIndex(final String dbName) {
-    return createdIndexByDb.get(dbName);
+    ensureAppliedIndexLoaded();
+    return positionsOfUnverifiedLog ? createdIndexByDbWhileUnverified.get(dbName) : createdIndexByDb.get(dbName);
   }
 
   /**
    * Writes {@link #createdIndexByDb} to {@code .raft/created-index} with an fsync (issue #11919). Called under
    * appliedIndexFileLock. A failure is logged at WARNING and leaves {@link #createdIndexFilePending} set: until a write
-   * succeeds, a crash loses the boundaries recorded since the last good one, and a restart replaying a drop older than
-   * them falls back to applying the dropped incarnation's entries, which the later create then rebuilds the copy over.
+   * succeeds the applied-index file carries the boundaries, fsynced, and a restart reads them there (issue #16213). Only when
+   * neither file can be written does a crash lose the boundaries recorded since the last good write: a restart replaying a drop
+   * older than them then falls back to applying the dropped incarnation's entries, which the later create rebuilds the copy over.
    */
   private void persistCreatedIndexFile() {
     if (sm.closed)
@@ -303,19 +465,18 @@ final class AppliedIndexFile {
     final Path file = getCreatedIndexFile();
     if (file == null)
       return;
-    final JSONObject json = new JSONObject();
-    for (final Map.Entry<String, Long> entry : createdIndexByDb.entrySet())
-      json.put(entry.getKey(), entry.getValue().longValue());
+    final JSONObject json = createdIndexesToJSON(createdIndexByDb).put(CREATED_INDEX_GENERATION, createdIndexGeneration);
     try {
       Files.createDirectories(file.getParent());
       FileUtils.atomicWriteFile(file.toFile(), json.toString());
-      createdIndexFilePending = false;
+      createdIndexFilePending = false; // the next applied entry takes the copy out; until then the generation makes it the older one
     } catch (final Exception e) {
-      if (!createdIndexFilePending)
+      if (!createdIndexFilePending) {
         LogManager.instance().log(sm, Level.WARNING,
-            "Could not write %s: %s. Retried with every applied entry; until it succeeds, a restart that replays the log "
-                + "from before a drop may apply the dropped incarnation's entries to the database created after it",
-            file, e.getMessage());
+            "Could not write %s: %s. Retried with every applied entry; until it succeeds its content is kept in the applied-index "
+                + "file. If that cannot be written either, a restart that replays the log from before a drop may apply the dropped "
+                + "incarnation's entries to the database created after it", file, e.getMessage());
+      }
       createdIndexFilePending = true;
     }
   }
@@ -339,7 +500,7 @@ final class AppliedIndexFile {
    */
   void writePersistedAppliedIndexForAllDatabases(final long index, final Set<String> excluded) {
     synchronized (appliedIndexFileLock) {
-      ensureAppliedIndexLoaded();
+      ensureAppliedIndexLoadedForWrite();
       globalAppliedIndex = index;
       if (sm.server != null)
         for (final String dbName : sm.server.getOpenOrIdleDatabaseNames())
@@ -371,6 +532,7 @@ final class AppliedIndexFile {
       if (file == null)
         return; // server not wired yet: do not latch, retry once the path is resolvable
       removeStrayAppliedIndexTempFiles(file);
+      JSONObject createdIndexCopy = null;
       try {
         if (Files.exists(file)) {
           final String content = Files.readString(file).trim();
@@ -378,6 +540,10 @@ final class AppliedIndexFile {
             if (content.charAt(0) == '{') {
               final JSONObject json = new JSONObject(content);
               globalAppliedIndex = json.getLong("global", -1);
+              firstEntryOfLog = json.getString("firstEntry", null);
+              positionsOfUnverifiedLog = json.getBoolean("unverifiedLog", false);
+              restoreCreatedIndexes(json.getJSONObject("createdWhileUnverified", new JSONObject()), createdIndexByDbWhileUnverified);
+              createdIndexCopy = json.getJSONObject("createdIndex", null);
               final JSONObject perDb = json.getJSONObject("db", new JSONObject());
               for (final String name : perDb.keySet())
                 appliedIndexByDb.put(name, perDb.getLong(name, -1));
@@ -399,7 +565,7 @@ final class AppliedIndexFile {
       } catch (final Exception e) {
         LogManager.instance().log(sm, Level.FINE, "Could not read persisted applied index: %s", e.getMessage());
       } finally {
-        loadCreatedIndexFile();
+        loadCreatedIndexFile(createdIndexCopy);
         // The path was resolvable and we attempted a read: latch even on a parse failure so a corrupt
         // file is not re-read on every apply (it degrades to -1, re-running the idempotent verification).
         // Deliberate coupling: a corrupt file leaving globalAppliedIndex at -1 also makes
@@ -545,6 +711,15 @@ final class AppliedIndexFile {
       for (final Map.Entry<String, Long> entry : appliedIndexByDb.entrySet())
         perDb.put(entry.getKey(), entry.getValue());
       json.put("db", perDb);
+      // Which log the positions are of (issue #16213). A build that predates these fields ignores them
+      if (firstEntryOfLog != null)
+        json.put("firstEntry", firstEntryOfLog);
+      if (positionsOfUnverifiedLog)
+        json.put("unverifiedLog", true);
+      if (!createdIndexByDbWhileUnverified.isEmpty())
+        json.put("createdWhileUnverified", createdIndexesToJSON(createdIndexByDbWhileUnverified));
+      if (createdIndexFilePending)
+        json.put("createdIndex", createdIndexesToJSON(createdIndexByDb).put(CREATED_INDEX_GENERATION, createdIndexGeneration));
       // The quarantine travels in the SAME atomic write as the applied position it qualifies (issue #7735), so a
       // crash can never leave a file that says "applied up to N" without saying "and database X was skipped on the
       // way". Omitted when nothing is quarantined, which is the overwhelmingly common case, so the file shape an
@@ -564,7 +739,8 @@ final class AppliedIndexFile {
       }
 
       final boolean carriesQuarantine = !sm.divergedDatabases.isEmpty() || !sm.staleDatabaseAppliedFloors.isEmpty();
-      if (forceSync || carriesQuarantine || appliedIndexFileCarriesQuarantine || !appliedIndexFileWrittenDurably) {
+      if (forceSync || createdIndexFilePending || carriesQuarantine || appliedIndexFileCarriesQuarantine
+          || !appliedIndexFileWrittenDurably) {
         FileUtils.atomicWriteFile(file.toFile(), json.toString());
         appliedIndexFileWrittenDurably = true;
       } else {
@@ -698,27 +874,60 @@ final class AppliedIndexFile {
    * under appliedIndexFileLock. A missing, empty or unreadable file records no boundary: nothing is skipped for a database
    * until its next create, as before the file existed.
    */
-  private void loadCreatedIndexFile() {
+  private void loadCreatedIndexFile(final JSONObject copyBesideThePositions) {
     final Path file = getCreatedIndexFile();
     if (file == null)
       return;
     removeStrayAppliedIndexTempFiles(file);
+    CreatedIndexes boundaries = null;
     try {
-      if (!Files.exists(file))
-        return;
-      final String content = Files.readString(file).trim();
-      if (content.isEmpty())
-        return;
-      final JSONObject json = new JSONObject(content);
-      for (final String name : json.keySet()) {
-        // A null or negative value records no boundary, the same as a database absent from the file
-        final long created = json.getLong(name, -1);
-        if (created >= 0)
-          createdIndexByDb.put(name, created);
-      }
+      final String content = Files.exists(file) ? Files.readString(file).trim() : "";
+      if (!content.isEmpty())
+        boundaries = CreatedIndexes.of(new JSONObject(content));
     } catch (final Exception e) {
       LogManager.instance().log(sm, Level.WARNING, "Could not read %s: %s", file, e.getMessage());
     }
+    // The copy is there when a write of the file failed. A file with no generation is of a build that kept no copy
+    if (copyBesideThePositions != null)
+      try {
+        final CreatedIndexes copy = CreatedIndexes.of(copyBesideThePositions);
+        if (boundaries == null || copy.generation > boundaries.generation) {
+          boundaries = copy;
+          createdIndexFilePending = true;
+        }
+      } catch (final Exception e) {
+        LogManager.instance().log(sm, Level.WARNING, "Could not read the copy of %s in the applied-index file: %s", file,
+            e.getMessage());
+      }
+    if (boundaries != null) {
+      createdIndexGeneration = boundaries.generation;
+      createdIndexByDb.putAll(boundaries.byDatabase);
+    }
+  }
+
+  /** One of the two copies of the boundaries as read from disk. An invalid value fails the whole copy, so the other is used. */
+  private record CreatedIndexes(long generation, Map<String, Long> byDatabase) {
+    static CreatedIndexes of(final JSONObject json) {
+      final Map<String, Long> byDatabase = new HashMap<>();
+      restoreCreatedIndexes(json, byDatabase);
+      return new CreatedIndexes(json.getLong(CREATED_INDEX_GENERATION, 0L), byDatabase);
+    }
+  }
+
+  private static void restoreCreatedIndexes(final JSONObject json, final Map<String, Long> into) {
+    for (final String name : json.keySet()) {
+      // A null or negative value records no boundary, the same as a database absent from the file
+      final long created = json.getLong(name, -1);
+      if (created >= 0 && !CREATED_INDEX_GENERATION.equals(name))
+        into.put(name, created);
+    }
+  }
+
+  private static JSONObject createdIndexesToJSON(final Map<String, Long> createdIndexes) {
+    final JSONObject json = new JSONObject();
+    for (final Map.Entry<String, Long> entry : createdIndexes.entrySet())
+      json.put(entry.getKey(), entry.getValue().longValue());
+    return json;
   }
 
   /**

@@ -50,9 +50,11 @@ import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -893,23 +895,22 @@ public class RedisNetworkExecutor extends Thread {
       final GlobalVariableStore store = database.getGlobalVariableStore();
       store.checkMayWrite();
       final int count = list.size() - 2;
-      final String[] keys = new String[count];
-      final String[] values = new String[count];
+      // By id: the last one of an id repeated is the one that stays, and the only one that takes room
+      final Map<String, String> values = LinkedHashMap.newLinkedHashMap(count);
       for (int i = 0; i < count; i++) {
         final JSONObject json = new JSONObject((String) list.get(i + 2));
         if (!json.has("id")) {
           throw new RedisException("JSON object must have an 'id' field for transient storage");
         }
-        keys[i] = json.get("id").toString();
-        values[i] = json.toString();
+        values.put(json.get("id").toString(), json.toString());
       }
       // the room for all of them, so the command does not stop half way
       long growth = 0;
-      for (int i = 0; i < count; i++)
-        growth += store.growthOf(keys[i], values[i]);
-      store.requireRoom(keys[0], growth);
-      for (int i = 0; i < count; i++)
-        store.put(keys[i], values[i]);
+      for (final Map.Entry<String, String> entry : values.entrySet())
+        growth += store.growthOf(entry.getKey(), entry.getValue());
+      store.requireRoom(values.keySet().iterator().next(), growth);
+      for (final Map.Entry<String, String> entry : values.entrySet())
+        store.put(entry.getKey(), entry.getValue());
       value.append(":");
       value.append(count);
     } else {

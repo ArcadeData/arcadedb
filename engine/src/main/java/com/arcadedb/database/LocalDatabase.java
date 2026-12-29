@@ -1889,6 +1889,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       ((RecordInternal) record).setIdentity(bucket.createRecord(record, discardRecordAfter));
 
       final TransactionContext transaction = getTransaction();
+      // TRACK USER DOCUMENTS (NOT INTERNAL RECORDS LIKE EDGE SEGMENTS) SO A ROLLBACK CAN RESET THEIR IDENTITY AND ALLOW
+      // A CLEAN RE-INSERT INSTEAD OF AN UPDATE OF A MISSING RECORD (ISSUE #4562). First of all: the record cache can refuse the record
+      if (record instanceof MutableDocument)
+        transaction.registerNewRecord(record);
       transaction.updateRecordInCache(record);
       transaction.updateBucketRecordDelta(bucket.getFileId(), +1);
 
@@ -1898,11 +1902,6 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       // directory (super-node promotion, #5156). See TransactionContext.
       if (record instanceof MutableEdgeSegment || record instanceof StripeDirectory)
         transaction.poisonEdgeAppendPage(record.getIdentity());
-
-      // TRACK USER DOCUMENTS (NOT INTERNAL RECORDS LIKE EDGE SEGMENTS) SO A ROLLBACK CAN RESET THEIR IDENTITY AND ALLOW
-      // A CLEAN RE-INSERT INSTEAD OF AN UPDATE OF A MISSING RECORD (ISSUE #4562).
-      if (record instanceof MutableDocument)
-        transaction.registerNewRecord(record);
 
       if (record instanceof MutableDocument doc) {
         // THE CREATE IS ATOMIC WITHIN THE TRANSACTION (issue #7467). Everything above has already written the
@@ -2139,6 +2138,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     final RID rid = bucket.restoreRecordAtPosition(position, record);
 
     final TransactionContext transaction = getTransaction();
+    // The record did not exist before this transaction, so for a rollback it is a NEW record: keep it out of
+    // the reload loop and reset its identity to provisional (#4562, #4940) rather than leaving a dangling RID
+    // on the caller's object. Registered BEFORE all that can refuse it, as createRecordNoLock does: the cache, which asks for the
+    // heap the record takes, and the indexing below, which can throw inline (issue #7467).
+    if (record instanceof MutableDocument)
+      transaction.registerNewRecord(record);
     transaction.updateRecordInCache(record);
     // #6069: restoreRecordAtPosition does the physical page write only, so fold the same +1 on the cached bucket
     // record-count delta that count(*) reads and a normal create applies.
@@ -2154,18 +2159,6 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       transaction.poisonEdgeAppendPage(record.getIdentity());
 
     if (record instanceof MutableDocument doc) {
-      // The record did not exist before this transaction, so for a rollback it is a NEW record: keep it out of
-      // the reload loop and reset its identity to provisional (#4562, #4940) rather than leaving a dangling RID
-      // on the caller's object.
-      //
-      // Registered BEFORE indexing, matching createRecordNoLock's order: indexer.createDocument can throw inline
-      // (Index.put -> checkIsValid on a dropped/invalidated index, or convertKeys on a key it cannot coerce), and
-      // registering after would skip the rollback identity reset on exactly those paths. The unique constraint
-      // reaches the same call too: against COMMITTED state it is decided at commit, but against a key THIS
-      // transaction has already queued it is decided inline - which is what two RESTOREs of one key in one
-      // transaction do (issue #7467, claude-review on PR #7936).
-      transaction.registerNewRecord(record);
-
       // #6120: the index entries. Without this the restored record is returned by a full scan but not by any
       // index-resolved query, and a UNIQUE index never learns the key came back - so a later restore or insert
       // could hand the same key to a second record unchallenged. Deliberately the same call createRecordNoLock
