@@ -21,6 +21,7 @@ package com.arcadedb.integration.restore.format;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseConfigurationFile;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
@@ -724,6 +725,11 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
       throw new IOException("Bad zip entry");
     }
 
+    // configuration.json MAY HOLD A SECRET: NOBODY ELSE CAN OPEN IT UNTIL ITS CONTENT IS KNOWN TO HOLD NONE (ISSUE #15541)
+    final boolean configurationFile = DatabaseConfigurationFile.isConfigurationFile(fileName);
+    if (configurationFile)
+      DatabaseConfigurationFile.createForExtraction(uncompressedFile);
+
     try (final FileOutputStream fileOut = new FileOutputStream(uncompressedFile)) {
       int len;
       while ((len = inputFile.read(BUFFER)) > 0) {
@@ -732,6 +738,8 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
       // DURABLE BEFORE THE RESTORE REPORTS SUCCESS: SEE ParallelZipExtractor, WHICH DOES THE SAME PER ENTRY (ISSUE #8626)
       FileUtils.sync(fileOut.getFD());
     }
+    if (configurationFile)
+      DatabaseConfigurationFile.shareExtractedFile(uncompressedFile);
 
     final long origSize = uncompressedFile.length();
     final long compressedSize = compressedFile.getCompressedSize();

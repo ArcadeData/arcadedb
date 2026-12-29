@@ -74,10 +74,7 @@ public class AlterDatabaseStatement extends DDLStatement {
     // scope advertises, so `ALTER DATABASE `arcadedb.server.logFormat`` would have swapped the console log
     // format of the entire server, and saved a SCOPE.SERVER setting into one database's configuration where
     // nothing would ever read it back.
-    if (cfg.getScope() != GlobalConfiguration.SCOPE.DATABASE)
-      throw new IllegalArgumentException(
-          "Setting '" + settingNameAsString + "' has " + cfg.getScope() + " scope and cannot be set per database"
-              + (cfg.getScope() == GlobalConfiguration.SCOPE.SERVER ? ": use SET SERVER SETTING instead" : ""));
+    cfg.checkSettablePerDatabase(settingNameAsString);
 
     // A database administrator holds updateDatabaseSettings for tuning. The settings that guard what a query may
     // reach (LOAD CSV remote/file access and the SSRF block list) are security controls: clearing the block list

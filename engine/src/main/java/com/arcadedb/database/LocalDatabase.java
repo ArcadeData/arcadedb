@@ -4476,10 +4476,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    * #6114: atomic, like {@code LocalSchema.update()}. The truncate-then-write this replaces left configuration.json
    * observably partial for the duration of the write, which the full backup's lock-free t0 capture of the two
    * configuration files cannot tolerate - it reads the file by name, with no lock excluding this writer.
+   * <p>
+   * Readable by other users only when it holds no secret, see {@link DatabaseConfigurationFile} (issue #15541).
    */
   public void saveConfiguration() throws IOException {
     synchronized (configurationFileLock) {
-      FileUtils.atomicWriteFile(configurationFile, configuration.toJSON());
+      DatabaseConfigurationFile.write(configurationFile, configuration.toJSON());
     }
   }
 
@@ -4665,7 +4667,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       for (int i = 0; i < removed.length(); i++)
         savedSettings.remove(removed.getString(i));
       saved.put("configuration", savedSettings);
-      FileUtils.atomicWriteFile(configurationFile, saved.toString());
+      DatabaseConfigurationFile.write(configurationFile, saved.toString());
     }
   }
 
