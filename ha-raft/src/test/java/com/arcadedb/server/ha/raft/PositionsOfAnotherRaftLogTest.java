@@ -45,6 +45,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatNoException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -281,6 +282,57 @@ class PositionsOfAnotherRaftLogTest {
     final ArcadeStateMachine again = newStateMachine();
     assertThat(again.appliedIndexes.createdIndex("acquired")).isEqualTo(20L);
     assertThat(again.appliedIndexes.createdIndex(DB)).isNull();
+  }
+
+  @Test
+  void anAcquiredBoundarySurvivesAFailedWriteWhenTheLogIsTheSame() throws Exception {
+    assertAcquiredBoundarySurvivesAFailedWrite(FIRST, LOG_A, SECOND);
+  }
+
+  @Test
+  void anAcquiredBoundarySurvivesAFailedWriteWhenTheLogIsAnother() throws Exception {
+    assertAcquiredBoundarySurvivesAFailedWrite(1L, LOG_B, null);
+  }
+
+  private void assertAcquiredBoundarySurvivesAFailedWrite(final long firstIndex, final ClientId log, final Long boundaryOfTheOther)
+      throws Exception {
+    applyHistory();
+    final Path createdIndex = serverDir.resolve(".raft").resolve("created-index");
+    final String beforeTheFormat = Files.readString(createdIndex);
+    final ArcadeStateMachine restarted = newStateMachine();
+    restarted.appliedIndexes.raftStorageFormatted();
+    restarted.appliedIndexes.recordDatabaseCreated(20L, "acquired");
+    makeUnwritable("created-index");
+    apply(restarted, RaftLogEntryCodec.encodeInstallDatabaseEntry(DB), firstIndex, log);
+
+    // The process stops before a retry succeeds
+    FileUtils.deleteRecursively(createdIndex.toFile());
+    Files.writeString(createdIndex, beforeTheFormat);
+    final ArcadeStateMachine again = newStateMachine();
+    assertThat(again.appliedIndexes.createdIndex("acquired")).isEqualTo(20L);
+    if (boundaryOfTheOther != null)
+      assertThat(again.appliedIndexes.createdIndex(DB)).isEqualTo(boundaryOfTheOther);
+    else
+      assertThat(again.appliedIndexes.isOfEarlierIncarnation(DB, 2L)).isFalse();
+
+    // Once the file is written it is the one that counts again
+    again.appliedIndexes.retryCreatedIndexFile();
+    assertThat(again.appliedIndexes.isCreatedIndexFilePending()).isFalse();
+    assertThat(Files.readString(createdIndex)).contains("acquired");
+    assertThat(Files.readString(serverDir.resolve(".raft").resolve("applied-index"))).doesNotContain("createdIndex");
+    assertThat(newStateMachine().appliedIndexes.createdIndex("acquired")).isEqualTo(20L);
+  }
+
+  @Test
+  void anInstallOfTheWholeNodeMakesNoOldBaselineACurrentOne() {
+    final ArcadeStateMachine sm = applyHistory();
+    sm.baselines.recordBootstrapBaseline(DB, new ArcadeStateMachine.BootstrapBaseline("old", 1L));
+
+    final ArcadeStateMachine restarted = newStateMachine();
+    assertThatNoException().isThrownBy(() -> restarted.appliedIndexes.raftStorageFormatted());
+    restarted.writePersistedAppliedIndexForAllDatabases(5L);
+    assertThat(restarted.appliedIndexes.arePositionsOfUnverifiedLog()).isFalse();
+    assertThat(restarted.baselines.hasBaselineOfThisLog(DB)).isFalse();
   }
 
   @Test
