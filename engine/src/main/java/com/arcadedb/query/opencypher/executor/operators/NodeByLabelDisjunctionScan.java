@@ -25,6 +25,7 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.utility.ScanPressureReporter;
 
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -119,7 +120,12 @@ public class NodeByLabelDisjunctionScan extends AbstractPhysicalOperator {
 
       @Override
       public void close() {
-        // No resources to close
+        // A scan stopped before its end gives its read-ahead back to the pool now, not when it is collected
+        ScanPressureReporter.release(candidates);
+        buffer.clear();
+        bufferIndex = 0;
+        // Nothing is read after a close: the scan must not open again
+        finished = true;
       }
     };
   }

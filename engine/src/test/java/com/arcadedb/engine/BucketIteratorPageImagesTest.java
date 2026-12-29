@@ -25,6 +25,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.Record;
 import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.query.ParallelScanProducerPool;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.select.SelectIterator;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.ParallelRecordScan;
@@ -248,10 +249,13 @@ class BucketIteratorPageImagesTest extends TestHelper {
       assertGivesBack("opencypher", "MATCH (n:Node) WHERE n.id >= 0 RETURN n.id AS id LIMIT 1");
       assertGivesBack("opencypher", "MATCH ()-[r:Link]->() RETURN r LIMIT 1");
       assertGivesBack("opencypher", "MATCH (n) RETURN n.id AS id LIMIT 1");
-      // A CLAUSE ORDER THE OPTIMIZER DECLINES, WHICH TAKES THE STEP-BY-STEP PATH: ONE LABEL, TWO AND NONE
-      assertGivesBack("opencypher", "CALL { RETURN 1 AS x } MATCH (n:Node) RETURN n.id AS id LIMIT 1");
-      assertGivesBack("opencypher", "CALL { RETURN 1 AS x } MATCH (n:Node|Other) RETURN n.id AS id LIMIT 1");
-      assertGivesBack("opencypher", "CALL { RETURN 1 AS x } MATCH (n) RETURN n.id AS id LIMIT 1");
+      assertGivesBack("opencypher", "MATCH (n:Node|Other) RETURN n.id AS id LIMIT 1");
+      // JOINED ONTO THE ROWS OF AN EARLIER CLAUSE, THEN ON THE STEP-BY-STEP PATH: ONE LABEL, TWO AND NONE
+      for (final String first : new String[] { "CALL { RETURN 1 AS x } ", LegacySteps.FIRST_CLAUSE }) {
+        assertGivesBack("opencypher", first + "MATCH (n:Node) RETURN n.id AS id LIMIT 1");
+        assertGivesBack("opencypher", first + "MATCH (n:Node|Other) RETURN n.id AS id LIMIT 1");
+        assertGivesBack("opencypher", first + "MATCH (n) RETURN n.id AS id LIMIT 1");
+      }
     }
 
     final SelectIterator<Document> limited = database.select().fromType("Wide").limit(1).documents();
