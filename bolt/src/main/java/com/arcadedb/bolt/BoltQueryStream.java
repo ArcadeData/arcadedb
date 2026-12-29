@@ -88,6 +88,9 @@ final class BoltQueryStream {
    */
   boolean materialized;
 
+  /** The statement commits batches of its own (CALL { ... } IN TRANSACTIONS): what they wrote stays, whatever its transaction does. */
+  boolean commitsBatches;
+
   /**
    * The registry entry of the statement (issue #9689): listed by {@code list queries} / {@code SHOW TRANSACTIONS} and
    * terminated through them from RUN to the last PULL, and bound to the connection's thread only while RUN, PULL or

@@ -170,6 +170,25 @@ class AnalyticalViewBuildUserServerTest extends BaseGraphServerTest {
     assertThat(view().getBuildError()).isNull();
   }
 
+  @Test
+  void aCompactionRunsTheTriggersAsWhoCommittedTheChangeThatNeedsIt() {
+    createProbe();
+    as(null, "CREATE GRAPH ANALYTICAL VIEW " + VIEW + " VERTEX TYPES (City) EDGE TYPES (Road) UPDATE MODE ASYNCHRONOUS");
+    final GraphAnalyticalView view = view();
+    assertThat(view.awaitReady(60, TimeUnit.SECONDS)).isTrue();
+    view.setCompactionThreshold(1);
+    ProbeTrigger.USERS.clear();
+
+    // The merge of both waits for the view: one task does it, started by the first commit
+    synchronized (view) {
+      as(security.getUser("root"), "CREATE EDGE Road FROM (SELECT FROM City WHERE name = 'a') TO (SELECT FROM City WHERE name = 'b')");
+      as(user(), "CREATE EDGE Road FROM (SELECT FROM City WHERE name = 'b') TO (SELECT FROM City WHERE name = 'c')");
+    }
+
+    await().atMost(60, TimeUnit.SECONDS).until(() -> !ProbeTrigger.USERS.isEmpty() && view.isReady());
+    assertThat(ProbeTrigger.USERS).containsExactly(USER);
+  }
+
   /** With no creator recorded, as a trigger of an older version: one that has a creator runs as that user, whoever builds the view. */
   private void createProbe() {
     as(null, "CREATE TRIGGER P BEFORE READ ON TYPE City EXECUTE JAVA '" + ProbeTrigger.class.getName() + "'");

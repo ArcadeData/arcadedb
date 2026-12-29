@@ -76,14 +76,25 @@ public final class CallerUser {
    * given the same user. Nothing is wrapped without a security manager (embedded use).
    */
   public static Runnable bindTriggers(final DatabaseInternal database, final Runnable task) {
+    return bindTriggers(database, triggerUser(database), task);
+  }
+
+  /** Who the triggers of a task handed over now by the calling thread run as, see {@link #bindTriggers}. Null without a security manager. */
+  public static LinkedCommit.TriggerUser triggerUser(final DatabaseInternal database) {
     if (database.getSecurity() == null)
-      return task;
+      return null;
 
     final DatabaseContext.DatabaseContextTL callerContext = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
     SecurityDatabaseUser user = callerContext != null ? callerContext.getCurrentUser() : null;
     if (user == null && callerContext != null && callerContext.getTriggerUser() != null)
       user = callerContext.getTriggerUser().user();
-    final LinkedCommit.TriggerUser triggerUser = new LinkedCommit.TriggerUser(user != null ? user : CreatorScope.nobody(database), true);
+    return new LinkedCommit.TriggerUser(user != null ? user : CreatorScope.nobody(database), true);
+  }
+
+  /** As {@link #bindTriggers(DatabaseInternal, Runnable)}, for work made necessary by who {@link #triggerUser} answered earlier. */
+  public static Runnable bindTriggers(final DatabaseInternal database, final LinkedCommit.TriggerUser triggerUser, final Runnable task) {
+    if (triggerUser == null)
+      return task;
 
     return () -> {
       DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());

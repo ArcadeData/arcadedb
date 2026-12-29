@@ -20,6 +20,7 @@ package com.arcadedb.redis;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.security.ServerSecurity;
@@ -177,6 +178,29 @@ public class RedisGlobalVariableWriteRulesTest extends BaseRedisServerTest {
       assertThat(accepted).isEmpty();
     }
     assertThat(database.getGlobalVariable("first")).isNull();
+  }
+
+  @Test
+  void anIdRepeatedInOneCommandTakesRoomOnce() {
+    final DatabaseInternal database = (DatabaseInternal) getServerDatabase(0, getDatabaseName());
+    // Filled up, then one taken off: there is room for one more value, not for two
+    final String value = "b".repeat(1024 * 1024);
+    boolean refused = false;
+    for (long i = 0; !refused && i <= Runtime.getRuntime().maxMemory() / value.length(); i++)
+      try {
+        database.setGlobalVariable("v" + i, value);
+      } catch (final HeapLimitExceededException e) {
+        refused = true;
+      }
+    assertThat(refused).isTrue();
+    database.setGlobalVariable("v0", null);
+
+    final String element = "{\"id\":\"same\",\"v\":\"" + value.substring(200) + "\"}";
+    try (final Jedis jedis = new Jedis("localhost", getServerRedisPort())) {
+      jedis.auth("root", DEFAULT_PASSWORD_FOR_TESTS);
+      assertThat(jedis.sendCommand(redis.clients.jedis.Protocol.Command.HSET, getDatabaseName(), element, element)).isEqualTo(2L);
+    }
+    assertThat(new JSONObject((String) database.getGlobalVariable("same")).getString("v")).hasSize(value.length() - 200);
   }
 
   private void seed() {
