@@ -247,7 +247,8 @@ public final class ReturnScope {
   /**
    * The names on the rows a RETURN answers. They are its {@link #returnedColumns} and, for a {@code *}, the outputs of a procedure
    * called without a YIELD too: they are no variables of the query, but the call leaves them on the row and the {@code *} hands
-   * them on. {@code null} when only the run knows them.
+   * them on. {@code null} when only the run knows them, or when the branches of a UNION do not leave the same names: those outputs
+   * are no columns, so the branches may differ in them.
    */
   public static List<String> namesOnTheRows(final CypherStatement statement, final ReturnClause returnClause) {
     return returnedColumns(statement, returnClause, true);
@@ -255,6 +256,8 @@ public final class ReturnScope {
 
   private static List<String> returnedColumns(final CypherStatement statement, final ReturnClause returnClause,
       final boolean withUnyielded) {
+    if (withUnyielded && statement instanceof UnionStatement union)
+      return namesOnTheRowsOfEveryBranch(union);
     final List<ReturnClause.ReturnItem> items = returnClause.getReturnItems();
     final List<String> columns = new ArrayList<>(items.size());
     for (final ReturnClause.ReturnItem item : items) {
@@ -269,6 +272,19 @@ public final class ReturnScope {
         columns.add(item.getOutputName());
     }
     return columns;
+  }
+
+  private static List<String> namesOnTheRowsOfEveryBranch(final UnionStatement union) {
+    List<String> names = null;
+    for (final CypherStatement branch : union.getLeafQueries()) {
+      final ReturnClause branchReturn = branch.getReturnClause();
+      final List<String> branchNames = branchReturn != null ? namesOnTheRows(branch, branchReturn) : null;
+      if (branchNames == null || names != null && !Set.copyOf(names).equals(Set.copyOf(branchNames)))
+        return null;
+      if (names == null)
+        names = branchNames;
+    }
+    return names;
   }
 
   /** What the scope walk of {@link #scopeAtReturn} does after a clause. */

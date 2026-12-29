@@ -266,6 +266,24 @@ class CypherMatchAroundCallTest extends TestHelper {
     }
   }
 
+  /** The branches of a UNION may leave different names on the row: a procedure called without a YIELD in one of them. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "CALL { MATCH (a:A {id: 0}) %s RETURN * UNION MATCH (a:A {id: 1}) RETURN * } MATCH (node:B) RETURN a, node",
+      "CALL { MATCH (a:A {id: 1}) RETURN * UNION MATCH (a:A {id: 0}) %s RETURN * } MATCH (node:B) RETURN a, node",
+      "CALL { MATCH (a:A {id: 1}) RETURN a UNION ALL MATCH (a:A {id: 0}) %s RETURN * } MATCH (node:B) RETURN a, node",
+      "CALL { MATCH (a:A {id: 99}) %s RETURN * UNION MATCH (a:A {id: 1}) RETURN * } MATCH (node:B) RETURN a, node",
+      "CALL { CALL { MATCH (a:A {id: 0}) %s RETURN * UNION MATCH (a:A {id: 1}) RETURN * } RETURN * } MATCH (node:B) RETURN a, node" })
+  void aUnionWhoseBranchesLeaveDifferentNames(final String query) {
+    final String statement = query.formatted("CALL path.subgraphNodes(a, {relationshipFilter: 'R>', minLevel: 1, maxLevel: 1})");
+    final Outcome outcome = compare(statement);
+    assertThat(outcome.verdict()).as("%s: %s", statement, outcome.detail()).isIn(Verdict.AGREE, Verdict.NOT_OPTIMIZED);
+    // The row of the branch without the procedure is matched with each of the 8 nodes B
+    try (final ResultSet rows = database.query("opencypher", statement)) {
+      assertThat(rows.stream().filter(row -> row.<Vertex>getProperty("a").getInteger("id") == 1)).as(statement).hasSize(8);
+    }
+  }
+
   /** A procedure may answer {@code null} for its outputs instead of an empty list: it has none, and leaves nothing on the row. */
   @ParameterizedTest
   @ValueSource(strings = {
