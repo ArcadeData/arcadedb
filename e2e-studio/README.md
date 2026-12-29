@@ -49,6 +49,7 @@ npm test
 
 - `tests/create-database.spec.ts` - Tests database creation functionality
 - `tests/query-beer-database.spec.ts` - Tests Beer database querying and graph visualization
+- `tests/theme.spec.ts` - Checks that Studio follows the system theme unless the user has chosen Light or Dark
 
 ## Configuration
 
