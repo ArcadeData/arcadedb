@@ -107,7 +107,7 @@ class GrafanaApiSpecTest {
     // PostGrafanaQueryHandler.buildErrorFrame puts {error, frames: []} in place of a normal frame
     // set when a target names a missing type, a non-TimeSeries type, or an unresolvable
     // aggregation field, so 'error' is a real optional sibling of 'frames', not just 'frames'.
-    assertThat(perRefId.getProperties().keySet()).containsExactlyInAnyOrder("frames", "error");
+    assertThat(perRefId.getProperties().keySet()).containsExactlyInAnyOrder("frames", "error", "truncated");
 
     final Schema<?> frame = perRefId.getProperties().get("frames").getItems();
     assertThat(frame.getProperties().keySet()).containsExactlyInAnyOrder("schema", "data");
