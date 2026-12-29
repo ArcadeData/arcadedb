@@ -256,6 +256,45 @@ class Issue8710RemoteServerSecurityRoutesFailoverTest {
     }
   }
 
+  /**
+   * An incomplete import that already replaced the password of root makes the server refuse the resend. What the caller needs is
+   * the first answer, which says what is in force.
+   */
+  @Test
+  void aRefusedResendDoesNotHideAnIncompleteImportOfRoot() throws Exception {
+    final String incomplete = "HTTP/1.1 503 Service Unavailable\r\n" + json(new JSONObject()
+        .put("error", "The import of the security document is incomplete")
+        .put("detail", "Applied: groups, users. Not applied: API tokens")
+        .put("exception", "com.arcadedb.server.security.SecurityImportIncompleteException"));
+    final String refused = "HTTP/1.1 403 Forbidden\r\n" + json(new JSONObject().put("error", "Security error")
+        .put("detail", "User/Password not valid").put("exception", "com.arcadedb.server.security.ServerSecurityException"));
+    final ContextConfiguration cfg = new ContextConfiguration();
+    cfg.setValue(GlobalConfiguration.HA_CLIENT_ELECTION_RETRY_DELAY_MS, 10L);
+    cfg.setValue(GlobalConfiguration.HA_CLIENT_ELECTION_RETRY_COUNT, 2);
+
+    try (final ScriptedServer server = new ScriptedServer(incomplete, refused)) {
+      final RemoteServer client = client(server.port(), cfg);
+      try {
+        assertThatThrownBy(() -> client.importSecurity(new JSONObject(), "merge", true))
+            .isInstanceOf(NeedRetryException.class).hasMessage("Applied: groups, users. Not applied: API tokens")
+            .satisfies(e -> assertThat(e.getSuppressed()).singleElement().isInstanceOf(SecurityException.class));
+        assertThat(server.requestLines()).hasSize(2);
+      } finally {
+        client.close();
+      }
+    }
+
+    // A refusal that follows no incomplete import is the answer
+    try (final ScriptedServer server = new ScriptedServer(refused)) {
+      final RemoteServer client = client(server.port(), cfg);
+      try {
+        assertThatThrownBy(() -> client.importSecurity(new JSONObject(), "merge", true)).isInstanceOf(SecurityException.class);
+      } finally {
+        client.close();
+      }
+    }
+  }
+
   @Test
   void anImportWithoutADocumentOrAModeIsRefusedWithoutAskingTheServer() {
     final RemoteServer client = client(1, new ContextConfiguration());

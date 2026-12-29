@@ -157,10 +157,14 @@ public class SecurityAdminApiSpec implements OpenApiContributor {
    * {@code groups} and no groups.
    */
   private Schema<Object> groupDocumentSchema() {
+    return groupDocumentSchema(SpecBuilders.ref("GroupDefinition"), true);
+  }
+
+  private Schema<Object> groupDocumentSchema(final Schema<?> group, final boolean groupsRequired) {
     final Schema<Object> databaseEntry = SpecBuilders.object("One database's groups");
-    databaseEntry.addProperty("groups", SpecBuilders.mapOf(SpecBuilders.ref("GroupDefinition"),
-        "The database's groups, keyed by group name"));
-    databaseEntry.setRequired(List.of("groups"));
+    databaseEntry.addProperty("groups", SpecBuilders.mapOf(group, "The database's groups, keyed by group name"));
+    if (groupsRequired)
+      databaseEntry.setRequired(List.of("groups"));
 
     final Schema<Object> schema = SpecBuilders.object("The group document as stored");
     schema.addProperty("databases", SpecBuilders.mapOf(databaseEntry,
@@ -280,20 +284,26 @@ public class SecurityAdminApiSpec implements OpenApiContributor {
     user.addProperty("password", SpecBuilders.string(
         "The password hash. A plaintext password is refused by the import"));
     user.addProperty("databases", userDatabasesSchema());
-    user.setRequired(List.of("name", "databases"));
+    // Here and below: the import takes an entry without the members the server has a default for, and stores it as it is
+    user.setRequired(List.of("name"));
 
     final Schema<Object> tokens = SpecBuilders.object("The API token document as stored");
     tokens.addProperty("version", SpecBuilders.integer("Schema version of the API token document"));
-    tokens.addProperty("tokens", SpecBuilders.arrayOf(apiTokenSchema(),
+    final Schema<?> token = apiTokenSchema();
+    token.setRequired(List.of("name", "database", "permissions", "tokenHash"));
+    tokens.addProperty("tokens", SpecBuilders.arrayOf(token,
         "The tokens, by their hash. A plaintext token is refused by the import"));
-    tokens.setRequired(List.of("version", "tokens"));
+    tokens.setRequired(List.of("tokens"));
 
     final Schema<Object> schema = SpecBuilders.object("""
         The users, groups and API tokens of a server, as the export returns them and the import takes them. It carries the \
         password hashes: keep it like a password.""");
     schema.addProperty("version", SpecBuilders.integer("Version of this document"));
     schema.addProperty("users", SpecBuilders.arrayOf(user, "Every user, root included"));
-    schema.addProperty("groups", groupDocumentSchema());
+    final Schema<?> group = createGroupDefinitionSchema();
+    group.setDescription("One group's permissions on one database, as stored. A member that is absent has its default");
+    group.setRequired(null);
+    schema.addProperty("groups", groupDocumentSchema(group, false));
     schema.addProperty("apiTokens", tokens);
     // A missing section is refused: it is not an empty one
     schema.setRequired(List.of("version", "users", "groups", "apiTokens"));

@@ -129,6 +129,11 @@ All problems found are returned in one 400, each naming its entry and never quot
   (`arcadedb.server.apiTokenRequireSecureTransport` on HTTP, the transport interceptor on gRPC) also covers both calls.
 - The server has no audit log. Every export and import, refused ones included, writes one server log line with the user,
   remote address, mode, `includeRoot` and counts, as backup downloads do.
+- With that setting on, a follower does not send an import to the leader over a connection that is not safe: it answers `412`
+  before the document leaves the node.
+- A statement in flight loses a permission the import revokes, on every node: a user the import does not change keeps its object,
+  which is the one the permission refresh reaches.
+- A refused permission value is reported by its position, never repeated, because the export logs the same messages.
 
 ## Documentation (arcadedb-docs, its own PR)
 

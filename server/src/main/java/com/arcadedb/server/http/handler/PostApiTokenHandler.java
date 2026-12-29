@@ -158,6 +158,19 @@ public class PostApiTokenHandler extends AbstractServerHttpHandler {
     return LeaderForwardContext.isAlreadyForwarded() ? forwardedHopRefusal(operation) : refusal;
   }
 
+  /**
+   * The answer of a follower that does not send a request to the leader, because its body carries the secret and the connection
+   * between the two nodes is not safe for it. The leader refuses it too, but only once the body has crossed the network.
+   */
+  static ExecutionResponse unsafeForwardRefusal(final SecretOperation operation) {
+    return new ExecutionResponse(412, new JSONObject().put("error",
+        operation.requirement + " over HTTPS or from a loopback client, and this " + operation.request + " would be forwarded to "
+            + "the cluster leader over a connection that is neither: " + operation.secret
+            + " would cross the network between the two nodes in the clear. Enable HTTPS between the cluster nodes, send the "
+            + "request to the leader directly, or set " + GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getKey()
+            + "=false to allow it").toString());
+  }
+
   private static ExecutionResponse forwardedHopRefusal(final SecretOperation operation) {
     return new ExecutionResponse(412, new JSONObject().put("error",
         operation.requirement + " over HTTPS or from a loopback client, and this " + operation.request + " reached the cluster "

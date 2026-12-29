@@ -122,6 +122,26 @@ class SecurityDocumentHandlersTest extends BaseGraphServerTest {
         .contains("this import reached the cluster leader from another node").contains("the document would cross the network");
   }
 
+  /** Refused before the leader is dialed: by the time the leader refuses, the hashes have crossed the network. */
+  @Test
+  void anImportIsNotSentToTheLeaderOverAnUnsafeConnection() throws Exception {
+    requireSecureTransport(true);
+    // Reserved for documentation (RFC 5737): nothing answers there
+    getServer(0).setHA(new ReplicaStub("192.0.2.1:2480"));
+
+    assertThat(refusalOf(importer().execute(exchange("https", remote()), root(), new JSONObject())))
+        .contains("this import would be forwarded to the cluster leader").contains("the document would cross the network")
+        .contains(GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getKey());
+  }
+
+  @Test
+  void anImportIsForwardedToALeaderOnThisHost() throws Exception {
+    requireSecureTransport(true);
+
+    assertThat(importer().execute(exchange("https", remote()), root(), new JSONObject()).getCode()).isEqualTo(200);
+    assertThat(relayed).hasSize(1);
+  }
+
   @Test
   void aSafeTransportOrAServerThatDoesNotRequireOneGoesOn() throws Exception {
     requireSecureTransport(true);

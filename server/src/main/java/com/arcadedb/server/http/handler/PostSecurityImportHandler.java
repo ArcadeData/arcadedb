@@ -95,15 +95,4 @@ public class PostSecurityImportHandler extends AbstractSecurityDocumentHandler {
   protected boolean bodyReachesIdempotencyKey() {
     return false;
   }
-
-  /** {@link #run} answers a body that is no JSON object, after the check of the user and with a log line. */
-  @Override
-  protected boolean refusesMalformedPayload() {
-    return false;
-  }
-
-  @Override
-  protected boolean acceptsArrayPayload() {
-    return true;
-  }
 }

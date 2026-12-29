@@ -22,10 +22,15 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.log.Logger;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.http.handler.openapi.SecurityAdminApiSpec;
 import com.arcadedb.server.security.SecurityImportMode;
 import com.arcadedb.server.security.SecurityUserFileRepository;
 import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.utility.FileUtils;
+import io.swagger.v3.oas.models.Components;
+import io.swagger.v3.oas.models.OpenAPI;
+import io.swagger.v3.oas.models.Paths;
+import io.swagger.v3.oas.models.media.Schema;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -197,6 +202,59 @@ class SecurityExportImportIT extends BaseGraphServerTest {
       assertThat(new JSONObject(answer.body()).getString("error")).contains("JSON object");
       assertNotStored(answer);
       assertThat(audit).as("'%s'", body).hasSize(1);
+    }
+  }
+
+  /** The export takes no body, so what a client sends as one changes neither the check of the user nor the log. */
+  @Test
+  void anExportIgnoresABody() throws Exception {
+    createAlice();
+    for (final String body : new String[] { "[]", "42", "{\"users\": [" }) {
+      audit.clear();
+      assertThat(send("GET", EXPORT, ROOT, body).statusCode()).as("'%s'", body).isEqualTo(200);
+      assertThat(send("GET", EXPORT, ALICE, body).statusCode()).as("'%s'", body).isEqualTo(403);
+      assertThat(audit).as("'%s'", body).hasSize(2);
+    }
+  }
+
+  /** The import takes entries without their optional members, and stores them as they are. */
+  @Test
+  void anExportOfEntriesWithoutOptionalMembersMatchesItsSchema() throws Exception {
+    final JSONObject document = original.copy();
+    document.getJSONArray("users").put(new JSONObject().put("name", "bare"));
+    document.getJSONObject("groups").getJSONObject("databases").put("bare", new JSONObject())
+        .put("other", new JSONObject().put("groups", new JSONObject().put("bare", new JSONObject())));
+    document.getJSONObject("apiTokens").getJSONArray("tokens").put(new JSONObject().put("name", "bare").put("database", "*")
+        .put("tokenHash", "a".repeat(64)).put("permissions", new JSONObject()));
+    final HttpResponse<String> imported = send("POST", IMPORT + "?mode=merge", ROOT, document.toString());
+    assertThat(imported.statusCode()).as(imported.body()).isEqualTo(200);
+
+    final JSONObject exported = new JSONObject(send("GET", EXPORT, ROOT, null).body());
+
+    assertThat(exported.toString()).contains("\"bare\"");
+    final OpenAPI openAPI = new OpenAPI();
+    openAPI.setPaths(new Paths());
+    openAPI.setComponents(new Components());
+    new SecurityAdminApiSpec().contribute(openAPI);
+    assertCarriesWhatIsRequired(openAPI, openAPI.getComponents().getSchemas().get("SecurityDocument"), exported, "document");
+  }
+
+  private static void assertCarriesWhatIsRequired(final OpenAPI openAPI, final Schema<?> declared, final Object value,
+      final String path) {
+    final Schema<?> schema = declared.get$ref() == null ? declared :
+        openAPI.getComponents().getSchemas().get(declared.get$ref().substring(declared.get$ref().lastIndexOf('/') + 1));
+    if (value instanceof final JSONArray array) {
+      for (int i = 0; i < array.length(); i++)
+        assertCarriesWhatIsRequired(openAPI, schema.getItems(), array.get(i), path + "[" + i + "]");
+    } else if (value instanceof final JSONObject object) {
+      if (schema.getRequired() != null)
+        assertThat(object.keySet()).as(path).containsAll(schema.getRequired());
+      for (final String key : object.keySet()) {
+        final Schema<?> member = schema.getProperties() != null ? schema.getProperties().get(key) :
+            schema.getAdditionalProperties() instanceof final Schema<?> entry ? entry : null;
+        if (member != null)
+          assertCarriesWhatIsRequired(openAPI, member, object.get(key), path + "." + key);
+      }
     }
   }
 

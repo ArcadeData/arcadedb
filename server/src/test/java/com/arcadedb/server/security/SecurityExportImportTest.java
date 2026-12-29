@@ -410,6 +410,45 @@ class SecurityExportImportTest {
         .as("an incomplete import whose groups were applied refreshes the permissions too").isFalse();
   }
 
+  /** The object a statement in flight holds, not the one the next request gets. */
+  @Test
+  void aCompletedImportReachesThePermissionsAStatementInFlightHolds() {
+    for (final boolean cluster : new boolean[] { false, true }) {
+      final ServerSecurityDatabaseUser alice = aliceConnectedToAnOpenDatabase();
+      final JSONObject document = security.exportSecurity();
+      grantsOf(document, "editors").put("access", new JSONArray());
+      assertThat(alice.requestAccessOnDatabase(DATABASE_ACCESS.UPDATE_SCHEMA)).isTrue();
+
+      if (cluster)
+        server.setHA(ha);
+      controlPlane.importSecurity(document, "merge", false);
+
+      assertThat(alice.requestAccessOnDatabase(DATABASE_ACCESS.UPDATE_SCHEMA)).as("cluster: %s", cluster).isFalse();
+      assertThat(security.getUser("alice").getDatabaseUser(server.database)).isSameAs(alice);
+      server.setHA(null);
+      security.dropUser("alice");
+    }
+  }
+
+  /** Only a user the list does not change keeps its object: the others must not keep a password or a group they lost. */
+  @Test
+  void aReplicatedUserListReplacesTheUsersItChanges() {
+    security.createUser(user("alice", "alice-password", "editors"));
+    security.createUser(user("bob", "bob-password", "editors"));
+    final ServerSecurityUser alice = security.getUser("alice");
+    final ServerSecurityUser bob = security.getUser("bob");
+    final JSONArray list = security.exportSecurity().getJSONArray("users");
+    for (int i = 0; i < list.length(); i++)
+      if ("bob".equals(list.getJSONObject(i).getString("name")))
+        list.getJSONObject(i).put("databases", new JSONObject());
+
+    security.applyReplicatedUsers(list.toString());
+
+    assertThat(security.getUser("alice")).isSameAs(alice);
+    assertThat(security.getUser("bob")).isNotSameAs(bob);
+    assertThat(security.getUser("bob").getAuthorizedDatabases()).isEmpty();
+  }
+
   @Test
   void aRefreshThatFailsDoesNotHideAnIncompleteImport() {
     aliceConnectedToAnOpenDatabase();

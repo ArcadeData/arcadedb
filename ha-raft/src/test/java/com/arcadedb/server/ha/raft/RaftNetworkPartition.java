@@ -181,11 +181,13 @@ final class RaftNetworkPartition implements AutoCloseable {
 
   @Override
   public void close() {
-    // First, so that a request that comes now does not cut what is being healed
-    armed.set(false);
     // Parked requests are refused, not let through: nothing the test held may commit behind its back
     clientTraffic = ClientTraffic.DROP;
-    healServerTraffic();
+    synchronized (this) {
+      // First, so that a request that comes now does not cut what is being healed
+      armed.set(false);
+      healServerTraffic();
+    }
     CodeInjectionForTesting.remove(APPEND_TRANSACTION);
   }
 
@@ -200,8 +202,11 @@ final class RaftNetworkPartition implements AutoCloseable {
       return false;
 
     if (isolatedPeerId.equals(String.valueOf(localId))) {
-      if (armed.compareAndSet(true, false))
-        cutServerTraffic();
+      // One step with the healing of close(), or a cut that starts before it would end after it
+      synchronized (this) {
+        if (armed.compareAndSet(true, false))
+          cutServerTraffic();
+      }
       return false;
     }
 

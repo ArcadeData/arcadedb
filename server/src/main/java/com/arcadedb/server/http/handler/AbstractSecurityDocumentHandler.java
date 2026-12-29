@@ -82,8 +82,8 @@ abstract class AbstractSecurityDocumentHandler extends AbstractServerHttpHandler
       // Before any validation, like the other security routes: the answer does not depend on which node the client reached
       outcome = "not forwarded to the leader";
       final ExecutionResponse forwarded = httpServer.getLeaderCommandForwarder()
-          .forwardIfReplica(exchange, user, LeaderCommandForwarder.currentPathWithQuery(exchange),
-              payload != null ? payload.toString() : null);
+          .forwardSecretIfReplica(exchange, user, LeaderCommandForwarder.currentPathWithQuery(exchange),
+              payload != null ? payload.toString() : null, operation);
       if (forwarded != null) {
         outcome = "forwarded to the leader (status " + forwarded.getCode() + ")";
         return forwarded;
@@ -101,6 +101,21 @@ abstract class AbstractSecurityDocumentHandler extends AbstractServerHttpHandler
           ErrorConcealment.printable(user.getName()),
           ErrorConcealment.printable(String.valueOf(exchange.getSourceAddress())), describeOptions(exchange));
     }
+  }
+
+  /**
+   * A body that is no JSON object is not refused before {@link #execute}, which would leave the call without the check of the user
+   * and without its log line. {@link #run} gets null for it: the import refuses it, and the export takes no body.
+   */
+  @Override
+  protected boolean refusesMalformedPayload() {
+    return false;
+  }
+
+  /** As {@link #refusesMalformedPayload}. */
+  @Override
+  protected boolean acceptsArrayPayload() {
+    return true;
   }
 
   @Override

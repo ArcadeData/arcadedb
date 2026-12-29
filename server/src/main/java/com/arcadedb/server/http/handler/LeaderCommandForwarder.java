@@ -40,6 +40,7 @@ import io.undertow.util.HttpString;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpConnectTimeoutException;
@@ -188,6 +189,16 @@ public final class LeaderCommandForwarder {
   }
 
   /**
+   * As {@link #forwardIfReplica(HttpServerExchange, ServerSecurityUser, String, String)}, for a request whose {@code body} carries
+   * the secret of {@code operation}: when this server requires a safe transport for secrets, the body is not sent to the leader
+   * over a connection that is not, and the refusal is the answer (issue #15716).
+   */
+  ExecutionResponse forwardSecretIfReplica(final HttpServerExchange exchange, final ServerSecurityUser user,
+      final String targetPath, final String body, final SecretOperation operation) throws IOException {
+    return forwardIfReplica(exchange, user, targetPath, body, false, false, operation);
+  }
+
+  /**
    * As {@link #forwardIfReplica(HttpServerExchange, ServerSecurityUser, String, String)}, choosing which of the
    * two response deadlines the forward is given.
    *
@@ -219,6 +230,13 @@ public final class LeaderCommandForwarder {
   public ExecutionResponse forwardIfReplica(final HttpServerExchange exchange, final ServerSecurityUser user,
       final String targetPath, final String body, final boolean longRunningCommand, final boolean relayEventStream)
       throws IOException {
+    return forwardIfReplica(exchange, user, targetPath, body, longRunningCommand, relayEventStream, null);
+  }
+
+  /** @param secretBody the operation whose secret {@code body} carries, or null when it carries none */
+  private ExecutionResponse forwardIfReplica(final HttpServerExchange exchange, final ServerSecurityUser user,
+      final String targetPath, final String body, final boolean longRunningCommand, final boolean relayEventStream,
+      final SecretOperation secretBody) throws IOException {
     final HAServerPlugin ha = httpServer.getServer().getHA();
     if (ha == null || ha.isLeader())
       return null;
@@ -331,6 +349,12 @@ public final class LeaderCommandForwarder {
           .put("error", "The request target cannot be forwarded to the cluster leader: " + e.getMessage())
           .toString());
     }
+
+    if (secretBody != null && !dial.https()
+        && httpServer.getServer().getConfiguration().getValueAsBoolean(GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT)
+        && (leaderUri.getHost() == null || !PostApiTokenHandler.isTransportSafeForSecrets(leaderUri.getScheme(),
+        new InetSocketAddress(leaderUri.getHost(), Math.max(0, leaderUri.getPort())))))
+      return PostApiTokenHandler.unsafeForwardRefusal(secretBody);
 
     // The secret cluster members authenticate to each other with, and the only thing that makes the one-hop
     // marker below believable on the far end. Resolved through the shared helper the receiving node uses, so

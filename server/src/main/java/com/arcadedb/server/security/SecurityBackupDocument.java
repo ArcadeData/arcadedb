@@ -282,7 +282,8 @@ public final class SecurityBackupDocument {
       return notAHash;
 
     final String[] parts = password.split("\\$", -1);
-    if (parts.length != 4 || !isIterationCount(parts[1]) || !isBase64(parts[2]) || !isBase64(parts[3]))
+    if (parts.length != 4 || !isIterationCount(parts[1]) || !isBase64(parts[2]) || !isBase64(parts[3])
+        || Base64.getDecoder().decode(parts[3]).length != ServerSecurity.PASSWORD_DIGEST_BITS / 8)
       return notAHash;
 
     if (parts[0].equals(passwordAlgorithm))
@@ -367,7 +368,7 @@ public final class SecurityBackupDocument {
         return;
       }
 
-      final String problem = SecurityDefinitionCheck.groupProblem(group);
+      final String problem = SecurityDefinitionCheck.groupProblem(group, false);
       if (problem != null)
         problems.add(entry + ": " + problem);
 
@@ -420,7 +421,7 @@ public final class SecurityBackupDocument {
           problems.add(entry + ": 'tokenSuffix' is not a string");
 
         if (token.opt("permissions") instanceof final JSONObject permissions) {
-          final String problem = SecurityDefinitionCheck.tokenPermissionsProblem(permissions);
+          final String problem = SecurityDefinitionCheck.tokenPermissionsProblem(permissions, false);
           if (problem != null)
             problems.add(entry + ": " + problem);
         } else

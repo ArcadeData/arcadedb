@@ -24,6 +24,7 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
+import java.util.Base64;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -33,8 +34,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class SecurityBackupDocumentTest {
-  private static final String HASH      = "PBKDF2WithHmacSHA256$65536$c2FsdHNhbHQ=$aGFzaGhhc2g=";
-  private static final String HASH_2    = "PBKDF2WithHmacSHA256$65536$c2FsdHNhbHQ=$b3RoZXJoYXNo";
+  private static final String DIGEST    = "aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g=";
+  private static final String HASH      = "PBKDF2WithHmacSHA256$65536$c2FsdHNhbHQ=$" + DIGEST;
+  private static final String HASH_2    = "PBKDF2WithHmacSHA256$65536$c2FsdHNhbHQ=$b3RoZXJoYXNvdGhlcmhhc290aGVyaGFzb3RoZXJoYXM=";
   private static final String TOKEN_A   = ApiTokenConfiguration.hashToken("a");
   private static final String TOKEN_B   = ApiTokenConfiguration.hashToken("b");
   private static final String TOKEN_C   = ApiTokenConfiguration.hashToken("c");
@@ -299,16 +301,42 @@ class SecurityBackupDocumentTest {
 
   @Test
   void refusesAPasswordThatIsNotAnEncodedHashAndNeverRepeatsIt() {
-    final String[] bad = { "clearTextSecret", "PBKDF2WithHmacSHA256$65536$c2FsdA==", "MD5$65536$c2FsdA==$aGFzaA==",
-        "PBKDF2WithHmacSHA256$0$c2FsdA==$aGFzaA==", "PBKDF2WithHmacSHA256$x$c2FsdA==$aGFzaA==",
-        "PBKDF2WithHmacSHA256$65536$not base64!$aGFzaA==", "PBKDF2WithHmacSHA256$65536$c2FsdA==$",
-        "PBKDF2WithHmacSHA256$65536$c2FsdA==$aGFzaA==$" };
+    final String[] bad = { "clearTextSecret", "PBKDF2WithHmacSHA256$65536$c2FsdA==",
+        "MD5$65536$c2FsdA==$" + DIGEST,
+        "PBKDF2WithHmacSHA256$0$c2FsdA==$" + DIGEST, "PBKDF2WithHmacSHA256$x$c2FsdA==$" + DIGEST,
+        "PBKDF2WithHmacSHA256$65536$not base64!$" + DIGEST, "PBKDF2WithHmacSHA256$65536$c2FsdA==$",
+        "PBKDF2WithHmacSHA256$65536$c2FsdA==$" + DIGEST + "$" };
     for (final String password : bad) {
       final List<String> problems = assertProblem(withUsers(user("bob", password)), "users[0]", "bob", "password");
       assertThat(String.join("\n", problems)).doesNotContain(password);
     }
     assertProblem(withUsers(user("bob", HASH).put("password", 1234)), "bob", "password");
     assertProblem(withUsers(user("bob", HASH).put("password", JSONObject.NULL)), "bob", "password");
+  }
+
+  /** The server compares the whole digest, so no password would ever match one of another length. */
+  @Test
+  void refusesADigestOfAnotherLength() {
+    for (final int length : new int[] { 8, 31, 33, 64 }) {
+      final String digest = Base64.getEncoder().encodeToString(new byte[length]);
+      for (final String name : new String[] { "bob", "root" })
+        assertProblem(withUsers(user(name, ALGORITHM + "$65536$c2FsdHNhbHQ=$" + digest)), "users[0]", "'" + name + "'", "password");
+    }
+  }
+
+  /** The export logs the problems, so a secret pasted in the wrong place must not come back in one. */
+  @Test
+  void neverRepeatsARefusedPermission() {
+    final JSONArray pasted = new JSONArray().put("pasted-secret");
+    final JSONObject types = new JSONObject().put("Doc", new JSONObject().put("access", pasted));
+    final List<List<String>> all = List.of(
+        assertProblem(withGroups(new JSONObject().put("db1", dbEntry("g", new JSONObject().put("access", pasted)))), "'g'", "access"),
+        assertProblem(withGroups(new JSONObject().put("db1", dbEntry("g", new JSONObject().put("types", types)))), "'g'", "types.Doc"),
+        assertProblem(withTokens(token("ci", TOKEN_A).put("permissions", new JSONObject().put("types", types))), "'ci'",
+            "permissions.types.Doc"),
+        assertProblem(withTokens(token("ci", TOKEN_A).put("permissions", new JSONObject().put("database", pasted))), "'ci'",
+            "permissions.database"));
+    assertThat(all).allSatisfy(problems -> assertThat(String.join("\n", problems)).doesNotContain("pasted-secret"));
   }
 
   @Test
@@ -339,7 +367,7 @@ class SecurityBackupDocumentTest {
   void refusesAGroupTheServerCannotRead() {
     assertProblem(withGroups(new JSONObject().put("db1", dbEntry("g", new JSONObject().put("access", "updateSchema")))), "db1",
         "'g'", "access");
-    assertProblem(withGroups(new JSONObject().put("db1", dbEntry("g", group("fly")))), "db1", "'g'", "fly");
+    assertProblem(withGroups(new JSONObject().put("db1", dbEntry("g", group("fly")))), "db1", "'g'", "item 0");
   }
 
   @Test
@@ -406,7 +434,7 @@ class SecurityBackupDocumentTest {
     final List<String> problems = SecurityBackupDocument.problems(document, REPLACE, ALGORITHM);
 
     assertThat(problems).hasSize(5);
-    assertThat(String.join("\n", problems)).contains("whitespace", "password", "fly", "'*'", "tokenHash");
+    assertThat(String.join("\n", problems)).contains("whitespace", "password", "item 0", "'*'", "tokenHash");
   }
 
   @Test
@@ -480,9 +508,10 @@ class SecurityBackupDocumentTest {
 
   @Test
   void refusesAHashThatIsNotInCanonicalForm() {
-    for (final String password : new String[] { "PBKDF2WithHmacSHA256$+65536$c2FsdHNhbHQ=$aGFzaGhhc2g=",
-        "PBKDF2WithHmacSHA256$065536$c2FsdHNhbHQ=$aGFzaGhhc2g=", "PBKDF2WithHmacSHA256$65536$c2FsdHNhbHQ$aGFzaGhhc2g=",
-        "PBKDF2WithHmacSHA256$65536$c2FsdHNhbHQ=$aGFzaGhhc2g" })
+    for (final String password : new String[] { "PBKDF2WithHmacSHA256$+65536$c2FsdHNhbHQ=$" + DIGEST,
+        "PBKDF2WithHmacSHA256$065536$c2FsdHNhbHQ=$" + DIGEST,
+        "PBKDF2WithHmacSHA256$65536$c2FsdHNhbHQ$" + DIGEST,
+        "PBKDF2WithHmacSHA256$65536$c2FsdHNhbHQ=$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g" })
       assertProblem(withUsers(user("bob", password)), "users[0]", "'bob'", "password");
   }
 
@@ -499,8 +528,8 @@ class SecurityBackupDocumentTest {
   @Test
   void neverRepeatsAnImplausibleAlgorithmName() {
     for (final String name : new String[] { "my secret", "p@ss!", "x".repeat(65) }) {
-      final List<String> problems = assertProblem(withUsers(user("bob", name + "$65536$c2FsdA==$aGFzaA==")), "'bob'", "password",
-          GlobalConfiguration.SERVER_SECURITY_ALGORITHM.getKey());
+      final List<String> problems = assertProblem(withUsers(user("bob", name + "$65536$c2FsdA==$" + DIGEST)), "'bob'",
+          "password", GlobalConfiguration.SERVER_SECURITY_ALGORITHM.getKey());
       assertThat(String.join("\n", problems)).doesNotContain(name);
     }
   }
@@ -508,10 +537,10 @@ class SecurityBackupDocumentTest {
   @Test
   void quotesOnlyAStandardAlgorithmName() {
     for (final String first : new String[] { "Tr0ub4dor", "PBKDF2secret", "PBKDF2WithHmacSHA2561" }) {
-      final List<String> problems = assertProblem(withUsers(user("bob", first + "$2024$Pass$word")), "'bob'",
+      final List<String> problems = assertProblem(withUsers(user("bob", first + "$2024$Pass$" + DIGEST)), "'bob'",
           "an unrecognized algorithm", ALGORITHM, GlobalConfiguration.SERVER_SECURITY_ALGORITHM.getKey());
       // "password" is the name of the field, not a piece of this one
-      assertThat(String.join("\n", problems).replace("'password'", "")).doesNotContain(first, "2024", "Pass", "word");
+      assertThat(String.join("\n", problems).replace("'password'", "")).doesNotContain(first, "2024", "Pass", DIGEST);
     }
 
     for (final String standard : new String[] { "PBKDF2WithHmacSHA1", "PBKDF2WithHmacSHA224", "PBKDF2WithHmacSHA384",

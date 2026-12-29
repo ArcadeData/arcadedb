@@ -124,6 +124,7 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
       "The 'root' user has no password and there is no console input to ask for one: set `arcadedb.server.rootPassword` "
           + "(or `arcadedb.server.rootPasswordPath`) and start the server again";
   public static final  int                             SALT_SIZE            = 32;
+  static final         int                             PASSWORD_DIGEST_BITS = 256;
 
   // Backoff bounds for the seed retry of issue #7521. Short first wait, because the common failure is an
   // election in flight that settles in well under a second; capped so a longer operator-configured budget
@@ -553,9 +554,20 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
 
   /** Builds a users map from the records of {@code server-users.jsonl}; throws {@link JSONException} on a record that is not a user. */
   private Map<String, ServerSecurityUser> toUsers(final List<JSONObject> records) {
+    return toUsers(records, Map.of());
+  }
+
+  /**
+   * As above, except that a user {@code current} holds with the same record stays the same object. A statement in flight holds the
+   * permissions cached in it, and {@link #updateSchema} reaches only those of the users in force: with a new object for everybody,
+   * a group revoked together with the installation of a list would stay granted to that statement (issue #15716).
+   */
+  private Map<String, ServerSecurityUser> toUsers(final List<JSONObject> records, final Map<String, ServerSecurityUser> current) {
     final Map<String, ServerSecurityUser> result = new ConcurrentHashMap<>();
     for (final JSONObject userJson : records) {
-      final ServerSecurityUser user = new ServerSecurityUser(server, userJson);
+      final ServerSecurityUser inForce = current.get(userJson.getString("name"));
+      final ServerSecurityUser user = inForce != null && inForce.toJSON().equals(userJson) ? inForce :
+          new ServerSecurityUser(server, userJson);
       result.put(user.getName(), user);
     }
     return result;
@@ -1647,7 +1659,8 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
 
   public String getEncodedHash(final String password, final String salt, final int iterations) {
     // Returns only the last part of whole encoded password
-    final KeySpec keySpec = new PBEKeySpec(password.toCharArray(), salt.getBytes(StandardCharsets.UTF_8), iterations, 256);
+    final KeySpec keySpec = new PBEKeySpec(password.toCharArray(), salt.getBytes(StandardCharsets.UTF_8), iterations,
+        PASSWORD_DIGEST_BITS);
     final SecretKey secret;
     try {
       secret = secretKeyFactory.generateSecret(keySpec);
@@ -1932,22 +1945,21 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     for (int i = 0; i < array.length(); i++)
       list.add(array.getJSONObject(i));
 
-    // Build the in-memory map from the authoritative Raft payload, not from the file, BEFORE the file is
-    // written: constructing a ServerSecurityUser can reject a malformed entry, and a payload that cannot be
-    // turned into users must leave both the file and this node's users untouched rather than persisting a
-    // snapshot the node itself could not load. Everything that can throw therefore still happens before any
-    // mutation, which is the ordering ArcadeStateMachine relies on (see the note above).
-    final Map<String, ServerSecurityUser> newUsers = new ConcurrentHashMap<>();
-    for (final JSONObject userJson : list)
-      newUsers.put(userJson.getString("name"), new ServerSecurityUser(server, userJson));
-
-    // Save and swap are ONE step against a local user change (issue #10481): see usersFileLock. Taken here, after everything that can
-    // throw has run, and released before anything that can wait.
+    // Save and swap are ONE step against a local user change (issue #10481): see usersFileLock. Released before anything that can
+    // wait.
     final Exception persistFailure;
     final Map<String, ServerSecurityUser> previousUsers;
+    final Map<String, ServerSecurityUser> newUsers;
     synchronized (usersFileLock) {
       // What this swap replaces, read under the lock: a local change made since the payload was parsed is part of it
       previousUsers = this.users;
+
+      // Build the in-memory map from the authoritative Raft payload, not from the file, BEFORE the file is
+      // written: constructing a ServerSecurityUser can reject a malformed entry, and a payload that cannot be
+      // turned into users must leave both the file and this node's users untouched rather than persisting a
+      // snapshot the node itself could not load. Everything that can throw therefore still happens before any
+      // mutation, which is the ordering ArcadeStateMachine relies on (see the note above).
+      newUsers = toUsers(list, previousUsers);
 
       // A local persistence failure is captured, not thrown, and reported only AFTER the swap below (issue
       // #7137). Returning early here would leave this node authenticating against the PREVIOUS user list - so a
@@ -3060,7 +3072,7 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
         final Map<String, ServerSecurityUser> current = this.users;
         final List<JSONObject> list = listOf(SecurityBackupDocument.users(usersArrayOf(current), imported, mode, includeRoot));
         // Before the save: it can refuse an entry
-        final Map<String, ServerSecurityUser> next = toUsers(list);
+        final Map<String, ServerSecurityUser> next = toUsers(list, current);
         saveUsers(list);
         if (afterLocalUsersSave != null)
           afterLocalUsersSave.run();

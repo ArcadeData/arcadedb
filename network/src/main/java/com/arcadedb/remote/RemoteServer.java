@@ -299,7 +299,7 @@ public class RemoteServer extends RemoteHttpComponent {
       throw new IllegalArgumentException("Import mode is required");
 
     return controlPlaneRequest("POST", "server/security/import?mode=" + encodeQueryValue(mode) + "&includeRoot=" + includeRoot,
-        document, "import security", this::checkTransportCarriesSecurityDocument).getJSONObject("result");
+        document, "import security", this::checkTransportCarriesSecurityDocument, includeRoot).getJSONObject("result");
   }
 
   /**
