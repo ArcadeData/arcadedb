@@ -441,7 +441,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
           final JSONObject row = serializerImpl.serializeResult(database, UndeclaredLinkedRIDs.checked(database, qResult.next()),
               rowHeap.encodingBudget(database));
           if (refusesLinkedRIDs(database, row))
-            throw LinkedRecordsNotSupportedException.undeclared(LINKED_RIDS_HEADER);
+            throw UndeclaredLinkedRIDs.refusal();
           stream.writeRecord(row);
           rowHeap.close();
           ++returned;
@@ -471,7 +471,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
         final FacetResults facets = qResult != null ? qResult.getFacets() : null;
         facetsJson = facets != null ? facetsJson(database, facets, includeTypeHints) : null;
         if (facetsJson != null && refusesLinkedRIDs(database, facetsJson))
-          throw LinkedRecordsNotSupportedException.undeclared(LINKED_RIDS_HEADER);
+          throw UndeclaredLinkedRIDs.refusal();
       } catch (final RuntimeException e) {
         return streamFailed(exchange, database, stream, e, returned);
       }

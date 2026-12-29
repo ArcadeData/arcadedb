@@ -22,23 +22,29 @@ import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseLinkException;
+import com.arcadedb.exception.LinkedCommitIncompleteException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.RecordVetoedException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.EdgeLinkedList;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.Pair;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -50,6 +56,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.BiPredicate;
 import java.util.function.Supplier;
 import java.util.logging.Level;
@@ -149,6 +156,8 @@ public final class LinkedCommit {
   static final class State {
     // BY PATH, WITH THE INSTANCE: THE SAME DATABASE OPENED AGAIN HAS TO BE SETTLED AGAIN
     private final Map<String, Settled>       settled = new ConcurrentHashMap<>();
+    // THE NOTES THAT COULD NOT BE SETTLED AND WERE SAID TO THE LOG: THE LEADER OF A CLUSTER MEETS THEM AT EVERY PASS
+    private final Set<RID>                   waiting = ConcurrentHashMap.newKeySet();
     // THE NOTES OF COMPLETE COMMITS, FOR THE NEXT ONES TO DELETE
     private final ConcurrentLinkedQueue<RID> done    = new ConcurrentLinkedQueue<>();
     // IN A CLUSTER, THE LEADERSHIP THEY WERE WRITTEN IN: ANOTHER LEADER CAN DELETE THEM, AND GIVE THEIR RIDS TO OTHER NOTES
@@ -264,6 +273,27 @@ public final class LinkedCommit {
   public static void checkNotPendingType(final Database database, final String typeName) {
     if (PENDING_TYPE.equals(typeName) && DatabaseLinks.currentUser((DatabaseInternal) database) != null)
       throw new SecurityException("Type '" + PENDING_TYPE + "' is reserved: only the engine writes it, to complete the commits over linked databases");
+  }
+
+  /**
+   * As {@link #checkNotPendingType}, for a change that takes the type {@code typeName} away: a database that never had a link has no notes, so a
+   * type of that name is the user's, who has to be able to rename or drop it to create a link (see {@link #checkPendingTypeIsTheEngines}).
+   */
+  public static void checkNotPendingTypeInUse(final Database database, final String typeName) {
+    if (PENDING_TYPE.equals(typeName) && DatabaseLinks.hasLinks(database))
+      checkNotPendingType(database, typeName);
+  }
+
+  /** Refuses the first link of a database that has a type of the user with the name of the notes: its records would be read as notes. */
+  static void checkPendingTypeIsTheEngines(final DatabaseInternal database) {
+    final DocumentType type = database.getSchema().getTypeOrNull(PENDING_TYPE);
+    if (type == null)
+      return;
+    if (PENDING_TYPE.equals(type.getName()) && type.getClass() == LocalDocumentType.class && type.getSuperTypes().isEmpty()
+        && type.getPropertyNames().isEmpty() && (DatabaseLinks.hasLinks(database) || asEngine(database, () -> database.countType(PENDING_TYPE, false)) == 0L))
+      return;
+    throw new SchemaException("Database '" + database.getName() + "' cannot be linked because it has a type '" + type.getName() + "' that answers to the name '"
+        + PENDING_TYPE + "', reserved to the engine to complete the commits over linked databases. Rename or drop the type first");
   }
 
   static void createPendingType(final Database database) {
@@ -419,7 +449,7 @@ public final class LinkedCommit {
       } catch (final Error e) {
         if (error == null)
           error = e;
-        else
+        else if (error != e)
           error.addSuppressed(e);
       }
     if (error != null)
@@ -485,14 +515,22 @@ public final class LinkedCommit {
           unsettle(database, changes.keySet());
       }
 
-      boolean complete = true;
-      for (final Map.Entry<DatabaseInternal, TransactionContext> other : others.entrySet())
-        if (!commitOther(database, other.getKey(), other.getValue(), prepared.remove(other.getKey()), replicated, users.get(other.getKey()), owed))
-          complete = false;
-      if (complete)
+      LinkedCommitIncompleteException incomplete = null;
+      for (final Map.Entry<DatabaseInternal, TransactionContext> other : others.entrySet()) {
+        final RuntimeException missed = commitOther(database, other.getKey(), other.getValue(), prepared.remove(other.getKey()), replicated,
+            users.get(other.getKey()), owed);
+        if (missed != null) {
+          if (incomplete == null)
+            incomplete = incomplete(database, other.getKey(), replicated);
+          incomplete.addSuppressed(missed);
+        }
+      }
+      if (incomplete == null)
         state.completed(term, notes);
       if (failure != null)
         throw failure;
+      if (incomplete != null)
+        throw incomplete;
       return replicated ? null : ((TransactionContext.TransactionPhase1) own).result;
 
     } finally {
@@ -559,7 +597,16 @@ public final class LinkedCommit {
     return replicated ? replicationOf(database).prepare() : tx.commit1stPhase(true);
   }
 
-  private static boolean commitOther(final DatabaseInternal database, final DatabaseInternal other, final TransactionContext tx,
+  /** The outcome of a commit that is done, for which an ordinary error would make the caller write its edges again. */
+  private static LinkedCommitIncompleteException incomplete(final DatabaseInternal database, final DatabaseInternal other,
+      final boolean replicated) {
+    return new LinkedCommitIncompleteException("The transaction is committed in database '" + database.getName()
+        + "', but its changes to the edges of the linked database '" + other.getName() + "' failed: they are completed "
+        + (replicated ? "by the leader in a moment" : "when the link is used again") + ". Do not retry the transaction, it would be applied twice");
+  }
+
+  /** @return why {@code other} misses its part of the transaction, null when it has it */
+  private static RuntimeException commitOther(final DatabaseInternal database, final DatabaseInternal other, final TransactionContext tx,
       final Object prepared, final boolean replicated, final TriggerUser user, final List<Runnable> owed) {
     boolean done = false;
     try {
@@ -575,13 +622,12 @@ public final class LinkedCommit {
             failure, other.getName());
       ((LocalDatabase) other.getEmbedded()).incrementStatsWriteTx();
       done = true;
-      return true;
+      return null;
     } catch (final RuntimeException e) {
-      // THE TRANSACTION IS COMMITTED: AN ERROR WOULD MAKE THE CALLER RUN IT AGAIN
       LogManager.instance().log(LinkedCommit.class, Level.SEVERE,
           "The transaction is committed in database '%s', but its changes to the edges of the linked database '%s' failed: they are completed when "
               + "%s", e, database.getName(), other.getName(), replicated ? "by the leader in a moment" : "when the link is used again");
-      return false;
+      return e;
     } finally {
       if (!done)
         unsettle(database, List.of(other));
@@ -803,6 +849,11 @@ public final class LinkedCommit {
   // SETTLING
   // ------------------------------------------------------------------------------------------------------------------------------
 
+  /** To be called when {@code database} gets a link to {@code other}: the notes that waited for one can be settled at the next use. */
+  static void linked(final DatabaseInternal database, final DatabaseInternal other) {
+    unsettle(database, List.of(other));
+  }
+
   private static void unsettle(final DatabaseInternal database, final Collection<DatabaseInternal> others) {
     for (final DatabaseInternal other : others) {
       stateOf(database).settled.remove(other.getDatabasePath());
@@ -898,8 +949,8 @@ public final class LinkedCommit {
   }
 
   private static void settleNotes(final DatabaseInternal database, final DatabaseInternal other) {
-    final List<RID> notesHere = new ArrayList<>();
-    final List<RID> notesThere = new ArrayList<>();
+    final Map<RID, List<CrossEdge>> notesHere = new LinkedHashMap<>();
+    final Map<RID, List<CrossEdge>> notesThere = new LinkedHashMap<>();
     final List<Noted> noted = new ArrayList<>();
     readNotes(database, other, notesHere, noted);
     readNotes(other, database, notesThere, noted);
@@ -914,9 +965,11 @@ public final class LinkedCommit {
     for (final Noted note : noted)
       edges.put(note.edge(), note.fromHolder());
     HiddenRecordException hidden = null;
+    final Set<CrossEdge> unsettled = new HashSet<>();
     for (final Map.Entry<CrossEdge, Boolean> entry : edges.entrySet())
       try {
-        settleEdge(entry.getKey(), entry.getValue());
+        if (!settleEdge(entry.getKey(), entry.getValue()))
+          unsettled.add(entry.getKey());
       } catch (final HiddenRecordException e) {
         // IT KEEPS NONE OF THE OTHERS FROM BEING SETTLED
         hidden = e;
@@ -926,17 +979,22 @@ public final class LinkedCommit {
       throw hidden;
 
     // LAST: INTERRUPTED HERE, THE NEXT TIME STARTS OVER
-    deleteNotes(database, notesHere);
-    deleteNotes(other, notesThere);
+    deleteNotes(database, other, notesHere, unsettled);
+    deleteNotes(other, database, notesThere, unsettled);
     LogManager.instance().log(LinkedCommit.class, Level.FINE, "Checked %d edge(s) between the linked databases '%s' and '%s'", null, edges.size(),
         database.getName(), other.getName());
   }
 
-  private static void settleEdge(final CrossEdge noted, final boolean fromHolder) {
+  /**
+   * @return false when the edge is left as it is, because the other database is not the one the note is about, as far as can be told: it has no
+   * link back, or not the vertex the edge ends in. A copy older than the vertex looks the same as one where the vertex was deleted, and only
+   * the second would allow to delete the edge: CHECK DATABASE FIX does, when it is asked to
+   */
+  private static boolean settleEdge(final CrossEdge noted, final boolean fromHolder) {
     final int linkToOther = DatabaseLinks.linkEverTo(noted.holder(), noted.other().getName());
     final int linkToHolder = DatabaseLinks.linkEverTo(noted.other(), noted.holder().getName());
     if (linkToOther == 0 || linkToHolder == 0)
-      return;
+      return false;
     final RID destination = linked(noted.holder(), linkToOther, noted.vertex());
     final RID pointer = linked(noted.other(), linkToHolder, noted.edge());
 
@@ -958,14 +1016,16 @@ public final class LinkedCommit {
           return null;
         });
     } else if (!Boolean.TRUE.equals(present)) {
-      // THE VERTEX WAS DELETED: BY THE COMMIT THAT WAS INTERRUPTED, OR BY ANOTHER ONE BEFORE THE POINTER GOT TO IT
-      if (!fromHolder || present == null || !inTransaction(noted.other(),
-          () -> addPointer(noted.other(), noted.vertex(), pointer, linked(noted.other(), linkToHolder, source))))
-        inTransaction(noted.holder(), () -> {
-          deleteEdge(noted.holder(), noted.edge(), destination);
-          return null;
-        });
+      if (fromHolder)
+        return present != null && inTransaction(noted.other(),
+            () -> addPointer(noted.other(), noted.vertex(), pointer, linked(noted.other(), linkToHolder, source)));
+      // THE NOTE IS OF THE COMMIT THAT DELETED THE VERTEX
+      inTransaction(noted.holder(), () -> {
+        deleteEdge(noted.holder(), noted.edge(), destination);
+        return null;
+      });
     }
+    return true;
   }
 
   // ------------------------------------------------------------------------------------------------------------------------------
@@ -1054,21 +1114,26 @@ public final class LinkedCommit {
    * is not there, and an edge into a vertex that does not exist is deleted. No commit over linked databases runs meanwhile. To be called with
    * no transaction of these databases open, and no lock of theirs held.
    *
+   * @param beforeWriting gets the database the repair is about to write in, and refuses it with an exception. Called under the lock, with what is
+   *                      missing by then, which can be something else than what the caller found
+   *
    * @return false when this node cannot do it now
    */
-  public static boolean repair(final CrossEdge edge) {
+  public static boolean repair(final CrossEdge edge, final Consumer<DatabaseInternal> beforeWriting) {
     if (COMMITS.getReadHoldCount() > 0 || edge.holder.getMode() != ComponentFile.MODE.READ_WRITE || edge.other.getMode() != ComponentFile.MODE.READ_WRITE)
       return false;
     if (served(edge.holder).isReplicated())
       // AS settleInterrupted DOES
-      return served(edge.holder).getLeadershipTerm() >= 0 && repairLocked(edge);
-    return underReadLocks(new ArrayList<>(List.of(edge.holder, edge.other)), () -> repairLocked(edge));
+      return served(edge.holder).getLeadershipTerm() >= 0 && repairLocked(edge, beforeWriting);
+    return underReadLocks(new ArrayList<>(List.of(edge.holder, edge.other)), () -> repairLocked(edge, beforeWriting));
   }
 
-  private static boolean repairLocked(final CrossEdge edge) {
+  private static boolean repairLocked(final CrossEdge edge, final Consumer<DatabaseInternal> beforeWriting) {
     COMMITS.writeLock().lock();
     try {
       final BrokenSide broken = brokenSideOf(edge);
+      if (broken != null)
+        beforeWriting.accept(broken == BrokenSide.DESTINATION ? edge.holder : edge.other);
       if (broken == BrokenSide.DESTINATION)
         inTransaction(edge.holder, () -> {
           deleteEdge(edge.holder, edge.edge, destinationOf(edge));
@@ -1090,7 +1155,8 @@ public final class LinkedCommit {
     return linked(edge.other, DatabaseLinks.linkEverTo(edge.other, edge.holder.getName()), edge.edge);
   }
 
-  private static void readNotes(final DatabaseInternal database, final DatabaseInternal other, final List<RID> notes, final List<Noted> noted) {
+  private static void readNotes(final DatabaseInternal database, final DatabaseInternal other, final Map<RID, List<CrossEdge>> notes,
+      final List<Noted> noted) {
     if (!database.getSchema().existsType(PENDING_TYPE))
       return;
     inTransaction(database, () -> {
@@ -1098,23 +1164,41 @@ public final class LinkedCommit {
         final Document note = it.next().asDocument();
         if (!other.getName().equals(note.getString(DATABASE)))
           continue;
-        notes.add(note.getIdentity());
+        final List<CrossEdge> edges = new ArrayList<>();
+        notes.put(note.getIdentity(), edges);
         for (final String change : note.getString(CHANGES).split(" ")) {
           final boolean fromHolder = change.charAt(0) == '>';
           final String[] rids = change.substring(1).split(">");
-          noted.add(new Noted(note.getLong(TIME), fromHolder,
-              new CrossEdge(fromHolder ? database : other, fromHolder ? other : database, parse(rids[0]), parse(rids[1]), true)));
+          final CrossEdge edge = new CrossEdge(fromHolder ? database : other, fromHolder ? other : database, parse(rids[0]), parse(rids[1]), true);
+          edges.add(edge);
+          noted.add(new Noted(note.getLong(TIME), fromHolder, edge));
         }
       }
       return null;
     });
   }
 
-  private static void deleteNotes(final DatabaseInternal database, final List<RID> notes) {
+  /** Deletes the notes of {@code database} whose edges are all settled. The others wait for the database they are about. */
+  private static void deleteNotes(final DatabaseInternal database, final DatabaseInternal other, final Map<RID, List<CrossEdge>> edgesOfNotes,
+      final Set<CrossEdge> unsettled) {
+    final State state = stateOf(database);
+    final List<RID> notes = new ArrayList<>(edgesOfNotes.size());
+    int waiting = 0;
+    for (final Map.Entry<RID, List<CrossEdge>> note : edgesOfNotes.entrySet())
+      if (Collections.disjoint(unsettled, note.getValue()))
+        notes.add(note.getKey());
+      else if (state.waiting.add(note.getKey()))
+        ++waiting;
+    if (waiting > 0)
+      LogManager.instance().log(LinkedCommit.class, Level.WARNING,
+          "%d commit(s) over the linked databases '%s' and '%s' cannot be completed: '%s' has no link back, or not the vertices of their edges, as when "
+              + "it is another copy of the database. They are completed when the right one is open. If this one is, run CHECK DATABASE FIX on '%s'", null,
+          waiting, database.getName(), other.getName(), other.getName(), database.getName());
     if (notes.isEmpty())
       return;
     // FIRST: A FREED RID IS GIVEN TO ANOTHER NOTE, AND A DELETE THAT FAILS CAN BE COMMITTED ALL THE SAME
-    stateOf(database).done.removeAll(notes);
+    state.done.removeAll(notes);
+    notes.forEach(state.waiting::remove);
     inTransaction(database, () -> {
       for (final RID note : notes)
         deleteNote(database, note);

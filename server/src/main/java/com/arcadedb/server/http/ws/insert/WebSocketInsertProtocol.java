@@ -35,6 +35,7 @@ import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ErrorConcealment;
+import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.server.http.ws.WebSocketEventBus;
 import com.arcadedb.server.http.ws.WebSocketFrameSender;
 import com.arcadedb.server.security.ServerSecurityException;
@@ -384,9 +385,7 @@ public class WebSocketInsertProtocol {
       if (notTheLeader)
         label = "Not the leader";
       else if (committed != null)
-        label = committed.getClass() == TransactionCommittedRemotelyException.class ?
-            "Transaction committed cluster-wide but the local apply failed - do not retry" :
-            "Transaction committed cluster-wide - do not retry";
+        label = AbstractServerHttpHandler.committedLabel(committed);
       else
         label = retryable != null ? "Retry later" : "Internal error";
       final JSONObject answer = error(label,

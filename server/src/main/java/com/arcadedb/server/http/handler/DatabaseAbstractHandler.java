@@ -26,7 +26,6 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.DatabaseIsClosedException;
-import com.arcadedb.exception.LinkedRecordsNotSupportedException;
 import com.arcadedb.exception.DatabaseIsReopeningException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.TransactionException;
@@ -155,13 +154,13 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
     if (database == null || "true".equalsIgnoreCase(declared))
       return execute(exchange, user, database, payload);
     if (UndeclaredLinkedRIDs.REFUSE_TYPED.equals(declared))
-      return UndeclaredLinkedRIDs.callTyped(() -> execute(exchange, user, database, payload));
+      return UndeclaredLinkedRIDs.callTyped(database, () -> execute(exchange, user, database, payload));
 
     // WHETHER THE DATABASE HAS LINKS OR NOT: THE COMMAND CAN CREATE THE FIRST ONE, AND A REPLICA MAY NOT HAVE APPLIED IT YET
-    return UndeclaredLinkedRIDs.call(() -> {
+    return UndeclaredLinkedRIDs.call(database, () -> {
       final ExecutionResponse response = execute(exchange, user, database, payload);
       if (response != null && response.getResponse() != null && refusesLinkedRIDs(database, response.getResponse()))
-        throw LinkedRecordsNotSupportedException.undeclared(LINKED_RIDS_HEADER);
+        throw UndeclaredLinkedRIDs.refusal();
       return response;
     });
   }

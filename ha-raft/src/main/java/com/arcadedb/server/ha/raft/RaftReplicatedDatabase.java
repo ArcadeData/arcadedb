@@ -70,6 +70,7 @@ import com.arcadedb.exception.DeletedEntityException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ExternalResourceException;
 import com.arcadedb.exception.LeaderNotAvailableException;
+import com.arcadedb.exception.LinkedCommitIncompleteException;
 import com.arcadedb.exception.LockTimeoutException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryNotIdempotentException;
@@ -536,6 +537,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       // write to the leader - without this entry the 409 body would collapse to a generic
       // TransactionException on the follower and the client would lose the do-not-retry signal.
       Map.entry(TransactionCommittedRemotelyException.class.getName(), TransactionCommittedRemotelyException::new),
+      // #16109: the same contract, for a commit the leader is completing in a linked database
+      Map.entry(LinkedCommitIncompleteException.class.getName(), LinkedCommitIncompleteException::new),
       Map.entry(CommandExecutionException.class.getName(), CommandExecutionException::new),
       Map.entry(CommandParsingException.class.getName(), CommandParsingException::new),
       Map.entry(CommandSQLParsingException.class.getName(), CommandSQLParsingException::new),
@@ -913,7 +916,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       try {
         runDeferredCallbacks(context, tx);
       } catch (final Throwable fromCallbacks) {
-        failure.addSuppressed(fromCallbacks);
+        if (fromCallbacks != failure)
+          failure.addSuppressed(fromCallbacks);
       }
       throw failure;
     }

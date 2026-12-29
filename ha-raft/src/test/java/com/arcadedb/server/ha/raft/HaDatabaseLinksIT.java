@@ -26,6 +26,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.LinkedCommitIncompleteException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphBatch;
@@ -302,7 +303,7 @@ class HaDatabaseLinksIT extends BaseRaftHATest {
   @Test
   void aConflictOnTheSecondEntryIsCompletedByTheLeader() {
     refuseTheEntryOf(PRODUCTS);
-    connectOnce();
+    assertThatThrownBy(this::connectOnce).isInstanceOf(LinkedCommitIncompleteException.class);
     assertThat(refused.get()).isEqualTo(1);
     awaitEdges(1);
   }
@@ -445,7 +446,7 @@ class HaDatabaseLinksIT extends BaseRaftHATest {
   private static void ignoringARetry(final Runnable commit) {
     try {
       commit.run();
-    } catch (final NeedRetryException e) {
+    } catch (final NeedRetryException | LinkedCommitIncompleteException e) {
       // THE FIRST ENTRY IS COMMITTED OR NOT: THE TWO SIDES AGREE EITHER WAY
     }
   }
