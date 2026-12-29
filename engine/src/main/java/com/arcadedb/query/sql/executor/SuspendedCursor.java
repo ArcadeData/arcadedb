@@ -145,7 +145,7 @@ public abstract class SuspendedCursor {
       final Thread current = Thread.currentThread();
       final List<Candidate> candidates = new ArrayList<>();
       for (final SuspendedCursor cursor : SUSPENDED) {
-        final long reserved = cursor.connection == current ? 0L : cursor.getReservedBytes();
+        final long reserved = current.equals(cursor.connection) ? 0L : cursor.getReservedBytes();
         if (reserved > 0) {
           candidates.add(new Candidate(cursor, cursor.suspendedAtNanos));
           reclaimable += reserved;

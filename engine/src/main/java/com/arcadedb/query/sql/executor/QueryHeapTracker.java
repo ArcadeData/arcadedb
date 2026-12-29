@@ -120,6 +120,7 @@ public final class QueryHeapTracker {
     if (bytes <= 0)
       return;
     long missing;
+    // TRIED AGAIN ONLY WHEN THERE WAS ROOM A MOMENT AGO: ANOTHER QUERY MAY HAVE TAKEN IT, AND EVERY CURSOR CLOSED IS ONE LESS TO CLOSE
     while ((missing = tryCharge(bytes)) > 0) {
       final long limit = QueryHeapBudget.getLimitBytes();
       final long reserved = reservation.bytes;
