@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
 import com.arcadedb.query.opencypher.paths.BothPaths;
 import com.arcadedb.query.opencypher.paths.LegacySteps;
@@ -36,8 +37,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
@@ -158,6 +161,29 @@ class CypherMatchAroundCallTest extends TestHelper {
       "MATCH (a:A) CALL (a) { RETURN 1 AS x } RETURN a UNION MATCH (a:B) CALL (a) { RETURN 1 AS x } RETURN a" })
   void aSubquery(final String query) {
     assertPlannedAlike(query);
+  }
+
+  /** The columns of a procedure called without a YIELD are on the row a RETURN * hands out, so the MATCH after it reads them. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "CALL { MATCH (a:A {id: 0}) %s RETURN * } MATCH (node:B) RETURN node",
+      "CALL { MATCH (a:A {id: 0}) %s RETURN * } MATCH (node)-[:S]->(c) RETURN node, c",
+      "CALL { MATCH (a:A {id: 0}) %s WITH * RETURN * } MATCH (node:B) RETURN node",
+      "CALL { CALL { MATCH (a:A {id: 0}) %s RETURN * } RETURN * } MATCH (node:B) RETURN node",
+      "CALL { MATCH (a:A {id: 0}) %s RETURN * UNION MATCH (a:A {id: 1}) %1$s RETURN * } MATCH (node:B) RETURN node" })
+  void aSubqueryReturningTheColumnsOfAProcedureWithoutAYield(final String query) {
+    final String statement = query.formatted("CALL path.subgraphNodes(a, {relationshipFilter: 'R>', minLevel: 1, maxLevel: 1})");
+    assertPlannedAlike(statement);
+    final Set<Object> reached = new HashSet<>();
+    try (final ResultSet rows = database.query("opencypher", "MATCH (a:A)-[:R]->(b) WHERE a.id IN [0, 1] RETURN b.id AS id")) {
+      while (rows.hasNext())
+        reached.add(rows.next().getProperty("id"));
+    }
+    try (final ResultSet rows = database.query("opencypher", statement)) {
+      assertThat(rows.hasNext()).as(statement).isTrue();
+      while (rows.hasNext())
+        assertThat(rows.next().<Vertex>getProperty("node").get("id")).as(statement).isIn(reached);
+    }
   }
 
   @ParameterizedTest

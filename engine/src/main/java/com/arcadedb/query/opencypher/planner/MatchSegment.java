@@ -418,7 +418,7 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
       final ReturnClause returnClause = body.getReturnClause();
       if (returnClause == null)
         return true;
-      final List<String> returned = ReturnScope.returnedColumns(body, returnClause);
+      final List<String> returned = ReturnScope.namesOnTheRows(body, returnClause);
       if (returned != null) {
         scope.addAll(returned);
         return true;
