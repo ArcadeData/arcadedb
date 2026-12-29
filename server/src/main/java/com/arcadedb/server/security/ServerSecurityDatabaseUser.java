@@ -155,6 +155,11 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
     return principal != null && principal.canAccessToDatabase(database.getName()) ? principal.getDatabaseUser(database) : null;
   }
 
+  @Override
+  public boolean canAccessDatabase(final String databaseName) {
+    return principal != null && principal.canAccessToDatabase(databaseName);
+  }
+
   public String getDatabaseName() {
     return databaseName;
   }

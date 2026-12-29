@@ -325,6 +325,11 @@ public final class CreatorScope implements AutoCloseable {
     }
 
     @Override
+    public boolean canAccessDatabase(final String databaseName) {
+      return user.canAccessDatabase(databaseName);
+    }
+
+    @Override
     public String getName() {
       return user.getName();
     }

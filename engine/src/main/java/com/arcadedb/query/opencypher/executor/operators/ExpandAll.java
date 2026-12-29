@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.executor.operators;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
@@ -27,6 +28,7 @@ import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.opencypher.InternalVariables;
+import com.arcadedb.query.opencypher.LinkedPatterns;
 import com.arcadedb.query.opencypher.TargetLabels;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.executor.SelfLoops;
@@ -251,6 +253,8 @@ public class ExpandAll extends AbstractPhysicalOperator {
 
             final Vertex targetVertex;
             try {
+              if (!LinkedPatterns.canReach(context.getDatabase(), edge, currentSourceVertex, direction.toArcadeDirection(), targetLabels))
+                continue;
               targetVertex = getTargetVertex(edge, currentSourceVertex, reached);
             } catch (final RecordNotFoundException e) {
               // Ghost edge: a dangling segment pointer to a missing edge/target record (e.g. left by an
@@ -349,7 +353,9 @@ public class ExpandAll extends AbstractPhysicalOperator {
             continue; // OPTIONAL MATCH leaves the source unbound
           }
 
-          final Iterator<Vertex> neighbors = incomingLookup ?
+          final Iterator<Vertex> neighbors = targetLabels != null && DatabaseLinks.hasLinks(context.getDatabase()) ?
+              LinkedPatterns.neighbours(context, sourceVertex, direction.toArcadeDirection(), edgeTypes, targetLabels.alternatives(), true) :
+              incomingLookup ?
               IncomingEdgeLookup.getVertices(context, sourceVertex, direction.toArcadeDirection(), edgeTypes) :
               sourceVertex.getVertices(direction.toArcadeDirection(), edgeTypes).iterator();
           vertexIterator = direction == Direction.BOTH ?

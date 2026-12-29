@@ -381,6 +381,169 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
     }
   }
 
+  /** What a query answers from the type of a linked record, without loading it, asks for the grants the load would. */
+  @Test
+  void theTypeOfALinkedRecordIsReadWithTheCallerGrantsThere() throws Exception {
+    final Database source = getServerDatabase(0, getDatabaseName());
+    final Database target = getServer(0).createDatabase(TARGET, ComponentFile.MODE.READ_WRITE);
+    final ServerSecurity security = getServer(0).getSecurity();
+    try {
+      target.getSchema().createVertexType("Bike");
+      target.getSchema().createVertexType("SecretBike");
+      target.getSchema().createEdgeType("SoldBy");
+      source.getSchema().createVertexType("LinkedOrder");
+      source.getSchema().createVertexType("LinkedShop");
+      source.getSchema().createEdgeType("Holds");
+      source.getSchema().createEdgeType("LocalHolds");
+      source.getSchema().createVertexType("LinkedOwner");
+      source.getSchema().createEdgeType("Owns");
+      // A NAME THE TWO DATABASES HAVE
+      target.getSchema().createEdgeType("Shares");
+      source.getSchema().createEdgeType("Shares");
+      DatabaseLinks.create(source, TARGET);
+
+      final RID[] records = new RID[4];
+      target.transaction(() -> {
+        records[0] = target.newVertex("Bike").set("name", "bike").save().getIdentity();
+        records[1] = target.newVertex("SecretBike").set("name", "prototype").save().getIdentity();
+      });
+      source.transaction(() -> {
+        final MutableVertex order = source.newVertex("LinkedOrder").set("name", "order").save();
+        records[2] = order.getIdentity();
+        order.newEdge("Holds", DatabaseLinks.newRID(source, TARGET, records[0]));
+        order.newEdge("Holds", DatabaseLinks.newRID(source, TARGET, records[1]));
+        order.newEdge("LocalHolds", source.newVertex("LinkedShop").save());
+        // HOLDS NO SecretBike
+        final MutableVertex plain = source.newVertex("LinkedOrder").set("name", "plain").save();
+        plain.newEdge("Holds", DatabaseLinks.newRID(source, TARGET, records[0]));
+        for (final MutableVertex owned : new MutableVertex[] { order, plain }) {
+          final MutableVertex owner = source.newVertex("LinkedOwner").set("name", owned.getString("name")).save();
+          owner.newEdge("Owns", owned);
+          owner.newEdge("Holds", owned);
+          owner.newEdge("Shares", owned);
+        }
+      });
+      target.transaction(() -> {
+        final MutableVertex prototype = target.lookupByRID(records[1], true).asVertex().modify();
+        final RID order = DatabaseLinks.newRID(target, getDatabaseName(), records[2]);
+        records[3] = prototype.newEdge("SoldBy", order).getIdentity();
+        prototype.newEdge("Shares", order);
+      });
+
+      final JSONObject read = new JSONObject().put("access", new JSONArray().put("readRecord"));
+      final JSONObject none = new JSONObject().put("access", new JSONArray());
+      security.saveGroup(TARGET, GROUP, new JSONObject().put("access", new JSONArray())
+          .put("types", new JSONObject().put("*", read).put("SecretBike", none).put("SoldBy", none).put("Shares", none)));
+      security.refreshAllDatabasePermissions();
+      createUser("linkboth", new JSONObject().put(getDatabaseName(), new JSONArray().put("admin")).put(TARGET, new JSONArray().put(GROUP)));
+      createUser("linksource", new JSONObject().put(getDatabaseName(), new JSONArray().put("admin")));
+
+      final String secret = DatabaseLinks.newRID(source, TARGET, records[1]).toString();
+      final String sold = DatabaseLinks.newRID(source, TARGET, records[3]).toString();
+      final String[] patterns = {
+          "MATCH (o:LinkedOrder {name: '%s'}) RETURN COUNT { (o)-[:Holds]->(:%s) } AS c",
+          "MATCH (o:LinkedOrder {name: '%s'}) WHERE EXISTS { (o)-[:Holds]->(:%s) } RETURN count(o) AS c",
+          "MATCH (o:LinkedOrder {name: '%s'}) WHERE (o)-[:Holds]->(:%s) RETURN count(o) AS c",
+          "MATCH (o:LinkedOrder {name: '%s'}) RETURN size([(o)-[:Holds]->(:%s) | o]) AS c",
+          "MATCH (o:LinkedOrder {name: '%s'}) RETURN size([(o)-[:Holds]->(b:%s) WHERE b.name <> '' | b.name]) AS c",
+          "MATCH (o:LinkedOrder {name: '%s'})-[:Holds]->(b:%s) RETURN count(b) AS c",
+          "MATCH (o:LinkedOrder {name: '%s'})-[:Holds]->(b:%s) WITH b RETURN count(b.name) AS c",
+          "MATCH (o:LinkedOrder {name: '%s'})-[h:Holds]->(b:%s) WITH h, b RETURN count(h) AS c",
+          "MATCH (o:LinkedOrder {name: '%s'})-[:Holds]->(b:%s) RETURN count(DISTINCT b) AS c",
+          "MATCH (o:LinkedOrder {name: '%s'}) MATCH (b:%s)<-[h:Holds]-(o) WITH h, b RETURN count(b) AS c",
+          "MATCH (o:LinkedOrder {name: '%s'}) OPTIONAL MATCH (o)-[:Holds]->(b:%s) RETURN count(b) AS c",
+          "MATCH (o:LinkedOrder {name: '%1$s'})-[h:Holds]->(:%2$s) WITH o, h MATCH (o)-[h]->(b:%2$s) RETURN count(b) AS c",
+          "MATCH (o:LinkedOrder {name: '%s'}) CALL { WITH o MATCH (o)-[:Holds]->(b:%s) RETURN b } RETURN count(b) AS c",
+          // THE DISTINCT ENDS OF A CHAIN, BY VERTICES AND BY EDGES
+          "MATCH (o:LinkedOwner {name: '%s'})-[:Owns]->()-[:Holds]->(b:%s) RETURN count(DISTINCT b) AS c",
+          "MATCH (o:LinkedOwner {name: '%s'})-[:Holds]->()-[:Holds]->(b:%s) RETURN count(DISTINCT b) AS c" };
+      for (final String pattern : patterns) {
+        for (final String order : new String[] { "order", "plain" }) {
+          final String denied = pattern.formatted(order, "SecretBike");
+          for (final String user : new String[] { "linkboth", "linksource" })
+            assertThat(query(user, PASSWORD, "cypher", denied)).as(user + ": " + denied).startsWith("403");
+          // THE LABEL THE CALLER MAY READ IS ANSWERED, NEXT TO A RECORD IT MAY NOT
+          final String allowed = pattern.formatted(order, "Bike");
+          assertThat(query("linkboth", PASSWORD, "cypher", allowed)).as(allowed).startsWith("200").contains("\"c\":1");
+          assertThat(query("linksource", PASSWORD, "cypher", allowed)).as(allowed).startsWith("403");
+        }
+        assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, "cypher", pattern.formatted("order", "SecretBike"))).startsWith("200")
+            .contains("\"c\":1");
+        assertThat(query("linkboth", PASSWORD, "cypher", pattern.formatted("order", "SecretBike"))).as("with the plan of root")
+            .startsWith("403");
+      }
+      for (final String user : new String[] { "linkboth", "linksource" })
+        assertThat(query(user, PASSWORD, "cypher", "MATCH (o:LinkedOrder) WHERE (o)<-[:SoldBy]-(:SecretBike) RETURN o.name AS name")).as(
+            user).doesNotContain("\"order\"");
+
+      // A TYPE ONLY THE LINKED DATABASE HAS IS REFUSED BY ITS NAME, WHATEVER THE GRAPH HOLDS
+      for (final String order : new String[] { "order", "plain" }) {
+        final String anchor = "MATCH (o:LinkedOrder {name: '" + order + "'}) ";
+        final int incoming = order.equals("order") ? 1 : 0;
+        for (final String pattern : new String[] { "RETURN COUNT { (o)<-[:SoldBy]-() } AS c", "RETURN COUNT { (o)-[:SoldBy]-() } AS c",
+            "WHERE EXISTS { (o)<-[:SoldBy]-() } RETURN count(o) AS c", "WHERE (o)<-[:SoldBy]-() RETURN count(o) AS c",
+            "RETURN size([(o)<-[:SoldBy]-() | o]) AS c", "MATCH (o)<-[:SoldBy]-() RETURN count(*) AS c" }) {
+          assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, "cypher", anchor + pattern)).as(anchor + pattern).startsWith("200")
+              .contains("\"c\":" + incoming);
+          assertThat(query("linkboth", PASSWORD, "cypher", anchor + pattern)).as(anchor + pattern).startsWith("403");
+          // THE EDGES OF A DATABASE THE CALLER MAY NOT ACCESS ARE NOT THERE
+          assertThat(query("linksource", PASSWORD, "cypher", anchor + pattern)).as(anchor + pattern).startsWith("200").contains("\"c\":0");
+        }
+        for (final String pattern : new String[] { "WHERE NOT EXISTS { (o)<-[:SoldBy]-() } RETURN count(o) AS c",
+            "WHERE NOT EXISTS { (o)-[:Holds]->(:SecretBike) } RETURN count(o) AS c",
+            "WHERE NOT (o)-[:Holds]->(:SecretBike) RETURN count(o) AS c", "MATCH (o)-[:Holds]->(b:!SecretBike) RETURN count(b) AS c",
+            "MATCH (o)-[:Holds]->(b:Bike&!SecretBike) RETURN count(b) AS c", "UNWIND ['" + DatabaseLinks.newRID(source, TARGET, records[0])
+            + "'] AS rid MATCH (n:SecretBike) WHERE id(n) = rid RETURN count(n) AS c" })
+          assertThat(query("linkboth", PASSWORD, "cypher", anchor + pattern)).as(anchor + pattern).startsWith("403");
+
+        // A NAME THE TWO DATABASES HAVE IS REFUSED ONLY WHEN THE RECORDS OF THE LINKED ONE ARE MET
+        for (final String pattern : new String[] { "RETURN COUNT { (o)<-[:Shares]-() } AS c",
+            "WHERE EXISTS { (o)<-[:Shares]-() } RETURN count(o) AS c" }) {
+          assertThat(query("linkboth", PASSWORD, "cypher", anchor + pattern)).as(anchor + pattern).startsWith(incoming == 1 ? "403" : "200");
+          assertThat(query("linksource", PASSWORD, "cypher", anchor + pattern)).as(anchor + pattern).startsWith("200").contains("\"c\":1");
+        }
+        assertThat(query("linkboth", PASSWORD, "cypher",
+            "MATCH (o:LinkedOwner {name: '" + order + "'}) RETURN COUNT { (o)-[:Shares]->() } AS c")).startsWith("200").contains("\"c\":1");
+      }
+
+      // A WALK OF ANY LENGTH LOADS WHAT IT GOES THROUGH, AND ASKS FOR THE LABEL OF ITS END EVEN WHEN NOTHING CARRIES IT
+      for (final String order : new String[] { "order", "plain" })
+        assertThat(query("linkboth", PASSWORD, "cypher",
+            "MATCH (o:LinkedOrder {name: '" + order + "'})-[:Holds*1..2]->(b:SecretBike) RETURN count(b) AS c")).as(order).startsWith("403");
+
+      // A LINKED ID NEEDS ACCESS TO ITS DATABASE, WHATEVER THE LABEL
+      for (final String label : new String[] { "SecretBike", "Bike", "NoSuchType" })
+        assertThat(query("linksource", PASSWORD, "cypher", "MATCH (n:" + label + ") WHERE id(n) = '" + secret + "' RETURN n")).as(label)
+            .startsWith("403").doesNotContain("Bike");
+      for (final String type : new String[] { "SoldBy", "NoSuchType" })
+        assertThat(query("linksource", PASSWORD, "cypher", "MATCH ()-[r:" + type + "]->() WHERE id(r) = '" + sold + "' RETURN r")).as(type)
+            .doesNotContain("SoldBy").doesNotContain(sold);
+      // A LABEL THAT CANNOT BE READ IS REFUSED WHATEVER RECORD THE ID NAMES
+      for (final int record : new int[] { 0, 1 })
+        assertThat(query("linkboth", PASSWORD, "cypher",
+            "MATCH (n:SecretBike) WHERE id(n) = '" + DatabaseLinks.newRID(source, TARGET, records[record]) + "' RETURN n")).startsWith("403");
+      assertThat(query("linkboth", PASSWORD, "cypher", "MATCH (n:Bike) WHERE id(n) = '" + DatabaseLinks.newRID(source, TARGET, records[0])
+          + "' RETURN n")).startsWith("200").contains("bike");
+      // WHAT IS ALL IN THIS DATABASE NEEDS NO GRANT IN THE OTHER
+      assertThat(query("linksource", PASSWORD, "cypher",
+          "MATCH (o:LinkedOrder {name: 'order'}) RETURN COUNT { (o)-[:LocalHolds]->(:LinkedShop) } AS c")).startsWith("200").contains("\"c\":1");
+
+      // A LINK IS LISTED TO WHO MAY ACCESS ITS DATABASE, OPEN OR CLOSED
+      final String list = "SELECT id, database FROM schema:databaseLinks";
+      ((ServerDatabase) target).getEmbedded().close();
+      assertThat(query("linksource", PASSWORD, list)).startsWith("200").doesNotContain(TARGET);
+      assertThat(query("linkboth", PASSWORD, list)).startsWith("200").contains(TARGET);
+      assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, list)).startsWith("200").contains(TARGET);
+    } finally {
+      for (final String user : new String[] { "linkboth", "linksource" })
+        if (security.existsUser(user))
+          security.dropUser(user);
+      final Database reopened = getServer(0).getDatabaseForOperator(TARGET);
+      ((ServerDatabase) reopened).getEmbedded().drop();
+      getServer(0).removeDatabase(TARGET);
+    }
+  }
+
   private static String withoutRequestId(final String answer) {
     return answer.replaceAll("\"requestId\":\"[^\"]*\"", "");
   }

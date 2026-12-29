@@ -680,6 +680,9 @@ public class PatternComprehensionExpression implements Expression {
 
       final Vertex targetVertex;
       try {
+        if (!LinkedPatterns.canReach(context.getDatabase(), edge, startVertex, direction.toArcadeDirection(), endNodePattern.getLabels(),
+            endNodePattern.isLabelDisjunction()))
+          continue;
         targetVertex = otherEnd(edge, startVertex, direction);
       } catch (final RecordNotFoundException e) {
         GhostEdgeReporter.reportSkipped(e);

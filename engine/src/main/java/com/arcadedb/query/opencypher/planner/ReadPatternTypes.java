@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.planner;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
 import com.arcadedb.query.opencypher.ast.CreateClause;
@@ -76,6 +77,7 @@ public final class ReadPatternTypes {
     final Schema schema = database.getSchema();
     for (final String typeName : typeNames)
       SecurityHelper.checkReadOnTypeAndSubTypes(database, schema.getTypeOrNull(typeName));
+    DatabaseLinks.checkReadableElsewhere(database, typeNames);
   }
 
   private static final class Collector implements CypherExpressionWalker.Visitor {

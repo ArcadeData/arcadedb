@@ -36,6 +36,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.LinkedPatterns;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.NodePattern;
@@ -560,7 +561,11 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
             if (seenEdges != null && !seenEdges.add(edge.getIdentity()))
               continue;
 
-            final Vertex targetVertex = getTargetVertex(edge, (Vertex) lastResult.getProperty(sourceVariable));
+            final Vertex source = lastResult.getProperty(sourceVariable);
+            if (targetNodePattern != null && !LinkedPatterns.canReach(context.getDatabase(), edge, source,
+                getEffectiveDirection().toArcadeDirection(), targetNodePattern.getLabels(), targetNodePattern.isLabelDisjunction()))
+              continue;
+            final Vertex targetVertex = getTargetVertex(edge, source);
 
             // Filter by edge type if specified
             if (pattern.hasTypes() && !matchesEdgeType(edge))
@@ -932,7 +937,10 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
     }
 
     final Iterator<Vertex> it;
-    if (IncomingEdgeLookup.isNeeded(context, context.getDatabase(), direction.toArcadeDirection(), types))
+    if (targetNodePattern != null && targetNodePattern.hasLabels() && DatabaseLinks.hasLinks(context.getDatabase()))
+      it = LinkedPatterns.neighbours(context, vertex, direction.toArcadeDirection(), types, targetNodePattern.getLabels(),
+          targetNodePattern.isLabelDisjunction());
+    else if (IncomingEdgeLookup.isNeeded(context, context.getDatabase(), direction.toArcadeDirection(), types))
       it = IncomingEdgeLookup.getVertices(context, vertex, direction.toArcadeDirection(), types);
     else if (types == null || types.length == 0)
       it = vertex.getVertices(direction.toArcadeDirection()).iterator();

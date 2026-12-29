@@ -105,6 +105,12 @@ public final class MCPScopedDatabaseUser implements SecurityDatabaseUser {
     return there != null ? new MCPScopedDatabaseUser(there, true, allowAdmin) : null;
   }
 
+  /** As {@link #onDatabase}. */
+  @Override
+  public boolean canAccessDatabase(final String databaseName) {
+    return allowSchemaChange && delegate.canAccessDatabase(databaseName);
+  }
+
   @Override
   public String getName() {
     return delegate.getName();

@@ -46,6 +46,11 @@ public final class TargetLabels {
     return alternatives == null || alternatives.isEmpty() ? null : new TargetLabels(List.copyOf(alternatives));
   }
 
+  /** The labels, one of which the vertex must carry. */
+  public List<String> alternatives() {
+    return alternatives;
+  }
+
   public boolean matches(final Vertex vertex) {
     return single != null ? Labels.hasLabel(vertex, single) : Labels.matches(vertex, alternatives, true);
   }

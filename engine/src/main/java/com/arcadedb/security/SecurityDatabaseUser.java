@@ -132,6 +132,15 @@ public interface SecurityDatabaseUser {
     return null;
   }
 
+  /**
+   * Whether this principal has access to the database {@code databaseName}, which may not be open: {@link #onDatabase} needs it open.
+   * <p>
+   * Defaults to {@code false}, as {@link #onDatabase} refuses by default.
+   */
+  default boolean canAccessDatabase(String databaseName) {
+    return false;
+  }
+
   String getName();
 
   long getResultSetLimit();
