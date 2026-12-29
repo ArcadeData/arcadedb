@@ -198,6 +198,7 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
       final ParallelZipExtractor.ExtractStats stats = extractAndCheck(inputSource, stagingDirectory);
       final long elapsedInSecs = (System.currentTimeMillis() - beginTime) / 1000;
       removeFunctionCreators(stagingDirectory);
+      ExternalBucketFiles.forget(stagingDirectory);
 
       // THE FILES WERE SYNCED ONE BY ONE AS THEY WERE EXTRACTED; THEIR NAMES LIVE IN THE DIRECTORY, AND THE DIRECTORY ITSELF
       // IS RENAMED INTO ITS PARENT, SO BOTH ARE FORCED TOO OR A POWER LOSS CAN STILL LOSE THE RESTORE (ISSUE #8626)

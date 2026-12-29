@@ -20,12 +20,12 @@ package com.arcadedb.exception;
 
 /**
  * A value of an EXTERNAL property is read or written and the bucket that holds it was not found when the database was opened: usually
- * {@code arcadedb.externalPropertyBucketPath} is not set to the directory the bucket was created in. Not a damaged record, so a read
- * does not go on without the value.
+ * {@code arcadedb.externalPropertyBucketPath} is not set to the directory the bucket was created in. It is not damage of the
+ * record: the code that skips unreadable records and properties lets it through.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-public class ExternalBucketNotFoundException extends SerializationException {
+public class ExternalBucketNotFoundException extends DatabaseOperationException {
   public ExternalBucketNotFoundException(final String s) {
     super(s);
   }

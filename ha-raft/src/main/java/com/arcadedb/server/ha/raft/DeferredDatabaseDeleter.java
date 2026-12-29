@@ -161,7 +161,7 @@ class DeferredDatabaseDeleter implements AutoCloseable {
     if (externalFiles.isEmpty())
       return;
     try {
-      final List<File> left = new ArrayList<>(ExternalBucketFiles.rename(externalFiles, staged.getFileName().toString()));
+      final List<File> left = new ArrayList<>(ExternalBucketFiles.rename(externalFiles, staged.toFile()));
       left.removeAll(ExternalBucketFiles.list(staged.toFile()));
       // In a directory the configuration of the database does not name any more: the deletion would not find them
       ExternalBucketFiles.delete(left);

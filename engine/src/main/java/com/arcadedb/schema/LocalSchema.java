@@ -6932,6 +6932,8 @@ public class LocalSchema implements Schema {
       // schema says they were used (issue #11240)
       database.getFileManager().reserveFileIdsBelow(root.getInt(NEXT_FILE_ID, 0));
 
+      recordExternalBucketDirectories();
+
     } catch (final Exception e) {
       readable = false;
       // What the load that asked reports to the operator. The previous copy is offered only when it reads back as a schema document
@@ -7842,6 +7844,7 @@ public class LocalSchema implements Schema {
         counterGenerations.computeIfAbsent(ftIndex.getFullTextMetadata(), FullTextIndexMetadata::getCountersGeneration);
     final long schemaVersion = versionSerial.get() + 1;
     writeSchemaFile(serializeSchema(schemaVersion), schemaVersion);
+    recordExternalBucketDirectories();
     counterGenerations.forEach(FullTextIndexMetadata::markCountersSaved);
   }
 
@@ -8406,9 +8409,49 @@ public class LocalSchema implements Schema {
 
   /**
    * Ids kept free past the last known file when a bucket was not found and the schema does not say which ids were handed out (saved by
-   * a version before issue #16270): the id of the missing file is only in its name.
+   * a version before issue #16270): the id of the missing file is only in its name. More files than these would have to be created and
+   * dropped before the external bucket, with no later one left, for its id to be past them.
    */
-  private static final int IDS_RESERVED_FOR_MISSING_FILES = 1024;
+  private static final int IDS_RESERVED_FOR_MISSING_FILES = 16_384;
+
+  /** What {@link #recordExternalBucketDirectories()} wrote last, null before the first time. */
+  private Set<File> recordedExternalBucketDirectories;
+
+  /**
+   * Writes down where the external buckets of this database are when it is not in its directory, for whoever deletes or replaces the
+   * database once it is closed (issue #16272). A failure is only reported: the files are then left where they are.
+   */
+  private synchronized void recordExternalBucketDirectories() {
+    if (database.getMode() == ComponentFile.MODE.READ_ONLY)
+      return;
+    final File databaseDirectory = new File(databasePath);
+    final Set<File> directories = new TreeSet<>();
+    boolean missing = false;
+    for (final LocalDocumentType type : typeMap().values()) {
+      missing |= !type.getMissingExternalBuckets().isEmpty();
+      for (final LocalBucket bucket : type.getExternalBuckets())
+        if (!ExternalBucketFiles.isInDirectory(bucket.getOSFile(), databasePath))
+          directories.add(bucket.getOSFile().getAbsoluteFile().getParentFile());
+    }
+    if (missing) {
+      // THE BUCKETS THIS OPEN DID NOT FIND ARE STILL WHERE AN EARLIER ONE FOUND THEM
+      final Set<File> before = ExternalBucketFiles.recordedDirectories(databaseDirectory);
+      if (before == null && directories.isEmpty())
+        return;
+      if (before != null)
+        directories.addAll(before);
+    }
+    if (directories.equals(recordedExternalBucketDirectories))
+      return;
+    try {
+      ExternalBucketFiles.record(databaseDirectory, directories);
+      recordedExternalBucketDirectories = directories;
+    } catch (final IOException e) {
+      LogManager.instance().log(this, Level.WARNING,
+          "Cannot record where the external buckets of database '%s' are: their files will be left there when it is replaced or deleted while closed",
+          e, database.getName());
+    }
+  }
 
   /**
    * Keeps the ids of the external buckets the load did not find from being handed out (issue #16270). Before the properties are

@@ -19,6 +19,9 @@
 package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.schema.ExternalBucketFiles;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.server.ArcadeDBServer;
 import org.junit.jupiter.api.AfterEach;
@@ -85,6 +88,8 @@ class DeferredDatabaseDeleterTest {
       final Path databaseDirectory = createDatabaseDirectory("tiered");
       Files.writeString(databaseDirectory.resolve("schema.json"), "{\"types\":{\"Doc\":{\"externalBuckets\":{\"Doc_0\":\"Doc_0_ext\"}}}}");
       final Path tier = Files.createDirectories(root.resolve("tiered"));
+      Files.writeString(databaseDirectory.resolve(ExternalBucketFiles.RECORD_FILE_NAME),
+          new JSONObject().put("directories", new JSONArray().put(tier.toString())).toString());
       Files.writeString(tier.resolve("Doc_0_ext.2.65536.v1.bucket"), "payload");
       final Path foreign = tier.resolve("Other_0_ext.9.65536.v1.bucket");
       Files.writeString(foreign, "payload");

@@ -25,6 +25,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.exception.ExternalBucketNotFoundException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
@@ -225,6 +226,75 @@ class TieredExternalBucketTest {
     assertThat(new File(root.toFile(), ".aside")).doesNotExist();
     reopen(root.toString(), ComponentFile.MODE.READ_WRITE);
     assertValueIsReadAndWritten();
+  }
+
+  /** The setting names the directory of another database by now, one with the same name and the same types. */
+  @Test
+  void theFilesOfAnotherDatabaseWithTheSameNameAreNotTakenForThoseOfAClosedOne() throws IOException {
+    database.close();
+    final Path otherRoot = Files.createTempDirectory("arcadedb-tier-other-");
+    try {
+      GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.setValue(otherRoot.toString());
+      final Path other = Files.createDirectories(otherRoot.resolve(tierDirectory().getName())).resolve(tieredFiles()[0].getName());
+      Files.write(other, new byte[] { 1 });
+
+      assertThat(ExternalBucketFiles.delete(new File(DATABASE_PATH))).isEmpty();
+
+      assertThat(other).exists();
+      // NOR ITS OWN: THE DIRECTORY IS NOT ONE THE DATABASE MAY USE ANY MORE
+      assertThat(tieredFiles()).hasSize(1);
+    } finally {
+      FileUtils.deleteRecursively(otherRoot.toFile());
+    }
+    reopen(root.toString(), ComponentFile.MODE.READ_WRITE);
+    assertValueIsReadAndWritten();
+  }
+
+  /** Closed by a version that did not record where the files are: they may be of another database. An open records it. */
+  @Test
+  void theFilesOfAClosedDatabaseWithNoRecordAreLeft() throws IOException {
+    database.close();
+    ExternalBucketFiles.forget(new File(DATABASE_PATH));
+    assertThat(ExternalBucketFiles.list(new File(DATABASE_PATH))).isEmpty();
+
+    reopen(root.toString(), ComponentFile.MODE.READ_WRITE);
+    database.close();
+    assertThat(ExternalBucketFiles.list(new File(DATABASE_PATH))).hasSize(1);
+
+    // AN OPEN THAT DOES NOT FIND THEM DOES NOT FORGET WHERE THEY ARE
+    reopen("", ComponentFile.MODE.READ_WRITE);
+    changeTheSchema();
+    database.close();
+    GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.setValue(root.toString());
+    assertThat(ExternalBucketFiles.list(new File(DATABASE_PATH))).hasSize(1);
+  }
+
+  /** The scan skips a damaged record, and this is not one. */
+  @Test
+  void anIterationWhoseListenerReadsAMissingBucketFailsInsteadOfSkippingTheRecord() {
+    reopen("", ComponentFile.MODE.READ_WRITE);
+    final AfterRecordReadListener listener = record -> {
+      record.asDocument().get("blob");
+      return record;
+    };
+    database.getEvents().registerListener(listener);
+    try {
+      assertThatThrownBy(() -> database.iterateType("Doc", false).forEachRemaining(r -> {
+      })).hasStackTraceContaining(ExternalBucketNotFoundException.class.getName());
+    } finally {
+      database.getEvents().unregisterListener(listener);
+    }
+  }
+
+  @Test
+  void aReclaimWithoutARebuildKeepsTheDeclarationOfAMissingBucket() {
+    reopen("", ComponentFile.MODE.READ_WRITE);
+    final LocalDocumentType type = (LocalDocumentType) database.getSchema().getType("Doc");
+    type.getProperty("blob").setExternal(false);
+    type.reclaimEmptyExternalBuckets();
+
+    reopen(root.toString(), ComponentFile.MODE.READ_WRITE);
+    assertThat(database.lookupByRID(rid, true).asDocument().getString("blob")).isEqualTo(VALUE);
   }
 
   private void assertValueIsReadAndWritten() {

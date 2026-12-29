@@ -411,7 +411,7 @@ public class RebuildTypeStatement extends DDLStatement {
     boolean reclaimSkipped = false;
     if (type instanceof LocalDocumentType ldt && !ldt.hasExternalProperties()) {
       if (implicitTx)
-        ldt.reclaimEmptyExternalBuckets();
+        ldt.reclaimEmptyExternalBuckets(true);
       else if (ldt.hasExternalBuckets())
         // Caller-supplied tx with empty-EXTERNAL state and paired buckets still around: we cannot drop them
         // here (records haven't flushed), so surface the situation in the result + log so the operator knows

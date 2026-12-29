@@ -112,6 +112,18 @@ class RestoreTieredExternalBucketTest {
     assertThat(tier.list()).hasSize(1);
   }
 
+  /** The path is the one the database is in: its "other" directory is its own. */
+  @Test
+  void anOverwriteOfADatabaseWithThePathOfItsOwnDirectoryIsNotRefused() {
+    GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.setValue(new File(DATABASE_PATH).getAbsoluteFile().getParent());
+
+    restore(true);
+
+    try (final Database database = new DatabaseFactory(DATABASE_PATH).open()) {
+      assertThat(database.iterateType("Doc", false).next().asDocument().getString("blob")).isEqualTo("backed-up");
+    }
+  }
+
   private static void restore(final boolean overwrite) {
     final String url = "file://" + new File(ARCHIVE).getAbsolutePath();
     final String[] args = overwrite ?

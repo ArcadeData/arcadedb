@@ -192,7 +192,7 @@ public final class RemoteExceptionRebuilder {
       Map.entry(ConfigurationException.class.getName(), ConfigurationException::new),
       Map.entry(EncryptionException.class.getName(), EncryptionException::new),
       Map.entry(SerializationException.class.getName(), SerializationException::new),
-      // A VALUE KEPT IN A BUCKET THE SERVER WAS STARTED WITHOUT (ISSUE #16270): STILL A SerializationException
+      // A VALUE KEPT IN A BUCKET THE SERVER WAS STARTED WITHOUT (ISSUE #16270)
       Map.entry(ExternalBucketNotFoundException.class.getName(), ExternalBucketNotFoundException::new),
       Map.entry(BrokenChunkChainException.class.getName(), BrokenChunkChainException::new),
       Map.entry(PageSnapshotException.class.getName(), PageSnapshotException::new),

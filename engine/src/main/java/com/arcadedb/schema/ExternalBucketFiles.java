@@ -22,7 +22,9 @@ import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.engine.NodeLocalFiles;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FileUtils;
 
@@ -35,6 +37,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.logging.Level;
 
 /**
@@ -43,14 +46,18 @@ import java.util.logging.Level;
  * the directory of the database wherever it is renamed or deleted, or a database created or restored under the same name finds them
  * and does not open (issues #16271 and #16272).
  * <p>
- * The directory can hold files of others (it is only named after the database), so a file is taken for one of the database only
- * when its schema declares the bucket and the database directory has no file for it. And nothing is moved or deleted in a directory the
- * database is not allowed to use, see {@link GlobalConfiguration#checkDatabaseStorageDirectory(String, String)}: the setting
- * can come from a restored archive.
+ * The setting does not say where the files of a database are: it can have changed since they were created, and the directory it names
+ * now can hold those of another database with the same name. So an open database writes the directories its files are in to
+ * {@link #RECORD_FILE_NAME}, in its own directory, and only these are looked in. A file there is taken for one of the database when its
+ * schema declares the bucket and the database directory has no file for it. And nothing is moved or deleted in a directory the
+ * database is not allowed to use, see {@link GlobalConfiguration#checkDatabaseStorageDirectory(String, String)}.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public final class ExternalBucketFiles {
+  /** Node-local, see {@link NodeLocalFiles}: not part of a backup or of a snapshot. */
+  public static final  String RECORD_FILE_NAME = "external-buckets.json";
+  private static final String DIRECTORIES      = "directories";
   private static final String BUCKET_EXTENSION = "." + LocalBucket.BUCKET_EXT;
 
   private ExternalBucketFiles() {
@@ -58,8 +65,9 @@ public final class ExternalBucketFiles {
 
   /** The files outside {@code databaseDirectory} that belong to the closed database in it. */
   public static List<File> list(final File databaseDirectory) {
-    final File directory = directoryOf(databaseDirectory, databaseDirectory.getAbsoluteFile().getName());
-    if (directory == null || !directory.isDirectory() || !isAllowed(directory, databaseDirectory))
+    final Set<File> recorded = recordedDirectories(databaseDirectory);
+    final File configured = recorded == null ? directoryOf(databaseDirectory, databaseDirectory.getAbsoluteFile().getName()) : null;
+    if (configured == null && (recorded == null || recorded.isEmpty()))
       return Collections.emptyList();
 
     final Set<String> declared = declaredBuckets(databaseDirectory);
@@ -68,6 +76,78 @@ public final class ExternalBucketFiles {
     for (final File file : bucketFiles(databaseDirectory))
       declared.remove(componentName(file));
 
+    if (recorded == null) {
+      // LAST OPENED BY A VERSION THAT KEPT NO RECORD: NOTHING TELLS THESE FROM THE FILES OF ANOTHER DATABASE WITH THE SAME NAME
+      final List<File> unclaimed = declaredFiles(configured, declared);
+      if (!unclaimed.isEmpty())
+        LogManager.instance().log(ExternalBucketFiles.class, Level.WARNING,
+            "The files %s may be external buckets of database '%s', but nothing says they are not of another one: they are left where they are",
+            null, unclaimed, databaseDirectory);
+      return Collections.emptyList();
+    }
+
+    final List<File> result = new ArrayList<>();
+    for (final File directory : recorded)
+      // A DATABASE DIRECTORY RENAMED BY HAND CAN HAVE LEFT ITS OLD NAME TO ANOTHER DATABASE
+      if (directory.getName().equals(databaseDirectory.getAbsoluteFile().getName())
+          && !isInDirectory(directory, databaseDirectory.getPath()) && directory.isDirectory() && isAllowed(directory, databaseDirectory))
+        result.addAll(declaredFiles(directory, declared));
+    return result;
+  }
+
+  /**
+   * Records that the database in {@code databaseDirectory} has external buckets in {@code directories}, none for a database that has
+   * them all in its own.
+   */
+  static void record(final File databaseDirectory, final Set<File> directories) throws IOException {
+    final File file = new File(databaseDirectory, RECORD_FILE_NAME);
+    if (directories.isEmpty()) {
+      Files.deleteIfExists(file.toPath());
+      return;
+    }
+    final JSONArray paths = new JSONArray();
+    for (final File directory : directories)
+      paths.put(directory.getAbsolutePath());
+    FileUtils.atomicWriteSharedFile(file, new JSONObject().put(DIRECTORIES, paths).toString());
+  }
+
+  /** The directories recorded for the database in {@code databaseDirectory}, null when there is no record that can be read. */
+  static Set<File> recordedDirectories(final File databaseDirectory) {
+    final File file = new File(databaseDirectory, RECORD_FILE_NAME);
+    if (!file.isFile())
+      return null;
+    try {
+      final JSONArray paths = new JSONObject(FileUtils.readFileAsString(file)).getJSONArray(DIRECTORIES);
+      final Set<File> result = new TreeSet<>();
+      for (int i = 0; i < paths.length(); i++)
+        result.add(new File(paths.getString(i)));
+      return result;
+    } catch (final IOException | RuntimeException e) {
+      LogManager.instance().log(ExternalBucketFiles.class, Level.WARNING, "Cannot read '%s'", e, file);
+      return null;
+    }
+  }
+
+  /** Removes the record from a database that came from elsewhere, an archive: what it names is not where its files are. */
+  public static void forget(final File databaseDirectory) throws IOException {
+    Files.deleteIfExists(new File(databaseDirectory, RECORD_FILE_NAME).toPath());
+  }
+
+  /** As {@link #rename(List, String)}, for a database whose directory has already been renamed to {@code renamedDirectory}. */
+  public static List<File> rename(final List<File> files, final File renamedDirectory) throws IOException {
+    final Set<File> directories = new TreeSet<>();
+    for (final File file : files)
+      directories.add(renamedDirectoryOf(file, renamedDirectory.getName()));
+    // FIRST: THE OLD NAME IS FREE FOR ANOTHER DATABASE ONCE THE FILES ARE MOVED, AND THE RECORD MUST NOT NAME IT ANY MORE
+    record(renamedDirectory, directories);
+    return rename(files, renamedDirectory.getName());
+  }
+
+  private static File renamedDirectoryOf(final File file, final String newName) {
+    return new File(file.getAbsoluteFile().getParentFile().getParentFile(), newName);
+  }
+
+  private static List<File> declaredFiles(final File directory, final Set<String> declared) {
     final List<File> result = new ArrayList<>();
     for (final File file : bucketFiles(directory))
       if (declared.contains(componentName(file)))
@@ -85,7 +165,7 @@ public final class ExternalBucketFiles {
     final List<File> moved = new ArrayList<>(files.size());
     try {
       for (final File file : files) {
-        final File directory = new File(file.getAbsoluteFile().getParentFile().getParentFile(), newName);
+        final File directory = renamedDirectoryOf(file, newName);
         Files.createDirectories(directory.toPath());
         final File target = new File(directory, file.getName());
         Files.move(file.toPath(), target.toPath());
@@ -136,7 +216,8 @@ public final class ExternalBucketFiles {
    */
   public static void checkNoneInTheWay(final File incoming, final File target, final List<File> replaced) throws IOException {
     final File directory = directoryOf(incoming, target.getAbsoluteFile().getName());
-    if (directory == null || !directory.isDirectory())
+    // INSIDE THE TARGET THE FILES ARE THE TARGET'S OWN: THEY GO WITH IT WHEN IT IS REPLACED, AND WHEN IT IS NOT THE MOVE REFUSES IT
+    if (directory == null || !directory.isDirectory() || isInDirectory(directory, target.getPath()))
       return;
 
     final Set<String> goingAway = new HashSet<>();

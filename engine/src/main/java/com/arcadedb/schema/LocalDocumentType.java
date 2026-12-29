@@ -4255,6 +4255,17 @@ public class LocalDocumentType implements DocumentType {
    * for the duration of the count-then-drop sequence.
    */
   public void reclaimEmptyExternalBuckets() {
+    reclaimEmptyExternalBuckets(false);
+  }
+
+  /**
+   * As {@link #reclaimEmptyExternalBuckets()}.
+   *
+   * @param everyRecordRewritten the caller has just written every record of the type again, with its values inline. The value of a bucket
+   *                             that was not found refuses it, so no record points to such a bucket any more and its declaration is
+   *                             given up too. Without it the declaration stays (issue #16270)
+   */
+  public void reclaimEmptyExternalBuckets(final boolean everyRecordRewritten) {
     // Fail-fast on precondition #1 from the javadoc. A no-op return would silently mask the bug; throwing
     // surfaces it during development AND production. The cost is one O(1) atomic read on a hot path that
     // only runs after schema mutations and REBUILD TYPE, so it is negligible.
@@ -4278,8 +4289,8 @@ public class LocalDocumentType implements DocumentType {
               + schema.getDatabase().getName() + "'. Queued record updates have not flushed yet, so the"
               + " count() check could miss records about to land in the bucket and we'd drop it under them."
               + " Commit (or rollback) the active transaction before calling reclaimEmptyExternalBuckets().");
-    // Every record was written again with its values inline, which a value of a bucket that was not found refuses: nothing points to it
-    missingExternalBucketByPrimaryBucketId.clear();
+    if (everyRecordRewritten)
+      missingExternalBucketByPrimaryBucketId.clear();
     final List<Integer> toDrop = new ArrayList<>();
     for (final Map.Entry<Integer, Integer> entry : externalBucketIdByPrimaryBucketId.entrySet()) {
       final LocalBucket extBucket = schema.getBucketById(entry.getValue(), false);
