@@ -42,8 +42,10 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -65,6 +67,9 @@ public class ApiTokenConfiguration {
   // clear()-then-repopulate leaves behind, which would read as "this token does not exist" and fail an
   // authentication that should have succeeded. Single-entry mutations still go through the live map.
   private volatile     ConcurrentHashMap<String, JSONObject> tokens       = new ConcurrentHashMap<>();
+  // Told the names of the tokens a change of the set removed. Called with the monitor held, on the thread that made the change
+  // (the Raft apply thread among them), so it must not block
+  private volatile     Consumer<List<String>>                onRemoved;
   // The reload policy and the watcher, shared with the users and group stores (issue #10404). Locked on THIS monitor, so
   // a reload serializes with every synchronized writer below.
   private final        Policy                                policy;
@@ -75,6 +80,32 @@ public class ApiTokenConfiguration {
   public ApiTokenConfiguration(final String configPath) {
     this.filePath = Paths.get(configPath, FILE_NAME).toString();
     this.policy = new Policy();
+  }
+
+  /**
+   * Has {@code listener} told the names of the tokens removed by every change of the token set: a deletion, a replicated
+   * document, a reload of the file. A token that had expired is not reported when a change retires it. The new set is in force
+   * by then. The listener runs under the monitor of this object, possibly on the Raft apply thread, so it must not block.
+   */
+  void onTokensRemoved(final Consumer<List<String>> listener) {
+    onRemoved = listener;
+  }
+
+  /** Puts {@code next} in force with one reference swap, and reports the tokens that are not in it. */
+  private void publishTokens(final ConcurrentHashMap<String, JSONObject> next) {
+    final ConcurrentHashMap<String, JSONObject> previous = tokens;
+    tokens = next;
+
+    final Consumer<List<String>> listener = onRemoved;
+    if (listener == null)
+      return;
+    final long now = System.currentTimeMillis();
+    final List<String> removed = new ArrayList<>();
+    for (final Map.Entry<String, JSONObject> entry : previous.entrySet())
+      if (!next.containsKey(entry.getKey()) && !isExpired(entry.getValue(), now))
+        removed.add(entry.getValue().getString("name", ""));
+    if (!removed.isEmpty())
+      listener.accept(removed);
   }
 
   /**
@@ -241,7 +272,7 @@ public class ApiTokenConfiguration {
      */
     @Override
     protected boolean publish(final LoadedTokens loaded, final boolean isFallback) {
-      tokens = loaded.tokens();
+      publishTokens(loaded.tokens());
       if (loaded.migrated()) {
         // THE FILE ALREADY HOLDS THIS VERY TOKEN SET, ONLY IN THE LEGACY FORM: A FAILED REWRITE LEAVES THE DISK EQUIVALENT TO
         // MEMORY, NOT BEHIND IT, SO IT MUST NOT REFUSE EVERY LATER RELOAD (A READ-ONLY CONFIGMAP WOULD THEN IGNORE A
@@ -531,7 +562,7 @@ public class ApiTokenConfiguration {
     }
 
     // Published in a single reference swap, so a concurrent authentication never sees a half-rebuilt store.
-    tokens = next;
+    publishTokens(next);
 
     return persist(documentOf(next.values()));
   }
@@ -550,7 +581,7 @@ public class ApiTokenConfiguration {
     for (final JSONObject live : pruneExpired(tokens.values()))
       next.put(live.getString("tokenHash"), live);
     next.put(minted.document().getString("tokenHash"), minted.document());
-    tokens = next;
+    publishTokens(next);
     save();
 
     // Return a response that includes the plaintext token (one-time display)
@@ -620,7 +651,7 @@ public class ApiTokenConfiguration {
     for (final JSONObject live : pruneExpired(tokens.values()))
       if (!tokenHash.equals(live.getString("tokenHash")))
         next.put(live.getString("tokenHash"), live);
-    tokens = next;
+    publishTokens(next);
     save();
     return true;
   }

@@ -765,6 +765,8 @@ public class ArcadeDBServer {
     registerExecutorPoolMetrics("security_refresh", "ServerSecurity cached-permission refresh worker",
         installedSecurity::getPermissionsRefreshPoolStats,
         () -> installedSecurity.getPermissionRefreshStats().refreshesCoalesced());
+    registerExecutorPoolMetrics("security_user_removal", "ServerSecurity worker that stops the work of the removed users",
+        installedSecurity::getUserRemovalPoolStats, null);
 
     createDirectories();
 
@@ -2821,11 +2823,15 @@ public class ArcadeDBServer {
     return httpServer;
   }
 
-  private static RunningQueryRegistry newRunningQueryRegistry() {
+  private RunningQueryRegistry newRunningQueryRegistry() {
     final RunningQueryRegistry registry = new RunningQueryRegistry();
     // The one rule every surface listing or terminating statements applies - HTTP, Cypher SHOW/TERMINATE TRANSACTIONS,
     // a Postgres pg_cancel_backend: the server administrator sees everything, other users their own (issue #9689)
     registry.setAdministrator(ServerSecurityUser::isServerAdministrator);
+    registry.setRemovedUsers(user -> {
+      final ServerSecurity current = security;
+      return current != null && current.isRemovedUser(user);
+    });
     return registry;
   }
 

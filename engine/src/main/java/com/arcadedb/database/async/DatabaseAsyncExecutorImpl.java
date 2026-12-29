@@ -51,6 +51,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.QueryEngine;
+import com.arcadedb.query.RunningQuery;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.RetryBackoff;
 import com.arcadedb.utility.StringUtils;
@@ -965,9 +966,9 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
             // #12635: durable on the leader, so never replayed; the writes buffered ahead of it stay tracked as they were
             pendingUnreplayableTasks.add(message);
           else if (message instanceof final DatabaseAsyncCommand command) {
-            if (!command.idempotent)
+            if (!command.idempotent && !command.isSkipped())
               pendingBatchCommands.add(command);
-            // idempotent (a query): wrote nothing, batch replayability unaffected either way.
+            // idempotent (a query), or terminated while queued: wrote nothing, batch replayability unaffected either way.
           } else if (message.writesToSharedBatch())
             // Some other mutating task type ran against the shared batch and left it active, i.e. it
             // succeeded - DatabaseAsyncCreateRecord/UpdateRecord/DeleteRecord, the graph edge-creation
@@ -2000,15 +2001,13 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
   @Override
   public void query(final String language, final String query, final AsyncResultsetCallback callback,
                     final Object... args) {
-    // A query is idempotent by definition, so it is never the DDL that has to leave the workers: straight to a slot,
-    // exactly as before #6303.
-    scheduleOnWorker(new DatabaseAsyncCommand(configuration, true, language, query, args, callback, captureCurrentUser()));
+    dispatch(new DatabaseAsyncCommand(configuration, true, language, query, args, callback, captureCurrentUser()));
   }
 
   @Override
   public void query(final String language, final String query, final AsyncResultsetCallback callback,
                     final Map<String, Object> args) {
-    scheduleOnWorker(new DatabaseAsyncCommand(configuration, true, language, query, args, callback, captureCurrentUser()));
+    dispatch(new DatabaseAsyncCommand(configuration, true, language, query, args, callback, captureCurrentUser()));
   }
 
   @Override
@@ -2040,12 +2039,34 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
    * Routing ordinary write commands to a JVM-wide pool sized for the machine breaks that arithmetic - measured, as
    * conflicts and duplicated rows in that very test. The move is therefore as narrow as the problem: the statements
    * that could not run on a worker at all, and nothing else.
+   * <p>
+   * <b>The command is listed among the running statements when its submitter is</b> (an HTTP request, for one), under an entry
+   * of its own: the submitter's ends with the request, which does not wait for the command. Opened here, while the submitter's
+   * is on the thread, so a queued command is listed and can be terminated too; closed by
+   * {@link DatabaseAsyncCommand#completed()}. An embedded caller has no entry, and neither has its command.
    */
   private void dispatch(final DatabaseAsyncCommand task) {
-    if (requiresOffWorkerExecution(task))
-      submitCommand(task);
-    else
-      scheduleOnWorker(task);
+    final RunningQuery submitter = RunningQuery.current();
+    if (submitter != null) {
+      final RunningQuery entry = submitter.openDetached();
+      entry.setStatement(task.language, task.command);
+      task.setRunningQuery(entry);
+    }
+
+    boolean accepted = false;
+    try {
+      // A query is idempotent by definition, so it is never the DDL that has to leave the workers: straight to a slot,
+      // exactly as before #6303.
+      if (!task.idempotent && requiresOffWorkerExecution(task))
+        submitCommand(task);
+      else
+        scheduleOnWorker(task);
+      accepted = true;
+    } finally {
+      if (!accepted)
+        // Refused (the executor is shut down, the queue is stalled): no worker will tell the command that it is over
+        task.completed();
+    }
   }
 
   private void scheduleOnWorker(final DatabaseAsyncCommand task) {
@@ -2277,8 +2298,10 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
               RUNNING_COMMAND.remove();
           }
 
-          if (ownTransaction && database.isTransactionActive())
+          if (ownTransaction && database.isTransactionActive()) {
+            task.checkNotTerminated();
             database.commit();
+          }
 
         } catch (final Throwable e) {
           if (ownTransaction)

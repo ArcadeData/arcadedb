@@ -24,10 +24,13 @@ import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.RunningQueryRegistry;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
@@ -53,6 +56,9 @@ import java.util.logging.Level;
  * <p>
  * <b>Lifecycle.</b> The jobs of a database are cancelled when it closes ({@code DB_CLOSING}, which a server shutdown reaches by closing its databases), and a run that finds its
  * database closed ends the job. As in APOC, a run that throws ends the job (a repeating job stops repeating) and a cancel never interrupts a run that is under way.
+ * <p>
+ * <b>Running statements.</b> When the call that started the job is listed among the running statements of a server, each run of the job is too, under an entry of its own:
+ * a terminated run ends the job. The jobs of a user that is removed from the server are cancelled ({@link #cancelJobsOf}).
  */
 public final class PeriodicJobs {
   /** The jobs of every open database that has any, by database path. */
@@ -93,6 +99,8 @@ public final class PeriodicJobs {
     private final DatabaseInternal  database;
     private final Run               body;
     private final long              intervalSeconds;
+    /** The entry of the statement that started the job, from which the ones of its runs are opened, or null when it had none. */
+    private final RunningQuery      submitter;
     private volatile boolean        done;
     private volatile boolean        cancelled;
     private volatile ScheduledFuture<?> timer;
@@ -105,6 +113,7 @@ public final class PeriodicJobs {
       this.rate = rate;
       this.intervalSeconds = intervalSeconds;
       this.body = body;
+      this.submitter = RunningQuery.current();
     }
 
     public ResultInternal toResult() {
@@ -136,8 +145,11 @@ public final class PeriodicJobs {
         return;
       }
       boolean again = false;
-      try {
-        again = body.run();
+      try (final RunningQuery entry = submitter != null ? submitter.openDetached() : null;
+          final RunningQuery.Binding ignored = entry != null ? entry.bind() : null) {
+        if (entry != null)
+          entry.checkNotTerminated("the background job");
+        again = body.run() && (entry == null || !entry.isTerminated());
       } catch (final Throwable e) {
         // As APOC: a run that throws ends the job
         LogManager.instance().log(this, Level.WARNING, "The background job '%s' of database '%s' failed and ends: %s", null, name, database.getName(), e.getMessage());
@@ -226,6 +238,30 @@ public final class PeriodicJobs {
       job.cancel();
       return job;
     }
+  }
+
+  /**
+   * Cancels and forgets the jobs {@code owner} started through the server that owns {@code registry}, in every database. A run that is under way is terminated like any other
+   * running statement of that user, not here.
+   *
+   * @param startedBefore a reading of {@link System#nanoTime()}: a job started by a later statement is left alone, it may belong to a user created since under the same name
+   *
+   * @return how many jobs were cancelled
+   */
+  public static int cancelJobsOf(final RunningQueryRegistry registry, final String owner, final long startedBefore) {
+    int cancelled = 0;
+    for (final DatabaseJobs forDatabase : DATABASES.values())
+      synchronized (forDatabase) {
+        for (final Iterator<Job> jobs = forDatabase.jobs.values().iterator(); jobs.hasNext(); ) {
+          final Job job = jobs.next();
+          if (!owner.equals(job.owner) || job.submitter == null || job.submitter.getRegistry() != registry || job.submitter.isOpenedAfter(startedBefore))
+            continue;
+          jobs.remove();
+          job.cancel();
+          ++cancelled;
+        }
+      }
+    return cancelled;
   }
 
   /** The number of jobs the database at this path holds, finished ones included. */

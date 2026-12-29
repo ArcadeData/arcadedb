@@ -56,6 +56,10 @@ import java.util.logging.Level;
  * the polyglot pool - opens the entry with {@link RunningQueryRegistry#open} and {@link #bind() binds} it wherever and
  * whenever the statement's work runs. Work no flag can reach - a guest language loop, a statement forwarded to another
  * server - registers a {@link #onTerminate(Runnable) termination listener} that stops it by its own means.
+ * <p>
+ * <b>Work that outlives the statement that started it</b> - a command accepted for asynchronous execution, a background
+ * job - runs under an entry of its own, {@link #openDetached() opened from} the one of that statement, which ends with the
+ * request it came in.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -297,6 +301,28 @@ public final class RunningQuery implements AutoCloseable {
           CURRENT.remove();
       }
     }
+  }
+
+  /**
+   * Opens the entry of work this statement hands over without waiting for it: same database, user, protocol, tag, client and
+   * text, an id of its own, and no transaction session, because the work does not run in the transaction of the submitter.
+   * This statement may have ended already. A termination of this statement does not reach the work, which is listed and
+   * terminated by its own id.
+   * <p>
+   * The entry is not published on the calling thread: whoever runs the work {@link #bind() binds} it there, and
+   * {@link #close() closes} it once the work is over, or was dropped without running.
+   */
+  public RunningQuery openDetached() {
+    final RunningQuery detached = registry.open(database, user, protocol, null, tag, new Client(connectionId, clientAddress));
+    detached.language = language;
+    detached.text = text;
+    detached.textSupplier = textSupplier;
+    return detached;
+  }
+
+  /** Whether the entry was opened after {@code nanoTime}, a reading of {@link System#nanoTime()}. */
+  public boolean isOpenedAfter(final long nanoTime) {
+    return startedNanos - nanoTime > 0;
   }
 
   public boolean isTerminated() {
