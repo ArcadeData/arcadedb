@@ -961,14 +961,24 @@ public final class LinkedCommit {
 
     // THE NEWEST NOTE OF AN EDGE SAYS WHICH OF THE TWO SIDES IS RIGHT
     noted.sort(Comparator.comparingLong(Noted::time));
-    final Map<CrossEdge, Boolean> edges = new LinkedHashMap<>();
-    for (final Noted note : noted)
-      edges.put(note.edge(), note.fromHolder());
+    final Map<CrossEdge, Noted> edges = new LinkedHashMap<>();
+    // THE EDGES CREATED BY A COMMIT AND WHOSE VERTEX WAS DELETED BY ANOTHER ONE IN THE SAME MILLISECOND: THE TIME DOES NOT SAY WHICH WAS LAST
+    final Set<CrossEdge> tied = new HashSet<>();
+    for (final Noted note : noted) {
+      final Noted previous = edges.put(note.edge(), note);
+      if (previous != null)
+        if (previous.time() != note.time())
+          tied.remove(note.edge());
+        else if (previous.fromHolder() != note.fromHolder())
+          tied.add(note.edge());
+    }
     HiddenRecordException hidden = null;
     final Set<CrossEdge> unsettled = new HashSet<>();
-    for (final Map.Entry<CrossEdge, Boolean> entry : edges.entrySet())
+    for (final Map.Entry<CrossEdge, Noted> entry : edges.entrySet())
       try {
-        if (!settleEdge(entry.getKey(), entry.getValue()))
+        // OF TWO TIED COMMITS THE DELETION WAS THE LAST ONE IF THE VERTEX IS NOT THERE
+        final boolean fromHolder = tied.contains(entry.getKey()) ? existsDestination(entry.getKey()) : entry.getValue().fromHolder();
+        if (!settleEdge(entry.getKey(), fromHolder))
           unsettled.add(entry.getKey());
       } catch (final HiddenRecordException e) {
         // IT KEEPS NONE OF THE OTHERS FROM BEING SETTLED
@@ -983,6 +993,10 @@ public final class LinkedCommit {
     deleteNotes(other, database, notesThere, unsettled);
     LogManager.instance().log(LinkedCommit.class, Level.FINE, "Checked %d edge(s) between the linked databases '%s' and '%s'", null, edges.size(),
         database.getName(), other.getName());
+  }
+
+  private static boolean existsDestination(final CrossEdge edge) {
+    return inTransaction(edge.other(), () -> vertexOrNull(edge.other(), edge.vertex()) != null);
   }
 
   /**
