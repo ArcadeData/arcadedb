@@ -28,7 +28,6 @@ import org.apache.ratis.protocol.RaftPeerId;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
-import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.UUID;
@@ -101,7 +100,7 @@ class PeerAuthSessionLogoutConfirmationTest {
     private final HttpServer server;
 
     Peer(final int status) throws IOException {
-      server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+      server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
       server.createContext("/", exchange -> {
         exchange.getRequestBody().readAllBytes();
         requests.incrementAndGet();
@@ -112,7 +111,7 @@ class PeerAuthSessionLogoutConfirmationTest {
     }
 
     String address() {
-      return server.getAddress().getAddress().getHostAddress() + ":" + server.getAddress().getPort();
+      return "127.0.0.1:" + server.getAddress().getPort();
     }
 
     @Override
