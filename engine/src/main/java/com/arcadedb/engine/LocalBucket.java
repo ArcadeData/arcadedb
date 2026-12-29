@@ -4689,6 +4689,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     // first: an entry the transaction does not track would never be released
     tx.trackNewPageReservation(this, pageNumber);
     inFlightNewPages.put(pageNumber, tx);
+    tx.setLastAppendedPage(file.getFileId(), pageNumber);
     return page;
   }
 
@@ -9975,6 +9976,16 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
           return bestPageAnalysis;
         }
       }
+    }
+
+    // THE PAGE THE PREVIOUS TRANSACTION OF AN APPENDING SEQUENCE LEFT PARTLY FILLED. A page a rollback took back may not exist
+    final TransactionContext tx = database.getTransaction();
+    final int appendedPage = tx.getLastAppendedPage(file.getFileId());
+    if (appendedPage > -1 && appendedPage < txPageCounter - 1 && appendedPage != avoidPageNumber
+            && !isNewPageOfAnotherTransaction(appendedPage, tx)) {
+      final PageAnalysis appendedPageAnalysis = getAvailableSpaceInPage(appendedPage, spaceNeeded, multiPageRecord);
+      if (!appendedPageAnalysis.createNewPage)
+        return appendedPageAnalysis;
     }
 
     // CHECK IF THERE IS SPACE IN THE LAST PAGE

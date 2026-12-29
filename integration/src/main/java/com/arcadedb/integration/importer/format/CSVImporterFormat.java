@@ -378,7 +378,8 @@ public class CSVImporterFormat extends AbstractImporterFormat {
         // inside that try it would be handled as the failure of the row that happened to trip the boundary. Left to escape
         // it reaches the catch below, which rolls back the batch and lets the real cause propagate, with the batches
         // committed before it counted and kept.
-        if (ownsTransaction && pendingDocuments > 0 && pendingDocuments >= settings.commitEvery) {
+        if (ownsTransaction && pendingDocuments > 0 && (pendingDocuments >= settings.commitEvery
+            || ImporterTransactions.isBatchLarge(ownTx[0]))) {
           ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
           context.createdDocuments.addAndGet(pendingDocuments);
           committedDocuments += pendingDocuments;
@@ -1077,7 +1078,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
             // active - LocalDatabase#commit() pops in its own finally and the begin() below never runs - turning
             // one failure into one more for every remaining row. Left to escape, it reaches the finally below,
             // which corrects the counter and lets the real cause propagate.
-            if (txCount >= settings.commitEvery) {
+            if (txCount >= settings.commitEvery || ImporterTransactions.isBatchLarge(ownTx[0])) {
               ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
               committedEdges = context.createdEdges.get();
               database.begin();

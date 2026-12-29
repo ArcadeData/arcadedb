@@ -1001,7 +1001,9 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
 
           count++;
 
-          if (database.isTransactionActive() && count % commitEvery == 0)
+          // The batches of all the workers are open at once, so each one ends early on its share of what one load may hold
+          if (database.isTransactionActive() && (count % commitEvery == 0 || database.getTransaction()
+              .isBatchLarge(TransactionContext.LOAD_BUDGET_PARTS / 2 * parallelLevel)))
             // #6470/#7615: the executor-wide onOk() callback is the durability signal for this batch - unlike a
             // record op's own success callback (which reports the write applied to the still-open batch, not yet
             // that it is durable), this fires only once the commit has actually happened. Before #6470 it fired

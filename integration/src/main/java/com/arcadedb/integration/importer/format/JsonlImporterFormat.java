@@ -457,7 +457,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     // guard in load()): a caller-managed transaction is never ours to commit piecemeal, only to accumulate into and
     // hand back to whoever owns it (issue #6561). ownsTransaction is that question, answered once in load().
     if (scope.ownsTransaction() && !scope.skipOnRowError() && (context.parsed.get() % commitEvery == 0
-        || timeSeriesSamplesSinceCommit >= commitEvery)) {
+        || timeSeriesSamplesSinceCommit >= commitEvery || ImporterTransactions.isBatchLarge(scope.ownTx()[0]))) {
       ImporterTransactions.commitOwnTransaction(database, scope.txOpen(), scope.ownTx()[0]);
       ImporterTransactions.beginOwnTransaction(database, scope.txOpen(), scope.ownTx());
       timeSeriesSamplesSinceCommit = 0;
@@ -2019,7 +2019,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       // same batch. Same ownsTransaction gate as load()'s own periodic commit, and for the same
       // reason (issue #6561): skip mode never reaches here when the caller owns the transaction (rejected eagerly
       // in load()), and the default mode must not commit a transaction it doesn't own either.
-      if (ownsTransaction && !skipOnRowError && ++reconciled % commitEvery == 0) {
+      if (ownsTransaction && !skipOnRowError && (++reconciled % commitEvery == 0 || ImporterTransactions.isBatchLarge(ownTx[0]))) {
         ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
         ImporterTransactions.beginOwnTransaction(database, txOpen, ownTx);
       }
