@@ -238,10 +238,15 @@ class CypherOptionalMatchPlanTest extends TestHelper {
   void aShapeTheOptimizerRefusesKeepsTheStatementOnTheSteps() {
     assertThat(explain("MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b:$('B')) RETURN b")).doesNotContain("OPTIMIZED");
     assertThat(explain("MATCH (a:$('A'))-[:R]->(b) OPTIONAL MATCH (b)-[:S]->(c) RETURN a, c")).doesNotContain("OPTIMIZED");
-    assertThat(explain("MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b) FOREACH (x IN CASE WHEN b IS NULL THEN [1] ELSE [] END | SET a.x = 1)"))
-        .doesNotContain("OPTIMIZED");
     // a range the input row bounds is read in the index for each row (#15778)
     assertThat(explain("UNWIND [1, 50, 2] AS k OPTIONAL MATCH (a:A) WHERE a.id > k RETURN k, a.id")).doesNotContain("OPTIMIZED");
+  }
+
+  /** A body that writes after it keeps it off the optimizer no more (#15593). */
+  @Test
+  void aBodyThatWritesAfterIt() {
+    assertThat(explain("MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b) FOREACH (x IN CASE WHEN b IS NULL THEN [1] ELSE [] END | SET a.x = 1)"))
+        .contains("OPTIMIZED OPTIONAL MATCH");
   }
 
   /** The counts and the anti-join that never build a row for the clause are still taken first. */

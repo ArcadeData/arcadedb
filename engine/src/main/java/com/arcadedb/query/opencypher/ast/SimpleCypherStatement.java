@@ -391,6 +391,13 @@ public class SimpleCypherStatement implements CypherStatement {
     return detector.found;
   }
 
+  /** The same question for one clause, its bodies included: whether it calls a function that may write. */
+  public static boolean callsUnresolvedFunction(final ClauseEntry clause) {
+    final UnresolvedFunctionCallDetector detector = new UnresolvedFunctionCallDetector();
+    CypherExpressionWalker.walk(clause, detector);
+    return detector.found;
+  }
+
   private static final class UnresolvedFunctionCallDetector implements CypherExpressionWalker.Visitor {
     private boolean found = false;
 
