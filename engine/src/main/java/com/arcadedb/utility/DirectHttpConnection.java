@@ -320,7 +320,7 @@ final class DirectHttpConnection extends HttpURLConnection {
   public InputStream getInputStream() throws IOException {
     readResponse();
     if (responseCode >= 400)
-      throw new IOException("Server returned HTTP response code: " + responseCode + " for URL: " + url);
+      throw new IOException("Server returned HTTP response code: " + responseCode + " for URL: " + UrlRedaction.redact(url.toString()));
     return body;
   }
 

@@ -803,6 +803,12 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
     return sm != null && sm.idleClose.close(databaseName, database, close);
   }
 
+  @Override
+  public String getForwardRefusal() {
+    final RaftHAServer raft = raftHAServer;
+    return raft != null ? raft.getForwardRefusal() : null;
+  }
+
   /** Asks every peer about its copy first (issue #8605); see {@link UnverifiedClosedCopyCheck}. */
   @Override
   public String refuseToReopenUnverifiedClosedCopy(final String databaseName) {

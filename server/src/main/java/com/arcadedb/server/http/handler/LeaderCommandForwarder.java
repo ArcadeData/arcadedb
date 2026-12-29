@@ -20,6 +20,7 @@ package com.arcadedb.server.http.handler;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.serializer.json.JSONObject;
@@ -355,6 +356,11 @@ public final class LeaderCommandForwarder {
         sessionToken || exchange.getAttachment(AbstractServerHttpHandler.PRINCIPAL_NAMED_UNDER_CLUSTER_TOKEN) != null;
     final String namedUser = namedByThisNode && user != null ? user.getName() : null;
     final String principal = namedUser != null && !namedUser.isBlank() ? namedUser : null;
+    // Only for a user this node names: a credential relayed as it is, is checked by the leader
+    final String forwardRefusal = principal != null ? ha.getForwardRefusal() : null;
+    if (forwardRefusal != null)
+      throw new NeedRetryException("Cannot forward the server command to the leader: " + forwardRefusal);
+
     final boolean sslEnabled = httpServer.getServer().getConfiguration().getValueAsBoolean(GlobalConfiguration.NETWORK_USE_SSL);
     final HttpRequest.Builder start = principal != null ?
         PeerRequest.newRequest(leaderUri.toString(), sslEnabled, LeaderCommandForwarder.class,

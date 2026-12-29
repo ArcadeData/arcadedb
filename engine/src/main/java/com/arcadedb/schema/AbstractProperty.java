@@ -546,6 +546,15 @@ public abstract class AbstractProperty implements Property {
     return Collections.unmodifiableMap(copy);
   }
 
+  /** What setting {@code values} over {@code current} adds to the schema document, negative when it removes some. */
+  static long growthOfCustomValues(final Map<String, Object> current, final Map<String, Object> values) {
+    long growth = 0L;
+    for (final Map.Entry<String, Object> entry : values.entrySet())
+      growth += SchemaValueSize.ofEntry(entry.getKey(), entry.getValue()) - SchemaValueSize.ofEntry(entry.getKey(),
+          current.get(entry.getKey()));
+    return growth;
+  }
+
   @Override
   public JSONObject toJSON() {
     final JSONObject json = new JSONObject();
