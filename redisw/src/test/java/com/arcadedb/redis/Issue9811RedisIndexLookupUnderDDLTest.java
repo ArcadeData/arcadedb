@@ -90,11 +90,11 @@ public class Issue9811RedisIndexLookupUnderDDLTest extends BaseRedisServerTest {
     final Database database = createType();
     database.begin();
     try {
-      database.command("sql", "INSERT INTO K SET k = 999999");
+      database.command("sql", "INSERT INTO K SET k = 999999").close();
       final AtomicReference<Throwable> failure = new AtomicReference<>();
       final Thread otherSession = new Thread(() -> {
         try {
-          database.command("sql", "CREATE INDEX ON K (k) UNIQUE");
+          database.command("sql", "CREATE INDEX ON K (k) UNIQUE").close();
         } catch (final Throwable t) {
           failure.set(t);
         }

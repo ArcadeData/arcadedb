@@ -24,9 +24,13 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.query.opencypher.query.CypherPlanCache;
+import com.arcadedb.query.sql.SQLQueryEngine;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.InternalExecutionPlan;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.parser.ExecutionPlanCache;
+import com.arcadedb.query.sql.parser.LocalResultSet;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -313,6 +317,25 @@ class IndexBoundDuringTransactionTest extends TestHelper {
     assertThat(ids("sql", sql, six)).isEmpty();
     assertThat(ids("opencypher", cypher, six)).isEmpty();
     assertThat(sqlPlans.getHitCount()).isEqualTo(taken + 1);
+  }
+
+  /** Planned before the index is dropped and created again: the step refuses it, and the statement is planned again on that exception. */
+  @Test
+  void aPlanMadeBeforeTheIndexWasHiddenDoesNotReadIt() throws Exception {
+    createRecords();
+    database.command("sql", "CREATE INDEX ON T (n) NOTUNIQUE").close();
+    writeInTransaction();
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    final InternalExecutionPlan plan = ((SQLQueryEngine) database.getQueryEngine("sql")).parse("SELECT id FROM T WHERE n = 6", (DatabaseInternal) database)
+        .createExecutionPlanNoCache(context);
+    assertThat(plan.prettyPrint(0, 2)).contains("FETCH FROM INDEX T[n]");
+
+    ddl("DROP INDEX `T[n]`");
+    ddl("CREATE INDEX ON T (n) NOTUNIQUE");
+
+    assertThatThrownBy(() -> new LocalResultSet(plan).hasNext()).isInstanceOf(StaleIndexException.class);
+    assertThat(ids("sql", "SELECT id FROM T WHERE n = 6")).containsExactly(3);
   }
 
   @Test
