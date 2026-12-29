@@ -64,6 +64,7 @@ public class BoundRelationship extends AbstractPhysicalOperator {
    * @param filter       the property map and the WHERE of the relationship, null for none
    * @param sameClausePrecedingRelVars the relationships of the same clause the row binds by now, which this one must differ from
    */
+  @SuppressWarnings("PMD.ExcessiveParameterList")
   public BoundRelationship(final PhysicalOperator child, final String relationshipVariable, final String sourceVariable,
       final String targetVariable, final Direction direction, final String[] types, final TargetLabels sourceLabels,
       final TargetLabels targetLabels, final RelationshipFilter filter, final Set<String> sameClausePrecedingRelVars,
@@ -107,8 +108,8 @@ public class BoundRelationship extends AbstractPhysicalOperator {
         if (used != null && used.contains(edge.getIdentity()))
           return;
         try {
-          // One deleted since it was bound left the edge lists of its ends too. A lightweight edge has no record to look for
-          if (edge.getIdentity().getPosition() >= 0 && !context.getDatabase().existsRecord(edge.getIdentity()))
+          // One deleted since it was bound left the edge lists of its ends too
+          if (isGone(edge))
             return;
           final boolean selfLoop = edge.getOut().equals(edge.getIn());
           if (direction != Direction.IN)
@@ -126,6 +127,12 @@ public class BoundRelationship extends AbstractPhysicalOperator {
           next = null;
           second = null;
         }
+      }
+
+      /** A lightweight edge has no record to look for: the edge list of its first node tells. */
+      private boolean isGone(final Edge edge) {
+        return edge.getIdentity().getPosition() >= 0 ? !context.getDatabase().existsRecord(edge.getIdentity())
+            : !edge.getOutVertex().isConnectedTo(edge.getIn(), Vertex.DIRECTION.OUT, edge.getTypeName());
       }
 
       /** The row with the ends of the relationship bound, null when the hop does not match it that way round. */

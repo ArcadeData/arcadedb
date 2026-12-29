@@ -193,6 +193,23 @@ function quoteSqlName(name) {
 }
 
 /**
+ * The value `object` holds under `key` as an own property, or undefined. Used for maps keyed by a type or property name, which is
+ * free-form: on a plain object `map["constructor"]` or `map["toString"]` answers a function that is not an entry.
+ */
+function ownProperty(object, key) {
+  return Object.prototype.hasOwnProperty.call(object, key) ? object[key] : undefined;
+}
+
+/**
+ * Wraps a value in single quotes so it can be embedded in a SQL command as a string literal. A backslash is the escape
+ * character inside the literal, so both the backslash and the quote are escaped with one (`\d+` becomes `'\\d+'`, `it's`
+ * becomes `'it\'s'`); a quote doubled the way ANSI SQL does it is not read as an escaped quote by this parser.
+ */
+function quoteSqlString(value) {
+  return "'" + String(value).replace(/[\\']/g, "\\$&") + "'";
+}
+
+/**
  * The elements of a jQuery collection whose attribute `attribute` is exactly `value`.
  *
  * A database or type name is free-form, so it must never be spliced into an attribute selector such as `li[data-db="NAME"]`:

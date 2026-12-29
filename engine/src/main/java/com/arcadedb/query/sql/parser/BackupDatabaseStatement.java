@@ -24,6 +24,7 @@ import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.LocalOnlyScope;
 import com.arcadedb.database.OutsideCallerTransaction;
 import com.arcadedb.engine.BackupDirectoryResolver;
 import com.arcadedb.engine.MaintenanceCoordinator;
@@ -81,6 +82,7 @@ public class BackupDatabaseStatement extends SimpleExecStatement {
 
   @Override
   public ResultSet executeSimple(final CommandContext context) {
+    LocalOnlyScope.check("BACKUP DATABASE");
     // BACKUP DATABASE reads the ENTIRE database - every type and bucket - bypassing the per-type read grants the
     // identity actually holds, and writes the archive to the server filesystem (data exfiltration), so it takes an explicit
     // grant (GHSA / arcadedb-operations#654): BACKUP_DATABASE, which allows nothing else (issue #11334), or UPDATE_SECURITY,

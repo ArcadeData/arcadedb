@@ -21,6 +21,7 @@ package com.arcadedb.database.async;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Binary;
+import com.arcadedb.database.CallerUser;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionRetryPolicy;
@@ -30,6 +31,7 @@ import com.arcadedb.graph.EdgeLinkedList;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.Pair;
 import com.arcadedb.utility.RetryBackoff;
 
@@ -56,14 +58,20 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
   private record LightweightKey(RID destination, int bucketId) {
   }
 
-  /** @param rootEpoch the one of the task that created the edge, for what its callback schedules */
-  record IncomingEdge(Edge edge, NewEdgeCallback callback, long rootEpoch) {
+  /**
+   * @param rootEpoch the one of the task that created the edge, for what its callback schedules
+   * @param submitter who asked for the edge, null when no user was bound: its wiring and its callback are the work of that user. Kept by
+   *                  edge, as a group can hold those of several users
+   */
+  record IncomingEdge(Edge edge, NewEdgeCallback callback, long rootEpoch, SecurityDatabaseUser submitter) {
   }
 
   private final List<IncomingEdge> edges;
 
+  /** @param edges all of one user, whom the task runs as: it is not scheduled as the others are, which would take the user from the thread */
   CreateIncomingEdgesAsyncTask(final List<IncomingEdge> edges) {
     this.edges = edges;
+    setSubmitter(edges.getFirst().submitter);
     // OWED TO EVERY WAIT THAT IS OWED ANY OF THESE EDGES (#11201)
     long rootEpoch = Long.MAX_VALUE;
     for (final IncomingEdge incoming : edges)
@@ -81,8 +89,12 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
     async.flushBatchBeforeTask();
 
     final boolean[] skipped = new boolean[edges.size()];
-    if (connect(database, 0, edges.size(), skipped, true) != null)
-      connectOneByOne(async, database, skipped);
+    // NO USER BOUND, WHOEVER THE WORKER HAS: ONLY THE WRITE TO THE DESTINATION AND THE CALLBACK ARE THE SUBMITTER'S, THE REST IS THE ENGINE'S.
+    // A USER MAY BE ALLOWED TO CREATE AN EDGE AND NOT TO READ IT
+    CallerUser.runAs(database, null, () -> {
+      if (connect(database, 0, edges.size(), skipped, true) != null)
+        connectOneByOne(async, database, skipped);
+    });
 
     // AFTER ALL OF THEM ARE WIRED: WHAT A CALLBACK WRITES STAYS IN THE OPEN BATCH, WHICH THE WIRING MUST NOT RUN INSIDE
     for (int i = 0; i < skipped.length; ++i)
@@ -110,7 +122,9 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
 
       skipped[i] = true;
       async.onError(failure);
-      if (failure instanceof RecordNotFoundException && !database.existsRecord(edge.getIn()) && delete(database, edge))
+      // A USER WHO MAY NOT WRITE THE DESTINATION MAY NOT CREATE THE EDGE EITHER, AS WHEN ONE WORKER WIRES BOTH SIDES
+      if ((failure instanceof SecurityException || failure instanceof RecordNotFoundException && !database.existsRecord(edge.getIn()))
+          && delete(database, edge))
         continue;
 
       last = failure;
@@ -125,8 +139,8 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
   }
 
   /**
-   * Deletes an edge whose destination was deleted before the edge was in its list: the delete of the vertex takes its edges with it and
-   * could not find this one.
+   * Deletes an edge whose destination was deleted before the edge was in its list, as the delete of the vertex takes its edges with it and
+   * could not find this one, or whose submitter may not write the destination.
    */
   private boolean delete(final DatabaseInternal database, final Edge edge) {
     try {
@@ -135,7 +149,7 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
       database.transaction(() -> deleted[0] = database.deleteRecordReportingVeto(edge), false);
       return deleted[0];
     } catch (final Exception e) {
-      LogManager.instance().log(this, Level.WARNING, "Error on deleting the edge %s, whose destination %s was deleted", e,
+      LogManager.instance().log(this, Level.WARNING, "Error on deleting the edge %s, which could not be added to its destination %s", e,
           edge.getIdentity(), edge.getIn());
       return false;
     }
@@ -156,8 +170,10 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
         findDeleted(database, from, to, skipped);
         for (int i = from; i < to; ++i)
           if (!skipped[i]) {
-            final Edge edge = edges.get(i).edge;
-            database.getGraphEngine().connectIncomingEdge(edge.getIn(), edge.getOut(), edge.getIdentity());
+            final IncomingEdge incoming = edges.get(i);
+            final Edge edge = incoming.edge;
+            CallerUser.runAs(database, incoming.submitter,
+                () -> database.getGraphEngine().connectIncomingEdge(edge.getIn(), edge.getOut(), edge.getIdentity()));
           }
         database.commit();
         return null;
@@ -253,7 +269,8 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
     if (!database.isTransactionActive())
       database.begin();
     try {
-      async.runAsDescendantOf(incoming.rootEpoch, () -> incoming.callback.call(incoming.edge, false, false));
+      async.runAsDescendantOf(incoming.rootEpoch,
+          () -> CallerUser.runAs(database, incoming.submitter, () -> incoming.callback.call(incoming.edge, false, false)));
     } catch (final Throwable e) {
       // AN ERROR TOO: THE EDGES AFTER THIS ONE ARE STILL TO BE REPORTED
       async.onError(e);

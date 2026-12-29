@@ -2891,10 +2891,21 @@ if not saves:
 for save in saves:
     if not always(save):
         problems.append("the save step does not run with if: always()")
-    if set((save.get("env") or {}).keys()) != {"DECISION"}:
-        problems.append("the save step takes more than the decision in its environment")
-    if "steps.classify.outputs.structured_output" not in str((save.get("env") or {}).get("DECISION", "")):
-        problems.append("the save step does not read the model step output")
+    env = save.get("env") or {}
+    if set(env.keys()) != {"EXECUTION_FILE", "DECISION_FILE", "WITHHOLD"}:
+        problems.append("the save step takes more than two paths and a flag in its environment")
+    if "steps.classify.outputs.execution_file" not in str(env.get("EXECUTION_FILE", "")):
+        problems.append("the save step does not read the result file of the model step")
+    if env.get("DECISION_FILE") != FILE:
+        problems.append("the save step does not write the file that is uploaded")
+    if "steps.context.outputs.withhold" not in str(env.get("WITHHOLD", "")):
+        problems.append("the save step does not know which reviews are limited")
+
+# The runner prints the environment and the inputs of a step in the log, before apply redacted anything.
+for name, job in jobs.items():
+    for step in job.get("steps") or []:
+        if "structured_output" in str([step.get(k) for k in ("name", "if", "env", "with", "run")]):
+            problems.append(f"a step of the job {name} takes the decision as a value")
 
 # The save step reads the model step output, so it must come after the model step.
 ids = [s.get("id") for s in (classify.get("steps") or [])]
@@ -3016,7 +3027,9 @@ problems="$(classify_pr_handoff_problems "$work/classify-pr-weak.yml")"
 for needle in "the decision upload does not run with if: always()" \
     "the decision upload path is not the single file" "no short retention-days" \
     "does not set overwrite: true" "the save step does not run with if: always()" \
-    "the save step takes more than the decision in its environment" "the save step runs before the model step" \
+    "the save step takes more than two paths and a flag in its environment" "the save step runs before the model step" \
+    "the save step does not read the result file of the model step" "the save step does not write the file that is uploaded" \
+    "the save step does not know which reviews are limited" "a step of the job classify takes the decision as a value" \
     "does not set continue-on-error: true" "download path is not the directory of the uploaded file" \
     "apply does not run when classify failed"; do
     if [[ $problems == *"$needle"* ]]; then

@@ -27,6 +27,7 @@ import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -139,11 +140,17 @@ public class SQLTriggerExecutor implements TriggerExecutor {
    * nothing else: the result set is drained inside it, as it is what runs a body that reads.
    */
   private boolean run(final Database database, final Map<String, Object> bindings, final Record record, final Record oldRecord) {
-    try (final CreatorScope scope = CreatorScope.openForTrigger(database, trigger.getCreator(), triggerName)) {
+    try (final CreatorScope scope = CreatorScope.openForTrigger(database, trigger.getCreator(), triggerName, false)) {
       scope.checkMayReceive(record);
       scope.checkMayReceive(oldRecord);
       final String sql = trigger.getActionCode();
-      return consume(database, sql, sqlEngine(database).command(sql, new ContextConfiguration(), bindings, bindings));
+      // for the whole execution: the statements of the body are parsed on the way, see StatementLengthLimit.allow
+      final long outerLength = StatementLengthLimit.allow(sql.length());
+      try {
+        return consume(database, sql, sqlEngine(database).command(sql, new ContextConfiguration(), bindings, bindings));
+      } finally {
+        StatementLengthLimit.restore(outerLength);
+      }
     }
   }
 

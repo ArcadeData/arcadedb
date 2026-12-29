@@ -29,6 +29,7 @@ import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.TimeSeriesQueryBounds;
@@ -514,7 +515,7 @@ public class ContinuousAggregateRefresher {
   private static ResultSet querySource(final Database database, final String query) {
     TimeSeriesQueryBounds.enterInternal();
     try {
-      final ResultSet rs = database.query("sql", query);
+      final ResultSet rs = StatementLengthLimit.query(database, "sql", query, null);
       try {
         // The source is read at the first row
         rs.hasNext();

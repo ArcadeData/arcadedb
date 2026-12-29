@@ -22,6 +22,7 @@ import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.server.grpc.GrpcUnauthenticatedCallLimit.Limits;
 import com.arcadedb.server.grpc.GrpcUnauthenticatedCallLimit.Slots;
+import com.arcadedb.server.network.PreAuthConnectionGate;
 import com.google.protobuf.MessageLite;
 import io.grpc.CallOptions;
 import io.grpc.ClientCall;
@@ -55,6 +56,7 @@ import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.Socket;
 import java.net.SocketException;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -67,6 +69,8 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
+import static org.assertj.core.api.Assertions.fail;
+import static org.assertj.core.api.Assumptions.assumeThat;
 
 /**
  * The limits of {@link GrpcUnauthenticatedCallLimit} and {@link GrpcUnauthenticatedConnectionLimit} on a real server: the slots of
@@ -81,6 +85,7 @@ public class GrpcUnauthenticatedCallsTest extends BaseGrpcServerTest {
   private static final String CHECK      = HealthGrpc.getCheckMethod().getFullMethodName();
   private static final String WATCH      = HealthGrpc.getWatchMethod().getFullMethodName();
   private static final String REFLECTION = ServerReflectionGrpc.getServerReflectionInfoMethod().getFullMethodName();
+  private static final InetAddress LOOPBACK = InetAddress.getLoopbackAddress();
   private static final byte[] EMPTY      = new byte[0];
   private static final long   LONG       = 600_000L;
   private static final long   SHORT      = 1_500L;
@@ -310,9 +315,6 @@ public class GrpcUnauthenticatedCallsTest extends BaseGrpcServerTest {
     assertThat(hold(second, "no.such.Service/Method", 1).getFirst().status().getCode()).isEqualTo(Status.Code.UNIMPLEMENTED);
     awaitConnectionsWithoutUser(2);
 
-    assertThat(refusal(() -> probe(connect()))).isEqualTo(Status.Code.UNAVAILABLE);
-    assertThat(plugin.getUnauthenticatedConnectionLimit().gate().getRefused()).isPositive();
-
     // each way to authenticate makes room for one
     ping(first, DEFAULT_PASSWORD_FOR_TESTS);
     awaitConnectionsWithoutUser(1);
@@ -322,6 +324,122 @@ public class GrpcUnauthenticatedCallsTest extends BaseGrpcServerTest {
     awaitConnectionsWithoutUser(1);
     ping(second, DEFAULT_PASSWORD_FOR_TESTS);
     awaitConnectionsWithoutUser(1);
+    assertThat(gate().getDisplaced()).isZero();
+    assertThat(gate().getRefused()).isZero();
+  }
+
+  @Test
+  void theOldestConnectionWithoutAKnownUserIsClosedToAdmitOneMore() throws Exception {
+    limitConnectionsWithoutUser(2, LONG);
+    startPlugin(LONG);
+    // the connections of a known user are older than any other, and stay
+    final ManagedChannel known = connect();
+    ping(known, DEFAULT_PASSWORD_FOR_TESTS);
+    final HeldCall ofKnown = openWatches(known, 1).getFirst();
+
+    // a call the client never ends does not hold its connection open
+    final HeldCall oldest = openWatches(connect(), 1).getFirst();
+    final HeldCall second = openWatches(connect(), 1).getFirst();
+    awaitConnectionsWithoutUser(2);
+
+    final ManagedChannel newcomer = connect();
+    probe(newcomer);
+    assertThat(oldest.status().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    assertThat(second.closed).isNotDone();
+    assertThat(gate().getPending()).isEqualTo(2);
+    assertThat(gate().getDisplaced()).isEqualTo(1);
+    assertThat(gate().getRefused()).isZero();
+
+    // the user of the new connection becomes known, and then nobody is closed for the next one
+    query(newcomer);
+    awaitConnectionsWithoutUser(1);
+    probe(connect());
+    assertThat(second.closed).isNotDone();
+    assertThat(ofKnown.closed).isNotDone();
+    assertThat(gate().getDisplaced()).isEqualTo(1);
+  }
+
+  /** A client that holds one connection keeps it when another one holds more. */
+  @Test
+  void theConnectionsWithoutAKnownUserAreCountedByAddress() throws IOException {
+    limitConnectionsWithoutUser(3, LONG);
+    startPlugin(LONG);
+    final InetAddress otherAddress = InetAddress.getByName("::1");
+    try (final Socket single = connectTo(otherAddress)) {
+      assumeThat(single).as("the server is reached at a second address of the host").isNotNull();
+      awaitConnectionsWithoutUser(1);
+      try (final Socket first = connectTo(LOOPBACK)) {
+        awaitConnectionsWithoutUser(2);
+        try (final Socket second = connectTo(LOOPBACK)) {
+          awaitConnectionsWithoutUser(3);
+          try (final Socket third = connectTo(LOOPBACK)) {
+            awaitEnd(new DataInputStream(first.getInputStream()));
+            assertThat(gate().getDisplaced()).isEqualTo(1);
+            assertOpen(single);
+            assertOpen(second);
+            assertOpen(third);
+          }
+        }
+      }
+    }
+    awaitConnectionsWithoutUser(0);
+  }
+
+  /** Many at once, so that some are closed for another one before their event loop knows them. */
+  @Test
+  void everySlotGoesBackAfterManyConnectionsAtOnce() throws IOException {
+    limitConnectionsWithoutUser(8, LONG);
+    startPlugin(LONG);
+    final int count = 200;
+    final List<Socket> sockets = new ArrayList<>(count);
+    try {
+      for (int i = 0; i < count; i++)
+        sockets.add(connectTo(LOOPBACK));
+      // each of the others was closed for a later one, or refused while those were still closing
+      Awaitility.await().atMost(30, TimeUnit.SECONDS)
+          .untilAsserted(() -> assertThat(gate().getDisplaced() + gate().getRefused()).isEqualTo(count - 8));
+      assertThat(gate().getPending()).isEqualTo(8);
+      assertThat(gate().getDisplaced()).isPositive();
+    } finally {
+      for (final Socket socket : sockets)
+        socket.close();
+    }
+    awaitConnectionsWithoutUser(0);
+    // one that did not give its place back would have the address refused by now
+    for (int i = 0; i < 20; i++)
+      probe(connect());
+    assertThat(gate().getPending()).isEqualTo(8);
+  }
+
+  /** A connection that sends nothing, or null when the server cannot be reached at {@code address}. */
+  private Socket connectTo(final InetAddress address) throws IOException {
+    try {
+      final Socket socket = new Socket(address, plugin.getPort());
+      socket.setSoTimeout(30_000);
+      return socket;
+    } catch (final SocketException e) {
+      if (address == LOOPBACK)
+        throw e;
+      return null;
+    }
+  }
+
+  /** The server sends its settings when a connection starts, so what is read there is not the end of it. */
+  private static void assertOpen(final Socket socket) throws IOException {
+    socket.setSoTimeout(200);
+    try {
+      int read;
+      do
+        read = socket.getInputStream().read();
+      while (read != -1);
+      fail("closed by the server");
+    } catch (final SocketTimeoutException e) {
+      // still open
+    }
+  }
+
+  private PreAuthConnectionGate gate() {
+    return plugin.getUnauthenticatedConnectionLimit().gate();
   }
 
   @Test
@@ -357,7 +475,7 @@ public class GrpcUnauthenticatedCallsTest extends BaseGrpcServerTest {
       awaitEnd(in);
     }
     awaitConnectionsWithoutUser(0);
-    assertThat(plugin.getUnauthenticatedConnectionLimit().gate().getExpired()).isEqualTo(2);
+    assertThat(gate().getExpired()).isEqualTo(2);
   }
 
   @Test
@@ -427,7 +545,7 @@ public class GrpcUnauthenticatedCallsTest extends BaseGrpcServerTest {
     final ManagedChannel channel = connect();
     Awaitility.await().atMost(60, TimeUnit.SECONDS).pollInterval(20, TimeUnit.MILLISECONDS).until(() -> {
       probe(channel);
-      return plugin.getUnauthenticatedConnectionLimit().gate().getExpired() >= 2;
+      return gate().getExpired() >= 2;
     });
   }
 
@@ -456,7 +574,7 @@ public class GrpcUnauthenticatedCallsTest extends BaseGrpcServerTest {
 
   private void awaitConnectionsWithoutUser(final int connections) {
     Awaitility.await().atMost(30, TimeUnit.SECONDS).pollInterval(10, TimeUnit.MILLISECONDS)
-        .untilAsserted(() -> assertThat(plugin.getUnauthenticatedConnectionLimit().gate().getPending()).isEqualTo(connections));
+        .untilAsserted(() -> assertThat(gate().getPending()).isEqualTo(connections));
   }
 
   /** Reads until the server closes the connection. A read that waits longer than the timeout of the socket fails. */

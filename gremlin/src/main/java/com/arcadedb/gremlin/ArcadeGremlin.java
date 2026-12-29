@@ -43,8 +43,10 @@ import org.apache.tinkerpop.gremlin.language.grammar.GremlinParserException;
 import org.apache.tinkerpop.gremlin.process.traversal.Path;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource;
+import org.apache.tinkerpop.gremlin.process.traversal.step.sideEffect.IoStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.BulkSet;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.MutablePath;
+import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 import org.apache.tinkerpop.gremlin.structure.T;
 
 import javax.script.ScriptException;
@@ -511,8 +513,12 @@ public class ArcadeGremlin extends ArcadeQuery {
 
   private Iterator<?> executeStatement(final String gremlinEngine) throws ScriptException {
     final Object result = evaluate(gremlinEngine, statement ? graph.statementTraversal() : graph.traversal());
-    if (result instanceof GraphTraversal<?,?> traversal)
+    if (result instanceof GraphTraversal<?,?> traversal) {
+      // The traversal runs while it is read, which can be by somebody else: who may use io() is asked of the one who executes it too
+      if (TraversalHelper.hasStepOfAssignableClassRecursively(IoStep.class, traversal.asAdmin()))
+        GremlinHostAccessGuard.checkServerAdministrator(graph.getDatabase(), "use the io() step");
       return traversal;
+    }
 
     // THE VALUE OF AN EAGER TERMINAL STEP (next(), toList(), ...) IS ONE ROW, AS IT IS WITHOUT THE STEP, AND NULL IS A VALUE A ROW
     // CARRIES THERE: Set.of() REFUSED IT, SO A TRAVERSAL ENDING IN A NULL WAS ANSWERED AS A SERVER FAULT (#10770). tryNext() ANSWERS

@@ -19,14 +19,18 @@
 package com.arcadedb.mcp;
 
 import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.mcp.tools.ExecuteCommandTool;
 import com.arcadedb.mcp.tools.GetSchemaTool;
+import com.arcadedb.mcp.tools.MCPToolUtils;
 import com.arcadedb.mcp.tools.QueryTool;
 import com.arcadedb.mcp.tools.UpsertEntityTool;
 import com.arcadedb.mcp.tools.UpsertRelationshipTool;
+import com.arcadedb.security.LocalSourceAccess;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
+import com.arcadedb.server.http.handler.ResponseHeap;
 import com.arcadedb.server.security.ServerSecurityUser;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -123,6 +127,29 @@ class MCPSchemaChangeAndDatabaseRefusalTest extends BaseGraphServerTest {
         .put("database", getDatabaseName())
         .put("language", "cypher")
         .put("command", "CREATE (n:McpNewViaCreate {id: 1}) RETURN n"), config), "McpNewViaCreate");
+  }
+
+  /** A replica runs the writes of a narrowed principal itself, in the transaction of the tool: it reads both from here. */
+  @Test
+  void theTransactionOfAToolTellsAReplicaWhenThePrincipalIsNarrowed() {
+    assertThat(narrowedInATool(false, false)).isTrue();
+    assertThat(narrowedInATool(false, true)).isTrue();
+    // root administers the server, which allowAdmin=false takes away
+    assertThat(narrowedInATool(true, false)).isTrue();
+    assertThat(narrowedInATool(true, true)).isFalse();
+  }
+
+  private boolean narrowedInATool(final boolean allowSchemaChange, final boolean allowAdmin) {
+    config.setAllowSchemaChange(allowSchemaChange);
+    config.setAllowAdmin(allowAdmin);
+    final DatabaseInternal database = (DatabaseInternal) MCPToolUtils.resolveDatabase(getServer(0), root, getDatabaseName(), config,
+        MCPToolUtils.RequiredAccess.ACCESS).database();
+    final boolean[] asOneBlock = new boolean[1];
+    try (final ResponseHeap heap = new ResponseHeap("test")) {
+      MCPToolUtils.collectInTransaction(database, heap, rows -> asOneBlock[0] = database.getTransaction().isEndedAsOneBlock());
+    }
+    assertThat(LocalSourceAccess.currentUser(database).isNarrowed()).isEqualTo(asOneBlock[0]);
+    return asOneBlock[0];
   }
 
   @Test

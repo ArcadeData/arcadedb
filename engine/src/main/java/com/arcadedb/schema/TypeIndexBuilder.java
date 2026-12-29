@@ -794,7 +794,7 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
           schema.pendingIndexCreated(built);
 
         return null;
-      })), sortedBuild);
+      })), sortedBuild, () -> documentGrowth(schema, type, replacing ? existingTypeIndex : null));
       // The build was refused and the session ended with the replaced index already back (issue #10569): the failure goes out
       // through the arms below, which find nothing left to clean up or to restore
       if (refusedWithReplacedRestored[0] != null)
@@ -933,6 +933,15 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
   private TypeIndex findIndexOnProperties(final LocalDocumentType type) {
     final TypeIndex own = type.getIndexByProperties(metadata.propertyNames, indexType);
     return own != null || replayOfOwnIndex ? own : type.getPolymorphicIndexByProperties(metadata.propertyNames, indexType);
+  }
+
+  /** What the index adds to the schema document: nothing when it was just dropped, or a definition of it is kept, and it is put back. */
+  private long documentGrowth(final LocalSchema schema, final LocalDocumentType type, final TypeIndex replaced) {
+    if (puttingBack || replayOfOwnIndex || pendingDefinition != null)
+      return 0L;
+    return SchemaDocumentSize.ofIndex(metadata, type.getBuckets(true).size()) - (replaced != null ?
+        schema.sizeOfIndexes(List.of(replaced.getName())) :
+        0L);
   }
 
   /**

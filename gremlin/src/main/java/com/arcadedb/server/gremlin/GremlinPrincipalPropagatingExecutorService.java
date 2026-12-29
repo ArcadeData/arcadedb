@@ -83,7 +83,10 @@ public class GremlinPrincipalPropagatingExecutorService extends AbstractExecutor
     final ServerSecurityUser user = GremlinAuthContext.get();
     // The connection, published on the same thread by the channelizer for the request being read (issue #9962)
     final RunningQuery.Client client = GremlinAuthContext.getClient();
+    // The server's evaluation timeout counts from here, as TinkerPop's does, so the wait for a worker is part of it
+    final long submitted = System.nanoTime();
     delegate.execute(() -> {
+      GremlinEvaluationDeadline.setSubmissionTime(submitted);
       final List<DatabaseInternal> bound = user != null ? bindPrincipal(user) : Collections.emptyList();
       if (user != null)
         REQUEST.set(new RequestPrincipal(user, bound));
@@ -107,6 +110,7 @@ public class GremlinPrincipalPropagatingExecutorService extends AbstractExecutor
         // slot (issue #9518): the pool's threads are reused, and a slot left on one would also be taken for the slot of an
         // enclosing query by the next request it runs
         ArcadeGraphManager.releaseAdmission();
+        GremlinEvaluationDeadline.setSubmissionTime(null);
         ProtocolContext.clear();
         REQUEST.remove();
         unbindPrincipal(bound);

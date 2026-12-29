@@ -275,6 +275,7 @@ class IndexConfigurationTest {
       builder.withKeyTypes(new Type[] { Type.STRING });
       builder.withBatchSize(37);
       builder.withMaxAttempts(11);
+      builder.withPuttingBack(true);
       builder.withUserMetadata(new JSONObject().put("issue", 5606));
       return builder;
     }
@@ -297,6 +298,7 @@ class IndexConfigurationTest {
       builder.withKeyTypes(new Type[] { Type.STRING });
       builder.withBatchSize(37);
       builder.withMaxAttempts(11);
+      builder.withPuttingBack(true);
       builder.withUserMetadata(new JSONObject().put("issue", 5606));
       builder.withCollations(List.of(IndexMetadata.COLLATION_CI));
       builder.withDefaultKeyTypesForUndeclaredProperties(new Type[] { Type.LONG });

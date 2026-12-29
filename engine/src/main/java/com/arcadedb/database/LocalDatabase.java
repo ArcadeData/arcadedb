@@ -124,6 +124,7 @@ import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.security.SecurityManager;
+import com.arcadedb.security.StoredCodeUser;
 import com.arcadedb.serializer.BinarySerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
@@ -3742,7 +3743,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     final long start = QueryMetricsRecorder.Holder.startNanos();
     final QueryTracer.Span span = QueryTracer.Holder.begin(name, language, "command", query);
     try {
-      return getQueryEngine(language).command(query, new ContextConfiguration());
+      return StoredCodeUser.keepWith(this, getQueryEngine(language).command(query, new ContextConfiguration()));
     } catch (final RuntimeException | Error e) {
       span.error(e);
       takeBackFailedStatement(language, query, callerTx, savepoint, writesBefore, e);
@@ -3768,7 +3769,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     final long start = QueryMetricsRecorder.Holder.startNanos();
     final QueryTracer.Span span = QueryTracer.Holder.begin(name, language, "command", query);
     try {
-      return getQueryEngine(language).command(query, new ContextConfiguration(), parameters);
+      return StoredCodeUser.keepWith(this, getQueryEngine(language).command(query, new ContextConfiguration(), parameters));
     } catch (final RuntimeException | Error e) {
       span.error(e);
       takeBackFailedStatement(language, query, callerTx, savepoint, writesBefore, e);
@@ -3795,7 +3796,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     final long start = QueryMetricsRecorder.Holder.startNanos();
     final QueryTracer.Span span = QueryTracer.Holder.begin(name, language, "command", query);
     try {
-      return getQueryEngine(language).command(query, configuration, parameters);
+      return StoredCodeUser.keepWith(this, getQueryEngine(language).command(query, configuration, parameters));
     } catch (final RuntimeException | Error e) {
       span.error(e);
       takeBackFailedStatement(language, query, callerTx, savepoint, writesBefore, e);
@@ -3827,7 +3828,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     final long start = QueryMetricsRecorder.Holder.startNanos();
     final QueryTracer.Span span = QueryTracer.Holder.begin(name, language, "command", query);
     try {
-      return getQueryEngine(language).command(query, configuration, parameters);
+      return StoredCodeUser.keepWith(this, getQueryEngine(language).command(query, configuration, parameters));
     } catch (final RuntimeException | Error e) {
       span.error(e);
       takeBackFailedStatement(language, query, callerTx, savepoint, writesBefore, e);
@@ -3890,7 +3891,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     final long start = QueryMetricsRecorder.Holder.startNanos();
     final QueryTracer.Span span = QueryTracer.Holder.begin(name, language, "query", query);
     try {
-      return getQueryEngine(language).query(query, new ContextConfiguration());
+      return StoredCodeUser.keepWith(this, getQueryEngine(language).query(query, new ContextConfiguration()));
     } catch (final RuntimeException | Error e) {
       span.error(e);
       takeBackFailedStatement(language, query, callerTx, savepoint, writesBefore, e);
@@ -3913,7 +3914,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     final long start = QueryMetricsRecorder.Holder.startNanos();
     final QueryTracer.Span span = QueryTracer.Holder.begin(name, language, "query", query);
     try {
-      return getQueryEngine(language).query(query, new ContextConfiguration(), parameters);
+      return StoredCodeUser.keepWith(this, getQueryEngine(language).query(query, new ContextConfiguration(), parameters));
     } catch (final RuntimeException | Error e) {
       span.error(e);
       takeBackFailedStatement(language, query, callerTx, savepoint, writesBefore, e);
@@ -3936,7 +3937,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     final long start = QueryMetricsRecorder.Holder.startNanos();
     final QueryTracer.Span span = QueryTracer.Holder.begin(name, language, "query", query);
     try {
-      return getQueryEngine(language).query(query, new ContextConfiguration(), parameters);
+      return StoredCodeUser.keepWith(this, getQueryEngine(language).query(query, new ContextConfiguration(), parameters));
     } catch (final RuntimeException | Error e) {
       span.error(e);
       takeBackFailedStatement(language, query, callerTx, savepoint, writesBefore, e);

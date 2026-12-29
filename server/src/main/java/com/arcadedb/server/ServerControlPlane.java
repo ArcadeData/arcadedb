@@ -37,6 +37,7 @@ import com.arcadedb.exception.TransactionCommittedRemotelyException;
 import com.arcadedb.exception.TransactionOutcomeUnknownException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
@@ -902,6 +903,19 @@ public class ServerControlPlane {
   }
 
   /**
+   * The value of a server setting as {@code user} may read it: {@link GlobalConfiguration#publishableValue} for the server
+   * administrator, and for everyone else the same with {@code arcadedb.server.defaultDatabases} masked whole, as it names
+   * databases, their users and groups and the sources they are loaded from. A {@code null} user is not the administrator.
+   */
+  public static Object publishableSettingValue(final GlobalConfiguration setting, final Object value,
+      final ServerSecurityUser user) {
+    if (setting == GlobalConfiguration.SERVER_DEFAULT_DATABASES && value != null && !value.toString().isEmpty()
+        && (user == null || !ServerSecurityUser.isServerAdministrator(user.getName())))
+      return "*****";
+    return setting.publishableValue(value);
+  }
+
+  /**
    * The databases {@code user} is allowed to see on this server.
    */
   public Set<String> listAuthorizedDatabases(final ServerSecurityUser user) {
@@ -921,12 +935,44 @@ public class ServerControlPlane {
    * <p>
    * Deliberately process-local, as the registry is: each node reports what it is doing, which is what an
    * operator polling that node wants to see.
+   * <p>
+   * A step names the type or index it works on and counts its records, so a {@code user} who may not read every type of the
+   * database gets the entries without that step detail ({@link OperationProgress#withoutStepDetail()}). The same when the
+   * database is not open, as its types cannot be asked then. Whether the caller may access the database at all is the
+   * caller's to check first.
    */
-  public List<OperationProgress> getProgress(final String databaseName) {
+  public List<OperationProgress> getProgress(final String databaseName, final ServerSecurityUser user) {
     if (databaseName == null || databaseName.isEmpty())
       throw new IllegalArgumentException("Database parameter is null");
 
-    return OperationProgressRegistry.instance().getOperations(databaseName);
+    final List<OperationProgress> operations = OperationProgressRegistry.instance().getOperations(databaseName);
+    if (operations.isEmpty() || readsEveryType(databaseName, user))
+      return operations;
+
+    final List<OperationProgress> redacted = new ArrayList<>(operations.size());
+    for (final OperationProgress operation : operations)
+      redacted.add(operation.withoutStepDetail());
+    return redacted;
+  }
+
+  /** Never opens a database, nor waits for the lock an open takes: a poll must stay free of both. */
+  private boolean readsEveryType(final String databaseName, final ServerSecurityUser user) {
+    if (user == null)
+      return false;
+    if (ServerSecurityUser.isServerAdministrator(user.getName()))
+      return true;
+
+    final ServerDatabase database = server.getRegisteredDatabase(databaseName);
+    if (database == null || !database.isOpen())
+      return false;
+    try {
+      return SecurityHelper.canReadEveryType(database, user.getDatabaseUser(database));
+    } catch (final RuntimeException e) {
+      // closed or dropped under this poll
+      LogManager.instance().log(this, Level.FINE, "Cannot resolve the types of database '%s': %s", null, databaseName,
+          e.getMessage());
+      return false;
+    }
   }
 
   /**

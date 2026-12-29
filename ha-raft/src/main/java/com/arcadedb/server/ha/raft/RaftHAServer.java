@@ -178,6 +178,8 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    * (issue #8329). Assigned in the constructor before the first state machine is built and handed this instance.
    */
   private final    RuntimeJoinDetector     runtimeJoinDetector;
+  /** Whether this node may send requests to the other servers in the name of a user. */
+  private final    ForwardingEligibility   forwardingEligibility;
   /**
    * The drops this node's own verb is waiting on (issue #8035). Held here rather than by the state machine so a
    * Ratis restart that rebuilds the state machine mid-drop does not lose the registration.
@@ -587,6 +589,8 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     }
 
     this.runtimeJoinDetector = createRuntimeJoinDetector();
+    this.forwardingEligibility = new ForwardingEligibility(this::isRemovedFromConfiguration, runtimeJoinDetector,
+        () -> configuration.getValueAsLong(GlobalConfiguration.HA_SECURITY_CONVERGENCE_READINESS_TIMEOUT));
     this.stateMachine = createStateMachine();
 
     final long stalledResyncDurationMs = configuration.getValueAsLong(
@@ -3255,6 +3259,19 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
       LogManager.instance().log(this, Level.FINE, "Cannot read the Raft configuration for the membership check; not refusing", e);
       return false;
     }
+  }
+
+  /**
+   * Why this node cannot send a request to another server in the name of a user, or {@code null} when it can: it is not a member of
+   * the cluster, or was added back and has not received the user list since. See {@link ForwardingEligibility}.
+   */
+  public String getForwardRefusal() {
+    return forwardingEligibility.refusal();
+  }
+
+  @Override
+  public void observeMembership() {
+    forwardingEligibility.refusal();
   }
 
   // PeerAdmission holds the implementation of these; they stay here for the callers outside this class.

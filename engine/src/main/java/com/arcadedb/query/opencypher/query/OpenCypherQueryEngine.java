@@ -1038,6 +1038,9 @@ public class OpenCypherQueryEngine implements QueryEngine {
    * Executes a DDL statement (constraint creation/deletion) directly against the schema.
    */
   private ResultSet executeDDL(final CypherDDLStatement statement, final Map<String, Object> parameters) {
+    // The schema permission is required for the whole statement, IF [NOT] EXISTS included
+    database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+
     // CREATE INDEX $name ...: the name is the value of the parameter, as in Neo4j (the statement is shared, so it is copied)
     final CypherDDLStatement ddl = statement.resolveName(parameters);
     final Schema schema = database.getSchema();
@@ -1197,6 +1200,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
         retyped.remove("of");
     }
 
+    if (existing instanceof final LocalProperty local)
+      local.requireValuesCanBeSetAgain();
     type.dropProperty(propName);
     try {
       // since #12040 the schema itself refuses a literal DEFAULT the new type cannot hold: that refusal is reported as the
@@ -1928,6 +1933,9 @@ public class OpenCypherQueryEngine implements QueryEngine {
   private void checkUserManagement() {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY);
 
+    // Before the check on the user: stored code never runs as the server administrator, whoever calls it
+    checkNotInUserCode();
+
     final SecurityDatabaseUser user = LocalSourceAccess.currentUser(database);
     if (user != null && !user.isServerAdministrator())
       throw new SecurityException("User '" + user.getName() + "' is not allowed to manage users: it takes the server administrator");
@@ -1935,8 +1943,6 @@ public class OpenCypherQueryEngine implements QueryEngine {
     // A callback of an asynchronous operation runs on a worker with no user bound, whoever submitted it
     if (user == null && Thread.currentThread() instanceof DatabaseAsyncExecutorImpl.AsyncThread)
       throw new SecurityException("Users cannot be managed from an asynchronous operation that has no user");
-
-    checkNotInUserCode();
   }
 
   /** A function or a trigger runs as whoever calls or fires it, who did not ask for a change of the users. */
