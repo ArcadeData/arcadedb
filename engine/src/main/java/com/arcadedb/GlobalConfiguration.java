@@ -1278,9 +1278,9 @@ public enum GlobalConfiguration {
       or when the heap the running queries hold reserved is above arcadedb.queryAdmissionHeapWatermark, waits in a queue \
       and starts in arrival order (FIFO) as soon as both allow it, instead of running at once and risking a refusal from \
       arcadedb.queryMaxHeapRAM. The wait happens before anything of the request runs, never in the middle of it (except \
-      for a result read over several messages: a large Bolt PULL and a gRPC stream take a slot for each batch of rows they \
-      read, and hold none while they wait for the client), and a query started from inside a \
-      running one shares its slot. A request that waits longer than arcadedb.queryQueueTimeout, \
+      for a result sent in several batches: a large Bolt PULL, a gRPC stream, a Postgres COPY TO STDOUT and a Postgres \
+      cursor take a slot for each batch of rows they read, and hold none while they wait for the client), and a query \
+      started from inside a running one shares its slot. A request that waits longer than arcadedb.queryQueueTimeout, \
       or that finds arcadedb.queryQueueMaxSize requests already waiting, fails with a QueryAdmissionException, which is \
       transient (HTTP answers it with 503). Waiting requests park the thread that received them, so keep \
       arcadedb.queryQueueMaxSize below arcadedb.server.httpWorkerThreads to leave HTTP threads for the other requests. The \
@@ -2038,23 +2038,28 @@ public enum GlobalConfiguration {
       place.""", Integer.class, 4),
 
   NETWORK_MAX_PREAUTH_CONNECTIONS("arcadedb.network.maxPreAuthConnections", SCOPE.SERVER, """
-      Maximum number of connections a binary wire-protocol listener (Postgres, Redis, BOLT) or the gRPC server may
-      hold in the phase before authentication, which for gRPC lasts until a call of the connection is authenticated.
-      Each accepted socket costs one file descriptor, and one thread or the memory of its calls, before the client has
-      proved who it is, and the handshake timeout (arcadedb.network.socketTimeout) only bounds how long each one
-      may stay there, not how many there can be. Past this cap the listener closes further connections
-      immediately and goes back to accepting. The cap is per listener, so a flood against one protocol cannot use
-      up the budget that lets clients of another log in. 0 means unlimited.""", Integer.class, 500),
+      Maximum number of connections a binary wire-protocol listener (Postgres, Redis, BOLT, MongoDB) or the gRPC server
+      may hold in the phase before authentication, which for gRPC lasts until a call of the connection is authenticated.
+      Each accepted socket costs one file descriptor, and one thread or, for MongoDB and gRPC, the memory of its requests,
+      before the client has proved who it is, and the handshake timeout (arcadedb.network.socketTimeout) only bounds how
+      long each one may stay there, not how many there can be. Past this cap the listener closes, for each connection it
+      admits, the oldest unauthenticated connection of the client address that holds the most of them. The cap is per
+      listener, so the connections to one protocol cannot use up the budget that lets clients of another log in; the
+      standard and the xDS gRPC server share one. The MongoDB listener counts the unauthenticated connections that have
+      sent a request (the ones a driver monitors the server with) apart from the others, up to the same maximum. 0 means
+      unlimited.""", Integer.class, 500),
 
   NETWORK_PREAUTH_TIMEOUT("arcadedb.network.preAuthTimeout", SCOPE.SERVER, """
-      Maximum time, in milliseconds, a binary wire-protocol connection (Postgres, Redis, BOLT, gRPC) may stay in the
-      phase before authentication, counted from the moment it is accepted: past it the connection is closed whatever it is
-      doing. The handshake timeout (arcadedb.network.socketTimeout) closes a connection that sends NOTHING for that
+      Maximum time, in milliseconds, a binary wire-protocol connection (Postgres, Redis, BOLT, MongoDB, gRPC) may stay in
+      the phase before authentication, counted from the moment it is accepted: past it the connection is closed whatever
+      it is doing. The handshake timeout (arcadedb.network.socketTimeout) closes a connection that sends NOTHING for that
       long, so a client that keeps sending a few bytes, or a command it is refused for, would otherwise hold its
       pre-authentication slot (arcadedb.network.maxPreAuthConnections) for ever, and enough of them lock every other
-      client out of the listener. A gRPC connection that only asks for the health of the server is closed too, after the
-      answers it waits for, and its client connects again at its next call. The deadline is checked once a second, so a connection is closed up to about one
-      second after it. 0 disables the limit.""", Long.class, 30_000L),
+      client out of the listener. The deadline is checked once a second, so a connection is closed up to about one second
+      after it. A gRPC connection that only asks for the health of the server is closed too: its open calls get two
+      seconds to end, and its client connects again at its next call. An unauthenticated MongoDB connection that has sent
+      a request is closed instead after four times this value, and no less than 2 minutes, without another one. 0
+      disables the limit.""", Long.class, 30_000L),
 
   NETWORK_USE_SSL("arcadedb.ssl.enabled", SCOPE.SERVER, "Use SSL for client connections", Boolean.class, false),
 

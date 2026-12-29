@@ -653,6 +653,12 @@
       "type": "com.arcadedb.metrics.prometheus.PrometheusMetricsPlugin"
     },
     {
+      "type": "com.arcadedb.mongo.MongoConnectionAdmission"
+    },
+    {
+      "type": "com.arcadedb.mongo.MongoDBListener$ConnectionInitializer"
+    },
+    {
       "type": "com.arcadedb.mongo.MongoDBProtocolPlugin"
     },
     {
@@ -1869,9 +1875,6 @@
     },
     {
       "type": "com.sun.management.internal.VirtualThreadSchedulerImpls$VirtualThreadSchedulerImpl"
-    },
-    {
-      "type": "de.bwaldvogel.mongo.MongoServer$1"
     },
     {
       "type": "de.bwaldvogel.mongo.wire.MongoDatabaseHandler"

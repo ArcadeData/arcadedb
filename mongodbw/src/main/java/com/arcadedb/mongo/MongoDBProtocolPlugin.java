@@ -24,8 +24,8 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ServerPlugin;
 import com.arcadedb.server.network.MultiAddressServerSocket;
+import com.arcadedb.server.network.PreAuthConnectionGate;
 import de.bwaldvogel.mongo.MongoDatabase;
-import de.bwaldvogel.mongo.MongoServer;
 import de.bwaldvogel.mongo.backend.DatabaseResolver;
 
 import java.net.InetSocketAddress;
@@ -35,13 +35,17 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class MongoDBProtocolPlugin implements ServerPlugin, DatabaseResolver {
-  private volatile MongoServer                mongoDBServer;
+  private volatile MongoDBListener            listener;
   /** The listeners on the other local addresses of the host, when it resolves to several (issue #9224). */
-  private final List<MongoServer>             additionalServers = new ArrayList<>();
+  private final List<MongoDBListener>         additionalListeners = new ArrayList<>();
   private MongoDBBackend                      mongoDBBackend;
   private ArcadeDBServer                      server;
   private String                              host;
   private int                                 port;
+  /** Counts the connections that have sent no request yet, on every address the service listens on. */
+  private PreAuthConnectionGate               newConnections;
+  /** Counts the connections that have sent a request and have not authenticated, on every address the service listens on. */
+  private PreAuthConnectionGate               idleConnections;
   private Map<String, MongoDBDatabaseWrapper> databases = new ConcurrentHashMap<>();
 
   /**
@@ -56,30 +60,33 @@ public class MongoDBProtocolPlugin implements ServerPlugin, DatabaseResolver {
     this.server = arcadeDBServer;
     this.host = configuration.getValueAsString(GlobalConfiguration.MONGO_HOST);
     this.port = configuration.getValueAsInteger(GlobalConfiguration.MONGO_PORT);
+    this.newConnections = new PreAuthConnectionGate("MongoDB", configuration);
+    this.idleConnections = PreAuthConnectionGate.forIdleConnections("MongoDB idle", configuration);
   }
 
   @Override
   public void startService() {
     mongoDBBackend = new MongoDBBackend(server, this);
     // Every local address the host resolves to, not only the first one: a port held on [::1] must not look free for "localhost"
-    // (issue #9224). The library binds one address per server, so each further address gets a server of its own on the same port.
-    // They share the backend: MongoServer.shutdown() only clears its database map, which is harmless to repeat (the backend opens its databases lazily, so it stays usable for the next attempt). A name resolving to
+    // (issue #9224). A listener binds one address, so each further address gets one of its own on the same port.
+    // They share the backend: MongoDBListener.shutdown() only clears its database map, which is harmless to repeat (the backend opens its databases lazily, so it stays usable for the next attempt). A name resolving to
     // several local addresses is bound by their literals (the configured name is not what the sockets show)
     final List<String> hosts = MultiAddressServerSocket.resolveListenHosts(host);
-    // an ephemeral port picked on the first address can be taken on another one: the whole set is tried again, with fresh servers
+    // an ephemeral port picked on the first address can be taken on another one: the whole set is tried again, with fresh listeners
     final int attempts = port == 0 && hosts.size() > 1 ? 10 : 1;
     for (int attempt = 1; ; attempt++)
       try {
-        mongoDBServer = new MongoServer(mongoDBBackend);
-        mongoDBServer.bind(hosts.getFirst(), port);
+        listener = newListener();
+        listener.bind(hosts.getFirst(), port);
         final int boundPort = getPort();
         for (final String address : hosts.subList(1, hosts.size())) {
-          final MongoServer additional = new MongoServer(mongoDBBackend);
-          additionalServers.add(additional);
+          final MongoDBListener additional = newListener();
+          additionalListeners.add(additional);
           additional.bind(address, boundPort);
         }
         return;
-      } catch (final RuntimeException e) {
+      } catch (final Exception e) {
+        // Exception and not RuntimeException: Netty throws the BindException of a busy port undeclared
         stopService();
         if (attempt >= attempts)
           throw e;
@@ -88,11 +95,15 @@ public class MongoDBProtocolPlugin implements ServerPlugin, DatabaseResolver {
 
   @Override
   public void stopService() {
-    for (final MongoServer additional : additionalServers)
+    for (final MongoDBListener additional : additionalListeners)
       additional.shutdown();
-    additionalServers.clear();
-    if (mongoDBServer != null)
-      mongoDBServer.shutdown();
+    additionalListeners.clear();
+    if (listener != null)
+      listener.shutdown();
+  }
+
+  private MongoDBListener newListener() {
+    return new MongoDBListener(mongoDBBackend, newConnections, idleConnections);
   }
 
   /**
@@ -109,16 +120,14 @@ public class MongoDBProtocolPlugin implements ServerPlugin, DatabaseResolver {
    * operating system for a free port (issue #8209). Returns -1 when the service is not listening.
    */
   public int getPort() {
-    final MongoServer s = mongoDBServer;
-    if (s == null)
-      return -1;
-    try {
-      final InetSocketAddress address = s.getLocalAddress();
-      return address != null ? address.getPort() : -1;
-    } catch (final RuntimeException e) {
-      // NOT BOUND (YET, OR ANY MORE)
-      return -1;
-    }
+    final MongoDBListener current = listener;
+    final InetSocketAddress address = current != null ? current.getLocalAddress() : null;
+    return address != null ? address.getPort() : -1;
+  }
+
+  /** The gate that counts the connections that have sent no request yet, for the tests. */
+  PreAuthConnectionGate getNewConnections() {
+    return newConnections;
   }
 
   /** The wrapper the backend serves a database with, for the tests that look at what it holds: {@code null} before the service runs. */

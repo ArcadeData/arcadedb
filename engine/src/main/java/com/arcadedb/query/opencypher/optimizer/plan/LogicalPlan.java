@@ -447,7 +447,7 @@ public class LogicalPlan {
     if (carriesAll)
       return;
     for (final List<String> other : groups)
-      if (other != group)
+      if (other != group) // NOPMD: by identity, the group is one of them
         whereFilters.add(new WhereClause(new LabelCheckExpression(new VariableExpression(variable), other,
             other.size() > 1 ? LabelCheckExpression.LabelOperator.OR : LabelCheckExpression.LabelOperator.AND,
             variable + ":" + String.join("|", other))));

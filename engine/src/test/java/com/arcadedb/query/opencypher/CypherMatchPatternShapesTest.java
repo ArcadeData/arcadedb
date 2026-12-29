@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
 import com.arcadedb.query.opencypher.paths.BothPaths;
 import com.arcadedb.query.opencypher.paths.Outcome;
@@ -343,7 +344,36 @@ class CypherMatchPatternShapesTest extends TestHelper {
       assertThat(planOf(order.formatted("A:F"))).as(order).contains("ORDER BY");
       assertPlannedAlike(order.formatted("A:E"));
       assertPlannedAlike(order.formatted("A:F"));
+      final boolean descending = order.contains("DESC");
+      assertThat(ids(order.formatted("A:E"))).as(order).containsExactly(descending ? new Integer[] { 399, 398, 397 } : new Integer[] { 100, 101, 102 });
+      assertThat(ids(order.formatted("A:F"))).as(order).containsExactly(descending ? new Integer[] { 449, 448, 447 } : new Integer[] { 400, 401, 402 });
     }
+  }
+
+  /** A lightweight relationship has no record to look for: a handle kept after it was deleted is told from the edges of its first node. */
+  @Test
+  void aLightweightRelationshipThatIsGone() {
+    final Edge[] kept = new Edge[1];
+    database.transaction(() -> {
+      final MutableVertex from = database.newVertex("A").set("id", 90).save();
+      final MutableVertex to = database.newVertex("A").set("id", 91).save();
+      kept[0] = from.newLightEdge("R", to);
+    });
+    final String[] hops = { "(a)-[r]->(b)", "(b)<-[r:R]-(a)", "(a)-[r]-(b)" };
+    for (final String hop : hops)
+      assertThat(rowCount("WITH $r AS r MATCH " + hop + " RETURN a.id", Map.of("r", kept[0]))).as(hop).isEqualTo(hop.contains("]-(b)") ? 2 : 1);
+    database.transaction(() -> run(database, "MATCH (:A {id: 90})-[r]->() DELETE r"));
+    for (final String hop : hops)
+      assertThat(rowCount("WITH $r AS r MATCH " + hop + " RETURN a.id", Map.of("r", kept[0]))).as(hop).isZero();
+  }
+
+  private List<Object> ids(final String query) {
+    final List<Object> ids = new ArrayList<>();
+    try (final ResultSet rows = database.query("opencypher", query)) {
+      while (rows.hasNext())
+        ids.add(rows.next().getProperty("id"));
+    }
+    return ids;
   }
 
   /** The plan holds the types that carry all the labels of a node: one created later is found by the next execution. */

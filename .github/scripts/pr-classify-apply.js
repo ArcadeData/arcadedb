@@ -41,6 +41,7 @@
 // Tested by .github/scripts/tests/test-pr-workflow-scripts.js.
 
 const fs = require("fs");
+const path = require("path");
 const {
   logSafe,
   SEVERITY_LEVELS,
@@ -250,11 +251,46 @@ const withholdPurpose = (text) => {
   const out = String(text ?? "")
     .split("\n")
     .map((line) => {
-      if (!PURPOSE_WORDS.test(line)) return line;
+      // A line saveDecision left out already still counts, so the comment says how many are missing
+      if (line !== WITHHELD_LINE && !PURPOSE_WORDS.test(line)) return line;
       withheld++;
       return WITHHELD_LINE;
     });
   return { text: out.join("\n"), withheld };
+};
+
+/** Whether the review of `pr` is limited to what the code does: its head branch matches and is in `repository` (owner/name). */
+const isLimited = (pr, repository) =>
+  !!withholdPattern()?.test(String(pr?.head?.ref ?? "")) && pr?.head?.repo?.full_name === repository;
+
+// The result file holds the whole conversation of the model, with the files it read.
+const MAX_EXECUTION_BYTES = 256 * 1024 * 1024;
+
+/**
+ * The last step of the classify job: writes the model's decision to DECISION_FILE and returns whether there was one. It reads
+ * EXECUTION_FILE, the result file of the action, because the runner prints a value passed to a step in the public log. The
+ * artifact of the decision is public too, so the lines that name the purpose of the change are left out here already, unless
+ * WITHHOLD is "false". Nothing of the content is logged, not even on an error, and parseDecision validates it later.
+ */
+const saveDecision = ({ EXECUTION_FILE: from, DECISION_FILE: to, WITHHOLD: withhold }) => {
+  try {
+    if (!from || !to || fs.statSync(from).size > MAX_EXECUTION_BYTES) return false;
+    const messages = JSON.parse(fs.readFileSync(from, "utf8"));
+    const decision = messages.filter((m) => m?.type === "result").pop()?.structured_output;
+    if (!decision || typeof decision !== "object" || Array.isArray(decision)) return false;
+    const saved = { ...decision };
+    if (withhold !== "false") {
+      if (typeof saved.review === "string") saved.review = withholdPurpose(saved.review).text;
+      // One line in the comment, so it is judged as one line
+      if (typeof saved.security_reason === "string")
+        saved.security_reason = withholdPurpose(saved.security_reason.replace(/\s+/g, " ").trim()).text;
+    }
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.writeFileSync(to, JSON.stringify(saved));
+    return true;
+  } catch {
+    return false;
+  }
 };
 
 /** The first line of the comment, the one review-pr and resolve-issues parse. */
@@ -311,7 +347,7 @@ const apply = async ({ github, context, core }) => {
   let limited = false;
   try {
     const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
-    limited = !!withholdPattern()?.test(String(pr?.head?.ref ?? "")) && pr?.head?.repo?.full_name === `${owner}/${repo}`;
+    limited = isLimited(pr, `${owner}/${repo}`);
     if (pr?.head?.sha !== headSha) {
       audit("moved");
       return;
@@ -504,4 +540,6 @@ module.exports.noDecisionReason = noDecisionReason;
 module.exports.sanitizeReview = sanitizeReview;
 module.exports.markerLine = markerLine;
 module.exports.withholdPurpose = withholdPurpose;
+module.exports.isLimited = isLimited;
+module.exports.saveDecision = saveDecision;
 module.exports.isArea = isArea;
