@@ -196,7 +196,11 @@ public final class ReturnScope {
   /** Every output of the procedure a CALL runs, or {@code null} when the engine does not know the procedure. */
   public static List<String> procedureOutputs(final CallClause call) {
     final CypherProcedure procedure = call.resolveProcedure();
-    return procedure != null ? new ArrayList<>(procedure.getYieldFields()) : null;
+    if (procedure == null)
+      return null;
+    // A procedure without outputs may answer null for them
+    final List<String> outputs = procedure.getYieldFields();
+    return outputs != null ? new ArrayList<>(outputs) : new ArrayList<>();
   }
 
   /**

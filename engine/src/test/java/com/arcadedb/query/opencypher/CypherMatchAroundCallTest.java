@@ -37,6 +37,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -265,6 +266,29 @@ class CypherMatchAroundCallTest extends TestHelper {
     }
   }
 
+  /** A procedure may answer {@code null} for its outputs instead of an empty list: it has none, and leaves nothing on the row. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "CALL { UNWIND [1, 2] AS x CALL probe15593.count() RETURN * } MATCH (a:A {id: x}) RETURN x, a",
+      "CALL { MATCH (a:A) CALL probe15593.count() RETURN * } MATCH (a)-[:R]->(b) RETURN a, b",
+      "UNWIND [1, 2] AS x CALL probe15593.count() MATCH (a:A {id: x}) RETURN x, a" })
+  void aProcedureWithoutOutputs(final String query) {
+    for (final List<String> outputs : Arrays.asList(List.<String>of(), null)) {
+      final CountingProcedure procedure = new CountingProcedure(outputs);
+      CypherProcedureRegistry.registerOrReplace(procedure);
+      try {
+        final Outcome outcome = compare(query);
+        assertThat(outcome.verdict()).as("%s: %s", query, outcome.detail()).isIn(Verdict.AGREE, Verdict.NOT_OPTIMIZED);
+        try (final ResultSet rows = database.query("opencypher", query)) {
+          assertThat(rows.stream()).as(query).isNotEmpty();
+        }
+        assertThat(procedure.calls).isPositive();
+      } finally {
+        CypherProcedureRegistry.unregister(CountingProcedure.NAME);
+      }
+    }
+  }
+
   /** A LIMIT stops the CALL as early as it does on the steps: a procedure may be slow. */
   @ParameterizedTest
   @ValueSource(strings = {
@@ -274,7 +298,7 @@ class CypherMatchAroundCallTest extends TestHelper {
       "UNWIND range(1, 20000) AS i CALL probe15593.count() YIELD n MATCH (a:A)-[:R]->(b:B {id: 10}) RETURN b, n LIMIT 1",
       "UNWIND range(1, 20000) AS i CALL (i) { CALL probe15593.count() YIELD n RETURN n } MATCH (a:A)-[:R]->(b) RETURN b, n LIMIT 1" })
   void aLimitStopsTheCall(final String query) {
-    final CountingProcedure procedure = new CountingProcedure();
+    final CountingProcedure procedure = new CountingProcedure(List.of("n"));
     CypherProcedureRegistry.registerOrReplace(procedure);
     try {
       try (final ResultSet rows = LegacySteps.query(database, query)) {
@@ -303,8 +327,13 @@ class CypherMatchAroundCallTest extends TestHelper {
 
   /** Answers the number of its own calls. */
   private static final class CountingProcedure implements CypherProcedure {
-    private static final String NAME = "probe15593.count";
-    private              int    calls;
+    private static final String       NAME = "probe15593.count";
+    private final        List<String> outputs;
+    private              int          calls;
+
+    private CountingProcedure(final List<String> outputs) {
+      this.outputs = outputs;
+    }
 
     @Override
     public String getName() {
@@ -328,7 +357,7 @@ class CypherMatchAroundCallTest extends TestHelper {
 
     @Override
     public List<String> getYieldFields() {
-      return List.of("n");
+      return outputs;
     }
 
     @Override
