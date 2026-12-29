@@ -26,6 +26,8 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.log.LogManager;
@@ -48,6 +50,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.step.util.BulkSet;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.MutablePath;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 import org.apache.tinkerpop.gremlin.structure.T;
+import org.apache.tinkerpop.gremlin.structure.util.CloseableIterator;
 
 import javax.script.ScriptException;
 import javax.script.SimpleBindings;
@@ -115,6 +118,7 @@ public class ArcadeGremlin extends ArcadeQuery {
               runningQuery.checkNotTerminated("the gremlin traversal");
             return resultSet.hasNext();
           } catch (final RuntimeException e) {
+            closeAfterFailure(resultSet, e);
             refuseCommitOfHalfAppliedTraversal(internalDatabase, txAtStart, writesBefore, e);
             // a traversal TinkerPop refuses while it runs is the request's fault, not the server's (issue #11886)
             throw GremlinTraversalErrors.translate(e);
@@ -137,6 +141,7 @@ public class ArcadeGremlin extends ArcadeQuery {
             // A list, a path or a set can hold maps (fold(), path().by(elementMap())), which follow the naming of the row's own (#9781)
             return new ResultInternal(CollectionUtils.singletonMap("result", normalizeNested(next)));
           } catch (final RuntimeException e) {
+            closeAfterFailure(resultSet, e);
             refuseCommitOfHalfAppliedTraversal(internalDatabase, txAtStart, writesBefore, e);
             throw GremlinTraversalErrors.translate(e);
           } catch (final Error e) {
@@ -145,6 +150,12 @@ public class ArcadeGremlin extends ArcadeQuery {
           }
         }
       }) {
+        /** Ends the traversal, read to its end or not: what its steps hold is given back. */
+        @Override
+        public void close() {
+          CloseableIterator.closeIterator(resultSet);
+        }
+
         @Override
         public Optional<ExecutionPlan> getExecutionPlan() {
           return executionPlan != null && executionPlan.isAvailable() ?
@@ -166,6 +177,9 @@ public class ArcadeGremlin extends ArcadeQuery {
           throw terminated;
         if (t instanceof TimeoutException timeout)
           throw timeout;
+        // NOR IS WHAT IT WAS NOT ALLOWED TO COLLECT: THE REFUSAL KEEPS ITS TYPE, AS WHEN A ROW OF A TRAVERSAL RAISES IT
+        if (t instanceof HeapLimitExceededException || t instanceof QueryHeapBudgetExceededException)
+          throw (CommandExecutionException) t;
       }
       // eval() both builds the traversal and, for eager terminal steps such as .next()/.value(), iterates it.
       // A ScriptException can therefore be either a genuine parse/build failure (e.g. a Groovy closure like
@@ -192,6 +206,15 @@ public class ArcadeGremlin extends ArcadeQuery {
       if (clientError != null)
         throw clientError;
       throw new CommandExecutionException("Error on executing command", e);
+    }
+  }
+
+  /** Ends a traversal that failed, so what its steps hold is given back. The failure is what the caller hears of. */
+  private static void closeAfterFailure(final Iterator<?> traversal, final RuntimeException failure) {
+    try {
+      CloseableIterator.closeIterator(traversal);
+    } catch (final RuntimeException e) {
+      failure.addSuppressed(e);
     }
   }
 
@@ -537,6 +560,7 @@ public class ArcadeGremlin extends ArcadeQuery {
     if ("java".equals(gremlinEngine)) {
       // USE THE NATIVE GREMLIN PARSER
       final GremlinLangScriptEngine gremlinEngineImpl = graph.getGremlinJavaEngine();
+      GremlinTailLimit.check(graph.getDatabase() instanceof Database local ? local : null, query, parameters);
 
       final SimpleBindings bindings = new SimpleBindings();
       bindings.put("g", source);
