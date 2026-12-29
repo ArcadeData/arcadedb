@@ -438,9 +438,6 @@ public class GrpcAdminServiceIT extends BaseGrpcServerTest {
       assertThat(document).contains(ALICE, hash).doesNotContain(PASSWORD);
 
       security().dropUser(ALICE);
-      records.clear();
-      adminStub.exportSecurity(exportRequest(credentials()));
-      audit.removeLast();
 
       final ImportSecurityResponse imported = adminStub.importSecurity(importRequest(credentials(), document, "merge"));
 
