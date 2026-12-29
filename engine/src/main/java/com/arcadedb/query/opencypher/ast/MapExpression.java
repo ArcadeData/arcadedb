@@ -62,9 +62,19 @@ public class MapExpression implements Expression {
 
     // Standard path for multi-entry maps
     final Map<String, Object> map = new LinkedHashMap<>();
-    for (final Map.Entry<String, Expression> entry : entries.entrySet())
-      map.put(entry.getKey(), subEvaluator.evaluate(entry.getValue()));
-    ExpressionHeapLimit.checkLiteral(context, "map literal", map.values());
+    ExpressionHeapLimit limit = null;
+    try {
+      for (final Map.Entry<String, Expression> entry : entries.entrySet()) {
+        final Object value = subEvaluator.evaluate(entry.getValue());
+        map.put(entry.getKey(), value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "map literal", entries.size(), map, value);
+      }
+      if (limit != null)
+        limit.completeLiteral(map);
+    } finally {
+      if (limit != null)
+        limit.release();
+    }
     return map;
   }
 

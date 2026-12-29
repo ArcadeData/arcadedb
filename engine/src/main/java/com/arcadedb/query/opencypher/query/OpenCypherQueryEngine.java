@@ -1200,6 +1200,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
         retyped.remove("of");
     }
 
+    if (existing instanceof final LocalProperty local)
+      local.requireValuesCanBeSetAgain();
     type.dropProperty(propName);
     try {
       // since #12040 the schema itself refuses a literal DEFAULT the new type cannot hold: that refusal is reported as the

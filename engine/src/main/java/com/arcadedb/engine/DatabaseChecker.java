@@ -635,7 +635,7 @@ public class DatabaseChecker {
               // LOCK_MAX_ATTEMPTS internal retries with their own backoff) before it either succeeds or falls
               // through to the outer catch below.
               database.getSchema().buildBucketIndex(declaringTypeName, bucketName, propNames.toArray(new String[propNames.size()]))
-                  .withType(indexType).withUnique(unique).withPageSize(pageSize).withNullStrategy(nullStrategy)
+                  .withType(indexType).withPuttingBack(true).withUnique(unique).withPageSize(pageSize).withNullStrategy(nullStrategy)
                   .withMetadata(rebuildMetadata)
                   .withIndexName(ownerTypeIndex != null ? ownerTypeIndex.getName() : null)
                   .withMaxAttempts(LOCK_MAX_ATTEMPTS)

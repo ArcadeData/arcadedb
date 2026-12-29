@@ -32,6 +32,7 @@ import com.arcadedb.utility.Callable;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.IPAddressBlocklist;
 import com.arcadedb.utility.SystemVariableResolver;
+import com.arcadedb.utility.UrlRedaction;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -1335,6 +1336,19 @@ public enum GlobalConfiguration {
         return Math.max(1_000_000L, Math.min(Integer.MAX_VALUE, maxHeap / 160));
       }),
 
+  QUERY_MAX_STATEMENT_LENGTH("arcadedb.queryMaxStatementLength", SCOPE.DATABASE, """
+      Maximum length in characters of a SQL or OpenCypher statement, or of a SQL script. A longer one is refused with a client \
+      error before it is parsed, whichever protocol it comes from: a parsed statement takes many times the memory of its text, so \
+      large amounts of data are better sent as parameters, in several statements or through a bulk import. Raise it only if a \
+      legitimate statement needs it. What the database holds already (the body of a function or a trigger, the query of a \
+      materialized view) and the commands of an import are not refused. When left at the default it scales with the JVM max \
+      heap: the bytes of the heap divided by 2048, about 1000000 characters with a 2 GB heap. 0 or a negative value disables it""",
+      Long.class, 1_000_000L, null, value -> {
+        final long maxHeap = Runtime.getRuntime().maxMemory();
+        // Heap is unbounded (no -Xmx): the limit of a 2 GB heap rather than none
+        return maxHeap == Long.MAX_VALUE ? 1_000_000L : Math.max(1L, maxHeap / 2048);
+      }),
+
   QUERY_INDEX_MAX_SELECTIVITY("arcadedb.queryIndexMaxSelectivity", SCOPE.DATABASE, """
       Share of a type's records above which an index search, in SQL or OpenCypher, is abandoned for a full scan of \
       the type, when the scan runs on one thread. \
@@ -2512,8 +2526,8 @@ public enum GlobalConfiguration {
 
   SERVER_HTTP_STREAMING_WRITE_TIMEOUT("arcadedb.server.httpStreamingWriteTimeout", SCOPE.SERVER,
       """
-      Budget in milliseconds a single blocking write of a STREAMED HTTP response may make no progress for: \
-      the newline-delimited answer of the bulk-load /api/v1/batch endpoint, the newline-delimited query \
+      Budget in milliseconds a single blocking write of an HTTP response may make no progress for. It covers \
+      the STREAMED responses: the newline-delimited answer of the bulk-load /api/v1/batch endpoint, the newline-delimited query \
       encoding of /query and /command (Accept: application/x-ndjson), the Server-Sent Events of the AI chat and \
       of the long-running server commands, a follower's relay of any of them, and the download of a backup \
       archive. Their size grows with the size of a load, a result set, a conversation or a database, so a \
@@ -2528,7 +2542,10 @@ public enum GlobalConfiguration {
       server-side pause BETWEEN two writes never trips it, and a large response sent to a slow but reading \
       client restarts it with every chunk. It applies on HTTP/2 too, where only the stream of the response is \
       ended and progress also depends on the client granting window, so a client that reads very slowly can be cut. \
-      Set to 0, or to any negative value, to leave streamed writes unbounded (WARNING: restores the indefinite \
+      The same budget covers the write of a BUFFERED response to a request that sent a body (the answer of \
+      /query and /command, an error, a replayed answer, a Prometheus remote read): a client that reads nothing of \
+      it for this long has its connection (on HTTP/2, the stream) closed. \
+      Set to 0, or to any negative value, to leave these writes unbounded (WARNING: restores the indefinite \
       block). Default is 1 minute""",
       Integer.class, 60_000), // 1 MINUTE DEFAULT
 
@@ -5428,7 +5445,9 @@ public enum GlobalConfiguration {
       return "*****";
 
     if (this == SERVER_DEFAULT_DATABASES && value instanceof String databases && !databases.isEmpty())
-      return redactDefaultDatabaseCredentials(databases);
+      // the URLs of the {commands} segments lose their user information and query string too. BEFORE the credentials, because a
+      // URL may hold the characters the entries are split on, and reading it as entries removes what marks where it ends
+      return redactDefaultDatabaseCredentials(redactCommandUrls(databases));
 
     if (value instanceof Class<?> clazz)
       return clazz.getName();
@@ -5437,11 +5456,35 @@ public enum GlobalConfiguration {
   }
 
   /**
+   * Masks the URLs of the {@code {commands}} segments, and of nothing else: in a credential block the URL rules would remove
+   * the field separators {@link #redactDefaultDatabaseCredentials} finds the password by.
+   */
+  private static String redactCommandUrls(final String databases) {
+    int block = databases.indexOf("]{");
+    if (block < 0)
+      return databases;
+
+    final StringBuilder redacted = new StringBuilder(databases.length());
+    int copied = 0;
+    while (block >= 0) {
+      final int begin = block + 2;
+      int end = databases.indexOf('}', begin);
+      if (end < 0)
+        end = databases.length();
+      redacted.append(databases, copied, begin).append(UrlRedaction.redactStartupCommands(databases.substring(begin, end)));
+      copied = end;
+      block = databases.indexOf("]{", end);
+    }
+    return redacted.append(databases, copied, databases.length()).toString();
+  }
+
+  /**
    * Replaces the password of every {@code db[user:password[:group],...]} credential in a
    * {@code arcadedb.server.defaultDatabases} value, and NOTHING else: the database names, every separator, the
    * user names, the group each user is granted and any trailing {@code {commands}} segment are copied through
    * exactly as written. What an operator needs from this report is which databases exist and who may reach them
-   * with which role; the password is the only field that cannot be shown.
+   * with which role; the password is the only field of this block that cannot be shown. The URLs of the commands segment
+   * are masked before this runs, by {@link #redactCommandUrls}.
    * <p>
    * That is why this copies by default and replaces one span, rather than splitting the value up and
    * reassembling it: reassembly silently normalises what it did not think to preserve - a trailing {@code ';'},

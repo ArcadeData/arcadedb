@@ -40,6 +40,7 @@ import com.arcadedb.index.CompressedRID2RIDIndex;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.sql.parser.BaseExpression;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalEdgeType;
@@ -1886,12 +1887,16 @@ public class OrientDBImporter {
    * @return true if the value had to be quoted as a string literal to be accepted
    */
   static boolean setImportedDefaultValue(final Property property, final Object defaultValue) {
+    // A default of the imported database is not refused for its length
+    final long outerLength = StatementLengthLimit.allow(Long.MAX_VALUE);
     try {
       property.setDefaultValue(defaultValue);
       return false;
     } catch (final SchemaException e) {
       property.setDefaultValue("\"" + BaseExpression.encode(defaultValue.toString()) + "\"");
       return true;
+    } finally {
+      StatementLengthLimit.restore(outerLength);
     }
   }
 

@@ -324,7 +324,7 @@ public final class InPlaceIndexRebuild {
           }, false, maxAttempts, null, null);
         }
         return null;
-      });
+      }, () -> SchemaDocumentSize.ofIndex(typeIndex.getMetadata(), missing.size()));
     } finally {
       type.endIndexConstruction(propertyNames, family);
     }

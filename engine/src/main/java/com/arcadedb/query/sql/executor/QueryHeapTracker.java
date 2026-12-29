@@ -25,7 +25,9 @@ import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.utility.FileUtils;
 
 import java.lang.ref.Cleaner;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
 
@@ -72,6 +74,9 @@ public final class QueryHeapTracker {
   // What the other side of the same work holds: the transaction of this query, or the query that writes in this transaction. The
   // reservation and not its tracker, so that an abandoned query is still found unreachable
   private volatile Reservation    companion;
+  private       MeasuredSizes     measuredSizes;
+  // The list and map literals being built that are accounted, in the order they were started
+  private       List<ExpressionHeapLimit> literals;
 
   /**
    * What the tracker holds reserved from the budget, kept apart from the tracker so the {@link Cleaner} can give it back
@@ -112,12 +117,41 @@ public final class QueryHeapTracker {
    * @throws CommandExecutionException        when the query alone needs more than the whole budget
    */
   public synchronized void charge(final long bytes, final String operation) {
-    if (bytes <= 0)
+    if (bytes <= 0 || tryCharge(bytes) || recountLiterals() && tryCharge(bytes))
       return;
+    QueryHeapBudget.refused();
+    throw refusal(used + bytes - UNRESERVED_BYTES - reservation.bytes, reservation.bytes, QueryHeapBudget.getLimitBytes(), operation);
+  }
+
+  private boolean tryCharge(final long bytes) {
+    final long missing = used + bytes - UNRESERVED_BYTES - reservation.bytes;
+    if (missing > 0 && !reserve(missing))
+      return false;
     used += bytes;
-    final long missing = used - UNRESERVED_BYTES - reservation.bytes;
-    if (missing > 0)
-      reserve(missing, bytes, operation);
+    return true;
+  }
+
+  /** A list or map literal starts to be accounted: until {@link #literalEnded}, it is counted again before a charge is refused. */
+  synchronized void literalStarted(final ExpressionHeapLimit literal) {
+    if (literals == null)
+      literals = new ArrayList<>();
+    literals.add(literal);
+  }
+
+  // Identity on purpose: the very same object was started
+  @SuppressWarnings("PMD.CompareObjectsWithEquals")
+  synchronized void literalEnded(final ExpressionHeapLimit literal) {
+    // The last one started is the first to end, but for the ones of other threads
+    for (int i = literals == null ? -1 : literals.size() - 1; i >= 0; i--)
+      if (literals.get(i) == literal) {
+        literals.remove(i);
+        return;
+      }
+  }
+
+  /** Gives back what the literals this thread is building were charged beyond what they hold, see {@link ExpressionHeapLimit#recount}. */
+  synchronized boolean recountLiterals() {
+    return literals != null && !literals.isEmpty() && ExpressionHeapLimit.recount(literals);
   }
 
   /**
@@ -135,6 +169,18 @@ public final class QueryHeapTracker {
     if (variables == null)
       variables = new HashMap<>();
     variables.put(name, bytes);
+  }
+
+  /** The sizes of the large containers the query measured last, for the values of a row that may hold one the previous row held too. */
+  synchronized MeasuredSizes measuredSizes() {
+    if (measuredSizes == null)
+      measuredSizes = new MeasuredSizes();
+    return measuredSizes;
+  }
+
+  /** The estimated heap {@code value} takes, see {@link HeapEstimator#estimate}: a large part another value held too is not walked again. */
+  public long sizeOf(final Object value) {
+    return HeapEstimator.isSmallScalar(value) ? HeapEstimator.estimate(value) : measuredSizes().sizeOf(value);
   }
 
   /** Gives back what the variables hold charged: their script is over. */
@@ -192,7 +238,7 @@ public final class QueryHeapTracker {
     return reservation.bytes;
   }
 
-  private void reserve(final long missing, final long bytes, final String operation) {
+  private boolean reserve(final long missing) {
     final long limit = QueryHeapBudget.getLimitBytes();
     final long reserved = reservation.bytes;
     final QueryHeapTracker writes = transaction != null ? transaction.get() : null;
@@ -205,15 +251,13 @@ public final class QueryHeapTracker {
     if (!QueryHeapBudget.tryReserve(chunk, limit)) {
       // THE CHUNK IS ONLY A WAY TO TOUCH THE SHARED COUNTER LESS OFTEN: WHAT THE BUFFERS REALLY NEED MAY STILL FIT
       granted = missing;
-      if (missing == chunk || !QueryHeapBudget.tryReserve(missing, limit)) {
-        used -= bytes;
-        QueryHeapBudget.refused();
-        throw refusal(missing, reserved, limit, operation);
-      }
+      if (missing == chunk || !QueryHeapBudget.tryReserve(missing, limit))
+        return false;
     }
     reservation.bytes = reserved + granted;
     if (cleanable == null)
       cleanable = CLEANER.register(this, reservation);
+    return true;
   }
 
   private CommandExecutionException refusal(final long missing, final long reserved, final long limit, final String operation) {

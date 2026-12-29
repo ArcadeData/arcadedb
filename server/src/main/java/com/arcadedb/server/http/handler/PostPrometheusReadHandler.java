@@ -49,7 +49,6 @@ import io.undertow.util.HttpString;
 import org.xerial.snappy.Snappy;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -166,7 +165,7 @@ public class PostPrometheusReadHandler extends AbstractBinaryHttpHandler {
     // Send binary response
     exchange.getResponseHeaders().put(new HttpString("Content-Type"), "application/x-protobuf");
     exchange.setStatusCode(200);
-    exchange.getResponseSender().send(ByteBuffer.wrap(compressed));
+    WriteBoundedOutputStream.send(exchange, compressed, streamingWriteTimeout());
 
     return null; // response already sent
   }

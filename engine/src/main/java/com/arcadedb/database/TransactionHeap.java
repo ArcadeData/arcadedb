@@ -56,7 +56,7 @@ final class TransactionHeap {
   private static final int  PROPERTY_OVERHEAD = HeapEstimator.HASH_ENTRY_BYTES + HeapEstimator.OBJECT_BYTES;
   /** A queued index entry without its key values: the keys, and the entries of the maps that hold them. */
   private static final int  INDEX_ENTRY_BYTES = 200;
-  /** Containers nested deeper than this are estimated from their first elements. */
+  /** Containers nested deeper than this are left to {@link HeapEstimator}. */
   private static final int  MAX_DEPTH         = 32;
   /** Below this a load does not end its batch early, however small the budget is. */
   private static final long MIN_BATCH_BYTES   = 4 * 1024 * 1024;
@@ -92,6 +92,7 @@ final class TransactionHeap {
    * @return null when they are granted, otherwise what the caller has to fail with: nothing is accounted then
    */
   RuntimeException charge(final long bytes) {
+    final long previous = held;
     held = Math.max(0L, held + bytes);
     final long pending = held - forwarded;
     if (pending < FORWARD_BYTES) {
@@ -105,14 +106,14 @@ final class TransactionHeap {
     try {
       getTracker().charge(pending, "state of a transaction");
     } catch (final HeapLimitExceededException e) {
-      held -= bytes;
+      held = previous;
       // The tracker words its refusal for the buffer of a query: no LIMIT makes a transaction hold less
       return new HeapLimitExceededException("The transaction is too large: the pages, records and index entries it keeps in heap until "
           + "its commit, with the buffers of its statement, would take more than the whole budget of "
           + FileUtils.getSizeAsString(QueryHeapBudget.getLimitBytes()) + ". Commit in smaller batches (in OpenCypher, CALL { ... } IN TRANSACTIONS) or set "
           + GlobalConfiguration.QUERY_MAX_HEAP_RAM.getKey() + " to increase the budget");
     } catch (final RuntimeException e) {
-      held -= bytes;
+      held = previous;
       return e;
     }
     forwarded = held;
@@ -188,7 +189,7 @@ final class TransactionHeap {
     return bytes;
   }
 
-  /** As {@link HeapEstimator#estimate(Object)}, but every element of a container is counted instead of the first ones. */
+  /** As {@link HeapEstimator#estimate(Object)}, with a document counted as {@link #ofProperties} does wherever the value holds it. */
   private static long ofValue(final Object value, final int depth) {
     if (depth < MAX_DEPTH) {
       if (value instanceof MutableDocument document && document.map != null)

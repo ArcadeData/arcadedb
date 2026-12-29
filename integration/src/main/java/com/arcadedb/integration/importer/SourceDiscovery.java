@@ -34,6 +34,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.SafeHttpFetcher;
+import com.arcadedb.utility.UrlRedaction;
 
 import java.io.BufferedInputStream;
 import java.io.File;
@@ -98,7 +99,7 @@ public class SourceDiscovery {
       final AnalyzedEntity.EntityType entityType,
       final AnalyzedSchema analyzedSchema,
       final ConsoleLogger logger) throws IOException {
-    LogManager.instance().log(this, Level.INFO, "Analyzing url: %s...", url);
+    LogManager.instance().log(this, Level.INFO, "Analyzing url: %s...", UrlRedaction.redact(url));
 
     // THE SOURCE IS OWNED BY THIS SCOPE: EVERY REFUSAL OF THE ANALYSIS BELOW (AN UNKNOWN FILE TYPE, A FORMAT WHOSE MODULE IS
     // MISSING) LEAVES IT AFTER THE SOURCE IS OPEN, AND A close() WRITTEN AS THE LAST STATEMENT LEAKED IT ON EACH OF THEM (#10772)
@@ -441,7 +442,8 @@ public class SourceDiscovery {
   }
 
   private ImportException htmlPageRefusal() {
-    return new ImportException("Cannot import the source '" + url + "': it is an HTML page, not data. A remote server may have "
+    return new ImportException("Cannot import the source '" + UrlRedaction.redact(url)
+        + "': it is an HTML page, not data. A remote server may have "
         + "answered with an error or a login page");
   }
 
@@ -680,7 +682,8 @@ public class SourceDiscovery {
         logger.logLine(1, "Recognized format %s", format.getFormat());
         return format;
       }
-      throw new ImportException("Cannot determine the format of the source '" + sourceUrl + "': its extension is ." + extension
+      throw new ImportException("Cannot determine the format of the source '" + UrlRedaction.redact(sourceUrl)
+          + "': its extension is ." + extension
           + " but its content does not begin like " + extension.toUpperCase(Locale.ENGLISH)
           + ". Set the file type explicitly (-fileType or -documentsFileType) if the content is right");
     }

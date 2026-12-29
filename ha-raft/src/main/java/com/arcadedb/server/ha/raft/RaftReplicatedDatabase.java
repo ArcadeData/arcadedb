@@ -98,6 +98,7 @@ import com.arcadedb.network.binary.QuorumNotReachedException;
 import com.arcadedb.network.binary.ReplicatedEntryTooLargeException;
 import com.arcadedb.network.binary.ReplicationQueueFullException;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
+import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.facet.FacetResults;
@@ -116,6 +117,7 @@ import com.arcadedb.query.sql.parser.StatementCache;
 import com.arcadedb.remote.RemoteExceptionRebuilder;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.security.LocalSourceAccess;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityManager;
 import com.arcadedb.security.StoredCodeUser;
@@ -374,6 +376,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    */
   private volatile     long                                              lastSchemaDeltaWithheldLog = 0L;
   private volatile     long                                              lastSchemaDeltaDeclinedLog = 0L;
+  private volatile     long                                              lastCompactionSkippedLog   = 0L;
 
   /**
    * Memoized unreferenced-file count behind the (file modification count, schema version) gate (issue #6168).
@@ -1712,6 +1715,16 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           + "could not apply this one. Send the request to a server of the cluster, or add this server back to it");
   }
 
+  /**
+   * Refuses, retryably, to send a command to the leader while this node cannot name a user of the cluster: it left or was removed, or
+   * was added back and has not received the user list since. The leader runs the command as the user this node names.
+   */
+  private void refuseForwardOutsideTheCluster(final RaftHAServer raft) {
+    final String refusal = raft.getForwardRefusal();
+    if (refusal != null)
+      throw new NeedRetryException("Database '" + getName() + "' cannot forward a command to the leader: " + refusal);
+  }
+
   /** Upper bound on the wait for a refused page to catch up locally: a committed entry is a heartbeat away, not more. */
   private static final long CONFLICT_CATCH_UP_TIMEOUT_MS = 2_000L;
 
@@ -2176,6 +2189,11 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         "sqlscript".equalsIgnoreCase(language), unpublishedBefore);
   }
 
+  private boolean isUserNarrowed() {
+    final SecurityDatabaseUser user = LocalSourceAccess.currentUser(proxied);
+    return user != null && user.isNarrowed();
+  }
+
   /** Whether the current transaction ends as one block of several statements, see {@link #runsInTheClientTransaction}. */
   private boolean isInAClientBlock() {
     final TransactionContext tx = proxied.getTransactionIfExists();
@@ -2219,6 +2237,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * <p>
    * Only a transaction that ends as one block of several statements counts ({@link TransactionContext#isEndedAsOneBlock()}): one
    * the CLIENT opened, or the implicit block of a Postgres pipeline, which its Sync commits or discards as a whole (issue #13760).
+   * A principal that holds less than the user of its name is the exception, see {@link #runsHereForANarrowedUser}.
    * The HTTP auto-commit wrapper and the gRPC auto-wrap open one around a single request too, and those keep forwarding, which is
    * what gives a retried request its exactly-once execution on the leader (#8323, #8347).
    * <p>
@@ -2229,6 +2248,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * be honoured either way: forwarded, its writes would escape the transaction; run here, its DDL could not.
    */
   private boolean runsInTheClientTransaction(final QueryEngine queryEngine, final QueryEngine.AnalyzedQuery analyzed) {
+    final SecurityDatabaseUser user = LocalSourceAccess.currentUser(proxied);
+    if (user != null && user.isNarrowed())
+      return runsHereForANarrowedUser(user, analyzed);
     if (!isInAClientBlock())
       return false;
     if (queryEngine.isExecutedByTheLeader() && analyzed.isIdempotent())
@@ -2241,6 +2263,26 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       throw new TransactionException("A script that changes the schema cannot run inside a transaction on a replica server: "
           + "its writes would commit outside the transaction. Run it outside the transaction, or send its schema changes "
           + "as separate commands");
+    return false;
+  }
+
+  /**
+   * Whether a statement of a principal that holds less than the user of its name ({@link SecurityDatabaseUser#isNarrowed()}) runs here.
+   * The leader is told the name only, so every such statement runs on this replica, under the principal, whether or not a transaction
+   * is open. The exceptions are the ones a replica cannot run, a schema change and the management of the server: these are still
+   * forwarded, once the principal has been checked here for the right to change the schema or to administer the server. What a script
+   * does besides is checked by the leader for the user: a principal that holds that right and is narrowed otherwise would need more.
+   */
+  private boolean runsHereForANarrowedUser(final SecurityDatabaseUser user, final QueryEngine.AnalyzedQuery analyzed) {
+    final Set<OperationType> operations = analyzed.getOperationTypes();
+    final boolean administers = operations.contains(OperationType.ADMIN);
+    final boolean changesSchema = analyzed.isDDL() || operations.contains(OperationType.SCHEMA);
+    if (!administers && !changesSchema)
+      return true;
+    if (changesSchema)
+      checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    if (administers && !user.isServerAdministrator())
+      throw new SecurityException("User '" + user.getName() + "' is not allowed to administer the server");
     return false;
   }
 
@@ -2264,7 +2306,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * refused at its commit, after the rest of its work, so it fails here, at once, with the retryable error the retry succeeds after:
    * the type exists now.
    * <p>
-   * Only inside a transaction the client opened: anywhere else a replica is refused a schema change, as before. The permission is
+   * Only inside a transaction the client opened, or one of a principal whose statements run here anyway (see
+   * {@link #runsHereForANarrowedUser}), such as each batch of a {@code CALL {} IN TRANSACTIONS}: anywhere else a replica is refused a
+   * schema change, as before. The permission is
    * checked here first, as the builder would on the node that creates the type; the leader checks it again for the user it is
    * forwarded as.
    *
@@ -2276,7 +2320,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       return false;
     final TransactionContext tx = proxied.getTransactionIfExists();
     final RaftHAServer raft = raftHAServer;
-    if (raft == null || tx == null || !tx.isActive() || !tx.isEndedAsOneBlock())
+    if (raft == null || tx == null || !tx.isActive() || !(tx.isEndedAsOneBlock() || isUserNarrowed()))
       return false;
 
     // Built only now that this node is going to send it; a description with no SQL form is left to the refusal that stands
@@ -4154,6 +4198,53 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     }
   }
 
+  @Override
+  public boolean limitsSchemaDocumentSize() {
+    return raftHAServer != null;
+  }
+
+  @Override
+  public String refuseSchemaDocumentSize(final long size, final long growth, final long sizeBefore, final boolean publishes) {
+    final RaftHAServer raft = raftHAServer;
+    final RaftTransactionBroker broker = raft != null ? raft.getTransactionBroker() : null;
+    if (broker == null || !isLeader())
+      // Nothing is published from here: the session reports it
+      return null;
+
+    final long entryCap = broker.maxEntrySize();
+    final long after = size + growth;
+    final long limit = maxSchemaDocumentSize(entryCap);
+    if (growth > 0L && after > limit && after > sizeBefore)
+      return schemaDocumentRefusal(after, limit);
+    // A document over what one entry carries, written before the limit or under a larger entry size: only a delta can publish it
+    if (publishes && after > maxPublishableSchemaDocumentSize(entryCap) && !baseIsUsable(schemaDeltaEnabled(), lastReplicatedSchema != null,
+        lastReplicatedSchemaTerm, currentRaftTerm()))
+      return schemaDocumentRefusal(after, maxPublishableSchemaDocumentSize(entryCap));
+    return null;
+  }
+
+  private String schemaDocumentRefusal(final long size, final long limit) {
+    return "Schema change refused: the schema document of database '" + getName() + "' would take " + size + " bytes, above the maximum of "
+        + limit + " bytes the servers of the cluster can replicate. Remove what the schema does not need, or raise "
+        + "arcadedb.ha.appendBufferSize - and with it arcadedb.ha.writeBufferSize, which must stay >= appendBufferSize + 8 bytes";
+  }
+
+  /**
+   * The size a schema change may not grow the schema document past. The whole document has to fit one Raft entry whatever the change was
+   * sent as: the first change of a new leader and every compaction send it whole. The rest of the entry is left to what goes with it
+   * (the file maps, the last slices of the sealed stores) and to what a change adds beyond its estimate.
+   */
+  // @VisibleForTesting
+  static long maxSchemaDocumentSize(final long entryCap) {
+    return entryCap - entryCap / 4;
+  }
+
+  /** The largest schema document one Raft entry is taken to carry, its header and its file maps aside. */
+  // @VisibleForTesting
+  static long maxPublishableSchemaDocumentSize(final long entryCap) {
+    return entryCap - entryCap / 16;
+  }
+
   /**
    * Whether the marker of a schema session must outlive it (issue #14592). A DDL run inside a transaction (every HTTP command is
    * one) postpones the save of schema.json to the end of that transaction (issue #8635), which is AFTER the entry is published: a
@@ -5186,6 +5277,29 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     compactionSealedBuffer.get().add(new RaftLogEntryCodec.TsSealedBlob(typeName, shardIndex, sealedFileName, sealedBytes));
   }
 
+  /** Whether one Raft entry carries the schema document as it is. Reports, throttled, that it does not. */
+  private boolean canPublishWholeSchemaDocument() {
+    final RaftHAServer raft = raftHAServer;
+    final RaftTransactionBroker broker = raft != null ? raft.getTransactionBroker() : null;
+    if (broker == null)
+      return true;
+    final long size = proxied.getSchema().getEmbedded().getDocumentSize();
+    final long limit = maxPublishableSchemaDocumentSize(broker.maxEntrySize());
+    if (size <= limit)
+      return true;
+
+    final long now = System.currentTimeMillis();
+    if (now - lastCompactionSkippedLog >= SCHEMA_DELTA_WITHHELD_LOG_THROTTLE_MS) {
+      // Racy by design, as logSchemaDeltaWithheld: a duplicate line is cheaper than a lock on this path.
+      lastCompactionSkippedLog = now;
+      LogManager.instance().log(this, Level.WARNING,
+          "Compactions of database '%s' are skipped: its schema document takes %d bytes, above the maximum of %d bytes the servers of "
+              + "the cluster can replicate. Remove what the schema does not need, or raise arcadedb.ha.appendBufferSize - and with it "
+              + "arcadedb.ha.writeBufferSize, which must stay >= appendBufferSize + 8 bytes", null, getName(), size, limit);
+    }
+    return false;
+  }
+
   @Override
   public boolean runWithCompactionReplication(final Callable<Boolean> compaction) throws IOException, InterruptedException {
     if (!isLeader()) {
@@ -5215,6 +5329,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           getName());
       return false;
     }
+
+    // The entry of a compaction carries the whole schema document. One it could not carry is known before the compaction swaps a file
+    if (!canPublishWholeSchemaDocument())
+      return false;
 
     if (!proxied.getFileManager().startRecordingChanges()) {
       // Another recordFileChanges/runWithCompactionReplication session is already active on this
@@ -6710,6 +6828,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       final AtomicLong commitIndexOut) {
     final RaftHAServer raft = requireRaftServer();
 
+    // Before the wait for a leader too: a statement accepted while this node is out of the cluster is not sent once it is back
+    refuseForwardOutsideTheCluster(raft);
+
     // Resolved first, before the statement leaves this node or takes anything (an ordinal, the admission slot back)
     // The flag before the name: a database closed in between leaves no name to resolve, so the name never travels without it
     final boolean storedCode = StoredCodeUser.isBound(proxied);
@@ -6797,6 +6918,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       // Nothing was executed and an election clears the condition: retryable (503), not an internal error (500)
       throw new LeaderNotAvailableException("Cannot forward command to leader: leader HTTP address is not available "
           + "(no leader elected within " + leaderWaitMs + "ms; tune " + GlobalConfiguration.HA_FORWARD_LEADER_WAIT_TIMEOUT_MS.getKey() + ")");
+    // Again after the wait, which may have been long enough for this node to leave the cluster
+    refuseForwardOutsideTheCluster(raft);
 
     // The scheme the write travels on: the leader's HTTPS endpoint when the cluster has one for it, the
     // plain-HTTP address awaited above otherwise (issue #7508). On an SSL cluster the plain branch puts the
@@ -7423,6 +7546,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     }
 
     if (exceptionClass == null) {
+      // The user was removed from the cluster, or is one this node alone knows: a refusal of the client, not a failure of the leader
+      if (httpStatus == 401 && AbstractServerHttpHandler.UNKNOWN_FORWARDED_USER.equals(reason))
+        return new SecurityException("The leader does not know the user of the forwarded command");
       if (httpStatus == 503 && RetryLaterException.SNAPSHOT_INSTALL_REFUSAL.equals(reason))
         return new RetryLaterException("The leader refused the forwarded command without executing it: " + reason,
             parseRetryAfterSeconds(retryAfterHeader));
