@@ -466,8 +466,8 @@ class CypherMatchNodeRangeSeekTest {
   }
 
   /**
-   * A DATE key holds a day and a DATETIME key a millisecond (the other precisions a second, a microsecond, a nanosecond): a temporal bound finer than that (a time of day against a DATE, a
-   * fraction of a millisecond against a DATETIME) is truncated when it is turned into a key, and the range then starts or ends one
+   * A DATE key holds a day and a DATETIME key a millisecond (the other precisions a second, a microsecond, a nanosecond): a temporal
+   * bound finer than that (a time of day against a DATE, a fraction of a millisecond against a DATETIME) is truncated when it is turned into a key, and the range then starts or ends one
    * key off: {@code n.p < 00:00:00.0005} sought as {@code < 00:00:00.000} misses the vertex that holds 00:00:00.000.
    */
   @Test

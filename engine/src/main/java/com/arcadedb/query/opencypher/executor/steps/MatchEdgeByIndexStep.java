@@ -189,7 +189,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
   /** What the plan says of a seek that read its relationship type instead (issue #13966). */
   public static final String TYPE_SCAN_NOTE       = " [read by a scan of the type: the computed IN list is longer than the type]";
   /** The same for a range (issue #15654). */
-  public static final String TYPE_SCAN_RANGE_NOTE = " [read by a scan of the type: the range holds most of it, or no key of the index bounds it]";
+  public static final String TYPE_SCAN_RANGE_NOTE =
+      " [read by a scan of the type: the range holds most of it, or no key of the index bounds it]";
 
   /**
    * @param seeks                  one per relationship type, see {@link EdgeIndexSeedPlanner#planSeeks}
@@ -935,7 +936,7 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       bounds.add(resolved);
     }
 
-    fetcher = new PhysicalOrderRidFetcher(() -> new RangeEntries(ranges, bounds), scanThreshold);
+    fetcher = new PhysicalOrderRidFetcher(() -> new RangeEntries(ranges, bounds, guard), scanThreshold);
     if (fetcher.start(guard) == PhysicalOrderRidFetcher.Outcome.SCAN) {
       fetcher.close();
       fetcher = null;
@@ -950,15 +951,19 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
 
   /** One pass over the entries of the ranges, those of an inherited index that name an edge of another type left out unloaded. */
   private final class RangeEntries implements PhysicalOrderRidFetcher.Source {
-    private final List<EdgeIndexSeedPlanner.TypeSeek>    ranges;
-    private final List<NodeIndexRangeScan.KeyBounds> bounds;
-    private       int                                    next;
-    private       IndexCursor                            entries;
-    private       String                                 inheritedBy;
+    private final List<EdgeIndexSeedPlanner.TypeSeek> ranges;
+    private final List<NodeIndexRangeScan.KeyBounds>  bounds;
+    private final WorkGuard                           guard;
+    private       int                                 next;
+    private       IndexCursor                         entries;
+    private       String                              inheritedBy;
+    private       int                                 skipped;
 
-    private RangeEntries(final List<EdgeIndexSeedPlanner.TypeSeek> ranges, final List<NodeIndexRangeScan.KeyBounds> bounds) {
+    private RangeEntries(final List<EdgeIndexSeedPlanner.TypeSeek> ranges, final List<NodeIndexRangeScan.KeyBounds> bounds,
+        final WorkGuard guard) {
       this.ranges = ranges;
       this.bounds = bounds;
+      this.guard = guard;
     }
 
     @Override
@@ -969,6 +974,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
           final Identifiable entry = entries.next();
           if (entry != null && (inheritedBy == null || Labels.carriesLabel(schema, entry, inheritedBy)))
             return entry.getIdentity();
+          // the fetcher checks the deadline on the entries it is given only
+          guard.checkPeriodically(skipped++);
         }
         close();
         if (next == ranges.size())

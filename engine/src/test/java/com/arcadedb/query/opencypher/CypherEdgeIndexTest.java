@@ -160,7 +160,7 @@ class CypherEdgeIndexTest {
     @Test
     void parameterizedValuesUseIndexAndReturnCorrectResult() {
       // Parameters are row-independent, so they must drive the same index seek as literals.
-      final java.util.Map<String, Object> params = new HashMap<>();
+      final Map<String, Object> params = new HashMap<>();
       params.put("tx", "74529884");
       try (final ResultSet rs = database.query("opencypher",
           "MATCH ()-[t:TRANSFER]->() WHERE t.transactionId=$tx AND t.date=date('2026-02-28') RETURN t", params)) {
@@ -1079,7 +1079,10 @@ class CypherEdgeIndexTest {
 
     @BeforeEach
     void setUp() {
-      database = new DatabaseFactory("./target/databases/issue-15654-edge-index-range").create();
+      final DatabaseFactory factory = new DatabaseFactory("./target/databases/issue-15654-edge-index-range");
+      if (factory.exists())
+        factory.open().drop();
+      database = factory.create();
       database.getSchema().createVertexType("V");
       database.getSchema().getType("V").createProperty("k", Type.STRING);
       database.getSchema().buildTypeIndex("V", new String[] { "k" }).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true).create();
@@ -1452,7 +1455,8 @@ class CypherEdgeIndexTest {
           .withNullStrategy(LSMTreeIndexAbstract.NULL_STRATEGY.INDEX).create();
       database.transaction(() -> database.command("opencypher", "MATCH (a)-[r:PLAIN]->(b) WHERE r.seq < 5 SET r.z = r.seq").close());
       assertThat(rows("MATCH (a)-[r:PLAIN]->(b) WHERE r.z < 3 RETURN r.z AS p ORDER BY r.z LIMIT 10", Map.of())).containsExactly(0, 1, 2);
-      assertThat(rows("MATCH (a)-[r:PLAIN]->(b) WHERE r.z < 3 RETURN r.z AS p ORDER BY r.z DESC LIMIT 10", Map.of())).containsExactly(2, 1, 0);
+      assertThat(rows("MATCH (a)-[r:PLAIN]->(b) WHERE r.z < 3 RETURN r.z AS p ORDER BY r.z DESC LIMIT 10", Map.of()))
+          .containsExactly(2, 1, 0);
     }
 
     private String plan(final String query, final Map<String, Object> params) {
