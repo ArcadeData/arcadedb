@@ -195,7 +195,11 @@ public final class ExternalBucketFiles {
       if (isSameDirectory(directory, found))
         return false;
     for (final File directory : recorded)
-      if (!directory.getParentFile().isDirectory() || !declaredFiles(directory, Set.of(componentName(file))).isEmpty())
+      if (directory.list() == null) {
+        // ONLY A DIRECTORY KNOWN TO BE GONE, FROM A PLACE THAT IS THERE, HAS NO FILES: ONE THAT CANNOT BE LISTED MAY HAVE THEM
+        if (!directory.getParentFile().isDirectory() || !Files.notExists(directory.toPath()))
+          return true;
+      } else if (!declaredFiles(directory, Set.of(componentName(file))).isEmpty())
         return true;
     return false;
   }

@@ -8472,10 +8472,11 @@ public class LocalSchema implements Schema {
     if (recorded == null)
       return Set.of();
     final Set<File> contested = new TreeSet<>();
-    for (final LocalDocumentType type : typeMap().values())
-      for (final LocalBucket bucket : type.getExternalBuckets())
-        if (!ExternalBucketFiles.isInDirectory(bucket.getOSFile(), databasePath) && ExternalBucketFiles.isContested(bucket.getOSFile(), recorded))
-          contested.add(bucket.getOSFile().getAbsoluteFile().getParentFile());
+    // EVERY BUCKET AND NOT THE ONES OF THE TYPES: A TYPE CAN TAKE ONE LATER
+    for (final Bucket loaded : getBuckets())
+      if (loaded instanceof LocalBucket bucket && !ExternalBucketFiles.isInDirectory(bucket.getOSFile(), databasePath)
+          && ExternalBucketFiles.isContested(bucket.getOSFile(), recorded))
+        contested.add(bucket.getOSFile().getAbsoluteFile().getParentFile());
     if (!contested.isEmpty())
       LogManager.instance().log(this, Level.SEVERE,
           "Database '%s' kept its external buckets in %s, and now loads the ones in %s, which can be those of another database with the same "

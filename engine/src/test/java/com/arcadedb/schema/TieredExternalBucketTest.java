@@ -20,6 +20,7 @@ package com.arcadedb.schema;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Binary;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
@@ -27,6 +28,9 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.engine.MutablePage;
+import com.arcadedb.engine.PageId;
 import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.exception.ExternalBucketNotFoundException;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -40,6 +44,7 @@ import org.junit.jupiter.api.Test;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -392,12 +397,83 @@ class TieredExternalBucketTest {
     }
   }
 
+  /** What cannot be listed is not known to be empty. A file in the place of the directory is one, whoever runs the test. */
+  @Test
+  void theFilesFoundWhileTheRecordedDirectoryCannotBeListedAreNotMadeItsOwn() throws IOException {
+    database.close();
+    final Path otherRoot = Files.createTempDirectory("arcadedb-tier-other-");
+    try {
+      final Path tier = tierDirectory().toPath();
+      final Path other = otherRoot.resolve(tier.getFileName());
+      Files.move(tier, other);
+      Files.createFile(tier);
+      reopen(otherRoot.toString(), ComponentFile.MODE.READ_WRITE);
+      database.drop();
+      assertThat(other.toFile().list()).hasSize(1);
+    } finally {
+      FileUtils.deleteRecursively(otherRoot.toFile());
+    }
+  }
+
   @Test
   void theSameDirectoryWrittenInAnotherWayIsStillTheDatabaseOwn() {
     reopen(root.resolve("..").resolve(root.getFileName()).toString(), ComponentFile.MODE.READ_WRITE);
     assertValueIsReadAndWritten();
     database.drop();
     assertThat(root.toFile().list()).isEmpty();
+  }
+
+  /** What a damaged record holds is not known: a read answers what it could decode, without an error. */
+  @Test
+  void aReclaimKeepsTheDeclarationWhenARecordIsDamaged() {
+    reopen("", ComponentFile.MODE.READ_WRITE);
+    final DatabaseInternal db = (DatabaseInternal) database;
+    final LocalDocumentType type = (LocalDocumentType) database.getSchema().getType("Doc");
+    final LocalBucket bucket = (LocalBucket) type.getBuckets(false).getFirst();
+    database.transaction(() -> {
+      try {
+        final MutablePage page = db.getTransaction().getPageToModify(new PageId(db, bucket.getFileId(), 0), bucket.getPageSize(), false);
+        final int record = (int) page.readUnsignedInt(Binary.SHORT_SERIALIZED_SIZE);
+        // AFTER THE SIZE AND THE TYPE OF THE RECORD: WHERE ITS HEADER ENDS
+        page.writeInt(record + page.readNumberSize(record) + Binary.BYTE_SERIALIZED_SIZE, Integer.MAX_VALUE);
+      } catch (final IOException e) {
+        throw new UncheckedIOException(e);
+      }
+    });
+    assertThat(database.lookupByRID(rid, true).asDocument().toMap(false)).isEmpty();
+    type.getProperty("blob").setExternal(false);
+    type.reclaimEmptyExternalBuckets();
+    assertThat(type.getMissingExternalBuckets()).hasSize(1);
+  }
+
+  /** The bucket is loaded with no type, and a type takes it later. */
+  @Test
+  void theFilesOfAnotherDatabaseAreNotMadeItsOwnWhenATypeTakesThemAfterTheOpen() throws IOException {
+    final DocumentType type = database.getSchema().getType("Doc");
+    final Bucket detached = type.getBuckets(false).getFirst();
+    final File detachedExternal = tieredFiles()[0];
+    type.addBucket(database.getSchema().createBucket("Doc_other"));
+    type.removeBucket(detached);
+    database.getSchema().dropType("Doc");
+    database.getSchema().buildDocumentType().withName("Keep").withTotalBuckets(1).create().createProperty("blob", Type.STRING)
+        .setExternal(true);
+    database.close();
+    assertThat(detachedExternal).exists();
+    final Path otherRoot = Files.createTempDirectory("arcadedb-tier-other-");
+    try {
+      final Path other = Files.createDirectories(otherRoot.resolve(tierDirectory().getName())).resolve(detachedExternal.getName());
+      Files.copy(detachedExternal.toPath(), other);
+
+      reopen(otherRoot.toString(), ComponentFile.MODE.READ_WRITE);
+      database.getSchema().buildDocumentType().withName("Again")
+          .withBuckets(List.of(database.getSchema().getBucketByName(detached.getName()))).create().createProperty("blob", Type.STRING)
+          .setExternal(true);
+      assertThat(((LocalDocumentType) database.getSchema().getType("Again")).getExternalBuckets()).hasSize(1);
+      database.drop();
+      assertThat(other).exists();
+    } finally {
+      FileUtils.deleteRecursively(otherRoot.toFile());
+    }
   }
 
   private static SecurityDatabaseUser userWhoCannotUpdate(final int bucketId) {

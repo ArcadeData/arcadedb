@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.ExistingRecordsCheck;
+import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.IndexMaintenanceReads;
 import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.LocalDatabase;
@@ -4323,8 +4324,13 @@ public class LocalDocumentType implements DocumentType {
     database.begin();
     try {
       primary.scan((rid, view) -> {
-        ((Document) database.getRecordFactory().newImmutableRecord(database, this, rid, view, null)).toMap();
-        return true;
+        // A DAMAGED RECORD IS READ WITHOUT AN ERROR, AND CAN STILL POINT TO THE BUCKET
+        final String[] damage = new String[1];
+        ((ImmutableDocument) database.getRecordFactory().newImmutableRecord(database, this, rid, view, null)).toMapReportingDamage(damage);
+        if (damage[0] == null)
+          return true;
+        unreadable.set(true);
+        return false;
       }, (rid, exception) -> {
         unreadable.set(true);
         return false;

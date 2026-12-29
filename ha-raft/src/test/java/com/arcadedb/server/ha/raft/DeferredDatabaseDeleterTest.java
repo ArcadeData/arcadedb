@@ -165,8 +165,9 @@ class DeferredDatabaseDeleterTest {
       assertThat(moved).exists();
 
       deleter.deleteInBackground(staged);
-      deleter.close();
-      assertThat(deleter.awaitTermination(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(AWAIT_TIMEOUT_MS))).isTrue();
+      // ONE THREAD: DONE AFTER THE DELETION, WHICH close() COULD TAKE OUT OF THE QUEUE BEFORE IT RUNS
+      executor.submit(() -> {
+      }).get(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
       assertThat(staged.resolve("schema.json")).exists();
 
       Files.delete(moved.resolve("entry"));
