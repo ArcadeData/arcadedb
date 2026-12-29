@@ -165,6 +165,14 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
     getExecutor().execute(CallerUser.bindTriggers((DatabaseInternal) database, task));
   }
 
+  /** As {@link #executeOnWorker(Runnable)}, for who committed {@code cause}: the calling thread can be merging the change of another. */
+  private void executeOnWorker(final TxDelta cause, final Runnable task) {
+    if (cause.committer == null)
+      executeOnWorker(task);
+    else
+      getExecutor().execute(CallerUser.bindTriggers((DatabaseInternal) database, cause.committer, task));
+  }
+
   /**
    * Gracefully shuts down the shared async build executor. Waits up to 30 seconds
    * for in-progress builds to complete, then forcibly terminates remaining tasks.
@@ -5442,7 +5450,7 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
 
       inFlightTasks.incrementAndGet();
       try {
-        executeOnWorker(() -> {
+        executeOnWorker(delta, () -> {
           BUILD_PERMITS.acquireUninterruptibly();
           try {
             final long asOfTransactionId = currentLastTransactionId();

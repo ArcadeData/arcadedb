@@ -113,6 +113,21 @@ class SuspendedCursorTest {
   }
 
   @Test
+  void noneIsClosedWhenABudgetMadeSmallerLeavesNoRoomAnyway() {
+    final QueryHeapTracker running = new QueryHeapTracker();
+    try {
+      running.charge(QueryHeapTracker.UNRESERVED_BYTES + 6 * MB, "ORDER BY");
+      final HeldRows waiting = suspended(3, CONNECTION);
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(5L);
+
+      assertThatThrownBy(() -> query(2)).isInstanceOf(QueryHeapBudgetExceededException.class);
+      assertThat(waiting.closes).hasValue(0);
+    } finally {
+      running.close();
+    }
+  }
+
+  @Test
   void theOnesIdleForTheLongestAreClosedAndNoMoreThanNeeded() {
     final HeldRows first = suspended(3, CONNECTION);
     final HeldRows empty = suspended(0, CONNECTION);

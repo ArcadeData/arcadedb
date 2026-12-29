@@ -252,6 +252,8 @@ final class RatisInPlaceRestart {
         // bootstrapping member; otherwise recover the existing log in place (CLOSED/EXCEPTION path).
         final RaftStorage.StartupOption startupOption;
         if (formatStorage) {
+          // The log the leader sends next may not be the one the positions on record are of (issue #16213)
+          ha.stateMachine.appliedIndexes.raftStorageFormatted();
           if (storageDir.exists()) {
             RaftStorageFiles.deleteRecursive(storageDir);
             // deleteRecursive swallows per-file failures (e.g. a locked file or a permission issue on

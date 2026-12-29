@@ -824,7 +824,7 @@ public class BoltNetworkExecutor extends Thread {
   private boolean useStream(final BoltQueryStream stream) throws IOException {
     if (stream.resume())
       return true;
-    final RuntimeException failure = stream.closedFailure(stream.materialized && !explicitTransaction);
+    final RuntimeException failure = stream.closedFailure(stream.materialized && (stream.commitsBatches || !explicitTransaction));
     // The text of a stream closed for its room is this protocol's own: it names nothing a concealing server keeps to itself
     sendExecutionFailure(classifyExecutionError(failure, BoltErrorCodes.DATABASE_ERROR),
         stream.wasTerminated() ? clientMessage(failure.getMessage(), failure) : failure.getMessage(), failure);
@@ -1156,6 +1156,8 @@ public class BoltNetworkExecutor extends Thread {
       // engine attaches to a write that ran and to no read
       stream.materialized = typedStatement != null && !typedStatement.isReadOnly()
           && (!(typedStatement instanceof ConditionalStatement) || stream.resultSet.getStatistics().isPresent());
+
+      stream.commitsBatches = typedStatement != null && typedStatement.hasSubqueryInTransactions();
 
       // Capture the plan from the engine. EXPLAIN returns ExplainResultSet (one synthetic row
       // exposing getExecutionPlan()); PROFILE returns InternalResultSet with setPlan() set.

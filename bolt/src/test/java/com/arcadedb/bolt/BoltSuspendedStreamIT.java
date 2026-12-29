@@ -156,6 +156,29 @@ public class BoltSuspendedStreamIT extends BaseBoltServerTest {
     }
   }
 
+  /** The batches are committed on their own, in a transaction of the driver's auto-commit type too. */
+  @Test
+  void batchesCommittedInAnImplicitTransactionAreNotAnsweredAsOnesToRunAgain() throws Exception {
+    try (final BoltWireConnection connection = new BoltWireConnection(getServerBoltPort(), getDatabaseName())) {
+      connection.sendMap(BoltMessage.BEGIN, Map.of("db", getDatabaseName(), "tx_type", "IMPLICIT"));
+      assertThat(connection.readSummary().signature()).isEqualTo(BoltMessage.SUCCESS);
+      connection.run("MATCH (n:" + TYPE + ") CALL { WITH n SET n.touched = true } IN TRANSACTIONS OF 100 ROWS "
+          + "RETURN n.id AS id, n.payload AS payload");
+      assertThat(connection.readSummary().signature()).isEqualTo(BoltMessage.SUCCESS);
+      final long held = QueryHeapBudget.getReservedBytes() - baseline;
+      assertThat(held).isGreaterThan(2 * MB);
+
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue((baseline + sortBytes + held / 2) / MB);
+      assertThat(sortElsewhere()).isEqualTo(ROWS);
+
+      connection.sendMap(BoltMessage.PULL, Map.of("n", -1L));
+      final BoltWireConnection.Summary refused = connection.readSummary();
+      assertThat(refused.signature()).isEqualTo(BoltMessage.FAILURE);
+      assertThat(refused.metadata().get("code")).isEqualTo(BoltErrorCodes.TRANSACTION_TERMINATED_ERROR);
+      assertThat((String) refused.metadata().get("message")).contains("is committed");
+    }
+  }
+
   @Test
   void aStatementAskedToStopEndsWhileItsStreamWaits() throws Exception {
     try (final BoltWireConnection connection = new BoltWireConnection(getServerBoltPort(), getDatabaseName())) {
