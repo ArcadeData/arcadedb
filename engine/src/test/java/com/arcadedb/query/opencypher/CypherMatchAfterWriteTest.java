@@ -171,6 +171,16 @@ class CypherMatchAfterWriteTest extends TestHelper {
     database.transaction(() -> assertThat(rows(query)).as(query).isEmpty());
   }
 
+  /** A node the statement deleted is on the row: a pattern that finds nothing from it answers no row, whatever its WHERE reads. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "MATCH (a:A {id: 1}) DETACH DELETE a WITH a MATCH (a)-[:T]->(b) WHERE a.id < 4 RETURN b.id AS b",
+      "MATCH (a:A {id: 1}) DETACH DELETE a WITH a MATCH (a)-[:T]->(b)-[:T]->(c) WHERE a.id < 4 RETURN c.id AS c",
+      "MATCH (a:A {id: 1}) DETACH DELETE a WITH a MATCH (a)-[:T]-(b)-[:R]->(c:B) WHERE a.id < 4 AND c.id > 0 RETURN c.id AS c" })
+  void aDeletedNodeOnTheRow(final String query) {
+    database.transaction(() -> assertThat(rows(query)).as(query).isEmpty());
+  }
+
   /** The barrier stands before the run when only a later clause of it reads what is written: the clauses run in an order of their own. */
   @ParameterizedTest
   @ValueSource(strings = {
