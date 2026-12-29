@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.AfterEach;
@@ -390,9 +391,9 @@ public class OpenCypherSetTest {
    * Issue #4000: stronger reproducer — full node aliases bound via WITH+MATCH to the same node must reflect a SET on the other alias.
    */
   @ParameterizedTest
-  @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+  @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
   void setThroughOneAliasPropagatestoOtherAliasOnSameNodeFullNode(final String clauseBefore) {
-    // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
+    // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
     database.transaction(() ->
       database.command("opencypher", "CREATE (:Person {name: 'Alice', age: 30})"));
 

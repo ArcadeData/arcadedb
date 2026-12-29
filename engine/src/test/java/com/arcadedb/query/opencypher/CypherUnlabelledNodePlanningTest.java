@@ -60,15 +60,15 @@ class CypherUnlabelledNodePlanningTest {
    * reached by an expansion that accepts any vertex. A pattern the optimizer would start from a scan of a whole label, or one with
    * no labelled node at all, keeps the traditional plan.
    * <p>
-   * Differential: every statement is checked against the same statement after a leading {@code CALL { RETURN 1 AS one }}, which
-   * keeps it on the traditional plan (a MATCH after a CALL), over a randomized graph with missing properties, values of several types and
+   * Differential: every statement is checked against the same statement after a leading {@link LegacySteps#FIRST_CLAUSE}, which
+   * keeps it on the traditional plan, over a randomized graph with missing properties, values of several types and
    * bounds of several types.
    */
   @Nested
   class UnlabelledNodeOptimizer extends TestHelper {
     private static final int    VERTICES = 240;
     /** A leading clause that keeps the statement on the traditional plan without changing its rows. */
-    private static final String STEPS    = "CALL { RETURN 1 AS one } ";
+    private static final String STEPS    = LegacySteps.FIRST_CLAUSE;
 
     @Override
     protected void beginTest() {
@@ -347,7 +347,7 @@ class CypherUnlabelledNodePlanningTest {
       assertSameRows(query, params);
     }
 
-    /** A MATCH after a CALL keeps the traditional plan, and a leading CALL { RETURN 1 AS one } changes no row. */
+    /** A MATCH after {@link LegacySteps#FIRST_CLAUSE} keeps the traditional plan, and the clause changes no row. */
     private void assertSameRows(final String query, final Map<String, Object> params) {
       final List<String> expected = rowsOf(STEPS + query, params);
       assertThat(explainOf(STEPS + query, params)).as(query).doesNotContain("Cost-Based");
@@ -426,12 +426,12 @@ class CypherUnlabelledNodePlanningTest {
    * under PROFILE) and the answer, compared with the same pattern written from the pinned end.
    * <p>
    * The cost-based optimizer plans a plain MATCH of such a pattern from the labelled node by itself (issue #11904), so every query
-   * here follows a {@code CALL { RETURN 1 AS one }}: a MATCH after a CALL stays on the step-based plan, which is the one under test.
+   * here follows {@link LegacySteps#FIRST_CLAUSE}: a MATCH after it stays on the step-based plan, which is the one under test.
    */
   @Nested
   class UnlabelledSourceReverse {
     private static final String PATH  = "./target/databases/cypher-unlabelled-source-reverse-12149";
-    private static final String STEPS = "CALL { RETURN 1 AS one } ";
+    private static final String STEPS = LegacySteps.FIRST_CLAUSE;
     private static final int    ITEMS = 60;
 
     private Database database;

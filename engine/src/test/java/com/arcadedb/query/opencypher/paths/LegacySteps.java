@@ -41,6 +41,13 @@ public final class LegacySteps {
   /** Stands anywhere in a statement that is to run on the steps. */
   public static final String MARK = "/*steps*/ ";
 
+  /**
+   * The first clause of a statement whose MATCH clauses are all to run on the steps, for a statement that writes too: it hands on one
+   * row, and leaves the planner in doubt about the names on it. The body of a subquery is planned on its own, and needs the clause too.
+   * {@code LegacyStepsTest} fails when the optimizer plans what follows it.
+   */
+  public static final String FIRST_CLAUSE = "CALL abs(1) YIELD * ";
+
   private LegacySteps() {
   }
 

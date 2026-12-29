@@ -65,15 +65,23 @@ public enum LegacyRoute {
    * run routed on its own: it keeps this route only when the optimizer plans none of them.
    */
   MATCH_AFTER_NON_MATCH,
-  /** A CALL or FOREACH clause. */
+  /**
+   * A CALL, of a procedure or of a subquery, or a FOREACH. The statement is planned by its runs of MATCH clauses instead (#15593), as
+   * one with {@link #MATCH_AFTER_NON_MATCH} is.
+   */
   CALL_OR_FOREACH,
   /** More than one MERGE, or a MERGE together with a DELETE. */
   SEVERAL_MERGES_OR_MERGE_WITH_DELETE,
   /**
-   * A run of MATCH clauses after a CREATE, MERGE, SET, REMOVE or DELETE (#15799): the steps read for each of its input rows what the
-   * write left for that row.
+   * A run of MATCH clauses after a CREATE, MERGE, SET, REMOVE or DELETE (#15799), a FOREACH, or a CALL that may write (#15593): the
+   * steps read for each of its input rows what the write left for that row.
    */
   MATCH_AFTER_WRITE,
+  /**
+   * A run of MATCH clauses after a CALL whose columns only the run knows (#15593): a {@code YIELD *}, or no YIELD, of a function or
+   * of a procedure the engine does not know. A name of the pattern may be one of them.
+   */
+  UNKNOWN_COLUMNS_OF_A_CALL,
   /**
    * A run of MATCH clauses of a statement that writes in a body: a FOREACH or a CALL { } that writes after the run, or a function that
    * may run a body of its own anywhere (#15799). No read/write barrier holds back every write of such a body, so the rows the steps

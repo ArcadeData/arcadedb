@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -95,9 +96,9 @@ class CypherMergeDeleteVisibilityTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
     void twoRowsBindingTheSameNodeMergeBeforeTheNodeIsDeleted(final String clauseBefore) {
-      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       drain("CREATE (:A {id: 1}), (:A {id: 2})");
 
       drain(clauseBefore + "UNWIND [2, 2] AS i MATCH (x {id: i}) MERGE (x)-[:S]->(c:C) DETACH DELETE x");

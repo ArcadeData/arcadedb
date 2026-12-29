@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.TestHelper;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
 import com.arcadedb.query.opencypher.paths.BothPaths;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.BeforeEach;
@@ -178,7 +179,7 @@ class CypherRelationshipUniquenessRegressionTest {
       assertThat(queryColumn(query, "uuid")).containsExactly("a");
 
       final String plan;
-      try (final ResultSet result = database.query("opencypher", "EXPLAIN " + query)) {
+      try (final ResultSet result = LegacySteps.query(database, "EXPLAIN " + query)) {
         plan = result.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
       }
 
@@ -198,7 +199,7 @@ class CypherRelationshipUniquenessRegressionTest {
 
       assertThat(queryColumn(query, "uuid")).containsExactly("a");
 
-      try (final ResultSet result = database.query("opencypher", "EXPLAIN " + query)) {
+      try (final ResultSet result = LegacySteps.query(database, "EXPLAIN " + query)) {
         assertThat(result.getExecutionPlan().orElseThrow().prettyPrint(0, 2))
             .contains("MATCH NODE (n:P) [filter: n.uuid = src]");
       }
@@ -206,11 +207,10 @@ class CypherRelationshipUniquenessRegressionTest {
 
     // Regression: #7165
     /**
-     * A {@code RETURN *} subquery forwards its body's own variables rather than listing them, so the planner
-     * registers none of them and a following MATCH that names one sees a variable it believes is fresh. It must
-     * still join against the value the row carries rather than scanning and rebinding it - what the registration
-     * buys is the push-down, not the join. Pinned against both an explicit {@code RETURN} list and {@code WITH},
-     * and with two subquery rows, so a Cartesian product would show up as four rows rather than two.
+     * A {@code RETURN *} subquery forwards its body's own variables rather than listing them, and a following MATCH
+     * that names one must join against the value the row carries rather than scanning and rebinding it. Pinned against
+     * both an explicit {@code RETURN} list and {@code WITH}, and with two subquery rows, so a Cartesian product would
+     * show up as four rows rather than two.
      */
     @Test
     void aSubqueryReturningStarStillJoinsTheFollowingMatchOnItsCarriedBinding() {
@@ -224,6 +224,29 @@ class CypherRelationshipUniquenessRegressionTest {
       assertThat(queryColumn(star, "pair")).containsExactlyInAnyOrder("a/b", "c/d");
       assertThat(queryColumn(star, "pair")).isEqualTo(queryColumn(explicit, "pair"));
       assertThat(queryColumn(star, "pair")).isEqualTo(queryColumn(with, "pair"));
+    }
+
+    /**
+     * The same for a relationship, on both execution paths (#15593): the steps took its name for a new one after a RETURN *, and
+     * answered four rows here.
+     */
+    @Test
+    void aRelationshipASubqueryReturnsWithAStarIsTheOneTheFollowingMatchNames() {
+      database.transaction(() -> database.command("opencypher",
+          "CREATE (c:P {uuid:'c'})-[:LINK {uuid:'r2', fact:'gamma', srcUuid:'c'}]->(d:P {uuid:'d'})"));
+
+      for (final String body : new String[] { "MATCH ()-[r:LINK]->() RETURN *", "MATCH ()-[r:LINK]->() RETURN r",
+          "CALL { MATCH ()-[r:LINK]->() RETURN * } RETURN *" }) {
+        final String query = "CALL { " + body + " } MATCH (n)-[r:LINK]->(m) RETURN n.uuid + '/' + m.uuid AS pair";
+        assertThat(queryColumn(query, "pair")).as(query).containsExactlyInAnyOrder("a/b", "c/d");
+        try (final ResultSet rows = LegacySteps.query(database, query)) {
+          assertThat(rows.stream().map(row -> row.<Object>getProperty("pair"))).as("the steps: " + query)
+              .containsExactlyInAnyOrder("a/b", "c/d");
+        }
+      }
+      // no relationship to match
+      assertThat(queryColumn("OPTIONAL CALL { MATCH ()-[r:LINK {uuid: 'none'}]->() RETURN * } MATCH (n)-[r:LINK]->(m) RETURN n.uuid AS u",
+          "u")).isEmpty();
     }
 
     // Regression: #7165

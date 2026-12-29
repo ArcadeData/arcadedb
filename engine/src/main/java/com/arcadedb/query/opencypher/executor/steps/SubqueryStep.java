@@ -52,6 +52,7 @@ import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
 import com.arcadedb.query.opencypher.executor.DeletedEntityMarker;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.executor.LabelReplacements;
+import com.arcadedb.query.opencypher.executor.MatchedContent;
 import com.arcadedb.query.opencypher.executor.SelectionPredicates;
 import com.arcadedb.query.opencypher.executor.WrittenCopy;
 import com.arcadedb.query.opencypher.parser.ReturnScope;
@@ -744,6 +745,7 @@ public class SubqueryStep extends AbstractExecutionStep {
             database.rollback();
           // What the batch left provisional went with it
           DeferredExistenceChecks.rolledBack(database);
+          MatchedContent.batchEnded(context);
           if (labelReplacements != null)
             LabelReplacements.of(context).restore(labelReplacements);
           if (statisticsBeforeBatch != null)
@@ -893,6 +895,7 @@ public class SubqueryStep extends AbstractExecutionStep {
     final CommittedContent.Pending writtenContent = CommittedContent.beforeCommit(tx);
     database.commit();
     CommittedContent.committed(writtenContent, context);
+    MatchedContent.batchEnded(context);
     database.begin(isolationLevel);
     database.getTransaction().setImplicit(true);
     return written;
@@ -920,6 +923,7 @@ public class SubqueryStep extends AbstractExecutionStep {
     final CommittedContent.Pending written = wroteSomething ? CommittedContent.beforeCommit(batch) : null;
     database.commit();
     CommittedContent.committed(written, context);
+    MatchedContent.batchEnded(context);
     if (createdVertices != null)
       for (int i = 0; i < committedBatchesWatchers.size(); i++)
         committedBatchesWatchers.get(i).committed(createdVertices);
