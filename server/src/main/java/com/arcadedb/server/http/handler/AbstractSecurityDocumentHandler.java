@@ -20,6 +20,7 @@ package com.arcadedb.server.http.handler;
 
 import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.ClusterCapabilityNotReadyException;
 import com.arcadedb.server.ErrorConcealment;
 import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.http.HttpServer;
@@ -92,6 +93,9 @@ abstract class AbstractSecurityDocumentHandler extends AbstractServerHttpHandler
       final Outcome result = run(exchange, payload);
       outcome = result.description();
       return result.response();
+    } catch (final ClusterCapabilityNotReadyException e) {
+      outcome = "refused (cluster not ready)";
+      throw e;
     } finally {
       LogManager.instance().log(this, Level.INFO, "Security %s %s: user '%s', remote address %s%s", operation.request, outcome,
           ErrorConcealment.printable(user.getName()),

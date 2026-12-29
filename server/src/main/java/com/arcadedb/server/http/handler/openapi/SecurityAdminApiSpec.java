@@ -369,6 +369,10 @@ public class SecurityAdminApiSpec implements OpenApiContributor {
 
     postOp.setRequestBody(SpecBuilders.jsonBody("The document the export returned", "SecurityDocument", true));
     final ApiResponses responses = forwardedToLeaderResponses("Security imported", "200", "SecurityImportResponse");
+    responses.addApiResponse("409", SpecBuilders.errorResponse(
+        "Conflict - a node of the HA cluster has not proved it can read the change, for example during a rolling upgrade, and "
+            + "nothing was changed. exceptionArgs names the missing capability and the nodes. Send the import again once they are "
+            + "upgraded or reachable"));
     responses.addApiResponse("412", SpecBuilders.errorResponse(SECURITY_DOCUMENT_TRANSPORT_DESCRIPTION));
     responses.addApiResponse("503", SpecBuilders.jsonResponse("The import did not complete. Run the same import again to complete it",
         "SecurityImportIncomplete"));

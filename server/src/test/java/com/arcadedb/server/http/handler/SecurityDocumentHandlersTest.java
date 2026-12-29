@@ -24,6 +24,7 @@ import com.arcadedb.log.Logger;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
+import com.arcadedb.server.ClusterCapabilityNotReadyException;
 import com.arcadedb.server.LeaderForwardContext;
 import com.arcadedb.server.http.handler.ReplicaForwardedPrincipalHttpTest.ReplicaStub;
 import com.arcadedb.server.security.SecurityBackupDocument;
@@ -174,6 +175,54 @@ class SecurityDocumentHandlersTest extends BaseGraphServerTest {
     assertThat(answer.body()).isEqualTo(leaderAnswer);
     assertThat(answer.headers().allValues("Cache-Control")).containsExactly("no-store");
     assertThat(relayed).containsExactly("POST " + IMPORT + "?mode=replace&includeRoot=true {\"version\":7}");
+  }
+
+  // --------------------------------------------------------------------------------------------------------------------- LEADER
+
+  /** Nothing was submitted, so the answer is the one of a group change refused for the same reason, and not a partial import. */
+  @Test
+  void anImportTheClusterIsNotReadyForIsAnsweredAsAGroupChange() throws Exception {
+    getServer(0).setHA(new NotReadyLeaderStub());
+    final String document = getServer(0).getSecurity().exportSecurity().toString();
+    final List<String> lines = Collections.synchronizedList(new ArrayList<>());
+    final Logger previous = LogManager.instance().getLogger();
+    final HttpResponse<String> groupChange = send("POST", "/api/v1/server/groups",
+        new JSONObject().put("database", "graph").put("name", "editors").toString());
+    final HttpResponse<String> answer;
+    try {
+      LogManager.instance().setLogger(new SecurityLines(lines));
+      answer = send("POST", IMPORT + "?mode=merge", document);
+    } finally {
+      LogManager.instance().setLogger(previous);
+    }
+
+    assertThat(answer.statusCode()).as(answer.body()).isEqualTo(409).isEqualTo(groupChange.statusCode());
+    final JSONObject body = new JSONObject(answer.body());
+    for (final String field : List.of("error", "detail", "exception", "exceptionArgs"))
+      assertThat(body.getString(field)).as(field).isEqualTo(new JSONObject(groupChange.body()).getString(field));
+    assertThat(body.getString("exception")).isEqualTo(ClusterCapabilityNotReadyException.class.getName());
+    assertThat(body.getString("exceptionArgs")).isEqualTo("security-groups-entry|arcadedb2");
+    assertThat(answer.headers().allValues("Cache-Control")).containsExactly("no-store");
+    assertThat(lines).hasSize(1);
+    assertThat(lines.getFirst()).startsWith("INFO Security import refused (cluster not ready): user 'root'").contains("mode merge");
+  }
+
+  /** The leader of a cluster with a peer that has not proved it can decode the group entry. */
+  private static final class NotReadyLeaderStub extends ReplicaStub {
+    private NotReadyLeaderStub() {
+      super(null);
+    }
+
+    @Override
+    public boolean isLeader() {
+      return true;
+    }
+
+    @Override
+    public boolean replicateSecurityGroups(final String groupsJson, final String expectedFingerprint) {
+      throw new ClusterCapabilityNotReadyException("peer(s) [arcadedb2] have not advertised the capability",
+          "security-groups-entry", List.of("arcadedb2"));
+    }
   }
 
   // --------------------------------------------------------------------------------------------------------------------- EXPORT

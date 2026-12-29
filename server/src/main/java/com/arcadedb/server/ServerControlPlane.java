@@ -2001,9 +2001,11 @@ public class ServerControlPlane {
    *
    * @param mode {@code merge} or {@code replace}
    *
-   * @throws IllegalArgumentException          when the mode is missing or unknown, or the document cannot be imported: nothing
-   *                                           was changed
-   * @throws SecurityImportIncompleteException when some of the documents were not applied
+   * @throws IllegalArgumentException           when the mode is missing or unknown, or the document cannot be imported: nothing
+   *                                            was changed
+   * @throws ClusterCapabilityNotReadyException when a peer has not proved it can decode the groups, the first document: nothing
+   *                                            was changed
+   * @throws SecurityImportIncompleteException  when some of the documents were not applied
    */
   public SecurityImportResult importSecurity(final JSONObject document, final String mode, final boolean includeRoot) {
     final SecurityImportMode importMode = SecurityImportMode.parse(mode);

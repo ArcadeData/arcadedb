@@ -28,6 +28,7 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.ClusterCapabilityNotReadyException;
 import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.ServedDatabases;
 import com.arcadedb.server.ServerControlPlane;
@@ -661,6 +662,68 @@ class SecurityExportImportTest {
     controlPlane.importSecurity(document, "replace", false);
     assertThat(security.existsUser("alice")).isTrue();
     assertThat(tokenNames()).containsExactly("ci");
+  }
+
+  /** The capability gate refuses before it submits anything, so the first document it refuses means that nothing changed. */
+  @Test
+  void aClusterThatIsNotReadyForTheFirstDocumentIsAnsweredAsForAGroupChange() {
+    final JSONObject document = documentWithAliceEditorsAndToken();
+    startFreshServer();
+    joinCluster();
+    final String before = security.exportSecurity().toString();
+    final ClusterCapabilityNotReadyException refusal = notReady();
+    ha.failing.put("groups", refusal);
+
+    assertThatThrownBy(() -> controlPlane.importSecurity(document, "merge", false)).isSameAs(refusal);
+
+    assertThatThrownBy(() -> controlPlane.saveGroup(DATABASE, "editors", group())).as("the same change alone").isSameAs(refusal);
+    assertThat(ha.submitted).as("no other document was tried").containsExactly("groups", "groups");
+    assertThat(security.exportSecurity().toString()).isEqualTo(before);
+  }
+
+  /** Nothing can commit what was never submitted, so the document is not "unconfirmed". */
+  @Test
+  void aClusterThatIsNotReadyForALaterDocumentLeavesItNotApplied() {
+    final JSONObject document = documentWithAliceEditorsAndToken();
+    startFreshServer();
+    joinCluster();
+    final ClusterCapabilityNotReadyException refusal = notReady();
+
+    ha.failing.put("users", refusal);
+    final SecurityImportIncompleteException atTheUsers = catchThrowableOfType(SecurityImportIncompleteException.class,
+        () -> controlPlane.importSecurity(document, "merge", false));
+    assertLists(atTheUsers, List.of("groups"), List.of(), List.of("users", "API tokens"));
+    assertThat(atTheUsers).hasCause(refusal).hasMessageContaining("arcadedb2");
+
+    ha.failing.clear();
+    ha.failing.put("API tokens", refusal);
+    final SecurityImportIncompleteException atTheTokens = catchThrowableOfType(SecurityImportIncompleteException.class,
+        () -> controlPlane.importSecurity(document, "merge", false));
+    assertLists(atTheTokens, List.of("groups", "users"), List.of(), List.of("API tokens"));
+    assertThat(atTheTokens).hasCause(refusal);
+
+    ha.failing.clear();
+    controlPlane.importSecurity(document, "merge", false);
+    assertThat(tokenNames()).containsExactly("ci");
+  }
+
+  /** Only the exception itself says that nothing was submitted: one that wraps it may come from after the submit. */
+  @Test
+  void aFailureThatOnlyWrapsTheRefusalStaysUnconfirmed() {
+    final JSONObject document = documentWithAliceEditorsAndToken();
+    startFreshServer();
+    joinCluster();
+    ha.failing.put("groups", new IllegalStateException("consensus lost", notReady()));
+
+    final SecurityImportIncompleteException failure = catchThrowableOfType(SecurityImportIncompleteException.class,
+        () -> controlPlane.importSecurity(document, "merge", false));
+
+    assertLists(failure, List.of(), List.of("groups"), List.of("users", "API tokens"));
+  }
+
+  private static ClusterCapabilityNotReadyException notReady() {
+    return new ClusterCapabilityNotReadyException("peer(s) [arcadedb2] have not advertised the capability",
+        "security-groups-entry", List.of("arcadedb2"));
   }
 
   @Test

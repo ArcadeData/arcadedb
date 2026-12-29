@@ -32,6 +32,7 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.ClusterCapabilityNotReadyException;
 import com.arcadedb.server.DefaultConsoleReader;
 import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.ServerException;
@@ -2871,8 +2872,11 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
    * <p>
    * The cached permissions of the open databases are refreshed by the caller, as for {@link #saveGroupClusterWide}.
    *
-   * @throws IllegalArgumentException          when the document cannot be imported, with every reason: nothing was changed
-   * @throws SecurityImportIncompleteException when a document was not applied, the first one included
+   * @throws IllegalArgumentException           when the document cannot be imported, with every reason: nothing was changed
+   * @throws ClusterCapabilityNotReadyException when the cluster is not ready for the first document, as for a change of the groups
+   *                                            alone: nothing was changed
+   * @throws SecurityImportIncompleteException  when a document was not applied for any other reason, the first one included, or
+   *                                            the cluster is not ready for a later one
    */
   public SecurityImportResult importSecurityClusterWide(final JSONObject document, final SecurityImportMode mode,
       final boolean includeRoot) {
@@ -2912,7 +2916,11 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
         SecurityBackupDocument.countGroups(groups), SecurityBackupDocument.countApiTokens(apiTokens, now));
   }
 
-  /** Runs the changes in order, up to the first that fails: {@code null} when none did. */
+  /**
+   * Runs the changes in order, up to the first that fails: {@code null} when none did.
+   *
+   * @throws ClusterCapabilityNotReadyException when it refused the first change
+   */
   private static SecurityImportIncompleteException importDocuments(final Map<String, Runnable> changes) {
     final List<String> notApplied = new ArrayList<>(changes.keySet());
     final List<String> applied = new ArrayList<>(notApplied.size());
@@ -2925,6 +2933,9 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
         notApplied.remove(change.getKey());
         return new SecurityImportIncompleteException(applied, List.of(change.getKey()), notApplied, e.getCause());
       } catch (final RuntimeException e) {
+        // Nothing was changed, so the caller gets the refusal itself, with the status it has for a change of the groups alone
+        if (applied.isEmpty() && e instanceof ClusterCapabilityNotReadyException)
+          throw e;
         return new SecurityImportIncompleteException(applied, List.of(), notApplied, e);
       }
     return null;
@@ -2954,7 +2965,8 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
    * @param documentKey the key of a document whose precondition is the one in force here, {@code null} for the groups: see
    *                    {@link #awaitSupersededChange(HAServerPlugin, String, String, String, int)}
    * @param change      reads the state in force and builds the payload, under this monitor, and returns the submit. A failure of
-   *                    the first leaves the document as it was, one of the second does not say
+   *                    the first leaves the document as it was, one of the second does not say, except a
+   *                    {@link ClusterCapabilityNotReadyException}, which is raised before anything is submitted
    */
   private void importClusterWide(final HAServerPlugin ha, final String what, final String document, final String documentKey,
       final Supplier<BooleanSupplier> change) {
@@ -2966,6 +2978,8 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
         final BooleanSupplier submit = change.get();
         try {
           applied = submit.getAsBoolean();
+        } catch (final ClusterCapabilityNotReadyException e) {
+          throw e;
         } catch (final RuntimeException e) {
           throw new UnconfirmedChangeException(e);
         }

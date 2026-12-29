@@ -85,7 +85,9 @@ class SecurityAdminApiSpecTest {
     assertThat(responseRef(imported, "503")).endsWith("/SecurityImportIncomplete");
 
     assertThat(export.getResponses()).containsKeys("403", "412", "504");
-    assertThat(imported.getResponses()).containsKeys("400", "403", "412", "504");
+    assertThat(imported.getResponses()).containsKeys("400", "403", "409", "412", "504");
+    assertThat(imported.getResponses().get("409").getDescription()).as("ClusterCapabilityNotReadyException")
+        .contains("nothing was changed", "exceptionArgs");
 
     assertThat(imported.getParameters()).extracting(Parameter::getName).containsExactly("mode", "includeRoot");
     assertThat(imported.getParameters().getFirst().getRequired()).isTrue();

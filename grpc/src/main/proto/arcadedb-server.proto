@@ -1553,7 +1553,8 @@ message ImportSecurityRequest {
   bool include_root = 4;
 }
 // How many of each were imported. An import that did not reach its end is UNAVAILABLE, naming what was applied: the same
-// request completes it.
+// request completes it. When a node of the cluster has not proved it can read the first change, it is FAILED_PRECONDITION, as for
+// SaveGroup, and nothing was changed.
 message ImportSecurityResponse {
   int32 users = 1;
   int32 groups = 2;

@@ -39,6 +39,7 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.ClusterCapabilityNotReadyException;
 import com.arcadedb.server.DatabaseAlreadyExistsException;
 import com.arcadedb.server.ErrorConcealment;
 import com.arcadedb.server.HAServerPlugin;
@@ -47,7 +48,6 @@ import com.arcadedb.server.ServerPlugin;
 import com.arcadedb.server.http.HttpAuthSession;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.security.DatabaseUserContext;
-import com.arcadedb.server.security.SecurityBackupDocument;
 import com.arcadedb.server.security.SecurityImportIncompleteException;
 import com.arcadedb.server.security.SecurityImportMode;
 import com.arcadedb.server.security.SecurityImportResult;
@@ -688,9 +688,7 @@ public class ArcadeDbGrpcAdminService extends ArcadeDbAdminServiceGrpc.ArcadeDbA
         () -> securityDocumentCall("export", "ExportSecurity", req.getCredentials(), "", () -> {
           final JSONObject document = controlPlane.exportSecurity();
           return new Audited<>(ExportSecurityResponse.newBuilder().setDocumentJson(document.toString()).build(),
-              SecurityImportResult.describeCompleted(document.getJSONArray("users").length(),
-                  SecurityBackupDocument.countGroups(document.getJSONObject("groups")),
-                  document.getJSONObject("apiTokens").getJSONArray("tokens").length()));
+              SecurityImportResult.describeExported(document));
         }));
   }
 
@@ -720,8 +718,11 @@ public class ArcadeDbGrpcAdminService extends ArcadeDbAdminServiceGrpc.ArcadeDbA
       final String options, final Supplier<Audited<T>> body) throws StatusException {
     // What the log line says when the step that follows is the one that ends the call
     String outcome = "refused (not authenticated)";
+    // The name the call claims, until the server knows whose it is
+    String userName = credentials.getUsername();
     try {
       final ServerSecurityUser user = authenticate(credentials);
+      userName = user.getName();
       outcome = "refused (not root)";
       requireServerAdmin(user);
       outcome = "refused (transport)";
@@ -736,6 +737,9 @@ public class ArcadeDbGrpcAdminService extends ArcadeDbAdminServiceGrpc.ArcadeDbA
     } catch (final IllegalArgumentException e) {
       outcome = "refused (bad request)";
       throw e;
+    } catch (final ClusterCapabilityNotReadyException e) {
+      outcome = "refused (cluster not ready)";
+      throw e;
     } catch (final SecurityImportIncompleteException e) {
       outcome = "incomplete (applied " + e.applied() + ", unconfirmed " + e.unconfirmed() + ", not applied " + e.notApplied()
           + ")";
@@ -747,7 +751,7 @@ public class ArcadeDbGrpcAdminService extends ArcadeDbAdminServiceGrpc.ArcadeDbA
     } finally {
       final SocketAddress peer = GrpcTransportSecurityInterceptor.PEER_ADDRESS_KEY.get();
       LogManager.instance().log(this, Level.INFO, "Security %s %s: user '%s', remote address %s%s", request, outcome,
-          ErrorConcealment.printable(credentials.getUsername()), ErrorConcealment.printable(String.valueOf(peer)), options);
+          ErrorConcealment.printable(userName), ErrorConcealment.printable(String.valueOf(peer)), options);
     }
   }
 

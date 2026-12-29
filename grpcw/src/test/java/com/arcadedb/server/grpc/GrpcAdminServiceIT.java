@@ -22,6 +22,11 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.log.Logger;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.ClusterCapabilityNotReadyException;
+import com.arcadedb.server.FakeArcadeDBServer;
+import com.arcadedb.server.FakeServerSecurity;
+import com.arcadedb.server.HAServerPlugin;
+import com.arcadedb.server.TestServerHelper;
 import com.arcadedb.server.security.SecurityImportIncompleteException;
 import com.arcadedb.server.security.SecurityImportMode;
 import com.arcadedb.server.security.SecurityUserFileRepository;
@@ -48,6 +53,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.IllegalFormatException;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 
@@ -556,6 +562,49 @@ public class GrpcAdminServiceIT extends BaseGrpcServerTest {
       adminStub.importSecurity(importRequest(credentials(), document, "merge"));
     }
 
+    /** Nothing was submitted, so the answer is the one of a group change refused for the same reason, and not a partial import. */
+    @Test
+    void anImportTheClusterIsNotReadyForIsAnsweredAsAGroupChange() {
+      final String document = security().exportSecurity().toString();
+      final StatusRuntimeException groupChange;
+      final StatusRuntimeException refusal;
+      getServer(0).setHA(new NotReadyLeader());
+      try {
+        groupChange = assertRefused(() -> adminStub.saveGroup(SaveGroupRequest.newBuilder().setCredentials(credentials())
+            .setDatabase("db15716").setName("grp15716").setGroupJson("{}").build()), Status.Code.FAILED_PRECONDITION);
+        refusal = assertRefused(() -> adminStub.importSecurity(importRequest(credentials(), document, "merge")),
+            Status.Code.FAILED_PRECONDITION);
+      } finally {
+        getServer(0).setHA(null);
+      }
+
+      assertThat(refusal.getStatus().getDescription()).isEqualTo(groupChange.getStatus().getDescription()).contains("arcadedb2");
+      assertThat(refusal.getTrailers().get(GrpcErrorMapper.EXCEPTION_CLASS_KEY))
+          .isEqualTo(groupChange.getTrailers().get(GrpcErrorMapper.EXCEPTION_CLASS_KEY));
+      assertThat(audit).hasSize(1);
+      assertThat(audit.getFirst()).contains("import refused (cluster not ready): user 'root'").contains("mode merge");
+    }
+
+    /** The name a call claims is its own word: once the server knows who calls, the line names that user. */
+    @Test
+    void theAuditNamesTheAuthenticatedUserAndTheClaimedOneOnlyWithoutIt() {
+      final FakeServerSecurity fake = FakeServerSecurity.create();
+      final ArcadeDbGrpcAdminService service = new ArcadeDbGrpcAdminService(FakeArcadeDBServer.create().security(fake),
+          new DefaultCredentialsValidator());
+      final DatabaseCredentials claimed = DatabaseCredentials.newBuilder().setUsername("claimed\n'name").setPassword(PASSWORD).build();
+      final List<Throwable> failures = new ArrayList<>();
+
+      fake.returns("authenticate", TestServerHelper.securityUser("bob\n15716"));
+      service.exportSecurity(exportRequest(claimed), collectingFailures(failures));
+      fake.returns("authenticate", null);
+      service.exportSecurity(exportRequest(claimed), collectingFailures(failures));
+
+      assertThat(failures).hasSize(2);
+      assertThat(audit).hasSize(2);
+      assertThat(audit.getFirst()).contains("export refused (not root): user 'bob?15716'").doesNotContain("claimed");
+      assertThat(audit.getLast()).contains("export refused (not authenticated): user 'claimed?\\'name'");
+    }
+
     /** The admin service takes a request of 1 MiB at most, which HTTP does not: the refusal has to say it. */
     @Test
     void aDocumentOverTheRequestLimitIsRefusedByName() {
@@ -624,6 +673,67 @@ public class GrpcAdminServiceIT extends BaseGrpcServerTest {
 
     private ImportSecurityRequest importRequest(final DatabaseCredentials credentials, final String document, final String mode) {
       return ImportSecurityRequest.newBuilder().setCredentials(credentials).setDocumentJson(document).setMode(mode).build();
+    }
+
+    /** The leader of a cluster with a peer that has not proved it can decode the group entry. */
+    private static final class NotReadyLeader implements HAServerPlugin {
+      @Override
+      public boolean replicateSecurityGroups(final String groupsJson, final String expectedFingerprint) {
+        throw new ClusterCapabilityNotReadyException("peer(s) [arcadedb2] have not advertised the capability",
+            "security-groups-entry", List.of("arcadedb2"));
+      }
+
+      @Override
+      public boolean isLeader() {
+        return true;
+      }
+
+      @Override
+      public ELECTION_STATUS getElectionStatus() {
+        return ELECTION_STATUS.DONE;
+      }
+
+      @Override
+      public String getLeaderName() {
+        return null;
+      }
+
+      @Override
+      public String getLeaderAddress() {
+        return null;
+      }
+
+      @Override
+      public String getReplicaAddresses() {
+        return "";
+      }
+
+      @Override
+      public String getClusterName() {
+        return "test";
+      }
+
+      @Override
+      public Map<String, Object> getStats() {
+        return Map.of();
+      }
+
+      @Override
+      public int getConfiguredServers() {
+        return 2;
+      }
+
+      @Override
+      public void shutdownRemoteServer(final String serverName) {
+      }
+
+      @Override
+      public void disconnectCluster() {
+      }
+
+      @Override
+      public void startService() {
+      }
     }
 
     /** Keeps every record and passes nothing on. */

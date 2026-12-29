@@ -29,7 +29,8 @@ import io.undertow.server.HttpServerExchange;
 /**
  * {@code POST /server/security/import?mode=merge|replace&includeRoot=false}: installs a document
  * {@link GetSecurityExportHandler} returned (issue #15716). A document that cannot be imported is a 400 with every reason, and
- * changes nothing. An import that stopped halfway is a 503 that names what is in force: the same request completes it.
+ * changes nothing. A cluster that is not ready for the groups, the first document, is the 409 a change of a group gets, and changes
+ * nothing either. An import that stopped halfway is a 503 that names what is in force: the same request completes it.
  */
 public class PostSecurityImportHandler extends AbstractSecurityDocumentHandler {
   private static final String MODE         = "mode";
