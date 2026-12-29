@@ -8439,13 +8439,13 @@ public class LocalSchema implements Schema {
     final Set<File> directories = new TreeSet<>();
     // THE RECORD OF AN EARLIER OPEN STANDS UNTIL IT IS KNOWN WHOSE FILES THESE ARE
     boolean missing = !contestedExternalBucketDirectories.isEmpty();
-    for (final LocalDocumentType type : typeMap().values()) {
+    for (final LocalDocumentType type : typeMap().values())
       missing |= !type.getMissingExternalBuckets().isEmpty();
-      for (final LocalBucket bucket : type.getExternalBuckets())
-        if (!ExternalBucketFiles.isInDirectory(bucket.getOSFile(), databasePath)
-            && !isExternalBucketDirectoryContested(bucket.getOSFile().getAbsoluteFile().getParentFile()))
-          directories.add(bucket.getOSFile().getAbsoluteFile().getParentFile());
-    }
+    // EVERY BUCKET AND NOT THE ONES OF THE TYPES: ONE CAN OUTLIVE ITS TYPE, AND ANOTHER TAKE IT LATER
+    for (final Bucket loaded : getBuckets())
+      if (loaded instanceof LocalBucket bucket && !ExternalBucketFiles.isInDirectory(bucket.getOSFile(), databasePath)
+          && !isExternalBucketDirectoryContested(bucket.getOSFile().getAbsoluteFile().getParentFile()))
+        directories.add(bucket.getOSFile().getAbsoluteFile().getParentFile());
     if (missing) {
       // THE BUCKETS THIS OPEN DID NOT FIND ARE STILL WHERE AN EARLIER ONE FOUND THEM
       final Set<File> before = ExternalBucketFiles.recordedDirectories(databaseDirectory);
@@ -8472,7 +8472,7 @@ public class LocalSchema implements Schema {
     if (recorded == null)
       return Set.of();
     final Set<File> contested = new TreeSet<>();
-    // EVERY BUCKET AND NOT THE ONES OF THE TYPES: A TYPE CAN TAKE ONE LATER
+    // EVERY BUCKET, AS WHEN THE RECORD IS WRITTEN
     for (final Bucket loaded : getBuckets())
       if (loaded instanceof LocalBucket bucket && !ExternalBucketFiles.isInDirectory(bucket.getOSFile(), databasePath)
           && ExternalBucketFiles.isContested(bucket.getOSFile(), recorded))

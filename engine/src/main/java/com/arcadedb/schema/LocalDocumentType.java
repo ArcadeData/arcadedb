@@ -4254,6 +4254,9 @@ public class LocalDocumentType implements DocumentType {
    * {@code implicitTx == true} path, after committing its own transaction, so both preconditions are met.
    * Any new caller MUST honour both, or restructure to take a schema-level write lock that blocks inserts
    * for the duration of the count-then-drop sequence.
+   * <p>
+   * With an external bucket that was not found when the database was opened, every record of its primary bucket is read, up to the first
+   * that still points to it.
    */
   public void reclaimEmptyExternalBuckets() {
     // Fail-fast on precondition #1 from the javadoc. A no-op return would silently mask the bug; throwing

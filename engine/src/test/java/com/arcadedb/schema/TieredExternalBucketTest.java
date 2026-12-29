@@ -41,6 +41,8 @@ import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.IOException;
@@ -446,17 +448,19 @@ class TieredExternalBucketTest {
     assertThat(type.getMissingExternalBuckets()).hasSize(1);
   }
 
-  /** The bucket is loaded with no type, and a type takes it later. */
-  @Test
-  void theFilesOfAnotherDatabaseAreNotMadeItsOwnWhenATypeTakesThemAfterTheOpen() throws IOException {
+  /** The bucket is loaded with no type, and a type takes it later. With and without another type that has files on the path. */
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void theFilesOfAnotherDatabaseAreNotMadeItsOwnWhenATypeTakesThemAfterTheOpen(final boolean anotherTieredType) throws IOException {
     final DocumentType type = database.getSchema().getType("Doc");
     final Bucket detached = type.getBuckets(false).getFirst();
     final File detachedExternal = tieredFiles()[0];
     type.addBucket(database.getSchema().createBucket("Doc_other"));
     type.removeBucket(detached);
     database.getSchema().dropType("Doc");
-    database.getSchema().buildDocumentType().withName("Keep").withTotalBuckets(1).create().createProperty("blob", Type.STRING)
-        .setExternal(true);
+    if (anotherTieredType)
+      database.getSchema().buildDocumentType().withName("Keep").withTotalBuckets(1).create().createProperty("blob", Type.STRING)
+          .setExternal(true);
     database.close();
     assertThat(detachedExternal).exists();
     final Path otherRoot = Files.createTempDirectory("arcadedb-tier-other-");
