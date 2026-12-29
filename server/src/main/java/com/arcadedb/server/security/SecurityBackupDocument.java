@@ -191,6 +191,37 @@ public final class SecurityBackupDocument {
     return new JSONObject().put("version", VERSION).put("tokens", tokens);
   }
 
+  /** How many of the {@code imported} users {@link #users} takes. */
+  static int countUsers(final JSONArray imported, final boolean includeRoot) {
+    int count = 0;
+    for (int i = 0; i < imported.length(); i++)
+      if (includeRoot || !ROOT_USER.equals(imported.getJSONObject(i).getString("name")))
+        ++count;
+    return count;
+  }
+
+  /** How many groups {@code imported} defines, over all its databases. */
+  static int countGroups(final JSONObject imported) {
+    final JSONObject databases = imported.getJSONObject("databases");
+    int count = 0;
+    for (final String database : databases.keySet()) {
+      final JSONObject groups = databases.getJSONObject(database).getJSONObject("groups", null);
+      if (groups != null)
+        count += groups.length();
+    }
+    return count;
+  }
+
+  /** How many of the {@code imported} tokens {@link #apiTokens} takes at {@code now}. */
+  static int countApiTokens(final JSONObject imported, final long now) {
+    final JSONArray tokens = imported.getJSONArray("tokens");
+    int count = 0;
+    for (int i = 0; i < tokens.length(); i++)
+      if (!ApiTokenConfiguration.isExpired(tokens.getJSONObject(i), now))
+        ++count;
+    return count;
+  }
+
   private static void userProblems(final JSONArray users, final String passwordAlgorithm, final List<String> problems) {
     final Set<String> names = new HashSet<>();
     for (int i = 0; i < users.length(); i++) {

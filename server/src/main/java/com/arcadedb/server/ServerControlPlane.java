@@ -53,6 +53,9 @@ import com.arcadedb.server.http.HttpSessionManager;
 import com.arcadedb.server.monitor.ServerQueryProfiler;
 import com.arcadedb.server.security.ApiTokenConfiguration;
 import com.arcadedb.server.security.SecurityDefinitionCheck;
+import com.arcadedb.server.security.SecurityImportIncompleteException;
+import com.arcadedb.server.security.SecurityImportMode;
+import com.arcadedb.server.security.SecurityImportResult;
 import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
@@ -1977,6 +1980,48 @@ public class ServerControlPlane {
 
     if (!server.getSecurity().deleteApiTokenClusterWide(tokenHash))
       throw new NotFoundException("Token not found");
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Security: export and import
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * The users, groups and API tokens of this server as one document, for {@link #importSecurity} (issue #15716). It carries the
+   * password hashes: the transport must protect it as it protects a token it mints.
+   */
+  public JSONObject exportSecurity() {
+    return server.getSecurity().exportSecurity();
+  }
+
+  /**
+   * Installs a document {@link #exportSecurity} built and refreshes the permissions of every open database.
+   * <p>
+   * On an HA cluster the caller makes sure this is the leader, as for the other security changes.
+   *
+   * @param mode {@code merge} or {@code replace}
+   *
+   * @throws IllegalArgumentException          when the mode is missing or unknown, or the document cannot be imported: nothing
+   *                                           was changed
+   * @throws SecurityImportIncompleteException when some of the documents were not applied
+   */
+  public SecurityImportResult importSecurity(final JSONObject document, final String mode, final boolean includeRoot) {
+    final SecurityImportMode importMode = SecurityImportMode.parse(mode);
+    final SecurityImportResult result;
+    try {
+      result = server.getSecurity().importSecurityClusterWide(document, importMode, includeRoot);
+    } catch (final SecurityImportIncompleteException e) {
+      // The groups may be in force all the same, and what the caller needs to know is what is missing
+      if (!e.notApplied().contains("groups"))
+        try {
+          refreshPermissionsOf("*");
+        } catch (final RuntimeException refreshFailure) {
+          e.addSuppressed(refreshFailure);
+        }
+      throw e;
+    }
+    refreshPermissionsOf("*");
+    return result;
   }
 
   /**

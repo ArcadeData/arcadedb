@@ -522,6 +522,40 @@ public class ApiTokenConfiguration {
   }
 
   /**
+   * The token document with the {@code imported} one combined into it - beside the document it was combined with (issue #15716).
+   * The cluster-wide half of {@link #importTokens}. Nothing local is mutated.
+   *
+   * @param imported a document {@link SecurityBackupDocument#problems} accepts
+   */
+  synchronized DocumentChange documentWithImported(final JSONObject imported, final SecurityImportMode mode, final long now) {
+    // Same pairing as mintToken: what expired leaves with the change, and the precondition is the unpruned document
+    final JSONObject after = SecurityBackupDocument.apiTokens(documentOf(pruneExpired(tokens.values())), imported, mode, now);
+    return new DocumentChange(documentOf(tokens.values()).toString(), after.toString());
+  }
+
+  /**
+   * Combines the {@code imported} tokens with the ones in force on THIS node only, with no replication (issue #15716). Saved
+   * BEFORE it is published, unlike {@link #createToken}: an import that did not reach the disk must be reported as not applied.
+   *
+   * @throws ServerSecurityException when the file cannot be written: the tokens in force stay
+   */
+  synchronized void importTokens(final JSONObject imported, final SecurityImportMode mode, final long now) {
+    final JSONArray array = SecurityBackupDocument.apiTokens(documentOf(pruneExpired(tokens.values())), imported, mode, now)
+        .getJSONArray("tokens");
+    final ConcurrentHashMap<String, JSONObject> next = new ConcurrentHashMap<>();
+    for (int i = 0; i < array.length(); i++) {
+      final JSONObject token = array.getJSONObject(i);
+      next.put(token.getString("tokenHash"), token);
+    }
+
+    // A failure does not put the file behind the tokens in force: nothing was published
+    final Exception failure = persist(documentOf(next.values()), false);
+    if (failure != null)
+      throw new ServerSecurityException("Error on saving the API tokens to file '" + FILE_NAME + "'", failure);
+    publishTokens(next);
+  }
+
+  /**
    * Installs a replicated token document: published in memory FIRST, then persisted, with the write failure
    * RETURNED rather than thrown (issue #7373).
    * <p>
