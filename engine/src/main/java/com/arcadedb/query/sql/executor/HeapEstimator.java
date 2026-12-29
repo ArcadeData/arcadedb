@@ -26,6 +26,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.MultiIterator;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -34,7 +35,9 @@ import com.google.gson.JsonPrimitive;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.time.temporal.Temporal;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Date;
 import java.util.IdentityHashMap;
@@ -109,6 +112,8 @@ public final class HeapEstimator {
   private static final int ARRAY_BYTES      = 16;
   /** From this depth the tree of a JSON value is not followed: the stack that wrote it is what bounds it, and the walk must not need more. */
   private static final int MAX_JSON_DEPTH   = 256;
+  /** The containers {@link #estimateEveryElement} walks into at once. */
+  private static final int MAX_PENDING_CONTAINERS = 100_000;
 
   private HeapEstimator() {
   }
@@ -333,6 +338,106 @@ public final class HeapEstimator {
 
   /** The estimated heap {@code value} takes, what it references included. */
   public static long estimate(final Object value) {
+    return estimate(value, 0, null);
+  }
+
+  /**
+   * The estimated heap {@code value} takes with every element it holds counted, for a value that is kept rather than buffered by a
+   * running query: a global variable, which stays in the heap for as long as its database is open. {@link #estimate(Object)}
+   * extrapolates a collection from its first elements and counts what is nested deep flat, which is right for the rows of a buffer
+   * and not for a value whose size is what is being bounded.
+   * <p>
+   * The walk keeps its own stack and stops as soon as the count passes {@code stopAt}: a value that holds one collection in many
+   * places is counted once per place, and the work is bounded by the limit the caller measures for.
+   *
+   * @return the estimated bytes, or some count above {@code stopAt} when the walk stopped there
+   */
+  public static long estimateEveryElement(final Object value, final long stopAt) {
+    if (value == null || value instanceof String || value instanceof Boolean || value instanceof Integer || value instanceof Long)
+      // WHAT A VARIABLE USUALLY IS: NOTHING TO VISIT, NO STACK TO ALLOCATE
+      return estimate(value, 0, null);
+
+    final ArrayDeque<Iterator<?>> pending = new ArrayDeque<>();
+    long bytes = estimateHolder(value, pending);
+    while (!pending.isEmpty()) {
+      if (bytes > stopAt || pending.size() > MAX_PENDING_CONTAINERS)
+        // TOO LARGE, OR NESTED PAST ANYTHING A VALUE IS: A CONTAINER THAT HOLDS ITSELF
+        return Math.max(bytes, stopAt + 1);
+      final Iterator<?> elements = pending.peek();
+      if (elements.hasNext())
+        bytes += estimateHolder(elements.next(), pending);
+      else
+        pending.pop();
+    }
+    return bytes;
+  }
+
+  /** What {@code value} takes by itself: the elements it holds are left in {@code pending} for the caller to count. */
+  private static long estimateHolder(final Object value, final ArrayDeque<Iterator<?>> pending) {
+    if (value instanceof Map<?, ?> map) {
+      final int size = map.size();
+      if (size > 0) {
+        pending.push(map.values().iterator());
+        pending.push(map.keySet().iterator());
+      }
+      return MAP_BYTES + (long) HASH_ENTRY_BYTES * size;
+    }
+    if (value instanceof Collection<?> collection) {
+      final int size = collection.size();
+      if (size > 0)
+        pending.push(collection.iterator());
+      return LIST_BYTES + (long) (collection instanceof Set ? HASH_ENTRY_BYTES : REFERENCE_BYTES) * size;
+    }
+    if (value instanceof Object[] array) {
+      if (array.length > 0)
+        pending.push(Arrays.asList(array).iterator());
+      return ARRAY_BYTES + (long) REFERENCE_BYTES * array.length;
+    }
+    if (value instanceof JSONArray array) {
+      final int size = array.length();
+      if (size > 0)
+        pending.push(array.iterator());
+      return LIST_BYTES + (long) REFERENCE_BYTES * size;
+    }
+    if (value instanceof MultiIterator<?> union) {
+      // LAZY, BUT IT KEEPS ITS SOURCES FOR AS LONG AS IT IS KEPT
+      pending.push(union.getSources().iterator());
+      return LIST_BYTES + (long) REFERENCE_BYTES * union.getSources().size();
+    }
+    if (value instanceof ResultInternal result) {
+      long bytes = result.content != null ? RESULT_BYTES : ELEMENT_RESULT_BYTES;
+      if (result.content != null)
+        // RESULT_BYTES COUNTS THE MAP ITSELF ALREADY
+        bytes += estimateHolder(result.content, pending) - MAP_BYTES;
+      if (result.temporaryContent != null)
+        bytes += estimateHolder(result.temporaryContent, pending);
+      if (result.metadata != null)
+        bytes += estimateHolder(result.metadata, pending);
+      if (result.element != null)
+        bytes += estimateHolder(result.element, pending);
+      if (result.value != null)
+        bytes += estimateHolder(result.value, pending);
+      return bytes;
+    }
+    if (value instanceof Result result && !result.isElement()) {
+      final Set<String> names = result.getPropertyNames();
+      if (!names.isEmpty())
+        pending.push(names.stream().<Object>map(result::getProperty).iterator());
+      return RESULT_BYTES + (long) HASH_ENTRY_BYTES * names.size();
+    }
+    if (value instanceof TraversalPath path) {
+      pending.push(path.getVertices().iterator());
+      pending.push(path.getEdges().iterator());
+      return OBJECT_BYTES;
+    }
+    if (value instanceof MutableDocument document)
+      // ITS PROPERTIES ARE OBJECTS OF THEIR OWN, BESIDE THE BUFFER IT MAY HAVE
+      return estimate(value, 0, null) + estimateHolder(document.propertiesAsMap(), pending);
+    if (value instanceof BigInteger integer)
+      return 64L + integer.bitLength() / 8;
+    if (value instanceof BigDecimal decimal)
+      return 64L + decimal.unscaledValue().bitLength() / 8;
+    // NO ELEMENT TO VISIT
     return estimate(value, 0, null);
   }
 

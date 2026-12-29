@@ -82,6 +82,7 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("security/SecurityHelper#canReadEveryVertexType", "answers a yes/no on the grants of the user: describes no type"),
       Map.entry("security/SecurityHelper#checkCreateOnAnyGraphType", "answers a yes/no on the grants of the user: describes no type"),
       Map.entry("server/security/ServerSecurityDatabaseUser#withFileAccess", "derives the per-type permissions themselves"),
+      Map.entry("database/GlobalVariableStore#requireWriteGrant", "answers a yes/no on the grants of the user: describes no type"),
       // SCHEMA
       Map.entry("schema/Schema#hasUnidirectionalEdgeTypes", "answers a yes/no for the engine's own edge handling"),
       Map.entry("schema/MultiTypeIndexes#entries", SCHEMA_INTERNAL),
