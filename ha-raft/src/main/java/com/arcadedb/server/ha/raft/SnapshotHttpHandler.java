@@ -842,7 +842,8 @@ public class SnapshotHttpHandler implements HttpHandler {
   private boolean isValidClusterToken(final String providedToken) {
     final String expectedToken = HAServerPlugin.effectiveClusterToken(httpServer.getServer());
     return expectedToken != null && !expectedToken.isBlank() && providedToken != null && MessageDigest.isEqual(
-        expectedToken.getBytes(DatabaseFactory.getDefaultCharset()), providedToken.getBytes(DatabaseFactory.getDefaultCharset()));
+        expectedToken.getBytes(DatabaseFactory.getDefaultCharset()), providedToken.getBytes(DatabaseFactory.getDefaultCharset()))
+        && HAServerPlugin.isClusterTokenInForce(httpServer.getServer());
   }
 
   private ServerSecurityUser authenticate(final HttpServerExchange exchange) {
