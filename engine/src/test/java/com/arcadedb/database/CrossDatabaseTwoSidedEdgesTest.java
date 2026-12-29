@@ -48,8 +48,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.IOException;
@@ -1344,7 +1344,7 @@ class CrossDatabaseTwoSidedEdgesTest {
 
   /**
    * The edge is created and its vertex deleted within one millisecond, so the note of each commit has the same time: the deletion is still
-   * the last word, whichever of the two databases asks first.
+   * the last word, whichever of the two databases is opened first.
    */
   @ParameterizedTest
   @ValueSource(strings = { "orders", "products" })
@@ -1358,9 +1358,8 @@ class CrossDatabaseTwoSidedEdgesTest {
         database.transaction(() -> database.command("sql", "UPDATE " + LinkedCommit.PENDING_TYPE + " SET time = 1000").close());
       }
 
-    try (final Reopened copy = new Reopened("orders")) {
-      // THE FIRST USE OF THE LINK SETTLES THE NOTES
-      (first.equals("orders") ? copy.orders : copy.products).command("sql", "CHECK DATABASE").close();
+    // THE SECOND DATABASE THAT IS OPENED SETTLES THE NOTES
+    try (final Reopened copy = new Reopened(first)) {
       assertThat(copy.products.countType("Product", true)).isZero();
       assertThat(copy.orders.countType("Contains", true)).isZero();
       assertThat(pendingNotes(copy.orders)).isZero();
@@ -1379,19 +1378,42 @@ class CrossDatabaseTwoSidedEdgesTest {
       database.transaction(() -> database.command("sql", "UPDATE " + LinkedCommit.PENDING_TYPE + " SET time = 1000").close());
       created = (String) values(database, "sql", "SELECT changes AS v FROM " + LinkedCommit.PENDING_TYPE).getFirst();
     }
-    // ">edge>vertex>source" IS THE CREATION, "<edge>vertex>" THE DELETION
-    final String deleted = "<" + created.substring(1, created.lastIndexOf('>') + 1);
     try (final Database database = new DatabaseFactory(ROOT + "/crash/products").open()) {
-      database.transaction(() -> database.newDocument(LinkedCommit.PENDING_TYPE).set("database", "orders").set("time", 1000L).set("changes", deleted).save());
+      database.transaction(() -> database.newDocument(LinkedCommit.PENDING_TYPE).set("database", "orders").set("time", 1000L).set("changes", deletionOf(created)).save());
     }
 
-    try (final Reopened copy = new Reopened("orders")) {
-      (first.equals("orders") ? copy.orders : copy.products).command("sql", "CHECK DATABASE").close();
+    try (final Reopened copy = new Reopened(first)) {
       assertThat(copy.orders.countType("Contains", true)).isEqualTo(1);
       assertThat(pointers(copy.products)).hasSize(1);
       assertThat(pendingNotes(copy.orders)).isZero();
       assertThat(pendingNotes(copy.products)).isZero();
     }
+  }
+
+  /** Of two commits in the same millisecond, the vertex tells which was the last: while a listener hides it, the edge and the notes stay. */
+  @Test
+  void anEdgeOfTwoTiedCommitsStaysWhileItsVertexIsHidden() {
+    registerPropertyNames();
+    failAt(FailPoints.COMMIT_BEFORE_WAL, 2);
+    connectIncomplete();
+    FailPoints.disarmAll();
+    orders.transaction(() -> orders.command("sql", "UPDATE " + LinkedCommit.PENDING_TYPE + " SET time = 1000").close());
+    final String created = (String) values(orders, "sql", "SELECT changes AS v FROM " + LinkedCommit.PENDING_TYPE).getFirst();
+    products.transaction(() -> products.newDocument(LinkedCommit.PENDING_TYPE).set("database", "orders").set("time", 1000L)
+        .set("changes", deletionOf(created)).save());
+
+    final AtomicInteger reads = new AtomicInteger();
+    final AfterRecordReadListener hidesItOnce = record -> record.getIdentity().equals(bike.getIdentity()) && reads.incrementAndGet() == 1 ? null : record;
+    products.getEvents().registerListener(hidesItOnce);
+    try {
+      orders.transaction(() -> linkedBike().asVertex());
+    } finally {
+      products.getEvents().unregisterListener(hidesItOnce);
+    }
+    assertThat(reads.get()).as("the vertex was hidden, then read").isGreaterThan(1);
+    assertThat(orders.countType("Contains", true)).isEqualTo(1);
+    assertThat(pendingNotes(orders)).isEqualTo(1);
+    assertThat(pendingNotes(products)).isEqualTo(1);
   }
 
   /** The source is committed when the write of the other database fails: the commit is done, and the next use of the link completes it. */
@@ -1654,6 +1676,11 @@ class CrossDatabaseTwoSidedEdgesTest {
   private void assertConnected(final Database orders, final Database products, final RID edge) {
     assertThat(pointers(products)).containsExactly(DatabaseLinks.newRID(products, "orders", edge));
     orders.transaction(() -> assertThat(orders.lookupByRID(edge, true).asEdge().getIn()).isEqualTo(linkedBike()));
+  }
+
+  /** The note of the deletion of the vertex, {@code <edge>vertex>}, from the one of the creation of the edge, {@code >edge>vertex>source}. */
+  private static String deletionOf(final String created) {
+    return "<" + created.substring(1, created.lastIndexOf('>') + 1);
   }
 
   private static long pendingNotes(final Database database) {
