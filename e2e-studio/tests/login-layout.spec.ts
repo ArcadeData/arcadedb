@@ -30,3 +30,17 @@ for (const viewport of [{ width: 320, height: 568 }, { width: 932, height: 300 }
     await expect(page.locator('.login-submit-btn')).toBeInViewport({ ratio: 1 });
   });
 }
+
+for (const viewport of [{ width: 932, height: 300 }, { width: 901, height: 420 }, { width: 1280, height: 800 }]) {
+  test(`The footer of the branding panel stays below its content at ${viewport.width}x${viewport.height}`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    await page.goto('/');
+    await expect(page.locator('.login-brand-footer')).toBeVisible();
+    const gap = () =>
+      page.evaluate(() => {
+        const rect = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
+        return rect('.login-brand-links').top - rect('.login-brand-stats').bottom;
+      });
+    await expect.poll(gap).toBeGreaterThanOrEqual(0);
+  });
+}
