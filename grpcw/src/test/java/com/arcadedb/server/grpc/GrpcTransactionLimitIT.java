@@ -32,16 +32,20 @@ import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import io.grpc.stub.StreamObserver;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
+import static org.awaitility.Awaitility.await;
 
 // Regression: #5048
 /**
@@ -62,6 +66,7 @@ public class GrpcTransactionLimitIT extends BaseGrpcServerTest {
 
   private ManagedChannel                                  channel;
   private ArcadeDbServiceGrpc.ArcadeDbServiceBlockingStub authenticatedStub;
+  private ArcadeDbServiceGrpc.ArcadeDbServiceStub         asyncStub;
 
   @Override
   public void setTestConfiguration() {
@@ -76,6 +81,7 @@ public class GrpcTransactionLimitIT extends BaseGrpcServerTest {
     channel = ManagedChannelBuilder.forAddress("localhost", getServerGrpcPort()).usePlaintext().build();
     final Channel authenticatedChannel = ClientInterceptors.intercept(channel, new AuthClientInterceptor());
     authenticatedStub = ArcadeDbServiceGrpc.newBlockingStub(authenticatedChannel);
+    asyncStub = ArcadeDbServiceGrpc.newStub(authenticatedChannel);
   }
 
   @AfterEach
@@ -161,5 +167,57 @@ public class GrpcTransactionLimitIT extends BaseGrpcServerTest {
         }
       }
     }
+  }
+
+  /** A bidirectional insert holds a transaction from its START on, so it counts as one: over the wire, cancellation included. */
+  @Test
+  void bidirectionalInsertsCountAsTransactions() {
+    final ArcadeDbGrpcService service = grpcService();
+    final int cap = Integer.parseInt(MAX_TX);
+    final List<StreamObserver<InsertRequest>> open = new ArrayList<>();
+    try {
+      for (int i = 0; i < cap; i++) {
+        final CompletableFuture<Status.Code> answer = new CompletableFuture<>();
+        open.add(startInsert(answer));
+        assertThat(answer).succeedsWithin(Duration.ofSeconds(30)).isEqualTo(Status.Code.OK);
+      }
+
+      final CompletableFuture<Status.Code> refused = new CompletableFuture<>();
+      startInsert(refused);
+      assertThat(refused).succeedsWithin(Duration.ofSeconds(30)).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+      final StatusRuntimeException error = catchThrowableOfType(this::begin, StatusRuntimeException.class);
+      assertThat(error.getStatus().getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+
+      open.remove(0).onError(Status.CANCELLED.asRuntimeException());
+      await().atMost(Duration.ofSeconds(30)).until(() -> service.getTransactionCountForPrincipal("root") == cap - 1);
+      rollback(begin());
+    } finally {
+      for (final StreamObserver<InsertRequest> stream : open)
+        stream.onError(Status.CANCELLED.asRuntimeException());
+    }
+    await().atMost(Duration.ofSeconds(30)).until(() -> service.getTransactionCountForPrincipal("root") == 0);
+  }
+
+  /** Opens an insert session, telling how the server answered its START. */
+  private StreamObserver<InsertRequest> startInsert(final CompletableFuture<Status.Code> answer) {
+    final StreamObserver<InsertRequest> stream = asyncStub.insertBidirectional(new StreamObserver<>() {
+      @Override
+      public void onNext(final InsertResponse value) {
+        answer.complete(Status.Code.OK);
+      }
+
+      @Override
+      public void onError(final Throwable t) {
+        answer.complete(Status.fromThrowable(t).getCode());
+      }
+
+      @Override
+      public void onCompleted() {
+        // the session is never committed here
+      }
+    });
+    stream.onNext(InsertRequest.newBuilder().setStart(Start.newBuilder().setDatabase(getDatabaseName()).setCredentials(credentials())
+        .setOptions(InsertOptions.newBuilder().setTargetClass("V1").setTransactionMode(InsertOptions.TransactionMode.PER_STREAM))).build());
+    return stream;
   }
 }

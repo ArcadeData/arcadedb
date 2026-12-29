@@ -3901,12 +3901,13 @@ public enum GlobalConfiguration {
       Read when the server starts. A non-positive value disables the bound. Default is 1000""", Integer.class, 1000),
 
   GRPC_MAX_CONCURRENT_TRANSACTIONS("arcadedb.grpc.maxConcurrentTransactions", SCOPE.SERVER,
-      "Maximum number of gRPC transactions open at the same time. A non-positive value disables the bound. Default is 1000",
+      "Maximum number of gRPC transactions open at the same time, the one an InsertStream or InsertBidirectional call holds "
+          + "counting as one. A non-positive value disables the bound. Default is 1000",
       Integer.class, 1000),
 
   GRPC_MAX_CONCURRENT_TRANSACTIONS_PER_PRINCIPAL("arcadedb.grpc.maxConcurrentTransactionsPerPrincipal", SCOPE.SERVER,
-      "Maximum number of gRPC transactions one user may have open at the same time. A non-positive value disables the bound. "
-          + "Default is 100", Integer.class, 100),
+      "Maximum number of gRPC transactions one user may have open at the same time, the one an InsertStream or "
+          + "InsertBidirectional call holds counting as one. A non-positive value disables the bound. Default is 100", Integer.class, 100),
 
   GRPC_REFLECTION_ENABLED("arcadedb.grpc.reflection.enabled", SCOPE.SERVER,
       "Whether the gRPC server reflection service is exposed. Default is true", Boolean.class, true),
@@ -3926,7 +3927,8 @@ public enum GlobalConfiguration {
       "Compression algorithm used when arcadedb.grpc.compression.force is true. Default is 'gzip'", String.class, "gzip"),
 
   GRPC_TX_MAX_IDLE_MS("arcadedb.grpc.tx.maxIdleMs", SCOPE.SERVER,
-      "Milliseconds a gRPC transaction may sit idle before the reaper rolls it back. Default is 300000 (5 minutes)", Long.class,
+      "Milliseconds a gRPC transaction may sit idle before the reaper rolls it back. An InsertStream or InsertBidirectional call "
+          + "that holds a transaction and receives nothing for that long is ended. Default is 300000 (5 minutes)", Long.class,
       300_000L),
 
   GRPC_TX_MAX_AGE_MS("arcadedb.grpc.tx.maxAgeMs", SCOPE.SERVER,
