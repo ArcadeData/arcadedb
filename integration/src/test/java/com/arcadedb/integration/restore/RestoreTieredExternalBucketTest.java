@@ -38,6 +38,7 @@ import java.nio.file.Path;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Restore over a database that keeps its external-property buckets under {@code arcadedb.externalPropertyBucketPath} (issue #16271):
@@ -127,7 +128,11 @@ class RestoreTieredExternalBucketTest {
   @Test
   void anOverwriteOfADatabaseWithALinkToItsOwnDirectoryIsNotRefused() throws IOException {
     final Path link = root.resolve("link");
-    Files.createSymbolicLink(link, new File(DATABASE_PATH).getAbsoluteFile().getParentFile().toPath());
+    try {
+      Files.createSymbolicLink(link, new File(DATABASE_PATH).getAbsoluteFile().getParentFile().toPath());
+    } catch (final IOException | UnsupportedOperationException e) {
+      assumeTrue(false, "Symbolic links cannot be created here: " + e);
+    }
     GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.setValue(link.toString());
 
     restore(true);

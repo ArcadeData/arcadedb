@@ -8482,7 +8482,8 @@ public class LocalSchema implements Schema {
   /** The setting can name the directory of another database with the same name by now, with files this one loads as its own. */
   private Set<File> findContestedExternalBucketDirectories(final File databaseDirectory) {
     final Set<File> recorded = ExternalBucketFiles.recordedDirectories(databaseDirectory);
-    if (recorded == null)
+    if (recorded == null && !new File(databaseDirectory, ExternalBucketFiles.RECORD_FILE_NAME).exists())
+      // CREATED NOW, OR LAST OPENED BY A VERSION THAT KEPT NO RECORD: THE FILES IT IS OPENED WITH ARE ITS OWN
       return Set.of();
     // EVERY BUCKET, AS WHEN THE RECORD IS WRITTEN
     final Map<File, List<File>> found = new HashMap<>();
@@ -8491,13 +8492,15 @@ public class LocalSchema implements Schema {
         found.computeIfAbsent(bucket.getOSFile().getAbsoluteFile().getParentFile(), k -> new ArrayList<>()).add(bucket.getOSFile());
     final Set<File> contested = new TreeSet<>();
     for (final Map.Entry<File, List<File>> entry : found.entrySet())
-      if (ExternalBucketFiles.isContested(entry.getKey(), entry.getValue(), recorded))
+      // WITH A RECORD THAT CANNOT BE READ NOTHING SAYS WHERE THEY WERE
+      if (recorded == null || ExternalBucketFiles.isContested(entry.getKey(), entry.getValue(), recorded))
         contested.add(entry.getKey());
     if (!contested.isEmpty())
       LogManager.instance().log(this, Level.SEVERE,
           "Database '%s' kept its external buckets in %s, and now loads the ones in %s, which can be those of another database with the same "
               + "name: check '%s'. They will not be deleted with this database. If they are its own, moved or copied there, delete '%s' in its "
-              + "directory while it is closed", null, database.getName(), recorded, contested,
+              + "directory while it is closed", null, database.getName(),
+          recorded != null ? recorded : "a place that cannot be read any more", contested,
           GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.getKey(), ExternalBucketFiles.RECORD_FILE_NAME);
     return contested;
   }

@@ -488,6 +488,20 @@ class TieredExternalBucketTest {
     }
   }
 
+  /** The record is there, so the database had its files somewhere: what an open finds does not take its place. */
+  @Test
+  void anOpenDoesNotReplaceARecordThatCannotBeRead() throws IOException {
+    database.close();
+    final Path record = Path.of(DATABASE_PATH, ExternalBucketFiles.RECORD_FILE_NAME);
+    Files.writeString(record, "{");
+    reopen(root.toString(), ComponentFile.MODE.READ_WRITE);
+    assertValueIsReadAndWritten();
+    changeTheSchema();
+    assertThat(record).hasContent("{");
+    database.drop();
+    assertThat(tieredFiles()).hasSize(1);
+  }
+
   /** A file name of a version before 21.10.2 has no version in it. */
   @Test
   void theIdOfAComponentWithNoVersionInItsNameIsTheOneItIsLoadedWith() throws IOException {
