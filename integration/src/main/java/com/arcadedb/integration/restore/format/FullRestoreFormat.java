@@ -439,13 +439,14 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
   }
 
   /**
-   * Takes the creators of the triggers, of the materialized views and of the continuous aggregates out of the restored schema, and
-   * out of the previous copy of it the open can fall back to. A creator is recorded by name, and the name in an archive is of a user
-   * of the server the backup was made on. Restored, they are as the ones created before creators were recorded, and creating them
-   * again records the new one.
+   * Takes the creators of the triggers, of the materialized views, of the continuous aggregates and of the default values out of the
+   * restored schema, and out of the previous copy of it the open can fall back to. A creator is recorded by name, and the name in an
+   * archive is of a user of the server the backup was made on. Restored, they are as the ones created before creators were recorded,
+   * and creating them again records the new one.
    */
   private void removeCreators(final File databaseDirectory) throws IOException {
     final Set<String> names = new TreeSet<>();
+    final Set<String> defaults = new TreeSet<>();
     for (final String fileName : new String[] { LocalSchema.SCHEMA_FILE_NAME, LocalSchema.SCHEMA_PREV_FILE_NAME }) {
       final File file = new File(databaseDirectory, fileName);
       final JSONObject schema = isUsable(file) ? readSchema(file) : null;
@@ -453,7 +454,9 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
         // THE OPEN DOES NOT LOAD IT EITHER
         continue;
 
-      boolean changed = false;
+      final Set<String> changedDefaults = LocalSchema.removeDefaultCreators(schema);
+      defaults.addAll(changedDefaults);
+      boolean changed = !changedDefaults.isEmpty();
       for (final String section : SECTIONS_WITH_CREATOR) {
         if (!(schema.get(section, null) instanceof JSONObject definitions))
           continue;
@@ -473,6 +476,10 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
           "Restore of '%s': the creators recorded in the archive are not kept for %s. Their triggers run as the user who fires them, and "
               + "the scheduled refreshes of their views may only read records and write their own rows, until they are created again",
           null, settings.inputFileURL, names);
+    if (!defaults.isEmpty())
+      LogManager.instance().log(this, Level.WARNING,
+          "Restore of '%s': the creators recorded in the archive are not kept for the default values of %s. They are evaluated as the user "
+              + "who creates the record, until they are set again", null, settings.inputFileURL, defaults);
   }
 
   /**
