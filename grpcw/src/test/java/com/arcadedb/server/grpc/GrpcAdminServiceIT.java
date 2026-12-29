@@ -546,11 +546,13 @@ public class GrpcAdminServiceIT extends BaseGrpcServerTest {
         final StatusRuntimeException failure = assertRefused(
             () -> adminStub.importSecurity(importRequest(credentials(), document, "merge")), Status.Code.UNAVAILABLE);
 
-        assertThat(failure.getStatus().getDescription()).contains("Applied: groups.", "Not applied: users, API tokens.", "again");
+        assertThat(failure.getStatus().getDescription()).contains("Applied: groups.", "may still be applied: users.",
+            "Not applied: API tokens.", "again");
         assertThat(failure.getTrailers().get(GrpcErrorMapper.EXCEPTION_CLASS_KEY)).as("named, so no client reads a lost connection")
             .isEqualTo(SecurityImportIncompleteException.class.getName());
         assertThat(audit).hasSize(1);
-        assertThat(audit.getFirst()).contains("import incomplete (applied [groups]").contains("not applied [users, API tokens]");
+        assertThat(audit.getFirst()).contains("import incomplete (applied [groups]").contains("unconfirmed [users]")
+            .contains("not applied [API tokens]");
         final String reason = failure.getStatus().getDescription().substring(
             failure.getStatus().getDescription().indexOf("Reason: ") + "Reason: ".length());
         assertThat(reason).isNotBlank();

@@ -61,7 +61,10 @@ public class SecurityImportIncompleteException extends RuntimeException {
     return applied;
   }
 
-  /** The documents whose replication failed without an answer: they may have been applied, or be applied later. */
+  /**
+   * The documents whose replication failed without an answer, or, on a server that is not in a cluster, whose file could not be
+   * saved: they may have been applied, or be applied later.
+   */
   public List<String> unconfirmed() {
     return unconfirmed;
   }

@@ -702,6 +702,8 @@ public class HttpServer implements ServerPlugin {
         if (contentLength > maxEntitySize) {
           exchange.setStatusCode(StatusCodes.REQUEST_ENTITY_TOO_LARGE);
           exchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/json");
+          // The route is not reached, so it cannot say that its answers must not be stored
+          exchange.getResponseHeaders().put(Headers.CACHE_CONTROL, "no-store");
           exchange.getResponseSender().send(
               "{\"error\":\"Request body too large\",\"detail\":\"Request body size (" + contentLength
                   + " bytes) exceeds the maximum allowed size of " + maxEntitySize

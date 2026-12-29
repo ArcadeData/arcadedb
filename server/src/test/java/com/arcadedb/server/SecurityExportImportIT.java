@@ -315,12 +315,12 @@ class SecurityExportImportIT extends BaseGraphServerTest {
       assertThat(body.getString("detail")).contains("Applied: groups").contains("again");
       assertThat(body.getString("exception")).endsWith("SecurityImportIncompleteException");
       assertThat(body.getJSONArray("applied").toList()).isEqualTo(List.of("groups"));
-      assertThat(body.getJSONArray("unconfirmed").toList()).isEmpty();
-      assertThat(body.getJSONArray("notApplied").toList()).isEqualTo(List.of("users", "API tokens"));
+      assertThat(body.getJSONArray("unconfirmed").toList()).isEqualTo(List.of("users"));
+      assertThat(body.getJSONArray("notApplied").toList()).isEqualTo(List.of("API tokens"));
       assertThat(audit).hasSize(1);
       assertThat(audit.getFirst()).contains("import incomplete");
       assertThat(incomplete).as("the reason is logged, once").hasSize(1);
-      assertThat(incomplete.getFirst()).contains("applied [groups]").contains("not applied [users, API tokens]")
+      assertThat(incomplete.getFirst()).contains("applied [groups]").contains("unconfirmed [users]").contains("not applied [API tokens]")
           .contains("Exception: ").doesNotContain(security().getUser("alice").getPassword());
     } finally {
       FileUtils.deleteRecursively(usersFile);

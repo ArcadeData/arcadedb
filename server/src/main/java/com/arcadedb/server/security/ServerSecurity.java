@@ -2953,7 +2953,10 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     return null;
   }
 
-  /** The submit of a replicated change failed with its cause, so whether the cluster applies the change is not known. */
+  /**
+   * The submit of a replicated change failed with its cause, so whether the cluster applies the change is not known. Or the save
+   * of a local one did: it can fail after the file was replaced, and then the next reload or restart applies the change.
+   */
   private static final class UnconfirmedChangeException extends RuntimeException {
     private UnconfirmedChangeException(final RuntimeException cause) {
       super(cause);
@@ -3056,7 +3059,12 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
   private synchronized void importGroupsLocally(final JSONObject imported, final SecurityImportMode mode) {
     // The repository's monitor too, so that the reload of an edited file does not land between the read and the save
     synchronized (groupRepository) {
-      persistGroups(SecurityBackupDocument.groups(groupRepository.getGroups(), imported, mode));
+      final JSONObject groups = SecurityBackupDocument.groups(groupRepository.getGroups(), imported, mode);
+      try {
+        persistGroups(groups);
+      } catch (final RuntimeException e) {
+        throw new UnconfirmedChangeException(e);
+      }
     }
   }
 
@@ -3067,20 +3075,27 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
    */
   private synchronized void importUsersLocally(final JSONArray imported, final SecurityImportMode mode,
       final boolean includeRoot, final UserListChange userChange) {
+    // Whether the file may hold the imported users already
+    boolean saving = false;
     synchronized (usersFileLock) {
-      while (true) {
-        final Map<String, ServerSecurityUser> current = this.users;
-        final List<JSONObject> list = listOf(SecurityBackupDocument.users(usersArrayOf(current), imported, mode, includeRoot));
-        // Before the save: it can refuse an entry
-        final Map<String, ServerSecurityUser> next = toUsers(list, current);
-        saveUsers(list);
-        if (afterLocalUsersSave != null)
-          afterLocalUsersSave.run();
-        if (USERS.compareAndSet(this, current, next)) {
-          userChange.before = current;
-          userChange.after = next;
-          break;
+      try {
+        while (true) {
+          final Map<String, ServerSecurityUser> current = this.users;
+          final List<JSONObject> list = listOf(SecurityBackupDocument.users(usersArrayOf(current), imported, mode, includeRoot));
+          // Before the save: it can refuse an entry
+          final Map<String, ServerSecurityUser> next = toUsers(list, current);
+          saving = true;
+          saveUsers(list);
+          if (afterLocalUsersSave != null)
+            afterLocalUsersSave.run();
+          if (USERS.compareAndSet(this, current, next)) {
+            userChange.before = current;
+            userChange.after = next;
+            break;
+          }
         }
+      } catch (final RuntimeException e) {
+        throw saving ? new UnconfirmedChangeException(e) : e;
       }
     }
     // In the same step, as in dropUserLocally()
@@ -3090,7 +3105,10 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
   }
 
   private synchronized void importApiTokensLocally(final JSONObject imported, final SecurityImportMode mode, final long now) {
-    apiTokenConfig.importTokens(imported, mode, now);
+    final Exception failure = apiTokenConfig.importTokens(imported, mode, now);
+    if (failure != null)
+      throw new UnconfirmedChangeException(new ServerSecurityException(
+          "Error on saving the API tokens to file '" + ApiTokenConfiguration.FILE_NAME + "'", failure));
   }
 
   /**

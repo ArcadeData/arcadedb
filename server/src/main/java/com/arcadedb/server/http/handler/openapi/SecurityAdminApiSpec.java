@@ -333,7 +333,8 @@ public class SecurityAdminApiSpec implements OpenApiContributor {
     schema.addProperty("exception", SpecBuilders.string("Class name of the server-side exception"));
     schema.addProperty("applied", SpecBuilders.arrayOf(SpecBuilders.string("Document name"), "The documents in force"));
     schema.addProperty("unconfirmed", SpecBuilders.arrayOf(SpecBuilders.string("Document name"),
-        "The documents whose replication got no answer: they may be applied, or be applied later"));
+        "The documents whose replication got no answer, or whose file could not be saved: they may be applied, or be applied "
+            + "later"));
     schema.addProperty("notApplied", SpecBuilders.arrayOf(SpecBuilders.string("Document name"),
         "The documents that did not change"));
     schema.setRequired(List.of("error"));

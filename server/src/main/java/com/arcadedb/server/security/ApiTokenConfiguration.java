@@ -535,11 +535,12 @@ public class ApiTokenConfiguration {
 
   /**
    * Combines the {@code imported} tokens with the ones in force on THIS node only, with no replication (issue #15716). Saved
-   * BEFORE it is published, unlike {@link #createToken}: an import that did not reach the disk must be reported as not applied.
+   * BEFORE it is published, unlike {@link #createToken}: an import that did not reach the disk must not be reported as applied.
    *
-   * @throws ServerSecurityException when the file cannot be written: the tokens in force stay
+   * @return why the file could not be written, in which case the tokens in force stay, or {@code null}. The file may have been
+   *     replaced all the same
    */
-  synchronized void importTokens(final JSONObject imported, final SecurityImportMode mode, final long now) {
+  synchronized Exception importTokens(final JSONObject imported, final SecurityImportMode mode, final long now) {
     final JSONArray array = SecurityBackupDocument.apiTokens(documentOf(pruneExpired(tokens.values())), imported, mode, now)
         .getJSONArray("tokens");
     final ConcurrentHashMap<String, JSONObject> next = new ConcurrentHashMap<>();
@@ -550,9 +551,9 @@ public class ApiTokenConfiguration {
 
     // A failure does not put the file behind the tokens in force: nothing was published
     final Exception failure = persist(documentOf(next.values()), false);
-    if (failure != null)
-      throw new ServerSecurityException("Error on saving the API tokens to file '" + FILE_NAME + "'", failure);
-    publishTokens(next);
+    if (failure == null)
+      publishTokens(next);
+    return failure;
   }
 
   /**

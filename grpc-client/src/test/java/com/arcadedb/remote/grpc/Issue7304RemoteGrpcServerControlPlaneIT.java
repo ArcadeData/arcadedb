@@ -151,7 +151,8 @@ class Issue7304RemoteGrpcServerControlPlaneIT extends BaseGrpcClientServerTest {
     assertThat(new File(usersFile, "blocker").mkdirs()).isTrue();
     try {
       assertThatThrownBy(() -> server.importSecurity(document, "merge", false)).isInstanceOf(NeedRetryException.class)
-          .hasMessageContaining("Applied: groups.").hasMessageContaining("Not applied: users, API tokens.");
+          .hasMessageContaining("Applied: groups.").hasMessageContaining("may still be applied: users.")
+          .hasMessageContaining("Not applied: API tokens.");
     } finally {
       FileUtils.deleteRecursively(usersFile);
     }

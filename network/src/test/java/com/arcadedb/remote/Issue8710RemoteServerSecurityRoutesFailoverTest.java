@@ -26,6 +26,8 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.Pair;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -327,6 +329,44 @@ class Issue8710RemoteServerSecurityRoutesFailoverTest {
         assertThatThrownBy(() -> client.importSecurity(new JSONObject(), "merge", true)).isInstanceOf(NeedRetryException.class)
             .hasMessage("Applied: groups, users");
         assertThat(server.requestLines()).hasSize(3);
+      } finally {
+        client.close();
+      }
+    }
+  }
+
+  /** The retries end on a node that did not run the import: the answer that says what is in force is the one before it. */
+  @ParameterizedTest
+  @ValueSource(booleans = { false, true })
+  void anIncompleteImportIsStillReportedWhenTheRetriesEndOnASnapshotInstall(final boolean includeRoot) throws Exception {
+    final String installing = "HTTP/1.1 503 Service Unavailable\r\n" + json(new JSONObject().put("error", "Installing a snapshot")
+        .put("detail", "Installing a snapshot").put("exception", "com.arcadedb.server.http.RetryLaterException"));
+    final String incomplete = "HTTP/1.1 503 Service Unavailable\r\n" + json(new JSONObject().put("error", "Incomplete")
+        .put("detail", "Applied: groups, users")
+        .put("exception", "com.arcadedb.server.security.SecurityImportIncompleteException"));
+    final ContextConfiguration cfg = new ContextConfiguration();
+    cfg.setValue(GlobalConfiguration.HA_CLIENT_ELECTION_RETRY_DELAY_MS, 10L);
+    cfg.setValue(GlobalConfiguration.HA_CLIENT_ELECTION_RETRY_COUNT, 1);
+
+    try (final ScriptedServer server = new ScriptedServer(incomplete, installing)) {
+      final RemoteServer client = client(server.port(), cfg);
+      try {
+        assertThatThrownBy(() -> client.importSecurity(new JSONObject(), "merge", includeRoot))
+            .isInstanceOf(NeedRetryException.class).hasMessage("Applied: groups, users")
+            .satisfies(e -> assertThat(e.getSuppressed()).singleElement().extracting(Throwable::getMessage)
+                .isEqualTo("Installing a snapshot"));
+        assertThat(server.requestLines()).hasSize(2);
+      } finally {
+        client.close();
+      }
+    }
+
+    // No attempt ran: the refusal is the answer
+    try (final ScriptedServer server = new ScriptedServer(installing, installing)) {
+      final RemoteServer client = client(server.port(), cfg);
+      try {
+        assertThatThrownBy(() -> client.importSecurity(new JSONObject(), "merge", includeRoot))
+            .isInstanceOf(NeedRetryException.class).hasMessage("Installing a snapshot");
       } finally {
         client.close();
       }

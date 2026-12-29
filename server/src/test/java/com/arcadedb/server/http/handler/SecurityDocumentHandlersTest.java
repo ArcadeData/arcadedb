@@ -50,7 +50,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -149,6 +151,38 @@ class SecurityDocumentHandlersTest extends BaseGraphServerTest {
     assertThat(refusalOf(importer().execute(exchange("https", remote()), root(), new JSONObject())))
         .contains("this import would be forwarded to the cluster leader").contains("the document would cross the network")
         .doesNotContain(GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getKey());
+  }
+
+  /** A plain connection to this machine is safe only when it goes there: a proxy of the JVM can be on another one. */
+  @Test
+  void aForwardToALeaderOnThisMachineDoesNotGoThroughTheProxyOfTheJvm() throws Exception {
+    final List<String> proxied = Collections.synchronizedList(new ArrayList<>());
+    final HttpServer proxy = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 4);
+    proxy.createContext("/", exchange -> {
+      proxied.add(exchange.getRequestMethod() + " " + exchange.getRequestURI());
+      exchange.sendResponseHeaders(200, -1);
+      exchange.close();
+    });
+    proxy.start();
+    final Map<String, String> settings = Map.of("http.proxyHost", "127.0.0.1", "http.proxyPort",
+        String.valueOf(proxy.getAddress().getPort()), "http.nonProxyHosts", "");
+    final Map<String, String> previous = new HashMap<>();
+    settings.forEach((key, value) -> previous.put(key, System.setProperty(key, value)));
+    try {
+      assertThat(importer().execute(exchange("https", remote()), root(), new JSONObject()).getCode()).isEqualTo(200);
+      assertThat(exporter().execute(exchange("https", remote()), root(), null).getCode()).isEqualTo(200);
+    } finally {
+      previous.forEach((key, value) -> {
+        if (value == null)
+          System.clearProperty(key);
+        else
+          System.setProperty(key, value);
+      });
+      proxy.stop(0);
+    }
+
+    assertThat(proxied).isEmpty();
+    assertThat(relayed).hasSize(2);
   }
 
   @Test

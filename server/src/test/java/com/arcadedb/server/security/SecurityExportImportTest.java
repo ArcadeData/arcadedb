@@ -236,7 +236,7 @@ class SecurityExportImportTest {
 
   /** The write of the second file fails: the first one stays applied, and nothing of the second is in force. */
   @Test
-  void aFileThatCannotBeWrittenIsReportedAsNotAppliedAndNotPublished() throws Exception {
+  void aFileThatCannotBeWrittenIsReportedAsUnconfirmedAndNotPublished() throws Exception {
     final JSONObject document = documentWithAliceEditorsAndToken();
     startFreshServer();
     final File usersFile = new File(CONFIG_PATH, SecurityUserFileRepository.FILE_NAME);
@@ -247,7 +247,7 @@ class SecurityExportImportTest {
     final SecurityImportIncompleteException failure = catchThrowableOfType(SecurityImportIncompleteException.class,
         () -> security.importSecurityClusterWide(document, MERGE, false));
 
-    assertLists(failure, List.of("groups"), List.of(), List.of("users", "API tokens"));
+    assertLists(failure, List.of("groups"), List.of("users"), List.of("API tokens"));
     assertThat(failure).hasCauseInstanceOf(ServerSecurityException.class).hasMessageContaining("again");
     assertThat(security.existsUser("alice")).isFalse();
     assertThat(security.getApiTokenConfiguration().listTokens()).isEmpty();
@@ -256,6 +256,24 @@ class SecurityExportImportTest {
     security.importSecurityClusterWide(document, MERGE, false);
     assertThat(security.existsUser("alice")).isTrue();
     assertThat(security.getApiTokenConfiguration().listTokens()).hasSize(1);
+  }
+
+  /** The first save is on the disk when the second one, needed because of a reload in between, fails. */
+  @Test
+  void aUsersFileSavedOnceBeforeAFailureIsNotReportedAsNotApplied() {
+    final JSONObject document = documentWithAliceEditorsAndToken();
+    startFreshServer();
+    security.afterLocalUsersSave(() -> {
+      throw new IllegalStateException("failed after the save");
+    });
+
+    final SecurityImportIncompleteException failure = catchThrowableOfType(SecurityImportIncompleteException.class,
+        () -> security.importSecurityClusterWide(document, MERGE, false));
+
+    assertLists(failure, List.of("groups"), List.of("users"), List.of("API tokens"));
+    assertThat(security.existsUser("alice")).as("in memory").isFalse();
+    restart();
+    assertThat(security.existsUser("alice")).as("from the file").isTrue();
   }
 
   @Test
@@ -267,7 +285,7 @@ class SecurityExportImportTest {
     final SecurityImportIncompleteException failure = catchThrowableOfType(SecurityImportIncompleteException.class,
         () -> security.importSecurityClusterWide(document, MERGE, false));
 
-    assertLists(failure, List.of("groups", "users"), List.of(), List.of("API tokens"));
+    assertLists(failure, List.of("groups", "users"), List.of("API tokens"), List.of());
     assertThat(security.getApiTokenConfiguration().listTokens()).isEmpty();
   }
 

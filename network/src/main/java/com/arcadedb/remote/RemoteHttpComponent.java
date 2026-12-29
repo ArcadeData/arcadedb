@@ -844,10 +844,15 @@ public class RemoteHttpComponent extends RWLockContext {
         // server after a delay. Bounded by the election budget only, never by maxRetry, so the FIXED
         // strategy's maxRetry of 1 does not reduce this to a single attempt.
         if (retry >= maxElectionRetries) {
-          lastException = e;
+          if (answerBeforeResend != null && provablyRefusedBeforeRunning(e)) {
+            // This attempt changed nothing, so the answer of the one that ran still says what is in force (issue #15716)
+            answerBeforeResend.addSuppressed(e);
+            lastException = answerBeforeResend;
+          } else
+            lastException = e;
           break;
         }
-        if (controlPlane != null && controlPlane.replacesCredentials() && !provablyRefusedBeforeRunning(e))
+        if (controlPlane != null && !replayable && !provablyRefusedBeforeRunning(e))
           answerBeforeResend = e;
         // THE SERVER'S Retry-After, WHEN IT SENT ONE, IS A FLOOR ON THE CONFIGURED DELAY (ISSUE #8617)
         final long retryDelayMs = Math.max(electionRetryDelayMs, retryAfterPauseMs(e));
@@ -861,7 +866,7 @@ public class RemoteHttpComponent extends RWLockContext {
             "Server asked to retry, retrying after %dms (retry=%d/%d)...", null, retryDelayMs, retry,
             maxElectionRetries);
       } catch (final SecurityException e) {
-        if (answerBeforeResend == null)
+        if (answerBeforeResend == null || !controlPlane.replacesCredentials())
           throw e;
         // The credentials were good for the previous attempt, so that attempt replaced them: its answer is the one that says
         // what is in force (issue #15716)
