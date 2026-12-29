@@ -127,6 +127,7 @@ import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.StatementDeadlineScope;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.query.sql.parser.ExplainResultSet;
 
@@ -677,6 +678,18 @@ public class CypherExecutionPlan {
       return new IteratorResultSet(new ArrayList<ResultInternal>().iterator());
     }
 
+    final StatementDeadlineScope.Scope outerScope = StatementDeadlineScope.enter(context);
+    final ResultSet rows;
+    try {
+      rows = runSteps(rootStep, context);
+    } finally {
+      StatementDeadlineScope.exit(outerScope);
+    }
+    // The rows of a write are held already, those of a read are produced while they are iterated
+    return statement.isReadOnly() ? StatementDeadlineScope.bind(context, rows) : rows;
+  }
+
+  private ResultSet runSteps(final AbstractExecutionStep rootStep, final BasicCommandContext context) {
     // Execute the step chain
     final ResultSet resultSet;
     try {
@@ -1766,6 +1779,7 @@ public class CypherExecutionPlan {
     SubqueryPlans.install(context, null, statement, bodyPlanner);
 
     final HeldRows results = new HeldRows(OperationHeapLimit.of(context, "PROFILE result"));
+    final StatementDeadlineScope.Scope outerScope = StatementDeadlineScope.enter(context);
     try {
       AbstractExecutionStep rootStep = null;
       boolean countPushedDown = false;
@@ -1836,6 +1850,8 @@ public class CypherExecutionPlan {
       // The rows kept so far are not answered to anyone: their heap goes back now, not when the garbage collector finds the context
       results.close();
       throw e;
+    } finally {
+      StatementDeadlineScope.exit(outerScope);
     }
   }
 

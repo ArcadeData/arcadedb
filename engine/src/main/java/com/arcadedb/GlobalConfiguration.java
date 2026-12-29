@@ -1147,7 +1147,8 @@ public enum GlobalConfiguration {
       including SELECT/UPDATE/DELETE/MATCH/TRAVERSE and the openCypher algo.* procedures. A per-statement SQL \
       TIMEOUT clause is enforced alongside it and the earlier of the two wins, so a statement may ask for less \
       time than this setting allows but not for more. A Gremlin traversal is checked on every pass of a repeat() loop, \
-      whatever the loop does. The other polyglot scripting \
+      whatever the loop does. The functions of a library and the triggers a statement runs, JavaScript included, share \
+      its deadline. The commands of the other polyglot scripting \
       engines are NOT covered - they have their own arcadedb.polyglotCommand.timeout - and neither is regular \
       expression backtracking, which arcadedb.command.regexTimeout bounds separately. On an HA follower a write \
       forwarded to the leader is waited for this long plus arcadedb.ha.quorumTimeout and \
