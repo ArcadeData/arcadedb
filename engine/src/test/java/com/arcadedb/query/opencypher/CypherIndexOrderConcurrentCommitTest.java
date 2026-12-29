@@ -315,6 +315,8 @@ class CypherIndexOrderConcurrentCommitTest extends TestHelper {
         } else {
           move(shape, servedValue, null);
           move(shape, laterValue, null);
+          // reopens the index: what was served before that is still not served again
+          move(shape, 500, asc ? 5_555 : 2_555);
         }
       });
       final List<Integer> values = run.ns.stream().filter(n -> n != null).toList();

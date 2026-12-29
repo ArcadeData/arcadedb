@@ -48,59 +48,6 @@ import static com.arcadedb.query.sql.executor.GetValueFromIndexEntryStep.awaitPu
  * @param <R> what the reader serves for a record
  */
 final class IndexEntryStream<R> {
-  /** The index search whose entries are read, and how its records are loaded. */
-  interface Search<R> {
-    String indexName();
-
-    Collection<Integer> indexFileIds();
-
-    /** The publication sequence sampled before the first entry was read, since the last {@link #resumeFrom}. */
-    long entriesSequence();
-
-    /** Whether the entries and the records can be of two states with no commit since {@link #entriesSequence()} (issue #15998). */
-    boolean readsOlderPins();
-
-    /** Whether the record of an entry is to be loaded. */
-    boolean accepts(RID rid);
-
-    /** The row of a record, null when it is not there. */
-    R load(RID rid);
-
-    /** The record of a row, null for a row that is not one. */
-    Document recordOf(R row);
-
-    /** The entries a key holds now, null when it cannot be read again. */
-    List<RID> lookupKeyAgain(Object key, WorkGuard guard);
-
-    /** Whether the record is indexed under the whole key of an entry, true as well when that cannot be checked. */
-    boolean mayHoldEntryKey(Document record, Object[] entryKey);
-
-    /** Whether a record that does not hold the key of an entry is one the search finds under another key. */
-    boolean isFoundBySearch(Document record, Object[] entryKey);
-
-    /** Opens the search again from {@code entryKey} on, its entries included, in the direction it is read; null for all of it. */
-    void resumeFrom(Object[] entryKey);
-
-    /** {@link #MAX_TRACKED_RIDS_PER_KEY}, unless a test lowers it. */
-    default int trackedRidsPerKey() {
-      return MAX_TRACKED_RIDS_PER_KEY;
-    }
-
-    /** {@link #MAX_RESUMES}, unless a test lowers it. */
-    default int maxResumes() {
-      return MAX_RESUMES;
-    }
-
-    /** Whether the record is indexed under the key of a point lookup. */
-    default boolean isKeyOf(final Document record, final Object key) {
-      return mayHoldEntryKey(record, (Object[]) key);
-    }
-
-    /** {@link #isKeyOf}, true as well when that cannot be checked on the record. */
-    default boolean mayBeKeyOf(final Document record, final Object key) {
-      return mayHoldEntryKey(record, (Object[]) key);
-    }
-  }
   // The key of a point lookup's streaming path before the first entry: no key, not even null
   private static final Object NO_KEY              = new Object();
   /**
@@ -690,5 +637,59 @@ final class IndexEntryStream<R> {
   static boolean isRepeatableRead(final DatabaseInternal database) {
     final TransactionContext tx = database.getTransactionIfExists();
     return tx != null && tx.isRepeatableRead();
+  }
+
+  /** The index search whose entries are read, and how its records are loaded. */
+  interface Search<R> {
+    String indexName();
+
+    Collection<Integer> indexFileIds();
+
+    /** The publication sequence sampled before the first entry was read, since the last {@link #resumeFrom}. */
+    long entriesSequence();
+
+    /** Whether the entries and the records can be of two states with no commit since {@link #entriesSequence()} (issue #15998). */
+    boolean readsOlderPins();
+
+    /** Whether the record of an entry is to be loaded. */
+    boolean accepts(RID rid);
+
+    /** The row of a record, null when it is not there. */
+    R load(RID rid);
+
+    /** The record of a row, null for a row that is not one. */
+    Document recordOf(R row);
+
+    /** The entries a key holds now, null when it cannot be read again. */
+    List<RID> lookupKeyAgain(Object key, WorkGuard guard);
+
+    /** Whether the record is indexed under the whole key of an entry, true as well when that cannot be checked. */
+    boolean mayHoldEntryKey(Document record, Object[] entryKey);
+
+    /** Whether a record that does not hold the key of an entry is one the search finds under another key. */
+    boolean isFoundBySearch(Document record, Object[] entryKey);
+
+    /** Opens the search again from {@code entryKey} on, its entries included, in the direction it is read; null for all of it. */
+    void resumeFrom(Object[] entryKey);
+
+    /** {@link #MAX_TRACKED_RIDS_PER_KEY}, unless a test lowers it. */
+    default int trackedRidsPerKey() {
+      return MAX_TRACKED_RIDS_PER_KEY;
+    }
+
+    /** {@link #MAX_RESUMES}, unless a test lowers it. */
+    default int maxResumes() {
+      return MAX_RESUMES;
+    }
+
+    /** Whether the record is indexed under the key of a point lookup. */
+    default boolean isKeyOf(final Document record, final Object key) {
+      return mayHoldEntryKey(record, (Object[]) key);
+    }
+
+    /** {@link #isKeyOf}, true as well when that cannot be checked on the record. */
+    default boolean mayBeKeyOf(final Document record, final Object key) {
+      return mayHoldEntryKey(record, (Object[]) key);
+    }
   }
 }

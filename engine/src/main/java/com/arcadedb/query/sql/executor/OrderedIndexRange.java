@@ -208,7 +208,8 @@ public final class OrderedIndexRange implements Iterator<Document>, AutoCloseabl
 
   /** Whether the record was served already. Answers false without looking when no commit was published since the range was opened. */
   public boolean wasServed(final RID rid) {
-    return !stream.isOneState() && stream.wasServedInOrder(rid);
+    // A range opened again has a sequence of its own, which tells nothing of the commit it was opened again for
+    return (stream.getResumes() > 0 || !stream.isOneState()) && stream.wasServedInOrder(rid);
   }
 
   /** How many times the index was opened again after the last key served. Surfaced for tests. */
