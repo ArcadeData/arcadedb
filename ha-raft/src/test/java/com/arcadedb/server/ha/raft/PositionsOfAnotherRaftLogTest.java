@@ -347,30 +347,43 @@ class PositionsOfAnotherRaftLogTest {
 
   @Test
   void aDamagedCopyOfTheBoundariesNeitherStopsTheStartNorHidesTheOther() throws Exception {
-    final ArcadeStateMachine sm = applyHistory();
+    applyHistory();
     final Path createdIndex = serverDir.resolve(".raft").resolve("created-index");
     final Path appliedIndex = serverDir.resolve(".raft").resolve("applied-index");
     final String valid = Files.readString(createdIndex);
 
-    // The file alone, damaged: the start goes on without the boundary, as it always did
-    Files.writeString(createdIndex, "{\"" + DB + "\":true}");
-    final ArcadeStateMachine withoutIt = newStateMachine();
-    withoutIt.appliedIndexes.raftStorageFormatted();
-    assertThat(newStateMachine().appliedIndexes.createdIndex(DB)).isNull();
-    Files.writeString(createdIndex, "{\"" + DB + "\":13,\"/generation\":true}");
-    assertThat(newStateMachine().appliedIndexes.createdIndex(DB)).isNull();
+    // Every damaged copy starts with a valid boundary, which must go with the rest of it
+    final String damagedBoundary = "{\"leaked\":7,\"" + DB + "\":true,\"/generation\":1000}";
+    final String damagedGeneration = "{\"leaked\":7,\"" + DB + "\":7,\"/generation\":true}";
+    for (final String damaged : List.of(damagedBoundary, damagedGeneration)) {
+      // The file alone: the start goes on without any boundary
+      Files.writeString(appliedIndex, new JSONObject().put("global", SECOND).toString());
+      Files.writeString(createdIndex, damaged);
+      assertBoundariesAfterARestart(null);
 
-    // Damaged, with a good copy beside the positions
-    final JSONObject positions = new JSONObject().put("global", SECOND);
-    Files.writeString(appliedIndex, positions.put("createdIndex", new JSONObject(valid)).toString());
-    assertThat(newStateMachine().appliedIndexes.createdIndex(DB)).isEqualTo(SECOND);
+      // With a good copy beside the positions
+      Files.writeString(appliedIndex,
+          new JSONObject().put("global", SECOND).put("createdIndex", new JSONObject(valid)).toString());
+      assertBoundariesAfterARestart(SECOND);
 
-    // And the other way round
-    Files.writeString(createdIndex, valid);
-    Files.writeString(appliedIndex,
-        positions.put("createdIndex", new JSONObject().put(DB, true).put("/generation", 1000L)).toString());
-    assertThat(newStateMachine().appliedIndexes.createdIndex(DB)).isEqualTo(SECOND);
-    assertThat(sm.appliedIndexes.createdIndex(DB)).isEqualTo(SECOND);
+      // And the other way round
+      Files.writeString(createdIndex, valid);
+      Files.writeString(appliedIndex,
+          new JSONObject().put("global", SECOND).put("createdIndex", new JSONObject(damaged)).toString());
+      assertBoundariesAfterARestart(SECOND);
+    }
+
+    // The path a start with an empty Raft storage takes
+    Files.writeString(createdIndex, damagedBoundary);
+    newStateMachine().appliedIndexes.raftStorageFormatted();
+    assertThat(newStateMachine().appliedIndexes.arePositionsOfUnverifiedLog()).isTrue();
+  }
+
+  private void assertBoundariesAfterARestart(final Long expected) throws Exception {
+    final ArcadeStateMachine restarted = newStateMachine();
+    assertThat(restarted.appliedIndexes.arePositionsOfUnverifiedLog()).as("the boundaries are readable").isFalse();
+    assertThat(restarted.appliedIndexes.createdIndex(DB)).isEqualTo(expected);
+    assertThat(restarted.appliedIndexes.createdIndex("leaked")).as("a boundary of the damaged copy").isNull();
   }
 
   @Test
