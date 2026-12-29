@@ -1032,6 +1032,12 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
     return keyCategory != 0 && keyCategory == categoryOfBound(bound) && boundMatchesIndexKey(keyTypes[0], bound);
   }
 
+  /** Whether the leading key of {@code typeIndex} is of a kind {@link #isBoundOfKeyKind} knows the bounds of. */
+  public static boolean isRangeKey(final TypeIndex typeIndex) {
+    final Type[] keyTypes = typeIndex.getKeyTypes();
+    return keyTypes != null && keyTypes.length > 0 && keyTypes[0] != null && categoryOf(keyTypes[0]) != 0;
+  }
+
   /**
    * Opens an ascending pass over the keys between {@code bounds}, of which one at least is set. Through the guarded readers, as
    * every pass of this scan: an index a concurrent CREATE, REBUILD or DROP INDEX is changing raises its stale-read refusal
@@ -1253,7 +1259,7 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
       case BYTE, SHORT, INTEGER, LONG, FLOAT, DOUBLE, DECIMAL -> 1;
       case STRING -> 2;
       case BOOLEAN -> 3;
-      case DATE, DATETIME -> 4;
+      case DATE, DATETIME, DATETIME_SECOND, DATETIME_MICROS, DATETIME_NANOS -> 4;
       default -> 0;
     };
   }

@@ -931,7 +931,8 @@ final class MatchStepBuilder {
 
   /**
    * Builds a {@link MatchEdgeByIndexStep} seed for a single-hop pattern whose relationship type has an index whose key, or a
-   * leading prefix of it, is covered by equality or {@code IN}-list predicates on the relationship (issue #740). Since issue
+   * leading prefix of it, is covered by equality or {@code IN}-list predicates on the relationship (issue #740), or whose leading
+   * column a range bounds (issue #15654). Since issue
    * #11481 every spelling of the lookup qualifies, not only an anonymous-endpoint, single-type, {@code WHERE} one: the predicates
    * come from the MATCH's {@code WHERE} clause and from the relationship's inline property map, a union of types is one seek per
    * type, and an endpoint may carry labels, which the step checks on the vertices of each edge it finds instead of anchoring the
@@ -973,25 +974,31 @@ final class MatchStepBuilder {
     if (!EdgeIndexSeedPlanner.isRowIndependent(relProperties))
       return null;
 
-    // The row-independent equality and IN-list predicates on the relationship. The WHERE clause belongs to this MATCH, so its
-    // FilterPropertiesStep re-validates above the seed
+    // The row-independent equality, IN-list, and range predicates on the relationship. The WHERE clause belongs to this MATCH,
+    // so its FilterPropertiesStep re-validates above the seed
     final BooleanExpression where = matchClause.hasWhereClause() && matchClause.getWhereClause() != null ?
         matchClause.getWhereClause().getConditionExpression() : null;
     final Map<String, Object> predicates = new LinkedHashMap<>();
-    if (namedEdge)
+    final Map<String, List<EdgeIndexSeedPlanner.RangeBoundExpr>> rangePredicates = new LinkedHashMap<>();
+    if (namedEdge) {
       EdgeIndexSeedPlanner.collectWherePredicates(edgeVar, where, predicates);
+      EdgeIndexSeedPlanner.collectWhereRangePredicates(edgeVar, where, rangePredicates);
+    }
     EdgeIndexSeedPlanner.collectInlinePredicates(relProperties, predicates);
-    if (predicates.isEmpty())
+    if (predicates.isEmpty() && rangePredicates.isEmpty())
       return null;
 
     final List<EdgeIndexSeedPlanner.TypeSeek> seeks = EdgeIndexSeedPlanner.planSeeks(context.getDatabase().getSchema(),
-        rel.getTypes(), predicates);
+        rel.getTypes(), predicates, rangePredicates);
     if (seeks == null)
       return null;
 
     boolean exact = true;
-    for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks)
+    boolean range = false;
+    for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks) {
       exact &= seek.exact();
+      range |= seek.isRange();
+    }
 
     // Note that a variable repeated at both endpoints still constrains the hop; see MatchEdgeByIndexStep's class javadoc for why
     // the step, not this test, enforces it (issue #7008).
@@ -999,6 +1006,10 @@ final class MatchStepBuilder {
     final NodePattern tgtNode = pathPattern.getLastNode();
     if (!isSeedableEndpoint(srcNode, where, exact, boundVariables, matchVariables)
         || !isSeedableEndpoint(tgtNode, where, exact, boundVariables, matchVariables))
+      return null;
+    // A range can hold most of its type, so it stands in for a scan of the type (issue #15654): where an endpoint is the cheaper
+    // start than that, the walk from it is kept
+    if (range && !isCheaperThanTheWalkFromAnEndpoint(matchClause, pathPattern, seeks, boundVariables, matchVariables))
       return null;
 
     final String effectiveSourceVar = srcNode.getVariable() != null ? srcNode.getVariable()
@@ -1019,6 +1030,21 @@ final class MatchStepBuilder {
 
     return new MatchEdgeByIndexStep(seeks, dir, effectiveSourceVar, seededEdgeVar, effectiveTargetVar,
         EdgeIndexSeedPlanner.EndpointFilter.of(srcNode), EdgeIndexSeedPlanner.EndpointFilter.of(tgtNode), relProperties, context);
+  }
+
+  /** Whether the tests {@link #tryBuildEdgeTypeScanSeed} puts to the endpoints let {@code seeks}, one of them a range, be the start. */
+  private boolean isCheaperThanTheWalkFromAnEndpoint(final MatchClause matchClause, final PathPattern pathPattern,
+      final List<EdgeIndexSeedPlanner.TypeSeek> seeks, final Set<String> boundVariables, final Set<String> matchVariables) {
+    final WhereClause where = matchClause.hasWhereClause() ? matchClause.getWhereClause() : null;
+    final NodePattern source = pathPattern.getFirstNode();
+    final List<String> edgeTypes = new ArrayList<>(seeks.size());
+    for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks)
+      edgeTypes.add(seek.edgeType());
+    return isTypeScannableEndpoint(source, true, where, boundVariables, matchVariables)
+        && isTypeScannableEndpoint(pathPattern.getLastNode(), false, where, boundVariables, matchVariables)
+        && isTypeScanCheaperThanWalk(source, edgeTypes)
+        && !startsFromUniquelyKeyedTarget(pathPattern, source, source.getVariable() != null ? source.getVariable() : "  src", where,
+        false, boundVariables, matchVariables);
   }
 
   /**
