@@ -1269,7 +1269,7 @@ public enum GlobalConfiguration {
       fails with a QueryHeapBudgetExceededException, which is transient: the same query can succeed once the others release \
       what they hold (HTTP answers it with 503). A query that alone needs more than the whole budget fails with a \
       CommandExecutionException instead, since no retry can help it. A transaction that alone needs more than the whole \
-      budget fails the same way at the write that asked, and has to be committed in smaller batches (in OpenCypher, \
+      budget fails the same way at the write that asked: it has to be rolled back and its work done again in smaller transactions (in OpenCypher, \
       CALL { ... } IN TRANSACTIONS); a commit, a recovery and a replicated change are never refused. The first 256KB a query buffers are not reserved, so \
       small queries never contend on the budget. When left at the default it is half of the JVM max heap. 0 or a negative \
       value disables the budget""",

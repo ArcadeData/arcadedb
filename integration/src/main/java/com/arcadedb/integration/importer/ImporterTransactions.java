@@ -21,6 +21,7 @@ package com.arcadedb.integration.importer;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.query.sql.executor.QueryHeapBudget;
 
 /**
  * The protocol a row loop of an importer follows to resolve the transaction it pushed, and only that one: a flag that says
@@ -80,6 +81,13 @@ public final class ImporterTransactions {
    */
   public static boolean isBatchLarge(final TransactionContext ownTransaction) {
     return ownTransaction != null && ownTransaction.isBatchLarge(TransactionContext.LOAD_BUDGET_PARTS);
+  }
+
+  /**
+   * The heap the parsed records of one batch may take, for an importer that collects a batch before it writes it in one transaction.
+   */
+  public static long maxCollectedBytes() {
+    return QueryHeapBudget.isEnabled() ? QueryHeapBudget.getLimitBytes() / TransactionContext.LOAD_BUDGET_PARTS : Long.MAX_VALUE;
   }
 
   /**

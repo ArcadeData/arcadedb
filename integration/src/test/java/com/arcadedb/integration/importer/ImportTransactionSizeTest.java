@@ -115,4 +115,23 @@ class ImportTransactionSizeTest {
       assertThat(QueryHeapBudget.getReservedBytes()).isZero();
     }
   }
+
+  @Test
+  void anOrientDBExportOfLargeRecordsIsImportedInSmallerTransactions() throws Exception {
+    final StringBuilder records = new StringBuilder(RECORDS * (CONTENT.length() + 100));
+    for (int i = 0; i < RECORDS; i++)
+      records.append(i > 0 ? "," : "").append("{\"@type\":\"d\",\"@rid\":\"#3:").append(i)
+          .append("\",\"@class\":\"Page\",\"@version\":1,\"content\":\"").append(CONTENT).append("\"}");
+    OrientDBExportFixture.write(source, "pages",
+        "{\"name\":\"Page\",\"default-cluster-id\":3,\"cluster-ids\":[3],\"cluster-selection\":\"round-robin\"}", "", records.toString());
+
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(BUDGET_IN_MB);
+    final OrientDBImporter importer = new OrientDBImporter(new String[] { "-i", source.getAbsolutePath(), "-d", imported, "-o" });
+    importer.run().close();
+    assertThat(importer.isError()).isFalse();
+
+    try (final DatabaseFactory factory = new DatabaseFactory(imported); final Database database = factory.open()) {
+      assertThat(database.countType("Page", false)).isEqualTo(RECORDS);
+    }
+  }
 }

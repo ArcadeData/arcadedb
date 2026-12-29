@@ -58,8 +58,6 @@ final class TransactionHeap {
   private static final int  INDEX_ENTRY_BYTES = 200;
   /** Containers nested deeper than this are left to {@link HeapEstimator}. */
   private static final int  MAX_DEPTH         = 32;
-  /** Below this a load does not end its batch early, however small the budget is. */
-  private static final long MIN_BATCH_BYTES   = 4 * 1024 * 1024;
 
   private QueryHeapTracker tracker;
   private boolean          budgeted;
@@ -122,8 +120,8 @@ final class TransactionHeap {
 
   /** Goes back to the {@code mark} {@link #getHeldBytes()} answered when a statement began: what it wrote is held no more. */
   void restore(final long mark) {
-    if (held <= mark)
-      return;
+    // Less than at the mark when the statement made a record smaller, which is as large as it was again. What was given back is asked
+    // for with the next charge: taking a statement back cannot be refused
     held = mark;
     if (forwarded > mark) {
       tracker.release(forwarded - mark);
@@ -141,7 +139,7 @@ final class TransactionHeap {
 
   /** Whether the transaction holds one part in {@code parts} of the budget: see {@link TransactionContext#isBatchLarge(int)}. */
   boolean holdsPartOfBudget(final int parts) {
-    return held >= MIN_BATCH_BYTES && budgeted && held >= QueryHeapBudget.getLimitBytes() / parts;
+    return budgeted && held > 0 && held >= QueryHeapBudget.getLimitBytes() / parts;
   }
 
   // ------------------------------------------------------------------------------------------------------------------------------
@@ -193,7 +191,8 @@ final class TransactionHeap {
   private static long ofValue(final Object value, final int depth) {
     if (depth < MAX_DEPTH) {
       if (value instanceof MutableDocument document && document.map != null)
-        return RECORD_BYTES + PROPERTIES_BYTES + ofProperties(document, depth);
+        // Written as a link when it is a record of its own, which is accounted where it is written
+        return document.getIdentity() != null ? RECORD_BYTES : RECORD_BYTES + PROPERTIES_BYTES + ofProperties(document, depth);
       if (value instanceof Map<?, ?> map) {
         long bytes = PROPERTIES_BYTES;
         for (final Map.Entry<?, ?> entry : map.entrySet())

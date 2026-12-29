@@ -4204,8 +4204,7 @@ public class GraphBatch implements AutoCloseable {
         pieces = (int) Math.max(1, Math.round((double) count * parallelLevel / total));
         pieces = Math.min(pieces, Math.max(1, count / MIN_EDGES_PER_CONNECT_TASK));
       }
-      if (parallelLevel > 1)
-        pieces = Math.max(pieces, count / maxEdges);
+      pieces = Math.max(pieces, (count + maxEdges - 1) / maxEdges);
       final int step = (count + pieces - 1) / pieces;
 
       int from = bucketFrom;
@@ -4233,14 +4232,15 @@ public class GraphBatch implements AutoCloseable {
 
   /**
    * How many edges the transaction of a connect task can write when every one of them is in a page of its own, the most a sparse
-   * graph costs, so that the tasks open at once hold a quarter of {@link GlobalConfiguration#QUERY_MAX_HEAP_RAM}.
+   * graph costs, so that the tasks open at once hold a quarter of {@link GlobalConfiguration#QUERY_MAX_HEAP_RAM}. They can hold half
+   * of it rather than be smaller than {@link #MIN_EDGES_PER_CONNECT_TASK}.
    */
   private int maxEdgesPerConnectTask(final int parallelLevel) {
     if (!QueryHeapBudget.isEnabled())
       return MAX_EDGES_PER_CONNECT_TASK;
     final long edges = QueryHeapBudget.getLimitBytes() / (4L * parallelLevel * database.getConfiguration()
         .getValueAsInteger(GlobalConfiguration.BUCKET_DEFAULT_PAGE_SIZE));
-    return (int) Math.max(MIN_EDGES_PER_CONNECT_TASK, Math.min(MAX_EDGES_PER_CONNECT_TASK, edges));
+    return (int) Math.max(1, Math.max(Math.min(MIN_EDGES_PER_CONNECT_TASK, edges * 2), Math.min(MAX_EDGES_PER_CONNECT_TASK, edges)));
   }
 
   /**

@@ -173,6 +173,56 @@ class TransactionSizeBudgetTest extends TestHelper {
   }
 
   @Test
+  void aStatementTakenBackLeavesTheCountAsItWas() {
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(64L);
+    database.transaction(() -> createVertices("Notes", 1));
+    final String large = "x".repeat(500_000);
+    final String change = "MATCH (n:Notes) SET n.b = $text WITH n RETURN n.a / 0 AS r";
+
+    for (final boolean readYourWrites : new boolean[] { true, false }) {
+      database.setReadYourWrites(readYourWrites);
+      database.begin();
+      final TransactionContext transaction = ((DatabaseInternal) database).getTransaction();
+      database.command("opencypher", "MATCH (n:Notes) SET n.b = $text", Map.of("text", large)).close();
+      final long held = transaction.getHeldHeapBytes();
+      assertThat(held).isGreaterThan(large.length());
+
+      for (int i = 0; i < 50; i++)
+        for (final String text : new String[] { "x", large + large }) {
+          assertThatThrownBy(() -> {
+            try (final ResultSet result = database.command("opencypher", change, Map.of("text", text))) {
+              result.next();
+            }
+          }).isNotInstanceOf(HeapLimitExceededException.class);
+          assertThat(transaction.getHeldHeapBytes()).as("read your writes %s, turn %d", readYourWrites, i).isEqualTo(held);
+        }
+      // Written again, the record is counted in place of what it was: not once more
+      database.command("opencypher", "MATCH (n:Notes) SET n.b = $text", Map.of("text", large)).close();
+      assertThat(transaction.getHeldHeapBytes()).isBetween(held - 1_000L, held + 1_000L);
+      database.rollback();
+      assertThat(QueryHeapBudget.getReservedBytes()).isZero();
+    }
+    database.setReadYourWrites(true);
+  }
+
+  @Test
+  void aLinkedRecordIsNotCountedWithTheOneThatLinksIt() {
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(8L);
+    MutableDocument previous = null;
+    for (int i = 0; i < 40; i++) {
+      final MutableDocument linked = previous;
+      final MutableDocument record = database.newVertex("Notes").set("a", (long) i);
+      database.transaction(() -> {
+        if (linked != null)
+          record.set("left", linked, "right", linked);
+        record.save();
+        assertThat(((DatabaseInternal) database).getTransaction().getHeldHeapBytes()).isLessThan(MB);
+      });
+      previous = record;
+    }
+  }
+
+  @Test
   void aWriteRefusedOutsideAStatementLeavesATransactionToRollBack() {
     GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(8L);
 
@@ -323,31 +373,37 @@ class TransactionSizeBudgetTest extends TestHelper {
 
   @Test
   void anIndexBuildCommitsLargeRecordsEarlier() {
-    database.getSchema().createDocumentType("Texts").createProperty("text", Type.STRING);
-    for (int batch = 0; batch < 10; batch++) {
-      final int from = batch * 300;
-      database.transaction(() -> {
-        for (int i = from; i < from + 300; i++) {
-          final StringBuilder text = new StringBuilder();
-          for (int word = 0; word < 60; word++)
-            text.append('w').append(i * 60 + word).append(' ');
-          database.newDocument("Texts").set("text", text.toString()).save();
-        }
-      });
+    // THE FIRST ONE HAS SO LITTLE ROOM THAT A BATCH OF A FEW MB IS TOO LARGE ALREADY
+    for (final long budget : new long[] { 3L, 32L }) {
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.reset();
+      final String typeName = "Texts" + budget;
+      database.getSchema().createDocumentType(typeName).createProperty("text", Type.STRING);
+      for (int batch = 0; batch < 10; batch++) {
+        final int from = batch * 300;
+        database.transaction(() -> {
+          for (int i = from; i < from + 300; i++) {
+            final StringBuilder text = new StringBuilder();
+            for (int word = 0; word < 60; word++)
+              text.append('w').append(i * 60 + word).append(' ');
+            database.newDocument(typeName).set("text", text.toString()).save();
+          }
+        });
+      }
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(budget);
+
+      // FEWER RECORDS THAN ONE BATCH OF THE BUILD, MORE ENTRIES THAN THE BUDGET
+      database.command("sql", "CREATE INDEX ON " + typeName + " (text) FULL_TEXT").close();
+
+      assertThat(count("SELECT count(*) AS total FROM " + typeName + " WHERE SEARCH_INDEX('" + typeName + "[text]', 'w179999') = true"))
+          .isEqualTo(1);
+      assertThat(QueryHeapBudget.getReservedBytes()).isZero();
     }
-    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(32L);
-
-    // FEWER RECORDS THAN ONE BATCH OF THE BUILD, MORE ENTRIES THAN THE BUDGET
-    database.command("sql", "CREATE INDEX ON Texts (text) FULL_TEXT").close();
-
-    assertThat(count("SELECT count(*) AS total FROM Texts WHERE SEARCH_INDEX('Texts[text]', 'w179999') = true")).isEqualTo(1);
-    assertThat(QueryHeapBudget.getReservedBytes()).isZero();
   }
 
   @Test
   void anAsynchronousLoadCommitsLargeRecordsEarlier() {
-    database.async().setParallelLevel(2);
-    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(48L);
+    database.async().setParallelLevel(8);
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(24L);
     final List<Throwable> errors = Collections.synchronizedList(new ArrayList<>());
     database.async().onError(errors::add);
 
@@ -364,11 +420,14 @@ class TransactionSizeBudgetTest extends TestHelper {
   void aGraphBatchCommitsEarlierWhateverItsCount() {
     database.getSchema().createEdgeType("Links");
     GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(16L);
-    database.async().setParallelLevel(2);
 
     final int vertices = 60_000;
     final int edges = 60_000;
-    for (final boolean parallel : new boolean[] { false, true }) {
+    // NOT PARALLEL, THEN ONE WORKER, THEN TWO
+    for (final int workers : new int[] { 0, 1, 2 }) {
+      final boolean parallel = workers > 0;
+      if (parallel)
+        database.async().setParallelLevel(workers);
       final RID[] rids = new RID[vertices];
       try (final GraphBatch batch = ((DatabaseInternal) database).batch().withParallelFlush(parallel).withExpectedEdgeCount(edges).build()) {
         for (int from = 0; from < vertices; from += 2_000) {
@@ -380,9 +439,9 @@ class TransactionSizeBudgetTest extends TestHelper {
       }
     }
 
-    assertThat(database.countType("Links", false)).isEqualTo(edges * 2L);
-    assertThat(count("SELECT sum(out('Links').size()) AS total FROM Notes")).isEqualTo(edges * 2L);
-    assertThat(count("SELECT sum(in('Links').size()) AS total FROM Notes")).isEqualTo(edges * 2L);
+    assertThat(database.countType("Links", false)).isEqualTo(edges * 3L);
+    assertThat(count("SELECT sum(out('Links').size()) AS total FROM Notes")).isEqualTo(edges * 3L);
+    assertThat(count("SELECT sum(in('Links').size()) AS total FROM Notes")).isEqualTo(edges * 3L);
   }
 
   private long count(final String query) {

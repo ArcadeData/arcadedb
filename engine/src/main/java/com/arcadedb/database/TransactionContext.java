@@ -2729,7 +2729,6 @@ public class TransactionContext implements Transaction {
    */
   public boolean addUpdatedRecord(final Record record) throws IOException {
     final RID rid = record.getIdentity();
-    int chargedBefore = 0;
     // #9070: the transaction's own write is what it reads from now on, never the snapshot of the chain it read before
     forgetSnapshotChunkChain(rid);
 
@@ -2765,12 +2764,12 @@ public class TransactionContext implements Transaction {
       vertex.adoptEdgeListHeadsOf(held != null ? held : modifiedRecordsCache.get(rid));
     }
 
-    if (!database.isReadYourWrites()) {
+    // Asked before the record is accounted again: it can be the very instance that is queued already
+    final Record queued = updatedRecords.get(rid);
+    final int chargedBefore = TransactionHeap.chargedOf(queued);
+    if (!database.isReadYourWrites())
       // With read-your-writes on it is accounted with the record cache, below
-      final Record queued = updatedRecords.get(rid);
-      chargedBefore = TransactionHeap.chargedOf(queued);
       chargeRecord(record, queued, true);
-    }
 
     final Record previousQueued = updatedRecords.put(rid, record);
     if (statement != null)

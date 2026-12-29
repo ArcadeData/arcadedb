@@ -41,6 +41,7 @@ import com.arcadedb.index.Index;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.query.StatementLengthLimit;
+import com.arcadedb.query.sql.executor.HeapEstimator;
 import com.arcadedb.query.sql.parser.BaseExpression;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalEdgeType;
@@ -512,9 +513,13 @@ public class OrientDBImporter {
 
     try {
       while (reader.peek() == BEGIN_OBJECT) {
-        for (int i = 0; i < batchSize && reader.peek() == BEGIN_OBJECT; i++) {
+        // Fewer records than the batch size when they are large: the batch is one transaction
+        final long maxBytes = ImporterTransactions.maxCollectedBytes();
+        long bytes = 0L;
+        for (int i = 0; i < batchSize && bytes < maxBytes && reader.peek() == BEGIN_OBJECT; i++) {
           final Map<String, Object> attributes = parseRecord(reader, false);
           batch.add(attributes);
+          bytes += HeapEstimator.estimate(attributes);
           context.parsed.incrementAndGet();
 
           if (reader.peek() == NULL)
