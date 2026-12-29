@@ -67,6 +67,8 @@ class CypherDeleteInBodyDuringReadTest extends TestHelper {
       "CALL (a) { FOREACH (z IN COLLECT { MATCH (o:A {id: a.id + 150}) RETURN o } | DETACH DELETE z) }",
       "CALL (a) { FOREACH (z IN [(a)-[:NEXT]->(o:A) | o] | DETACH DELETE z) }",
       "CALL (a) { MATCH (a)-[r:NEXT]->(:A) DETACH DELETE endNode(r) }",
+      "CALL (a) { FOREACH (z IN [(a)-[e:NEXT]->(:A) | endNode(e)] | DETACH DELETE z) }",
+      "CALL (a) { FOREACH (z IN [p = (a)-[:NEXT]->(:A) | nodes(p)[1]] | DETACH DELETE z) }",
       "CALL (a) { MATCH (o:$('A') {id: a.id + 150}) DETACH DELETE o }",
       // the name was another node's before
       "CALL (a) { OPTIONAL MATCH (o:B) WITH a, count(o) AS k MATCH (q:A {id: a.id + 150}) WITH collect(q) AS l UNWIND l AS o DETACH DELETE o }",
@@ -90,6 +92,10 @@ class CypherDeleteInBodyDuringReadTest extends TestHelper {
       "MATCH (a)-[r:NEXT]->(:A) DETACH DELETE endNode(r)",
       // the label is in another pattern
       "MATCH (a)-[:NEXT]->(o), (o:A) DETACH DELETE o", "MATCH (a)-[:NEXT]->(o) MATCH (o:A) DETACH DELETE o",
+      // the label is on what a list hands on
+      "MATCH (a)-[:NEXT]->(o) WITH collect(o) AS l UNWIND l AS z MATCH (z:A) DETACH DELETE z",
+      "UNWIND [(a)-[:NEXT]->(o) | o] AS z MATCH (z:A) DETACH DELETE z", "UNWIND COLLECT { MATCH (a)-[:NEXT]->(o) RETURN o } AS z MATCH (z:A) DETACH DELETE z",
+      "MATCH (a)-[r:NEXT]->() WITH endNode(r) AS z MATCH (z:A) DETACH DELETE z",
       // no label, and no way from the row to the node
       "MATCH (o {id: a.id + 150}) DETACH DELETE o" })
   void inBatches(final String body) {
@@ -137,6 +143,14 @@ class CypherDeleteInBodyDuringReadTest extends TestHelper {
       "CALL (a) { FOREACH (z IN CASE WHEN EXISTS { (a)-[:NEXT]->(:A) } THEN [a] ELSE [] END | DETACH DELETE z) } IN TRANSACTIONS",
       "CALL (a) { MATCH (a)-[:R]->(o) MATCH (o:B) DETACH DELETE o }", "CALL (a) { CREATE p = (:B) DETACH DELETE p }",
       "CALL { WITH * MATCH (a:A)-[:R]->(o:B) DETACH DELETE o, a } IN TRANSACTIONS",
+      // a list of the relationships, or of the values, found beside a node of the type read
+      "CALL (a) { FOREACH (r IN [(a)-[e:NEXT]->(:A) | e] | DELETE r) }",
+      "CALL (a) { FOREACH (r IN COLLECT { MATCH (a)-[e:NEXT]->(:A) RETURN e } | DELETE r) }",
+      "CALL (a) { UNWIND [(a)-[:NEXT]->(x:A)-[:R]->(o:B) | o] AS z DETACH DELETE z }",
+      "CALL (a) { FOREACH (r IN [p = (a)-[:NEXT]->(:A) | relationships(p)[0]] | DELETE r) }",
+      // the label is on what a list hands on
+      "CALL (a) { MATCH (a)-[:R]->(o) WITH [o] AS l UNWIND l AS z MATCH (z:B) DETACH DELETE z }",
+      "CALL (a) { UNWIND [(a)-[:R]->(o) | o] AS z MATCH (z:B) DETACH DELETE z }",
       // the body names no label: a purge in batches is not made to hold every row for a node that may be of any type
       "CALL (a) { MATCH (a)-[:R]->(o) DETACH DELETE o, a } IN TRANSACTIONS" })
   void aPurgeStreams(final String body) {

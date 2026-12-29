@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher.planner;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.CallClause;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
+import com.arcadedb.query.opencypher.ast.CollectExpression;
 import com.arcadedb.query.opencypher.ast.CountExpression;
 import com.arcadedb.query.opencypher.ast.CreateClause;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
@@ -30,10 +31,12 @@ import com.arcadedb.query.opencypher.ast.ExistsExpression;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.ForeachClause;
 import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
+import com.arcadedb.query.opencypher.ast.ListIndexExpression;
 import com.arcadedb.query.opencypher.ast.MatchClause;
 import com.arcadedb.query.opencypher.ast.MergeClause;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.PathPattern;
+import com.arcadedb.query.opencypher.ast.PatternComprehensionExpression;
 import com.arcadedb.query.opencypher.ast.PatternPredicateExpression;
 import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
@@ -79,7 +82,7 @@ final class SubqueryDeletionAnalyzer {
    *
    * @param holds      what it can hold
    * @param fromTheRow whether it was reached from the row, or came with it
-   * @param unlabelled whether it is a node that no pattern named a label of so far
+   * @param unlabelled whether it can be, or have in it, a node that no pattern named a label of so far
    */
   private record Binding(Holds holds, boolean fromTheRow, boolean unlabelled) {
   }
@@ -119,14 +122,19 @@ final class SubqueryDeletionAnalyzer {
         else
           imported.put(name, outer.getOrDefault(name, OF_THE_ROW));
 
-    final CypherStatement body = subquery.getInnerStatement();
+    outer.putAll(returnedBy(subquery.getInnerStatement(), imports == null ? outer : null, imported));
+  }
+
+  /** Walks a statement, each branch of a UNION on its own, and answers what the names it returns hold. */
+  private Map<String, Binding> returnedBy(final CypherStatement body, final Map<String, Binding> importable,
+      final Map<String, Binding> imported) {
     final Map<String, Binding> returned = new HashMap<>();
     if (body instanceof UnionStatement union)
       for (final CypherStatement branch : union.getLeafQueries())
-        observeBody(branch, imports == null ? outer : null, imported, returned);
+        observeBody(branch, importable, imported, returned);
     else if (body != null)
-      observeBody(body, imports == null ? outer : null, imported, returned);
-    outer.putAll(returned);
+      observeBody(body, importable, imported, returned);
+    return returned;
   }
 
   /** @param importable the names a WITH that opens the body imports, or null when the subquery lists what it imports */
@@ -213,19 +221,37 @@ final class SubqueryDeletionAnalyzer {
     if (expression instanceof VariableExpression variable)
       return scope.getOrDefault(variable.getVariableName(), unknown());
 
+    // these hand on what they project or pick, whatever else is found on the way
+    if (expression instanceof PatternComprehensionExpression comprehension) {
+      final Map<String, Binding> inner = new HashMap<>(scope);
+      final PathPattern pattern = comprehension.getPathPattern();
+      final Holds found = bindFound(List.of(pattern), inner);
+      if (comprehension.getPathVariable() != null)
+        bindPath(comprehension.getPathVariable(), pattern, found, startsFromTheRow(pattern, scope), inner);
+      return of(comprehension.getMapExpression(), inner);
+    }
+    if (expression instanceof ListIndexExpression element)
+      return of(element.getListExpression(), scope);
+    if (expression instanceof CollectExpression collect && collect.getParsedSubquery() != null) {
+      Binding binding = OF_THE_ROW;
+      for (final Binding returned : returnedBy(collect.getParsedSubquery(), null, scope).values())
+        binding = either(binding, returned);
+      return binding;
+    }
+
     final Finder finder = new Finder(scope);
     CypherExpressionWalker.walk(expression, finder);
     if (finder.found == Holds.NODE_IN_FLIGHT)
-      return new Binding(Holds.NODE_IN_FLIGHT, false, false);
+      return new Binding(Holds.NODE_IN_FLIGHT, false, true);
     final CypherReferencedVariables read = CypherReferencedVariables.of(expression);
     if (!read.isComplete())
       return unknown();
-    Binding binding = new Binding(finder.found, true, false);
+    Binding binding = new Binding(finder.found, true, finder.readsEnds);
     for (final String name : read.getNames())
       if (scope.containsKey(name))
         binding = either(binding, scope.get(name));
     if (binding.holds() == Holds.RELATIONSHIP_TO_IT && finder.readsEnds)
-      return new Binding(Holds.NODE_IN_FLIGHT, binding.fromTheRow(), false);
+      return new Binding(Holds.NODE_IN_FLIGHT, binding.fromTheRow(), true);
     // the relationships of a path with such a node are relationships
     if (binding.holds() == Holds.NODE_IN_FLIGHT && expression instanceof FunctionCallExpression call
         && "relationships".equalsIgnoreCase(call.getFunctionName()))
@@ -281,13 +307,19 @@ final class SubqueryDeletionAnalyzer {
             new Binding(ends == Holds.NODE_IN_FLIGHT ? Holds.RELATIONSHIP_TO_IT : ends, fromTheRow, false));
       found = worse(found, ends);
     }
-    if (pattern.hasPathVariable()) {
-      Holds path = found;
-      for (final Holds node : nodes)
-        path = worse(path, node);
-      scope.put(pattern.getPathVariable(), new Binding(path, fromTheRow, false));
-    }
+    if (pattern.hasPathVariable())
+      bindPath(pattern.getPathVariable(), pattern, found, fromTheRow, scope);
     return found;
+  }
+
+  /** @param found what the pattern found, next to the nodes bound before it */
+  private static void bindPath(final String name, final PathPattern pattern, final Holds found, final boolean fromTheRow,
+      final Map<String, Binding> scope) {
+    Holds path = found;
+    for (final NodePattern node : pattern.getNodes())
+      if (node.getVariable() != null)
+        path = worse(path, scope.get(node.getVariable()).holds());
+    scope.put(name, new Binding(path, fromTheRow, false));
   }
 
   private static boolean startsFromTheRow(final PathPattern pattern, final Map<String, Binding> scope) {
@@ -320,11 +352,12 @@ final class SubqueryDeletionAnalyzer {
 
   /** What a name that says nothing of the node it holds is taken for. */
   private Binding unknown() {
-    return new Binding(inBatches ? Holds.NOTHING_IN_FLIGHT : Holds.NODE_IN_FLIGHT, true, false);
+    return new Binding(inBatches ? Holds.NOTHING_IN_FLIGHT : Holds.NODE_IN_FLIGHT, true, true);
   }
 
   private static Binding either(final Binding one, final Binding other) {
-    return new Binding(worse(one.holds(), other.holds()), one.fromTheRow() && other.fromTheRow(), false);
+    return new Binding(worse(one.holds(), other.holds()), one.fromTheRow() && other.fromTheRow(),
+        one.unlabelled() || other.unlabelled());
   }
 
   private static Holds worse(final Holds one, final Holds other) {
