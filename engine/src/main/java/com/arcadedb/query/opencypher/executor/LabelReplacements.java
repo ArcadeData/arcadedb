@@ -120,6 +120,8 @@ public final class LabelReplacements {
    * {@code $CONTEXT} and fall back to the database's global variables when missing.
    */
   private static final String   CONTEXT_KEY   = "$cypher.labelReplacements";
+  // From this depth the lists and maps of a row value are remembered while it is redirected: they may be shared at every level
+  private static final int      REDIRECT_SHARED_DEPTH = 3;
   /** What the heap budget is charged for, as its refusal names it. */
   static final         String   HEAP_OPERATION = "label write";
   /**
@@ -140,6 +142,8 @@ public final class LabelReplacements {
   // THE SAME FOR A RE-ATTACHED LIGHTWEIGHT EDGE, BY THE OBJECT THE REDIRECT HANDS OUT: ITS IDENTITY IS THE (TYPE, OUT, IN)
   // TRIPLE, WHICH A PARALLEL TWIN CREATED LATER SHARES, SO KEYING IT BY RID WOULD MERGE TWO RELATIONSHIPS UNDER DISTINCT
   private final Map<Edge, Edge>        lightweightOrigins = new IdentityHashMap<>();
+  // The nested lists and maps of the value being redirected, each with its live form; null when there is none
+  private       Map<Object, Object>    redirected;
   // The context of the statement this map belongs to, which alone ends it (see endOfStatement); null for a private map
   private final CommandContext   owner;
   // The database the held positions live in, set by the first hold
@@ -586,6 +590,28 @@ public final class LabelReplacements {
    * anything moved - when nothing inside it was replaced.
    */
   private Object redirectValue(final Object value) {
+    try {
+      return redirectValue(value, 0);
+    } finally {
+      redirected = null;
+    }
+  }
+
+  /** The live form of a list or map met inside other ones, rebuilt once whatever the number of references the value holds to it. */
+  private Object redirectNested(final Object container, final int depth) {
+    if (depth < REDIRECT_SHARED_DEPTH)
+      return redirectContainer(container, depth);
+    if (redirected == null)
+      redirected = new IdentityHashMap<>();
+    final Object known = redirected.get(container);
+    if (known != null)
+      return known;
+    final Object live = redirectContainer(container, depth);
+    redirected.put(container, live);
+    return live;
+  }
+
+  private Object redirectValue(final Object value, final int depth) {
     if (value instanceof Vertex vertex)
       return resolve(vertex);
 
@@ -596,11 +622,18 @@ public final class LabelReplacements {
       return redirectPath(path);
 
     // A lazy range holds numbers only, and every row served after a label write is walked: it is not materialised for that
-    if (value instanceof List<?> list && !(value instanceof LongRangeList)) {
+    if (value instanceof List<?> && !(value instanceof LongRangeList) || value instanceof Map<?, ?>)
+      return redirectNested(value, depth);
+
+    return value;
+  }
+
+  private Object redirectContainer(final Object value, final int depth) {
+    if (value instanceof List<?> list) {
       List<Object> rebuilt = null;
       for (int i = 0; i < list.size(); i++) {
         final Object element = list.get(i);
-        final Object live = redirectValue(element);
+        final Object live = redirectValue(element, depth + 1);
         if (live != element && rebuilt == null)
           rebuilt = new ArrayList<>(list);
         if (rebuilt != null)
@@ -613,7 +646,7 @@ public final class LabelReplacements {
       Map<Object, Object> rebuilt = null;
       for (final Map.Entry<?, ?> entry : map.entrySet()) {
         final Object element = entry.getValue();
-        final Object live = redirectValue(element);
+        final Object live = redirectValue(element, depth + 1);
         if (live != element && rebuilt == null)
           rebuilt = new LinkedHashMap<>(map);
         if (rebuilt != null)
@@ -643,7 +676,7 @@ public final class LabelReplacements {
     }
     final List<Edge> liveEdges = new ArrayList<>(pathEdges.size());
     for (final Edge edge : pathEdges) {
-      final Object live = redirectValue(edge);
+      final Object live = resolveEdge(edge);
       moved |= live != edge;
       liveEdges.add((Edge) live);
     }
