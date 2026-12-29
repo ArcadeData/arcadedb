@@ -8447,6 +8447,9 @@ public class LocalSchema implements Schema {
           && !isExternalBucketDirectoryContested(bucket.getOSFile().getAbsoluteFile().getParentFile()))
         directories.add(bucket.getOSFile().getAbsoluteFile().getParentFile());
     final Set<File> before = ExternalBucketFiles.recordedDirectories(databaseDirectory);
+    if (before == null && new File(databaseDirectory, ExternalBucketFiles.RECORD_FILE_NAME).exists())
+      // IT CANNOT BE READ: WITHOUT IT THE NEXT OPEN WOULD TAKE WHATEVER FILES IT FINDS FOR ITS OWN
+      return;
     if (missing || before != null && mayHoldBucketsWithNoType(before)) {
       // THE BUCKETS THIS OPEN DID NOT FIND ARE STILL WHERE AN EARLIER ONE FOUND THEM
       if (before == null && directories.isEmpty())

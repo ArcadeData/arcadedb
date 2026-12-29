@@ -502,6 +502,21 @@ class TieredExternalBucketTest {
     assertThat(tieredFiles()).hasSize(1);
   }
 
+  /** Nothing is found and no type misses anything: the record goes when it can be read, and stays when it cannot. */
+  @Test
+  void anOpenThatFindsNoExternalBucketKeepsARecordThatCannotBeRead() throws IOException {
+    final DocumentType type = database.getSchema().getType("Doc");
+    type.addBucket(database.getSchema().createBucket("Doc_other"));
+    type.removeBucket(type.getBuckets(false).getFirst());
+    database.getSchema().dropType("Doc");
+    database.close();
+    final Path record = Path.of(DATABASE_PATH, ExternalBucketFiles.RECORD_FILE_NAME);
+    Files.writeString(record, "{");
+    reopen("", ComponentFile.MODE.READ_WRITE);
+    changeTheSchema();
+    assertThat(record).hasContent("{");
+  }
+
   /** A file name of a version before 21.10.2 has no version in it. */
   @Test
   void theIdOfAComponentWithNoVersionInItsNameIsTheOneItIsLoadedWith() throws IOException {
