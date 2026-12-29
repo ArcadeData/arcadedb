@@ -33,6 +33,7 @@ import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -44,8 +45,8 @@ import java.util.Set;
 
 public class AlterPropertyStatement extends DDLStatement {
   /** The settings ALTER PROPERTY can change, in the order its documentation lists them. */
-  private static final List<String> SUPPORTED_SETTINGS = List.of("name", "readonly", "mandatory", "notnull", "hidden", "external",
-      "compression", "max", "min", "default", "regexp");
+  private static final List<String> SUPPORTED_SETTINGS = List.of("name", "rename", "readonly", "mandatory", "notnull", "hidden",
+      "external", "compression", "max", "min", "default", "regexp");
 
   /**
    * The settings that are flags: a statement that names one of them without a value turns it on, as the same flag in
@@ -64,11 +65,12 @@ public class AlterPropertyStatement extends DDLStatement {
   }
 
   /**
-   * Batchable into a DDL script's bulk schema scope (issue #6990). Altering a property rewrites the type's definition. Adding MANDATORY or NOTNULL revalidates the existing records (#8943); every other attribute leaves them alone.
+   * Batchable into a DDL script's bulk schema scope (issue #6990) when metadata-only. Eager {@code RENAME} rewrites
+   * existing data records (issue #7648) and opts out.
    */
   @Override
   public boolean isBulkSchemaScopeSafe(final DatabaseInternal database) {
-    return true;
+    return settingName == null || !"rename".equalsIgnoreCase(settingName.getStringValue());
   }
 
   @Override
@@ -111,7 +113,7 @@ public class AlterPropertyStatement extends DDLStatement {
       // expression, so it is taken literally rather than resolved as a variable reference, and any backtick
       // quoting is unescaped instead of being stored as part of the property name.
       final Object finalValue = settingValue == null ? valueOfMissingValue(setting)
-          : "name".equalsIgnoreCase(setting) ? settingValue.getDefaultAlias().getStringValue()
+          : ("name".equalsIgnoreCase(setting) || "rename".equalsIgnoreCase(setting)) ? settingValue.getDefaultAlias().getStringValue()
           : "default".equalsIgnoreCase(setting) ? settingValue.toString() : PropertyAttributeValues.evaluate(setting, settingValue, context);
 
       final Object oldValue;
@@ -119,6 +121,11 @@ public class AlterPropertyStatement extends DDLStatement {
       if ("name".equalsIgnoreCase(setting)) {
         oldValue = property.getName();
         typez.renameProperty(propertyName.getStringValue(), String.valueOf(finalValue));
+      } else if ("rename".equalsIgnoreCase(setting)) {
+        oldValue = property.getName();
+        final LocalDocumentType localType = db.getSchema().getEmbedded().getType(typez.getName());
+        final long recordsUpdated = localType.renamePropertyEager(db, propertyName.getStringValue(), String.valueOf(finalValue));
+        result.setProperty("recordsUpdated", recordsUpdated);
       } else if ("readonly".equalsIgnoreCase(setting)) {
         oldValue = property.isReadonly();
         property.setReadonly(PropertyAttributeValues.asBoolean(setting, finalValue));

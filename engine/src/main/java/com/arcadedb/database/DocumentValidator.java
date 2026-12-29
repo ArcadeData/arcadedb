@@ -504,7 +504,11 @@ public class DocumentValidator {
    * to that check as it is, so a shape it refuses would make every later write of the record fail (issue #12932).
    */
   public static void validateStoredValue(final Document document, final Property p, final StoredValueConstraints constraints) {
-    final Object stored = document.get(p.getName());
+    validateStoredValue(document, p, constraints, document.get(p.getName()));
+  }
+
+  public static void validateStoredValue(final Document document, final Property p, final StoredValueConstraints constraints,
+      final Object stored) {
     if (stored == null)
       return;
 

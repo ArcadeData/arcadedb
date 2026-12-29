@@ -7136,8 +7136,8 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
 
     // Process all alter property items
     for (final SQLParser.AlterPropertyItemContext itemCtx : bodyCtx.alterPropertyItem()) {
-      if (itemCtx.NAME() != null) {
-        stmt.settingName = new Identifier("name");
+      if (itemCtx.NAME() != null || itemCtx.RENAME() != null) {
+        stmt.settingName = new Identifier(itemCtx.RENAME() != null ? "rename" : "name");
         final Identifier nameId = (Identifier) visit(itemCtx.identifier());
         final BaseExpression nameBaseExpr = new BaseExpression();
         nameBaseExpr.identifier = new BaseIdentifier(nameId);
@@ -7257,6 +7257,9 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
 
     // IF EXISTS
     stmt.ifExists = bodyCtx.IF() != null && bodyCtx.EXISTS() != null;
+
+    // SYNC
+    stmt.sync = bodyCtx.SYNC() != null;
 
     // FORCE
     stmt.force = bodyCtx.FORCE() != null;

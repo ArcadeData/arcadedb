@@ -19,6 +19,7 @@
 package com.arcadedb.database;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
 import com.arcadedb.engine.timeseries.TimeSeriesColumnConstraints;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
@@ -33,6 +34,7 @@ import com.arcadedb.utility.TimeBoundRegex;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -144,6 +146,164 @@ public final class ExistingRecordsCheck {
     requireDeclaration(db, type, renamed, "Cannot rename property '" + type.getName() + "." + oldName + "' to '" + renamed.getName() + "'",
         "A rename leaves the values under '" + oldName + "': copy them first (UPDATE `" + type.getName() + "` SET `" + renamed.getName()
             + "` = `" + oldName + "`), or fix or delete the non-conforming records");
+  }
+
+  /**
+   * Pre-flight validation for eager {@code ALTER PROPERTY <type>.<old> RENAME <new>} (issue #7648). Checks:
+   * <ol>
+   *   <li>For every type in {@code rewriteTypes}: removing {@code oldName} does not violate any retained MANDATORY
+   *       declaration of {@code oldName} (including via diamond inheritance), and every record's effective post-rewrite
+   *       value for {@code newName} satisfies every destination declaration governing {@code newName} on that type
+   *       (both {@code renamed} when not shadowed and any pre-existing declaration on that subtype).</li>
+   *   <li>For every excluded subtype in {@code excludedTypes} (which declared its own {@code oldName} and therefore
+   *       will not have its records rewritten): if {@code renamed} is not shadowed on every path from that subtype to
+   *       {@code ownerType}, its existing records already satisfy {@code renamed} on their stored {@code newName}.</li>
+   * </ol>
+   * Runs before any schema or record mutation.
+   */
+  public static void requireEagerRename(final Database db, final DocumentType ownerType,
+      final Collection<? extends DocumentType> rewriteTypes, final Collection<? extends DocumentType> excludedTypes,
+      final String oldName, final Property renamed) {
+    final String refused = "Cannot rename property '" + ownerType.getName() + "." + oldName + "' to '" + renamed.getName() + "'";
+    final String remedy = "Fix or delete the non-conforming records before renaming";
+    final String newName = renamed.getName();
+    final DocumentValidator.StoredValueConstraints renamedConstraints = DocumentValidator.StoredValueConstraints.of(db, renamed);
+    final boolean renamedCheckable = renamed.isMandatory() || renamed.isNotNull() || renamedConstraints.canBeViolatedOn(renamed);
+
+    for (final DocumentType targetType : rewriteTypes) {
+      final DocumentType mandatoryOldOwner = findRetainedMandatoryOwner(targetType, ownerType, oldName);
+      final List<Property> destProps = new ArrayList<>();
+      final List<DocumentValidator.StoredValueConstraints> destConstraints = new ArrayList<>();
+
+      for (final Property existing : targetType.getPolymorphicProperties()) {
+        if (!newName.equals(existing.getName()))
+          continue;
+        final DocumentValidator.StoredValueConstraints c = DocumentValidator.StoredValueConstraints.of(db, existing);
+        if (existing.isMandatory() || existing.isNotNull() || c.canBeViolatedOn(existing)) {
+          destProps.add(existing);
+          destConstraints.add(c);
+        }
+      }
+      if (renamedCheckable && (targetType == ownerType || !redeclaredOnEveryPath(targetType, ownerType, newName))) {
+        destProps.add(renamed);
+        destConstraints.add(renamedConstraints);
+      }
+
+      if (mandatoryOldOwner == null && destProps.isEmpty())
+        continue;
+
+      for (final Bucket bucket : targetType.getBuckets(false)) {
+        final Iterator<Record> records = db.iterateBucket(bucket.getName());
+        while (records.hasNext()) {
+          if (!(records.next() instanceof Document document))
+            continue;
+          if (mandatoryOldOwner != null)
+            throw new ValidationException(ValidationException.Kind.MANDATORY,
+                refusal(refused, document, "removing '" + oldName + "' would violate mandatory supertype property '"
+                    + mandatoryOldOwner.getName() + "." + oldName + "'", remedy));
+          if (destProps.isEmpty())
+            continue;
+          final boolean hasOld = document.has(oldName);
+          final boolean effectiveHas = hasOld || document.has(newName);
+          final Object effectiveVal = hasOld ? document.get(oldName) : document.get(newName);
+          for (int i = 0; i < destProps.size(); i++) {
+            final Property dest = destProps.get(i);
+            if (dest.isMandatory() && !effectiveHas)
+              throw new ValidationException(ValidationException.Kind.MANDATORY,
+                  refusal(refused, document, "The property '" + dest.getName() + "' is mandatory, but not found on record: " + document,
+                      remedy));
+            if (dest.isNotNull() && effectiveHas && effectiveVal == null)
+              throw new ValidationException(ValidationException.Kind.NOT_NULL,
+                  refusal(refused, document, "The property '" + dest.getName() + "' cannot be null, record: " + document, remedy));
+            if (effectiveVal != null) {
+              try {
+                DocumentValidator.validateStoredValue(document, dest, destConstraints.get(i), effectiveVal);
+              } catch (final ValidationException e) {
+                throw new ValidationException(e.getKind(), refusal(refused, document, e.getMessage(), remedy), e);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (!renamedCheckable || excludedTypes.isEmpty())
+      return;
+
+    for (final DocumentType excludedType : excludedTypes) {
+      if (redeclaredOnEveryPath(excludedType, ownerType, newName))
+        continue;
+      for (final Bucket bucket : excludedType.getBuckets(false)) {
+        final Iterator<Record> records = db.iterateBucket(bucket.getName());
+        while (records.hasNext()) {
+          if (!(records.next() instanceof Document document))
+            continue;
+          final DocumentValidator.ExistenceConstraint unmet = DocumentValidator.unmetExistenceConstraint(document, renamed);
+          if (unmet != null)
+            throw new ValidationException(kindOf(unmet),
+                refusal(refused, document, DocumentValidator.describeUnmetExistenceConstraint(document, renamed), remedy));
+          try {
+            DocumentValidator.validateStoredValue(document, renamed, renamedConstraints);
+          } catch (final ValidationException e) {
+            throw new ValidationException(e.getKind(), refusal(refused, document, e.getMessage(), remedy), e);
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Pre-flight validation for eager {@code DROP PROPERTY <type>.<prop> SYNC} (issue #7648). Refuses before mutating
+   * records or schema if removing {@code propertyName} from existing records of any type in {@code rewriteTypes}
+   * would violate a retained MANDATORY declaration inherited from a supertype (including via diamond inheritance).
+   */
+  public static void requireEagerDrop(final Database db, final DocumentType ownerType,
+      final Collection<? extends DocumentType> rewriteTypes, final String propertyName) {
+    final String refused = "Cannot drop property '" + ownerType.getName() + "." + propertyName + "' with SYNC";
+    for (final DocumentType targetType : rewriteTypes) {
+      final DocumentType mandatoryOwner = findRetainedMandatoryOwner(targetType, ownerType, propertyName);
+      if (mandatoryOwner == null)
+        continue;
+      final String remedy = "Drop the mandatory constraint on '" + mandatoryOwner.getName() + "." + propertyName
+          + "' first, or use metadata-only DROP PROPERTY without SYNC";
+      for (final Bucket bucket : targetType.getBuckets(false)) {
+        final Iterator<Record> records = db.iterateBucket(bucket.getName());
+        while (records.hasNext()) {
+          if (!(records.next() instanceof Document document))
+            continue;
+          throw new ValidationException(ValidationException.Kind.MANDATORY,
+              refusal(refused, document, "removing '" + propertyName + "' would violate mandatory supertype property '"
+                  + mandatoryOwner.getName() + "." + propertyName + "'", remedy));
+        }
+      }
+    }
+  }
+
+  /**
+   * Finds any supertype of {@code start} (other than {@code excludedOwner}) whose unshadowed declaration of
+   * {@code propertyName} is MANDATORY. Handles both direct shadowing by {@code excludedOwner} and diamond inheritance.
+   */
+  private static DocumentType findRetainedMandatoryOwner(final DocumentType start, final DocumentType excludedOwner,
+      final String propertyName) {
+    final Set<DocumentType> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+    final ArrayDeque<DocumentType> stack = new ArrayDeque<>();
+    stack.push(start);
+    visited.add(start);
+    while (!stack.isEmpty()) {
+      final DocumentType current = stack.pop();
+      if (current != excludedOwner) {
+        final Property own = current.getPropertyIfExists(propertyName);
+        if (own != null) {
+          if (own.isMandatory())
+            return current;
+          continue;
+        }
+      }
+      for (final DocumentType superType : current.getSuperTypes())
+        if (visited.add(superType))
+          stack.push(superType);
+    }
+    return null;
   }
 
   private static void requireDeclaration(final Database db, final DocumentType type, final Property property, final String refused,

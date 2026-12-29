@@ -19,8 +19,10 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.ExistingRecordsCheck;
 import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.IndexMaintenanceReads;
@@ -43,6 +45,7 @@ import com.arcadedb.engine.FileManager;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.PageManager;
 import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.ObjectInUseException;
@@ -76,6 +79,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
 import java.util.function.IntPredicate;
 import java.util.function.LongSupplier;
 import java.util.logging.Level;
@@ -2818,6 +2822,301 @@ public class LocalDocumentType implements DocumentType {
       }
       return renamed;
     }, () -> SchemaValueSize.of(newPropertyName) - SchemaValueSize.of(propertyName));
+  }
+
+  static final int DEFAULT_EAGER_REWRITE_BATCH_SIZE = 10_000;
+
+  /**
+   * Outcome of an eager {@code DROP PROPERTY ... SYNC [FORCE]} execution (issue #7648).
+   */
+  public record EagerDropResult(List<String> droppedIndexes, long recordsUpdated) {
+  }
+
+  private record EagerPropertyScope(List<LocalDocumentType> rewriteTypes, List<LocalDocumentType> excludedTypes) {
+  }
+
+  /**
+   * Returns this type and every transitive subtype whose records inherit {@code propertyName} from this type without
+   * declaring their own property of the same name (issue #7648). Subtypes that redeclare {@code propertyName}
+   * independently (and their descendants) are skipped so eager rewrites never clobber an independent property.
+   */
+  public List<LocalDocumentType> collectEagerPropertyRewriteTypes(final String propertyName) {
+    return collectEagerPropertyScope(propertyName).rewriteTypes();
+  }
+
+  private EagerPropertyScope collectEagerPropertyScope(final String propertyName) {
+    final List<LocalDocumentType> rewriteTypes = new ArrayList<>();
+    final Set<LocalDocumentType> rewriteSet = Collections.newSetFromMap(new IdentityHashMap<>());
+    final Deque<LocalDocumentType> toVisit = new ArrayDeque<>();
+    toVisit.add(this);
+    while (!toVisit.isEmpty()) {
+      final LocalDocumentType current = toVisit.removeFirst();
+      if (!rewriteSet.add(current))
+        continue;
+      if (current != this && current.existsProperty(propertyName)) {
+        rewriteSet.remove(current);
+        continue;
+      }
+      rewriteTypes.add(current);
+      toVisit.addAll(current.subTypes);
+    }
+
+    final List<LocalDocumentType> excludedTypes = new ArrayList<>();
+    final Set<LocalDocumentType> seenAll = Collections.newSetFromMap(new IdentityHashMap<>());
+    toVisit.add(this);
+    seenAll.add(this);
+    while (!toVisit.isEmpty()) {
+      final LocalDocumentType current = toVisit.removeFirst();
+      if (!rewriteSet.contains(current))
+        excludedTypes.add(current);
+      for (final LocalDocumentType sub : current.subTypes)
+        if (seenAll.add(sub))
+          toVisit.add(sub);
+    }
+    return new EagerPropertyScope(rewriteTypes, excludedTypes);
+  }
+
+  private LocalProperty validateRenamePreconditions(final String propertyName, final String newPropertyName) {
+    final LocalProperty property = (LocalProperty) properties.get(propertyName);
+    if (property == null)
+      throw new SchemaException("Cannot rename the property '" + propertyName + "' in type '" + name + "' because it does not exist");
+
+    checkPropertyNameDeclarable(newPropertyName, propertyName);
+
+    if (this instanceof LocalTimeSeriesType tsType && tsType.isDeclaredColumn(propertyName))
+      throw new SchemaException("Cannot rename the property '" + propertyName + "' in type '" + name
+          + "' because it is a declared TIMESERIES column: the storage engine keeps reading and writing it under its "
+          + "declared name. Drop the whole type to change the column");
+
+    if (properties.containsKey(newPropertyName))
+      throw new AlreadyExistsException(AlreadyExistsException.Kind.PROPERTY,
+          "Cannot rename the property '" + propertyName + "' in type '" + name + "' to '" + newPropertyName
+              + "' because a property with that name already exists");
+
+    if (getPolymorphicPropertyNames().contains(newPropertyName))
+      throw new AlreadyExistsException(AlreadyExistsException.Kind.PROPERTY,
+          "Cannot rename the property '" + propertyName + "' in type '" + name + "' to '" + newPropertyName
+              + "' because it is already defined in a super type");
+
+    final Property otherKind = findDeclarationOfAnotherKind(newPropertyName, property.getType(), property.getOfType(), null);
+    if (otherKind != null)
+      throw new AlreadyExistsException(AlreadyExistsException.Kind.PROPERTY,
+          "Cannot rename the property '" + propertyName + "' in type '" + name + "' to '" + newPropertyName + "'" + otherKindReason(
+              otherKind));
+
+    final TypeIndex indexOnProperty = findIndexOnProperty(propertyName);
+    if (indexOnProperty != null)
+      throw new SchemaException("Cannot rename the property '" + propertyName + "' in type '" + name
+          + "' because it is used by index '" + indexOnProperty.getName()
+          + "'. Drop the index first, rename the property, then recreate the index on the new name");
+
+    return property;
+  }
+
+  private static void requireNoActiveTransaction(final Database db, final String operation) {
+    if (db.isTransactionActive())
+      throw new CommandExecutionException("Cannot execute " + operation
+          + " inside an active transaction: commit or roll back the current transaction first");
+  }
+
+  /**
+   * Eagerly renames {@code propertyName} to {@code newPropertyName} in the schema AND rewrites every existing record
+   * of this type (and inheriting subtypes) so stored fields move from {@code propertyName} to {@code newPropertyName}
+   * (issue #7648).
+   * <p>
+   * Uses a four-phase recovery-safe protocol:
+   * <ol>
+   *   <li>Pre-flight: refuses active caller transactions, checks schema/index preconditions, and validates every
+   *       target and excluded subtype against all post-rename constraints before any mutation.</li>
+   *   <li>Copy phase: copies {@code propertyName} to {@code newPropertyName} in bounded batches while leaving
+   *       {@code propertyName} intact; any failure or listener veto leaves the schema untouched so the same
+   *       {@code ALTER PROPERTY ... RENAME} statement can be re-run cleanly.</li>
+   *   <li>Schema swap: atomically renames the property inside {@link #recordFileChanges}; every record already
+   *       carries {@code newPropertyName}, so no record ever violates {@code MANDATORY} or {@code NOTNULL}.</li>
+   *   <li>Cleanup phase: removes the now-schemaless {@code propertyName} field in bounded batches.</li>
+   * </ol>
+   *
+   * @param db the database handle through which data rewrites commit
+   *
+   * @return number of existing records rewritten
+   */
+  public long renamePropertyEager(final Database db, final String propertyName, final String newPropertyName) {
+    return renamePropertyEager(db, propertyName, newPropertyName, DEFAULT_EAGER_REWRITE_BATCH_SIZE);
+  }
+
+  long renamePropertyEager(final Database db, final String propertyName, final String newPropertyName, final int batchSize) {
+    checkForSchemaMutation();
+    final String operation = "ALTER PROPERTY " + name + "." + propertyName + " RENAME " + newPropertyName;
+    requireNoActiveTransaction(db, operation);
+
+    if (propertyName.equals(newPropertyName)) {
+      if (properties.get(propertyName) == null)
+        throw new SchemaException("Cannot rename the property '" + propertyName + "' in type '" + name + "' because it does not exist");
+      return 0L;
+    }
+
+    // Phase 1: pre-flight schema & full record validation (zero mutations).
+    final LocalProperty preflightProperty = validateRenamePreconditions(propertyName, newPropertyName);
+    final EagerPropertyScope scope = collectEagerPropertyScope(propertyName);
+    ExistingRecordsCheck.requireEagerRename(db, this, scope.rewriteTypes(), scope.excludedTypes(), propertyName,
+        preflightProperty.unregisteredCopyWithName(newPropertyName));
+
+    final Set<String> deferReadonlyOnCopy = hasReadonlyDeclaration(scope.rewriteTypes(), newPropertyName, null)
+        ? Set.of(newPropertyName) : Set.of();
+    final Set<String> deferReadonlyOnStrip = hasReadonlyDeclaration(scope.rewriteTypes(), propertyName, preflightProperty)
+        ? Set.of(propertyName) : Set.of();
+
+    // Phase 2: copy old -> new while keeping old intact so any failure leaves schema untouched and re-runnable.
+    final long updated = rewriteRecordsInBatches(db, scope.rewriteTypes(), operation, batchSize, doc -> {
+      if (!doc.has(propertyName))
+        return null;
+      final Object value = doc.get(propertyName);
+      final MutableDocument mutable = doc.modify();
+      mutable.set(newPropertyName, value);
+      return mutable;
+    }, false, deferReadonlyOnCopy);
+
+    // Phase 3: atomic schema swap (re-checked under the schema write lock).
+    recordFileChanges(() -> {
+      final LocalProperty property = validateRenamePreconditions(propertyName, newPropertyName);
+      final LocalProperty copy = property.copyWithName(newPropertyName);
+      properties.remove(propertyName);
+      properties.put(newPropertyName, copy);
+      schema.typesChanged();
+      copy.declared();
+      if (propertiesWithDefaultDefined.get().contains(propertyName)) {
+        setPropertyHasDefault(propertyName, false);
+        setPropertyHasDefault(newPropertyName, true);
+      }
+      return copy;
+    }, () -> SchemaValueSize.of(newPropertyName) - SchemaValueSize.of(propertyName));
+
+    // Phase 4: strip the now-schemaless old field from rewritten records.
+    rewriteRecordsInBatches(db, scope.rewriteTypes(), operation, batchSize, doc -> {
+      if (!doc.has(propertyName))
+        return null;
+      final MutableDocument mutable = doc.modify();
+      mutable.remove(propertyName);
+      return mutable;
+    }, false, deferReadonlyOnStrip);
+
+    return updated;
+  }
+
+  /**
+   * Eagerly removes stored values of {@code propertyName} from existing records of this type (and inheriting
+   * subtypes) before atomically dropping its indexes (when {@code force} is true) and schema definition
+   * (issue #7648).
+   * <p>
+   * Rewriting records before dropping the schema ensures that any failure or listener veto mid-rewrite leaves the
+   * schema property and its indexes intact, so re-running the same {@code DROP PROPERTY ... SYNC [FORCE]} statement
+   * safely finishes the remaining records and then drops the property.
+   */
+  public EagerDropResult dropPropertyEager(final Database db, final String propertyName, final boolean force) {
+    return dropPropertyEager(db, propertyName, force, DEFAULT_EAGER_REWRITE_BATCH_SIZE);
+  }
+
+  EagerDropResult dropPropertyEager(final Database db, final String propertyName, final boolean force, final int batchSize) {
+    checkForSchemaMutation();
+    final String operation = "DROP PROPERTY " + name + "." + propertyName + " SYNC";
+    requireNoActiveTransaction(db, operation);
+
+    if (this instanceof LocalTimeSeriesType tsType && tsType.isDeclaredColumn(propertyName))
+      throw new SchemaException("Cannot drop the property '" + propertyName + "' from type '" + name
+          + "' because it is a declared TIMESERIES column: the storage engine keeps reading and writing it. Drop the "
+          + "whole type to remove the column");
+
+    final List<TypeIndex> indexes = new ArrayList<>(getIndexesByProperties(propertyName));
+    for (final TypeIndex index : getSubTypeIndexesOnProperty(propertyName))
+      if (!indexes.contains(index))
+        indexes.add(index);
+
+    if (!indexes.isEmpty() && !force) {
+      final List<String> indexNames = new ArrayList<>(indexes.size());
+      for (final TypeIndex index : indexes)
+        indexNames.add(index.getName());
+      throw new ObjectInUseException("Property used in indexes (" + String.join(", ", indexNames)
+          + "). Please drop these indexes before removing property or use FORCE parameter.");
+    }
+
+    final TypeIndex remainingIndex = findIndexOnProperty(propertyName, force ? indexes : List.of());
+    if (remainingIndex != null)
+      throw new SchemaException(
+          "Error on dropping property '" + propertyName + "' because used by index '" + remainingIndex.getName() + "'");
+
+    final List<LocalDocumentType> rewriteTypes = collectEagerPropertyRewriteTypes(propertyName);
+    ExistingRecordsCheck.requireEagerDrop(db, this, rewriteTypes, propertyName);
+
+    final Property own = properties.get(propertyName);
+    final boolean deferExistence = own != null && own.isMandatory();
+    final Set<String> deferReadonlyProps = hasReadonlyDeclaration(rewriteTypes, propertyName, null)
+        ? Set.of(propertyName) : Set.of();
+
+    // Rewrite records FIRST so any mid-rewrite failure leaves schema + indexes intact and re-runnable.
+    final long updated = rewriteRecordsInBatches(db, rewriteTypes, operation, batchSize, doc -> {
+      if (!doc.has(propertyName))
+        return null;
+      final MutableDocument mutable = doc.modify();
+      mutable.remove(propertyName);
+      return mutable;
+    }, deferExistence, deferReadonlyProps);
+
+    final List<String> droppedIndexes = dropPropertyAndItsIndexes(propertyName, force);
+    return new EagerDropResult(droppedIndexes, updated);
+  }
+
+  private static boolean hasReadonlyDeclaration(final List<LocalDocumentType> types, final String propertyName,
+      final Property excluded) {
+    for (final LocalDocumentType type : types)
+      for (final Property p : type.getPolymorphicProperties())
+        if (p != excluded && p.isReadonly() && propertyName.equals(p.getName()))
+          return true;
+    return false;
+  }
+
+  private long rewriteRecordsInBatches(final Database db, final List<LocalDocumentType> rewriteTypes, final String operation,
+      final int batchSize, final Function<Document, MutableDocument> mutator, final boolean deferExistence,
+      final Set<String> deferReadonlyProps) {
+    long updated = 0L;
+    db.begin();
+    try {
+      for (final LocalDocumentType targetType : rewriteTypes) {
+        for (final Bucket bucket : targetType.getBuckets(false)) {
+          final Iterator<Record> it = db.iterateBucket(bucket.getName());
+          while (it.hasNext()) {
+            if (!(it.next() instanceof Document doc))
+              continue;
+            final MutableDocument mutable = mutator.apply(doc);
+            if (mutable == null)
+              continue;
+            if (!saveEagerRewrite(mutable, deferExistence, deferReadonlyProps))
+              throw new CommandExecutionException("Cannot complete " + operation + ": record update for "
+                  + mutable.getIdentity() + " was vetoed by a record event listener");
+            updated++;
+            if (updated % batchSize == 0) {
+              db.commit();
+              db.begin();
+            }
+          }
+        }
+      }
+      db.commit();
+    } catch (final RuntimeException e) {
+      if (db.isTransactionActive())
+        db.rollback();
+      throw e;
+    }
+    return updated;
+  }
+
+  private static boolean saveEagerRewrite(final MutableDocument mutable, final boolean deferExistence,
+      final Set<String> deferReadonlyProps) {
+    try (final DocumentValidator.ExistenceDeferral ignoredExistence = deferExistence
+        ? DocumentValidator.deferExistenceChecks(mutable) : null;
+        final DocumentValidator.ReadonlyDeferral ignoredReadonly = !deferReadonlyProps.isEmpty()
+            ? DocumentValidator.deferReadonlyChecks(mutable, deferReadonlyProps) : null) {
+      return mutable.saveReportingVeto();
+    }
   }
 
   /**

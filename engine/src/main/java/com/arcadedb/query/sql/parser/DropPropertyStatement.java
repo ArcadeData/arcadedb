@@ -31,6 +31,7 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.security.SecurityDatabaseUser;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -40,16 +41,18 @@ public class DropPropertyStatement extends DDLStatement {
   public Identifier propertyName;
   public boolean    ifExists = false;
   public boolean    force    = false;
+  public boolean    sync     = false;
 
   public DropPropertyStatement() {
   }
 
   /**
-   * Batchable into a DDL script's bulk schema scope (issue #6990). Dropping a property rewrites the type's definition; the values left in existing records are simply no longer described.
+   * Batchable into a DDL script's bulk schema scope (issue #6990) when metadata-only. Eager {@code SYNC} rewrites
+   * existing data records (issue #7648) and opts out.
    */
   @Override
   public boolean isBulkSchemaScopeSafe(final DatabaseInternal database) {
-    return true;
+    return !sync;
   }
 
   @Override
@@ -83,7 +86,19 @@ public class DropPropertyStatement extends DDLStatement {
     // drops are ONE schema change of the type (issue #12034): a refusal of the property found after FORCE had dropped its indexes left
     // the property in place and its UNIQUE index gone. Without FORCE an index on the property refuses with an ObjectInUseException
     final LocalDocumentType type = database.getSchema().getEmbedded().getType(sourceClass.getName());
-    for (final String indexName : type.dropPropertyAndItsIndexes(propertyName.getStringValue(), force)) {
+    final String propName = propertyName.getStringValue();
+    final List<String> droppedIndexes;
+    final Long recordsUpdated;
+    if (sync) {
+      final LocalDocumentType.EagerDropResult dropResult = type.dropPropertyEager(database, propName, force);
+      droppedIndexes = dropResult.droppedIndexes();
+      recordsUpdated = dropResult.recordsUpdated();
+    } else {
+      droppedIndexes = type.dropPropertyAndItsIndexes(propName, force);
+      recordsUpdated = null;
+    }
+
+    for (final String indexName : droppedIndexes) {
       final ResultInternal result = new ResultInternal(database);
       result.setProperty("operation", "cascade drop index");
       result.setProperty("indexName", indexName);
@@ -93,8 +108,10 @@ public class DropPropertyStatement extends DDLStatement {
     final ResultInternal result = new ResultInternal(context.getDatabase());
     result.setProperty("operation", "drop property");
     result.setProperty("typeName", typeName.getStringValue());
-    result.setProperty("propertyName", propertyName.getStringValue());
+    result.setProperty("propertyName", propName);
     result.setProperty("dropped", true);
+    if (recordsUpdated != null)
+      result.setProperty("recordsUpdated", recordsUpdated);
     rs.add(result);
     return rs;
   }
@@ -108,6 +125,9 @@ public class DropPropertyStatement extends DDLStatement {
     if (ifExists) {
       builder.append(" IF EXISTS");
     }
+    if (sync) {
+      builder.append(" SYNC");
+    }
     if (force) {
       builder.append(" FORCE");
     }
@@ -119,6 +139,7 @@ public class DropPropertyStatement extends DDLStatement {
     result.typeName = typeName == null ? null : typeName.copy();
     result.propertyName = propertyName == null ? null : propertyName.copy();
     result.force = force;
+    result.sync = sync;
     result.ifExists = ifExists;
     return result;
   }
@@ -134,6 +155,8 @@ public class DropPropertyStatement extends DDLStatement {
 
     if (force != that.force)
       return false;
+    if (sync != that.sync)
+      return false;
     if (ifExists != that.ifExists) {
       return false;
     }
@@ -147,6 +170,7 @@ public class DropPropertyStatement extends DDLStatement {
     int result = typeName != null ? typeName.hashCode() : 0;
     result = 31 * result + (propertyName != null ? propertyName.hashCode() : 0);
     result = 31 * result + (force ? 1 : 0);
+    result = 31 * result + (sync ? 1 : 0);
     return result;
   }
 }

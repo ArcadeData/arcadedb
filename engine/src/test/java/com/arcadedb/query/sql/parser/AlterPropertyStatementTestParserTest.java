@@ -20,11 +20,19 @@ package com.arcadedb.query.sql.parser;
 
 import org.junit.jupiter.api.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
 class AlterPropertyStatementTestParserTest extends AbstractParserTest {
 
   @Test
   void plain() {
     checkRightSyntax("ALTER PROPERTY Foo.foo NAME Bar");
     checkRightSyntax("alter property Foo.foo NAME Bar");
+    checkRightSyntax("ALTER PROPERTY Foo.foo RENAME Bar");
+    checkRightSyntax("alter property Foo.foo rename `bar baz`");
+
+    final AlterPropertyStatement stmt = (AlterPropertyStatement) checkRightSyntax("ALTER PROPERTY Foo.foo RENAME Bar");
+    assertThat(stmt.toString()).isEqualTo("ALTER PROPERTY Foo.foo rename Bar");
+    assertThat(stmt.copy()).isEqualTo(stmt);
   }
 }
