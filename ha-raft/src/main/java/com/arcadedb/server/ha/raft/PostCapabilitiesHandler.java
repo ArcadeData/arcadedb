@@ -120,6 +120,16 @@ public class PostCapabilitiesHandler extends AbstractServerHttpHandler {
     this.plugin = plugin;
   }
 
+  /**
+   * The nodes learn here whether every peer applies the rule that takes a derived token out of force, so this handler
+   * goes on answering a peer that sends one: otherwise the first node to apply it would keep the others from ever
+   * learning that they may. {@link #execute} takes nothing from such a request and answers less.
+   */
+  @Override
+  protected boolean answersClusterTokenNotInForce() {
+    return true;
+  }
+
   @Override
   public ExecutionResponse execute(final HttpServerExchange exchange, final ServerSecurityUser user,
       final JSONObject payload) {
@@ -134,7 +144,9 @@ public class PostCapabilitiesHandler extends AbstractServerHttpHandler {
     // root user could plant through Basic auth would be a way to send the token somewhere. A peer holds it already, and
     // the header was validated before this method runs (an invalid one is refused with 401)
     final HeaderMap headers = exchange.getRequestHeaders();
-    if (headers.contains(PeerRequest.CLUSTER_TOKEN_HEADER) && headers.contains(CALLER_PEER_ID_HEADER))
+    final boolean fromPeer = headers.contains(PeerRequest.CLUSTER_TOKEN_HEADER);
+    final boolean tokenInForce = !fromPeer || raftHAServer.isClusterTokenInForce();
+    if (fromPeer && tokenInForce && headers.contains(CALLER_PEER_ID_HEADER))
       try {
         final String port = headers.getFirst(CALLER_HTTP_PORT_HEADER);
         raftHAServer.offerCallerHttpAddress(headers.getFirst(CALLER_PEER_ID_HEADER), headers.getFirst(CALLER_HTTP_ADDRESS_HEADER),
@@ -148,8 +160,8 @@ public class PostCapabilitiesHandler extends AbstractServerHttpHandler {
     return new ExecutionResponse(200,
         advertisement(raftHAServer.getLocalPeerId().toString(), raftHAServer.getAdvertisedCapabilities(),
             stateMachine != null && stateMachine.hasLeaderServiceGap(),
-            stateMachine != null ? stateMachine.getQuarantinedDatabaseNames() : Set.of(),
-            raftHAServer.getRelayablePeerHttpAddresses(), raftHAServer.getLastAppliedIndex(),
+            stateMachine != null && tokenInForce ? stateMachine.getQuarantinedDatabaseNames() : Set.of(),
+            tokenInForce ? raftHAServer.getRelayablePeerHttpAddresses() : Map.of(), raftHAServer.getLastAppliedIndex(),
             raftHAServer.getApplyBacklogBudgetBytes()).toString());
   }
 

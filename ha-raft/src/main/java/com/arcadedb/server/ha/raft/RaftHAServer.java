@@ -626,6 +626,26 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     return tokenProvider != null ? tokenProvider.getClusterToken() : null;
   }
 
+  /** Whether this node accepts its own cluster token from a peer, see {@link ClusterTokenProvider#isTokenInForce()}. */
+  public boolean isClusterTokenInForce() {
+    final ClusterTokenProvider p = tokenProvider;
+    return p == null || p.isTokenInForce();
+  }
+
+  /**
+   * Tells the token provider what the last capability round learnt about {@link PeerCapabilities#DERIVED_TOKEN_CHECK}, and
+   * has it report a derived token that no longer matches the root user. Called after every scheduled round, in every role.
+   */
+  void reviewClusterToken() {
+    final ClusterTokenProvider p = tokenProvider;
+    if (p == null)
+      return;
+    final List<String> peerIds = otherConfiguredPeerIds();
+    final boolean here = advertisedCapabilities.contains(PeerCapabilities.DERIVED_TOKEN_CHECK);
+    p.review(here && peerCapabilities.peersMissingFramedSection(peerIds, PeerCapabilities.DERIVED_TOKEN_CHECK).isEmpty(),
+        !here || peerCapabilities.anyPeerKnownWithout(peerIds, PeerCapabilities.DERIVED_TOKEN_CHECK));
+  }
+
   /**
    * Returns the HTTP address for a peer. When the peer's HTTP port was not declared in the server
    * list, the address is derived as a best effort from the peer's Raft host plus this node's HTTP
@@ -1110,7 +1130,8 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
       RaftStorageFiles.discardNonPersistentRaftStorage(storageDir);
     RaftServerConfigKeys.setStorageDir(properties, Collections.singletonList(storageDir));
 
-    this.tokenProvider = new ClusterTokenProvider(configuration);
+    this.tokenProvider = new ClusterTokenProvider(configuration, arcadeServer::getSecurity,
+        persistStorage ? RaftStorageFiles.derivedTokenCheckFile(storageDir) : null);
     this.tokenProvider.initClusterToken();
     // A token derived from the root password, inline or from a file, is held to the one this node last ran with (issues
     // #10601, #10924): a password rotated in place would otherwise move this node to a token its peers do not hold,

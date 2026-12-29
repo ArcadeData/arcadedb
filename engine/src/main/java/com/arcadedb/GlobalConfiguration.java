@@ -3024,6 +3024,8 @@ public enum GlobalConfiguration {
       arcadedb.ha.clusterName and the root password (arcadedb.server.rootPassword, or the content of the file at \
       arcadedb.server.rootPasswordPath); the derived token is never stored, so changing either input changes the token \
       at the next start of each node, and nodes holding different tokens refuse each other's requests. \
+      A derived token is accepted only while the configured root password is the root user's current one: after the \
+      root user's password is changed, set an explicit token on every node and restart them all. \
       SECURITY: set an explicit high-entropy value in production. The derivation uses a fixed public salt, so a weak \
       root password plus a reachable replication HTTP port could let an attacker forge the token and impersonate the \
       root user via forwarded-user authentication. The replication HTTP port must never be exposed to untrusted networks.""",

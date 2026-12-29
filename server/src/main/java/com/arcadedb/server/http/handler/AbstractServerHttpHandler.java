@@ -2732,8 +2732,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * with the string issue #9554 was filed about, so existing log searches still match.
    */
   static final String INVALID_CLUSTER_TOKEN_MESSAGE =
-      "Invalid cluster token: the caller's cluster token does not match this node's. See this node's log for where its "
-          + "token comes from";
+      "Invalid cluster token: the caller's cluster token does not match this node's, or is not in force. See this node's "
+          + "log for where its token comes from";
 
   /**
    * Whether {@code providedToken} is the shared secret this cluster's members authenticate to each other
@@ -2746,7 +2746,16 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   private boolean isValidClusterToken(final String providedToken) {
     final String clusterToken = HAServerPlugin.effectiveClusterToken(httpServer.getServer());
-    return clusterToken != null && !clusterToken.isBlank() && constantTimeEquals(clusterToken, providedToken);
+    return clusterToken != null && !clusterToken.isBlank() && constantTimeEquals(clusterToken, providedToken)
+        && (answersClusterTokenNotInForce() || HAServerPlugin.isClusterTokenInForce(httpServer.getServer()));
+  }
+
+  /**
+   * Whether this handler answers a peer whose cluster token matches this node's and is not in force (see
+   * {@link HAServerPlugin#isClusterTokenInForce()}). False for every handler but the one the nodes negotiate with.
+   */
+  protected boolean answersClusterTokenNotInForce() {
+    return false;
   }
 
   /**

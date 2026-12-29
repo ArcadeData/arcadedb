@@ -190,6 +190,16 @@ public final class PeerCapabilities {
   public static final String SECURITY_BACKUP_PERMISSION = "security-backup-permission";
 
   /**
+   * This node accepts a cluster token derived from the configured root password only while that password is the root
+   * user's.
+   * <p>
+   * Not an entry and not a section: it is a rule every node has to apply together, because a node that applies it refuses
+   * the requests of one that still sends such a token. So no node applies it before every peer has advertised this token;
+   * until then the derived token is accepted as before. See {@link ClusterTokenProvider#isTokenInForce()}.
+   */
+  public static final String DERIVED_TOKEN_CHECK = "derived-token-check";
+
+  /**
    * Everything this build can decode. Immutable, and deliberately a whitelist written out by hand rather than
    * derived from anything: a capability is a promise about the wire format, and the only thing that can make it
    * true is a human having checked that the decoder is present.
@@ -197,7 +207,7 @@ public final class PeerCapabilities {
   public static final Set<String> LOCAL = Set.of(SCHEMA_DELTA, SECURITY_PRECONDITION, SECURITY_GROUPS_ENTRY,
       SECURITY_API_TOKENS_ENTRY, TX_PREPARED_AT_INDEX, SCHEMA_FILE_RENAMES, DATABASE_CONFIGURATION_ENTRY,
       TX_FULLTEXT_CORPUS_DELTAS, FIXED_WIDTH_FLOAT_ARRAYS, RESTORE_FENCE, TS_DOWNSAMPLED_GRANULARITY,
-      SECURITY_BACKUP_PERMISSION, DATABASE_LINKS);
+      SECURITY_BACKUP_PERMISSION, DATABASE_LINKS, DERIVED_TOKEN_CHECK);
 
   private PeerCapabilities() {
     // utility class

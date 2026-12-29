@@ -82,6 +82,8 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
   // the node in between must get the retryable "not the leader" answer, not 401 "Invalid cluster token". The token
   // never changes for the life of the process, so the kept value cannot go stale.
   private volatile String               stoppedClusterToken;
+  // Whether that token was in force when the Raft server stopped
+  private volatile boolean              stoppedClusterTokenInForce = true;
 
   // The threads inside awaitLeaderCommitApplied right now (issue #11739): what a test reads to know a forwarded command is
   // waiting for this node to apply it, instead of looking for the method on the stacks of every thread of the JVM
@@ -258,8 +260,10 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
   public void stopService() {
     if (raftHAServer != null) {
       final String clusterToken = raftHAServer.getClusterToken();
-      if (clusterToken != null)
+      if (clusterToken != null) {
+        stoppedClusterTokenInForce = raftHAServer.isClusterTokenInForce();
         stoppedClusterToken = clusterToken;
+      }
       // Never issue leaveCluster() on shutdown: the K8s auto-leave (formerly in RaftHAServer.stop())
       // silently shrank the committed Raft membership on every pod recreation and the node was never
       // re-added (issue #5275); a duplicate leave here also caused redundant reconfig work and a
@@ -1230,6 +1234,12 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
   public String getClusterToken() {
     final RaftHAServer s = raftHAServer;
     return s != null ? s.getClusterToken() : stoppedClusterToken;
+  }
+
+  @Override
+  public boolean isClusterTokenInForce() {
+    final RaftHAServer s = raftHAServer;
+    return s != null ? s.isClusterTokenInForce() : stoppedClusterTokenInForce;
   }
 
   @Override

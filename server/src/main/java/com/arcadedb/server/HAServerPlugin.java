@@ -482,6 +482,23 @@ public interface HAServerPlugin extends ServerPlugin {
   }
 
   /**
+   * Whether this node accepts its own cluster token from a peer. False only for a token derived from the configured root
+   * password while that password is not the root user's, once every peer of the cluster applies the same rule. An
+   * explicit token is always in force.
+   */
+  default boolean isClusterTokenInForce() {
+    return true;
+  }
+
+  /** {@link #isClusterTokenInForce()} of {@code server}'s HA plugin, looked up as {@link #effectiveClusterToken} does. */
+  static boolean isClusterTokenInForce(final ArcadeDBServer server) {
+    HAServerPlugin ha = server.getHA();
+    if (ha == null)
+      ha = registeredHAPlugin(server);
+    return ha == null || ha.isClusterTokenInForce();
+  }
+
+  /**
    * Called when a request carrying a cluster token that does not match this node's is refused, so the HA implementation
    * can log, rate-limited, where this node's token came from and why the two may differ (issue #10601). {@code caller}
    * is the remote address, for the log line only. The default does nothing.
