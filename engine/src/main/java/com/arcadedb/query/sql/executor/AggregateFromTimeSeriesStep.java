@@ -41,6 +41,7 @@ import java.io.IOException;
 import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
@@ -282,6 +283,9 @@ public class AggregateFromTimeSeriesStep extends AbstractExecutionStep {
 
   private void releaseBounds() {
     if (bounds != null) {
+      // The rows go with their charge: a result set that is over can be kept by its caller
+      if (resultIterator != null)
+        resultIterator = Collections.emptyIterator();
       bounds.close();
       bounds = null;
     }

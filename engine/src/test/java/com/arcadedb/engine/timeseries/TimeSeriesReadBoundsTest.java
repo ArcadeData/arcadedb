@@ -40,6 +40,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -109,6 +110,48 @@ class TimeSeriesReadBoundsTest extends TestHelper {
         assertThat(QueryHeapBudget.getReservedBytes()).isZero();
         GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(budgetMb);
       }
+    }
+  }
+
+  @Test
+  void theDistinctValuesOfATagStayChargedUntilTheReadIsClosed() throws Exception {
+    for (final int shards : new int[] { 1, 3 }) {
+      final TimeSeriesEngine engine = createType("Distinct" + shards, shards, ROWS);
+      for (final boolean compacted : new boolean[] { false, true }) {
+        if (compacted)
+          engine.compactAll();
+        final Set<String> values = new HashSet<>();
+        try (final TimeSeriesQueryBounds bounds = bounds(Long.MAX_VALUE)) {
+          engine.collectDistinctTagValues("host", 0, Long.MAX_VALUE, values, null, bounds);
+          assertThat(values).hasSize(ROWS);
+          assertThat(QueryHeapBudget.getReservedBytes()).as("%d shard(s), compacted %s", shards, compacted).isGreaterThan(ROWS * 48L);
+        }
+        assertThat(QueryHeapBudget.getReservedBytes()).isZero();
+      }
+
+      // Compacted, the values come from the directory of the blocks and no row is read: they are all there is to charge
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1L);
+      try (final TimeSeriesQueryBounds bounds = bounds(Long.MAX_VALUE)) {
+        assertThatThrownBy(() -> engine.collectDistinctTagValues("host", 0, Long.MAX_VALUE, new HashSet<>(), null, bounds))
+            .isInstanceOf(HeapLimitExceededException.class);
+      }
+      assertThat(QueryHeapBudget.getReservedBytes()).isZero();
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(budgetMb);
+    }
+  }
+
+  @Test
+  void aRowHeldInPlaceOfAnotherIsChargedForItsOwnSize() {
+    final Object[] small = { 1L, "h" };
+    final Object[] large = { 0L, "h".repeat(2 * 1024 * 1024) };
+    try (final TimeSeriesQueryBounds bounds = bounds(Long.MAX_VALUE)) {
+      final TimeSeriesReadBounds.Account held = bounds.open();
+      held.add(small);
+      assertThat(QueryHeapBudget.getReservedBytes()).isZero();
+      held.replace(small, large);
+      assertThat(QueryHeapBudget.getReservedBytes()).isGreaterThan(1024 * 1024);
+      held.replace(large, small);
+      assertThat(QueryHeapBudget.getReservedBytes()).isZero();
     }
   }
 
@@ -194,6 +237,10 @@ class TimeSeriesReadBoundsTest extends TestHelper {
   }
 
   private TimeSeriesEngine createType(final String name, final int shards) {
+    return createType(name, shards, 4);
+  }
+
+  private TimeSeriesEngine createType(final String name, final int shards, final int hostCount) {
     database.command("sql", "CREATE TIMESERIES TYPE " + name + " TIMESTAMP ts TAGS (host STRING) FIELDS (value DOUBLE) SHARDS " + shards);
     final TimeSeriesEngine engine = ((LocalTimeSeriesType) database.getSchema().getType(name)).getEngine();
     final long[] timestamps = new long[ROWS];
@@ -201,7 +248,7 @@ class TimeSeriesReadBoundsTest extends TestHelper {
     final Object[] values = new Object[ROWS];
     for (int i = 0; i < ROWS; i++) {
       timestamps[i] = i * 1_000L;
-      hosts[i] = "h" + i % 4;
+      hosts[i] = "h" + i % hostCount;
       values[i] = (double) i;
     }
     database.transaction(() -> {

@@ -122,9 +122,7 @@ class TimeSeriesReadHeapBudgetTest extends TestHelper {
     engine(1).compactAll();
     GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(budgetMb);
 
-    try (final ResultSet rs = database.query("sql", "SELECT count(*) AS c FROM perSecond")) {
-      assertThat(rs.next().<Long>getProperty("c")).isEqualTo(ROWS);
-    }
+    assertThat(count("SELECT FROM perSecond")).isEqualTo(ROWS);
     assertThat(count("SELECT FROM S1")).isEqualTo(ROWS);
   }
 

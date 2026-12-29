@@ -35,6 +35,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 
@@ -320,6 +321,9 @@ public class FetchFromTimeSeriesStep extends AbstractExecutionStep implements Ro
 
   private void releaseBounds() {
     if (bounds != null) {
+      // The rows go with their charge: a result set that is over can be kept by its caller
+      if (resultIterator != null)
+        resultIterator = Collections.emptyIterator();
       bounds.close();
       bounds = null;
     }

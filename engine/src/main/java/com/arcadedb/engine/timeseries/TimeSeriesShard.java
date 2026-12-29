@@ -1141,21 +1141,22 @@ public class TimeSeriesShard implements AutoCloseable {
    * @param metrics optional counters, may be {@code null}. Mutable rows are counted in {@code materializedRows},
    *                exactly as {@link #forEachRow} counts them
    * @param bounds  what the read is held to, may be {@code null}; the rows of the mutable bucket are charged while they are read
+   * @param kept    where the values added to {@code out} are charged, {@code null} when there are no bounds
    */
   void collectDistinctTagValues(final int schemaColumnIndex, final int nonTsColumnIndex, final long fromTs,
-      final long toTs, final Set<String> out, final AggregationMetrics metrics, final TimeSeriesReadBounds bounds)
-      throws IOException {
+      final long toTs, final Set<String> out, final AggregationMetrics metrics, final TimeSeriesReadBounds bounds,
+      final TimeSeriesReadBounds.Account kept) throws IOException {
     final TimeSeriesReadBounds.Account account = bounds != null ? bounds.openScoped() : null;
     compactionLock.readLock().lock();
     try {
-      sealedStore.collectDistinctTagValues(schemaColumnIndex, nonTsColumnIndex, fromTs, toTs, out, metrics, account);
+      sealedStore.collectDistinctTagValues(schemaColumnIndex, nonTsColumnIndex, fromTs, toTs, out, metrics, account, kept);
 
       final int[] projection = { nonTsColumnIndex };
       for (final Object[] row : mutableBucket.scanRange(fromTs, toTs, projection, null, null, account)) {
         // row is { timestamp, the one projected column }: the layout TimeSeriesBucket.readRow() builds for any
         // projection, and the reason the value is read from slot 1 rather than from the column's schema index.
         if (row.length > 1 && row[1] != null)
-          out.add(row[1].toString());
+          addDistinct(row[1].toString(), out, kept);
         if (metrics != null)
           metrics.addMaterializedRows(1);
       }
@@ -1164,6 +1165,12 @@ public class TimeSeriesShard implements AutoCloseable {
       if (account != null)
         account.release();
     }
+  }
+
+  /** Adds {@code value} to {@code out} and, when it was not there yet, charges it to {@code kept}, which may be {@code null}. */
+  static void addDistinct(final String value, final Set<String> out, final TimeSeriesReadBounds.Account kept) {
+    if (out.add(value) && kept != null)
+      kept.hold(value);
   }
 
   /**

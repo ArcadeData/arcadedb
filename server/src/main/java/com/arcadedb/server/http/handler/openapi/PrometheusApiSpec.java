@@ -123,6 +123,8 @@ public class PrometheusApiSpec implements OpenApiContributor {
 
     final ApiResponse success = new ApiResponse();
     success.setDescription("Snappy-compressed protobuf ReadResponse");
+    success.addHeaderObject("X-ArcadeDB-Truncated", SpecBuilders.stringHeader(
+        "Sent with the value true when the resultSetLimit of the user's groups cut the response"));
     final MediaType mediaType = new MediaType();
     mediaType.setSchema(new Schema<>().type("string").format("binary"));
     success.setContent(new Content().addMediaType(PROTOBUF, mediaType));
