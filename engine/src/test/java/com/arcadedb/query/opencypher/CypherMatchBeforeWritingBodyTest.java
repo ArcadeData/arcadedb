@@ -41,7 +41,7 @@ import java.util.stream.Stream;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A MATCH before a CALL { } or a FOREACH that writes, one next to a user-defined function, and a statement with several MERGE are
+ * A MATCH before a CALL { } or a FOREACH that writes, one before a user-defined function, and a statement with several MERGE are
  * planned by the optimizer (#15593): they answer and leave the graph as the steps do. The rows come from 1, 100, 101 and 250 input
  * rows, as the steps hand them on in batches of 100.
  */
@@ -200,37 +200,46 @@ class CypherMatchBeforeWritingBodyTest extends TestHelper {
     }
   }
 
-  /** A function may write: it has run for every row before the next MATCH reads. */
+  /** A run before the function is planned, and the function runs once for each row. */
   @ParameterizedTest
-  @CsvSource(delimiter = '|', value = {
-      "UNWIND range(1, $last) AS k MATCH (a:A {id: k}) WITH a, my.hide(a.id + 1) AS z MATCH (b:A) WHERE b.x = a.id RETURN count(*) AS c | 1",
-      "UNWIND range(1, $last) AS k MATCH (a:A {id: k}) WITH a, my.hide(a.id) AS z MATCH (b:A {code: a.id}) RETURN count(*) AS c | 0",
-      "UNWIND range(1, $last) AS k WITH k, my.addb(-1) AS z MATCH (b:B {id: -1}) RETURN count(*) AS c | 62500",
-      "UNWIND range(1, $last) AS k MATCH (a:A {id: k}) SET a.y = my.addb(-1) WITH a MATCH (b:B {id: -1}) RETURN count(*) AS c | 62500",
-      "UNWIND range(1, $last) AS k CALL (k) { RETURN my.addb(-1) AS z } MATCH (b:B {id: -1}) RETURN count(*) AS c | 62500",
-      "UNWIND range(1, $last) AS k WITH k, my.addb(-1) AS z OPTIONAL MATCH (b:B {id: -1}) RETURN count(b) AS c | 62500",
-      "UNWIND range(1, $last) AS k WITH k, my.addb(-1) AS z WITH k MATCH (a:A {id: k}) MATCH (b:B {id: -1}) RETURN count(*) AS c | 62500" })
-  void aRunAfterAFunctionThatWrites(final String query, final int count) {
+  @ValueSource(strings = { "UNWIND range(1, $last) AS k MATCH (a:A {id: k}) SET a.y = my.addb(-1)",
+      "MATCH (a:A) WHERE a.id <= $last WITH a, my.addb(-1) AS z SET a.y = 1",
+      "UNWIND range(1, $last) AS k MATCH (a:A {id: k}) CALL (a) { SET a.y = my.addb(-1) }",
+      "MATCH (a:A) WHERE a.id <= $last FOREACH (z IN [1] | SET a.y = my.addb(-1))" })
+  void aRunBeforeAFunction(final String query) {
     assertPlanned(query);
-    assertThat(count(query)).as(query).isEqualTo(count);
-    createView(database);
-    assertThat(count(query)).as("over a view: %s", query).isEqualTo(count);
+    assertThat(added(query)).as(query).isEqualTo(250);
+  }
+
+  /**
+   * A run that calls a function, or comes after one, keeps the steps: a plan would call it once for all the rows, or read what the
+   * next row reads before the function ran for it.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = { "UNWIND range(1, $last) AS k MATCH (a:A {id: k}) WHERE my.addb(-1) IS NOT NULL SET a.y = 1",
+      "MATCH (a:A) WHERE a.id <= $last AND my.addb(-1) IS NOT NULL FOREACH (z IN [1] | SET a.y = 1)",
+      "MATCH (a:A) WHERE a.id <= $last AND my.addb(-1) IS NOT NULL MERGE (c:C {id: 1}) MERGE (a)-[:S]->(c)",
+      "MATCH (a:A) WHERE a.id <= $last AND my.addb(-1) IS NOT NULL CALL (a) { SET a.y = 1 }",
+      "UNWIND range(1, $last) AS k WITH k, my.addb(-1) AS z MATCH (a:A {id: k}) SET a.y = 1",
+      "UNWIND range(1, $last) AS k CALL (k) { RETURN my.addb(-1) AS z } MATCH (a:A {id: k}) SET a.y = 1" })
+  void aRunWithOrAfterAFunction(final String query) {
+    assertThat(plan(query)).as(query).doesNotContain("OPTIMIZED").doesNotContain("EAGER");
+    assertThat(added(query)).as(query).isEqualTo(250);
   }
 
   /** A value the function changed is not read from a view made before. */
   @Test
   void aRunAfterAFunctionReadsNoView() {
     createView(database);
-    assertThat(count("UNWIND range(1, 250) AS k WITH my.hide(k) AS z, k MATCH (a:A {id: k})-[:R]->(b)<-[:R]-(c:A) "
-        + "RETURN count(CASE WHEN c.x > 0 THEN 1 END) AS c")).isZero();
+    assertThat(count("UNWIND range(1, 250) AS k WITH my.hide(k) AS z, k MATCH (a:A {id: k}) WHERE a.x > 0 RETURN count(*) AS c")).isZero();
   }
 
-  /** One barrier in front of the run a function comes before, none without a MATCH after it, and none in a bulk load. */
+  /** A bulk load streams: nothing holds its rows back, a function in it neither. */
   @Test
-  void theBarriers() {
-    assertThat(plan("UNWIND [1] AS k WITH k, my.addb(k) AS z MATCH (a:A {id: k}) WITH a MATCH (a)-[:R]->(b) RETURN b")
-        .split("\\+ EAGER", -1)).hasSize(2);
+  void aBulkLoadStreams() {
     assertThat(plan("UNWIND [1] AS k MATCH (a:A {id: k}) SET a.y = my.addb(k)")).contains("OPTIMIZED").doesNotContain("EAGER");
+    assertThat(plan("UNWIND [1] AS k WITH my.addb(k) AS k MATCH (a:A {id: k}) CALL (a) { SET a.y = 1 } IN TRANSACTIONS"))
+        .doesNotContain("EAGER");
     assertThat(plan("UNWIND [1] AS k MATCH (a:A {id: k}) CALL (a) { CREATE (a)-[:S]->(:C) } IN TRANSACTIONS")).contains("OPTIMIZED")
         .doesNotContain("EAGER");
     assertThat(plan("UNWIND [1] AS k MATCH (a:A {id: k}) FOREACH (z IN [1] | CREATE (a)-[:S]->(:C))")).contains("OPTIMIZED")
@@ -248,6 +257,21 @@ class CypherMatchBeforeWritingBodyTest extends TestHelper {
     assertPlanned(query);
     final Outcome outcome = BothPaths.compareWrites(graph, query, Map.of("last", last));
     assertThat(outcome.verdict()).as("%s, %d: %s", query, last, outcome.detail()).isEqualTo(Verdict.AGREE);
+  }
+
+  /** How many nodes {@code my.addb(-1)} created: one per call. */
+  private int added(final String query) {
+    database.begin();
+    try {
+      try (final ResultSet rows = database.command("opencypher", query, Map.of("last", 250))) {
+        rows.stream().count();
+      }
+      try (final ResultSet rows = database.query("sql", "SELECT count(*) AS c FROM B WHERE id = -1")) {
+        return rows.next().<Number>getProperty("c").intValue();
+      }
+    } finally {
+      database.rollback();
+    }
   }
 
   private int count(final String query) {

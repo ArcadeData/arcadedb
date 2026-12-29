@@ -241,12 +241,11 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
 
    Still on the steps: a run after a `CALL { } IN TRANSACTIONS` that writes (`MATCH_AFTER_COMMITTED_BATCHES`), as each batch commits before the run reads for its rows.
 
-   **Done in step 5c:** a run before a `CALL { }` or a `FOREACH` that writes, or in a statement that calls a user-defined function, is planned by the optimizer, and so are the runs of a statement with several `MERGE`, or a `MERGE` and a `DELETE`. `WRITES_IN_A_BODY` is gone, and `SEVERAL_MERGES_OR_MERGE_WITH_DELETE` is now only the reason a whole statement is planned by its runs. The step builder already weighed what a body writes against what is read before it, so a planned run gets the barriers its steps had. What it needed besides:
-   - a clause that calls a user-defined function counts as a write of anything for a run after it: a barrier stands before that run, and the run reads no Graph Analytical View. Nothing changes for a statement with no `MATCH` after the call.
+   **Done in step 5c:** a run before a `CALL { }` or a `FOREACH` that writes, or before a clause that calls a user-defined function, is planned by the optimizer, and so are the runs of a statement with several `MERGE`, or a `MERGE` and a `DELETE`. `WRITES_IN_A_BODY` is gone, and `SEVERAL_MERGES_OR_MERGE_WITH_DELETE` is now only the reason a whole statement is planned by its runs. The step builder already weighed what a body writes against what is read before it, so a planned run gets the barriers its steps had.
 
-   One answer changed: a run after a function that writes could read a value from before the function ran for a later row, on the steps too.
+   A run that calls a user-defined function, or comes after a clause that does, keeps the steps (`FUNCTION_THAT_MAY_WRITE`). A plan calls a function that reads no variable of the row once for all the rows, and may read for later rows before the function ran for them. A barrier in front of the run makes that right, but it holds every input row, so a bulk load that cleans its key with a function (`WITH my.clean(row.id) AS k MATCH (:A {id: k})`) failed past the 1,048,576 rows a barrier may hold. Planning these runs needs to know what a function does, which its definition does not say for JavaScript and Java.
 
-   This ends item 7. Still on the steps from it: a run after a `CALL { } IN TRANSACTIONS` that writes (`MATCH_AFTER_COMMITTED_BATCHES`).
+   This ends item 7. Still on the steps from it: a run after a `CALL { } IN TRANSACTIONS` that writes (`MATCH_AFTER_COMMITTED_BATCHES`), and one with or after a user-defined function (`FUNCTION_THAT_MAY_WRITE`).
 8. Inline node `WHERE` and dynamic labels (line 315).
 9. Quantified path patterns (line 303). Deletes `QuantifiedPathStep`.
 10. `shortestPath`/`allShortestPaths` (line 279). Deletes `ShortestPathStep`.

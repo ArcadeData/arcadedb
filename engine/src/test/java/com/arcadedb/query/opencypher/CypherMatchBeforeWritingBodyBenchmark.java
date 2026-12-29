@@ -35,8 +35,8 @@ import java.util.logging.Level;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Times MATCH clauses before a body that writes and before several MERGE (#15593), with and without a graph analytical view, to compare a build before a change with one
- * after it. Every run is rolled back. It asserts nothing on time.
+ * Times MATCH clauses before a body that writes and before several MERGE (#15593), with and without a graph analytical view, to compare
+ * a build before a change with one after it. Every run is rolled back. It asserts nothing on time.
  * <p>
  * Run it with {@code mvn -o test -pl engine -am -Dtest=CypherMatchBeforeWritingBodyBenchmark -Dgroups=benchmark -DexcludedGroups=
  * -Dsurefire.failIfNoSpecifiedTests=false}: the poms exclude the {@code benchmark} tag unless the property is cleared.
