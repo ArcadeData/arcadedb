@@ -1,0 +1,219 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.server.http.handler;
+
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.BaseGraphServerTest;
+import com.arcadedb.server.LeaderForwardContext;
+import com.arcadedb.server.http.handler.ReplicaForwardedPrincipalHttpTest.ReplicaStub;
+import com.arcadedb.server.security.ServerSecurityException;
+import com.arcadedb.server.security.ServerSecurityUser;
+import com.sun.net.httpserver.HttpServer;
+import io.undertow.server.HttpServerExchange;
+import io.undertow.util.Methods;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.Collections;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Issue #15716: what the security export and import do before they run: the check of the transport, which a client on 127.0.0.1
+ * cannot fail, and the forward to the leader, here a stub that records what it gets.
+ */
+class SecurityDocumentHandlersTest extends BaseGraphServerTest {
+  private static final String EXPORT = "/api/v1/server/security/export";
+  private static final String IMPORT = "/api/v1/server/security/import";
+
+  private final List<String> relayed      = Collections.synchronizedList(new ArrayList<>());
+  private volatile int       leaderStatus = 200;
+  private volatile String    leaderAnswer = "{}";
+  private HttpServer         leader;
+
+  @Override
+  protected int getServerCount() {
+    return 1;
+  }
+
+  @BeforeEach
+  void becomeAReplica() throws IOException {
+    leader = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 4);
+    leader.createContext("/", exchange -> {
+      relayed.add(exchange.getRequestMethod() + " " + exchange.getRequestURI() + " "
+          + new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+      final byte[] answer = leaderAnswer.getBytes(StandardCharsets.UTF_8);
+      exchange.sendResponseHeaders(leaderStatus, answer.length);
+      exchange.getResponseBody().write(answer);
+      exchange.close();
+    });
+    leader.start();
+    getServer(0).setHA(new ReplicaStub("127.0.0.1:" + leader.getAddress().getPort()));
+  }
+
+  @AfterEach
+  void leaveTheCluster() {
+    LeaderForwardContext.clear();
+    getServer(0).setHA(null);
+    leader.stop(0);
+  }
+
+  // ------------------------------------------------------------------------------------------------------------------ TRANSPORT
+
+  @Test
+  void aCleartextRemoteClientIsRefusedBeforeAnythingIsForwarded() throws Exception {
+    requireSecureTransport(true);
+
+    final String exportRefusal = refusalOf(exporter().execute(exchange("http", remote()), root(), null));
+    final String importRefusal = refusalOf(importer().execute(exchange("http", remote()), root(), new JSONObject()));
+
+    assertThat(exportRefusal).startsWith("The security document can only be exported over HTTPS or from a loopback client");
+    assertThat(importRefusal).startsWith("The security document can only be imported over HTTPS or from a loopback client");
+    assertThat(List.of(exportRefusal, importRefusal)).allSatisfy(refusal -> assertThat(refusal).doesNotContain("token would")
+        .contains(GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getKey())
+        .contains(GlobalConfiguration.SERVER_API_TOKEN_TRUSTED_PROXIES.getKey()));
+    assertThat(relayed).isEmpty();
+  }
+
+  @Test
+  void aRefusalOfTheHopBetweenTwoNodesNamesTheHop() throws Exception {
+    requireSecureTransport(true);
+    LeaderForwardContext.markAlreadyForwarded();
+
+    assertThat(refusalOf(exporter().execute(exchange("http", remote()), root(), null)))
+        .contains("this export reached the cluster leader from another node").contains("the document would cross the network");
+    assertThat(refusalOf(importer().execute(exchange("http", remote()), root(), new JSONObject())))
+        .contains("this import reached the cluster leader from another node").contains("the document would cross the network");
+  }
+
+  @Test
+  void aSafeTransportOrAServerThatDoesNotRequireOneGoesOn() throws Exception {
+    requireSecureTransport(true);
+    assertThat(exporter().execute(exchange("https", remote()), root(), null).getCode()).isEqualTo(200);
+    requireSecureTransport(false);
+    assertThat(exporter().execute(exchange("http", remote()), root(), null).getCode()).isEqualTo(200);
+    assertThat(relayed).hasSize(2);
+  }
+
+  /** Whoever is not root learns nothing about the transport, and is not forwarded. */
+  @Test
+  void rootIsCheckedFirst() {
+    requireSecureTransport(true);
+    final ServerSecurityUser other = getServer(0).getSecurity().createUser(new JSONObject().put("name", "alice")
+        .put("password", getServer(0).getSecurity().encodePassword("alice-password")).put("databases", new JSONObject()));
+    try {
+      assertThatThrownBy(() -> exporter().execute(exchange("http", remote()), other, null))
+          .isInstanceOf(ServerSecurityException.class);
+      assertThatThrownBy(() -> importer().execute(exchange("http", remote()), other, new JSONObject()))
+          .isInstanceOf(ServerSecurityException.class);
+      assertThat(relayed).isEmpty();
+    } finally {
+      getServer(0).setHA(null);
+      getServer(0).getSecurity().dropUser("alice");
+    }
+  }
+
+  // -------------------------------------------------------------------------------------------------------------------- FORWARD
+
+  @Test
+  void aReplicaForwardsTheExportAndForbidsStoringTheAnswer() throws Exception {
+    leaderAnswer = "{\"version\":1}";
+
+    final HttpResponse<String> answer = send("GET", EXPORT, null);
+
+    assertThat(answer.statusCode()).isEqualTo(200);
+    assertThat(answer.body()).isEqualTo(leaderAnswer);
+    assertThat(answer.headers().allValues("Cache-Control")).as("the leader's own header is not relayed").containsExactly("no-store");
+    assertThat(relayed).containsExactly("GET " + EXPORT + " ");
+  }
+
+  @Test
+  void aReplicaForwardsTheImportWithItsOptionsAndRelaysAnIncompleteOne() throws Exception {
+    leaderStatus = 503;
+    leaderAnswer = new JSONObject().put("error", "incomplete").put("applied", new JSONArray().put("groups")).toString();
+
+    // Not a document: the leader is the one that says so
+    final HttpResponse<String> answer = send("POST", IMPORT + "?mode=replace&includeRoot=true", "{\"version\":7}");
+
+    assertThat(answer.statusCode()).isEqualTo(503);
+    assertThat(answer.body()).isEqualTo(leaderAnswer);
+    assertThat(answer.headers().allValues("Cache-Control")).containsExactly("no-store");
+    assertThat(relayed).containsExactly("POST " + IMPORT + "?mode=replace&includeRoot=true {\"version\":7}");
+  }
+
+  private HttpResponse<String> send(final String method, final String path, final String body) throws Exception {
+    try (final HttpClient client = HttpClient.newHttpClient()) {
+      return client.send(HttpRequest.newBuilder(URI.create(getServerHttpUrl(0, path)))
+          .header("Authorization", "Basic " + Base64.getEncoder()
+              .encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes(StandardCharsets.UTF_8)))
+          .method(method, body != null ? HttpRequest.BodyPublishers.ofString(body) : HttpRequest.BodyPublishers.noBody())
+          .build(), HttpResponse.BodyHandlers.ofString());
+    }
+  }
+
+  private GetSecurityExportHandler exporter() {
+    return new GetSecurityExportHandler(getServer(0).getHttpServer());
+  }
+
+  private PostSecurityImportHandler importer() {
+    return new PostSecurityImportHandler(getServer(0).getHttpServer());
+  }
+
+  private ServerSecurityUser root() {
+    return getServer(0).getSecurity().getUser("root");
+  }
+
+  private void requireSecureTransport(final boolean required) {
+    getServer(0).getConfiguration().setValue(GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT, required);
+  }
+
+  private static String refusalOf(final ExecutionResponse response) {
+    assertThat(response).isNotNull();
+    assertThat(response.getCode()).isEqualTo(412);
+    return new JSONObject(response.getResponse()).getString("error");
+  }
+
+  private static HttpServerExchange exchange(final String scheme, final InetSocketAddress peer) {
+    final HttpServerExchange exchange = new HttpServerExchange(null);
+    exchange.setRequestMethod(Methods.GET);
+    exchange.setRequestScheme(scheme);
+    exchange.setSourceAddress(peer);
+    exchange.setRequestPath(EXPORT);
+    return exchange;
+  }
+
+  private static InetSocketAddress remote() {
+    return new InetSocketAddress("198.51.100.7", 51234);
+  }
+}

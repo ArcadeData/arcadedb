@@ -662,6 +662,26 @@ class ApiTokenTransportTest {
       assertThat(error).contains(GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getKey());
     }
 
+    /**
+     * Issue #15716 shares the check with the export and the import of the security document. What a mint is answered is a text
+     * clients and operators already know: it stays the same to the byte.
+     */
+    @Test
+    void theTokenMessagesAreUnchanged() {
+      assertThat(new JSONObject(cleartextRemoteRefusal().getResponse()).getString("error")).isEqualTo(
+          "API tokens can only be minted over HTTPS or from a loopback client. Connect over TLS, set "
+              + "arcadedb.server.apiTokenTrustedProxies if a reverse proxy terminates TLS in front of this server, or set "
+              + "arcadedb.server.apiTokenRequireSecureTransport=false to allow it. If the request carries a Forwarded header, "
+              + "every element of it must include proto=https");
+
+      LeaderForwardContext.markAlreadyForwarded();
+      assertThat(new JSONObject(PostApiTokenHandler.refusalForThisLeg(cleartextRemoteRefusal()).getResponse()).getString("error"))
+          .isEqualTo("API tokens can only be minted over HTTPS or from a loopback client, and this mint reached the cluster "
+              + "leader from another node over a connection that is neither: the token would cross the network between the two "
+              + "nodes in the clear. Enable HTTPS between the cluster nodes, send the request to the leader directly, or set "
+              + "arcadedb.server.apiTokenRequireSecureTransport=false to allow it");
+    }
+
     /** The refusal {@code checkTransport} builds for a cleartext mint from a peer that is not on this machine. */
     private static ExecutionResponse cleartextRemoteRefusal() {
       final ExecutionResponse refusal = PostApiTokenHandler.checkTransport("http",

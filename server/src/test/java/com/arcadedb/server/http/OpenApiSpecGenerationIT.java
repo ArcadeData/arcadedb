@@ -446,6 +446,7 @@ class OpenApiSpecGenerationIT extends BaseGraphServerTest {
       "GET /api/v1/server/groups", "POST /api/v1/server/groups", "DELETE /api/v1/server/groups",
       "GET /api/v1/server/api-tokens", "POST /api/v1/server/api-tokens",
       "DELETE /api/v1/server/api-tokens",
+      "GET /api/v1/server/security/export", "POST /api/v1/server/security/import",
       // Support (Studio "Support" tab)
       "GET /api/v1/server/support", "POST /api/v1/server/support/register", "DELETE /api/v1/server/support/register",
       "POST /api/v1/server/support/installation",
@@ -524,14 +525,14 @@ class OpenApiSpecGenerationIT extends BaseGraphServerTest {
   }
 
   @Test
-  void specDocumentsExactlyTheExpectedNinetyEightOperations() throws Exception {
+  void specDocumentsExactlyTheExpectedOneHundredOperations() throws Exception {
     final OpenAPI openAPI = new OpenAPIV3Parser().readContents(getOpenApiSpec()).getOpenAPI();
     final List<String> declared = declaredOperations(openAPI);
 
     assertThat(EXPECTED_OPERATIONS)
         .as("the inventory itself must hold no duplicate")
         .doesNotHaveDuplicates()
-        .hasSize(98);
+        .hasSize(100);
 
     assertThat(declared)
         .as("operations missing from the specification")
@@ -598,7 +599,7 @@ class OpenApiSpecGenerationIT extends BaseGraphServerTest {
         .as("client generators derive a method name per operationId, so a collision breaks codegen")
         .doesNotHaveDuplicates()
         .doesNotContainNull()
-        .hasSize(98);
+        .hasSize(100);
   }
 
   @Test

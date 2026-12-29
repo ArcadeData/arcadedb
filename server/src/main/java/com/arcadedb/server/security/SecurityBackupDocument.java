@@ -201,7 +201,7 @@ public final class SecurityBackupDocument {
   }
 
   /** How many groups {@code imported} defines, over all its databases. */
-  static int countGroups(final JSONObject imported) {
+  public static int countGroups(final JSONObject imported) {
     final JSONObject databases = imported.getJSONObject("databases");
     int count = 0;
     for (final String database : databases.keySet()) {

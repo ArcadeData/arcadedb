@@ -2620,7 +2620,9 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * <p>
    * Also {@code false} for the peer capability route, whose answer must be computed for every request.
    * <p>
-   * Overridden by {@link PostBatchHandler} and by it alone in this module, verified with
+   * Also {@code false} for {@link PostSecurityImportHandler}, whose options are in the query, which the key does not hold.
+   * <p>
+   * {@link PostBatchHandler} answers {@code false} because of its body, and it alone in this module, verified with
    * {@code grep -rn 'bodyReachesIdempotencyKey' server/src/main}: it is the only handler that overrides
    * {@link #parseRequestPayload} to return {@code null} without overriding {@link #idempotencyBodyBytes}
    * ({@code AbstractBinaryHttpHandler} does both, {@code PostTimeSeriesWriteHandler} returns the text).

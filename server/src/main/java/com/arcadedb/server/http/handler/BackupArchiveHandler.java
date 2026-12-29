@@ -367,7 +367,7 @@ public class BackupArchiveHandler extends AbstractServerHttpHandler {
   }
 
   /** The text as it can stand between single quotes in a log line: without what ends the line or drives a terminal, and quotes escaped. */
-  private static String printable(final String text) {
+  static String printable(final String text) {
     final StringBuilder result = new StringBuilder(text.length() + 8);
     for (int i = 0; i < text.length(); i++) {
       final char c = text.charAt(i);
