@@ -23,6 +23,7 @@ import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.IncomingEdgeLookup;
+import com.arcadedb.graph.LinkedVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.opencypher.Labels;
@@ -224,6 +225,11 @@ public final class OneHopPattern {
         return NOT_ANSWERED;
     }
 
+    // A COUNT READS NO RELATIONSHIP: THE GENERAL PATH READS THE ONES OF A LINKED DATABASE, AND IS REFUSED THERE
+    if (!question.loadsEdges && (side.direction != Vertex.DIRECTION.OUT || vertex instanceof LinkedVertex)
+        && vertex.getDatabase() instanceof DatabaseInternal database && !DatabaseLinks.areReadableElsewhere(database, edgeTypes))
+      return NOT_ANSWERED;
+
     final boolean any = question.any;
     final long answer;
     if (question.loadsEdges) {
@@ -263,7 +269,7 @@ public final class OneHopPattern {
    */
   private void checkLabelReadable(final Vertex vertex, final Side side) {
     if (edgeTypes.length != 1 || side.farLabels.size() != 1 || !(vertex.getDatabase() instanceof DatabaseInternal database)
-        || IncomingEdgeLookup.isAnyUnidirectional(database.getSchema(), edgeTypes))
+        || IncomingEdgeLookup.isAnyDeclaredUnidirectional(database.getSchema(), edgeTypes))
       return;
     final DocumentType type = database.getSchema().getTypeOrNull(side.farLabels.getFirst());
     // An edge type named as a label is not counted: it keeps no record when its edges are lightweight
@@ -300,7 +306,7 @@ public final class OneHopPattern {
       }
       if (self != null && self.equals(neighbor) && (++selfSeen & 1) == 0)
         continue;
-      if (Labels.matches(DatabaseLinks.typeOf(vertex.getDatabase(), neighbor), side.farLabels, side.farDisjunction)) {
+      if (Labels.matches(DatabaseLinks.typeOf(vertex.getDatabase(), neighbor, side.farLabels), side.farLabels, side.farDisjunction)) {
         ++count;
         if (any)
           break;
@@ -337,10 +343,10 @@ public final class OneHopPattern {
           edge.getIn();
       final RID edgeRid = edge.getIdentity();
       if (edgeRid.getPosition() >= 0 && !(RID.linkOf(edgeRid.getBucketId()) != 0 ?
-          DatabaseLinks.existsEdge(database, edgeRid) :
+          DatabaseLinks.existsReadableEdge(database, edgeRid) :
           schema.getBucketById(edgeRid.getBucketId()).existsRecord(edgeRid)))
         continue;
-      if (side.farLabels.isEmpty() || Labels.matches(DatabaseLinks.typeOf(database, far), side.farLabels,
+      if (side.farLabels.isEmpty() || Labels.matches(DatabaseLinks.typeOf(database, far, side.farLabels), side.farLabels,
           side.farDisjunction)) {
         ++count;
         if (any)

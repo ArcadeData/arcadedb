@@ -18,7 +18,16 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DatabaseLinks;
+import com.arcadedb.database.RID;
+import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.GhostEdgeReporter;
+import com.arcadedb.graph.IncomingEdgeLookup;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.Direction;
@@ -28,10 +37,14 @@ import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.executor.IdSeekValues;
 import com.arcadedb.query.opencypher.executor.RowIdLookup;
+import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
 
+import java.util.Iterator;
 import java.util.List;
+import java.util.NoSuchElementException;
 
 /**
  * Which end of a pattern the vertices of a database with links (issue #15819) can match. A pattern starts from the vertices of the database
@@ -134,5 +147,81 @@ public final class LinkedPatterns {
       return false;
     final Direction direction = fromItsEnd ? relationship.getDirection().reverse() : relationship.getDirection();
     return isElsewhere(schema, pinned.getLabels(), relationship.getTypes(), direction, pattern.getNode(other).getLabels());
+  }
+
+  /**
+   * Whether the vertex {@code node} can carry the labels, asked before it is loaded: a linked vertex is read with the grants the caller has in
+   * its database, so loading one the labels leave out would refuse a caller who may not read it. True for a vertex of this database, which is
+   * tested when it is reached, and for one whose type is not known, which fails when it is followed.
+   *
+   * @throws SecurityException when the vertex is linked and the caller may not access its database, or read one of the labels there
+   */
+  public static boolean canCarry(final Database database, final RID node, final List<String> labels, final boolean disjunction) {
+    if (labels == null || labels.isEmpty() || RID.linkOf(node.getBucketId()) == 0)
+      return true;
+    final DocumentType type = DatabaseLinks.typeOf(database, node, labels);
+    return type == null || Labels.matches(type, labels, disjunction);
+  }
+
+  /** {@link #canCarry(Database, RID, List, boolean)} for the labels of an expansion, null for any vertex. */
+  public static boolean canCarry(final Database database, final RID node, final TargetLabels labels) {
+    return labels == null || canCarry(database, node, labels.alternatives(), true);
+  }
+
+  /** {@link #canCarry(Database, RID, List, boolean)} for the end of {@code edge} a hop from {@code source} reaches. */
+  public static boolean canReach(final Database database, final Edge edge, final Vertex source, final Vertex.DIRECTION direction,
+      final List<String> labels, final boolean disjunction) {
+    return labels == null || labels.isEmpty() || !DatabaseLinks.hasLinks(database)
+        || canCarry(database, isFarEndIn(edge, source, direction) ? edge.getIn() : edge.getOut(), labels, disjunction);
+  }
+
+  /** {@link #canReach(Database, Edge, Vertex, Vertex.DIRECTION, List, boolean)} for the labels of an expansion, null for any vertex. */
+  public static boolean canReach(final Database database, final Edge edge, final Vertex source, final Vertex.DIRECTION direction,
+      final TargetLabels labels) {
+    return labels == null || canReach(database, edge, source, direction, labels.alternatives(), true);
+  }
+
+  /**
+   * The neighbours of {@code source} that {@link #canCarry} the labels, for a database with links: the vertex API loads each linked neighbour
+   * before its labels can be tested. A self-loop is answered twice when the hop is undirected, as the vertex API does.
+   */
+  public static Iterator<Vertex> neighbours(final CommandContext context, final Vertex source, final Vertex.DIRECTION direction,
+      final String[] edgeTypes, final List<String> labels, final boolean disjunction) {
+    final DatabaseInternal database = context.getDatabase();
+    final String[] types = edgeTypes != null ? edgeTypes : new String[0];
+    // The outgoing edges of a vertex of this database are here, and are followed without being read
+    final Iterator<Edge> edges = direction == Vertex.DIRECTION.OUT && source instanceof VertexInternal internal ?
+        database.getGraphEngine().getEdgesKnowingEndpoints(internal, direction, types) :
+        IncomingEdgeLookup.getEdges(context, source, direction, types);
+    return new Iterator<>() {
+      private Vertex next;
+
+      @Override
+      public boolean hasNext() {
+        while (next == null && edges.hasNext())
+          try {
+            final Edge edge = edges.next();
+            final boolean farEndIsIn = isFarEndIn(edge, source, direction);
+            if (canCarry(database, farEndIsIn ? edge.getIn() : edge.getOut(), labels, disjunction))
+              next = farEndIsIn ? edge.getInVertex() : edge.getOutVertex();
+          } catch (final RecordNotFoundException e) {
+            GhostEdgeReporter.reportSkipped(e);
+          }
+        return next != null;
+      }
+
+      @Override
+      public Vertex next() {
+        if (!hasNext())
+          throw new NoSuchElementException();
+        final Vertex result = next;
+        next = null;
+        return result;
+      }
+    };
+  }
+
+  private static boolean isFarEndIn(final Edge edge, final Vertex source, final Vertex.DIRECTION direction) {
+    return direction == Vertex.DIRECTION.OUT || direction != Vertex.DIRECTION.IN && edge.getOut().equals(source.getIdentity());
   }
 }

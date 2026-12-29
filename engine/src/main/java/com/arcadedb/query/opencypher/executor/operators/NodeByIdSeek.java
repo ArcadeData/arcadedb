@@ -113,7 +113,7 @@ public class NodeByIdSeek extends AbstractPhysicalOperator {
           final RID rid = rids.get(ridIndex++);
           // The type is read from the bucket of the id: a record that is no vertex of the labels is never loaded, as the walk of the
           // labels never meets it (issue #13156)
-          final DocumentType type = DatabaseLinks.typeOf(context.getDatabase(), rid);
+          final DocumentType type = DatabaseLinks.typeOf(context.getDatabase(), rid, labels);
           if (!(type instanceof VertexType) || !Labels.matches(type, labels, labelDisjunction))
             continue;
           final Record record;

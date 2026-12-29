@@ -160,7 +160,7 @@ public class BoundRelationship extends AbstractPhysicalOperator {
 
       /** Read off the bucket of the node, which may be in a linked database: it is loaded only once every test on it has passed. */
       private boolean carries(final RID node, final TargetLabels labels) {
-        return labels == null || labels.matches(DatabaseLinks.typeOf(context.getDatabase(), node));
+        return labels == null || labels.matches(DatabaseLinks.typeOf(context.getDatabase(), node, labels.alternatives()));
       }
 
       @Override

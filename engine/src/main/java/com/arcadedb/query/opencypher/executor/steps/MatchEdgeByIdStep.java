@@ -127,7 +127,7 @@ public class MatchEdgeByIdStep extends AbstractExecutionStep {
             final RID rid = rids.get(ridIndex++);
             // The type is read from the bucket of the id: a record that is no relationship of the pattern's types is never loaded, as
             // the walk of the edge lists never meets it
-            final DocumentType type = DatabaseLinks.typeOf(context.getDatabase(), rid);
+            final DocumentType type = DatabaseLinks.typeOf(context.getDatabase(), rid, edgeTypes);
             if (!(type instanceof EdgeType) || !isOfPatternType(type))
               continue;
             final Record record;

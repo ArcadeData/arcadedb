@@ -465,7 +465,7 @@ public class MatchEdgeByTypeScanStep extends AbstractExecutionStep implements Pa
     /** Whether the type of the bucket {@code vertex} is in can carry the labels of {@code filter}. */
     private static boolean canCarryLabels(final Database database, final RID vertex, final EdgeIndexSeedPlanner.EndpointFilter filter) {
       return filter.labels().isEmpty() || vertex == null
-          || Labels.matches(DatabaseLinks.typeOf(database, vertex), filter.labels(), filter.disjunction());
+          || Labels.matches(DatabaseLinks.typeOf(database, vertex, filter.labels()), filter.labels(), filter.disjunction());
     }
 
     private ResultInternal edgeOnlyRow(final Edge edge) {

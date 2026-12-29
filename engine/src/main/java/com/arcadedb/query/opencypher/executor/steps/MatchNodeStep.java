@@ -794,7 +794,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
         while (next == null && position < rids.size()) {
           guard.check();
           final RID rid = rids.get(position++);
-          final DocumentType type = DatabaseLinks.typeOf(context.getDatabase(), rid);
+          final DocumentType type = DatabaseLinks.typeOf(context.getDatabase(), rid, labels);
           if (!(type instanceof VertexType) || !Labels.matches(type, labels, pattern.isLabelDisjunction()))
             continue;
           try {

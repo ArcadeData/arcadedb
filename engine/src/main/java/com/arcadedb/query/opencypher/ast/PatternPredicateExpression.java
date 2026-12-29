@@ -32,6 +32,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.LinkedPatterns;
 import com.arcadedb.query.opencypher.executor.steps.BoundNodeCheckStep;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
 import com.arcadedb.query.opencypher.traversal.GraphTraverser;
@@ -532,7 +533,8 @@ public class PatternPredicateExpression implements BooleanExpression {
         guard = checkWalk(++walked, guard, context);
         final Edge edge = outEdges.next();
         try {
-          if (matchesRelationship(edge, relPattern, row, context) && matchesNodePattern(edge.getInVertex(), endNodePattern, row, context))
+          if (matchesRelationship(edge, relPattern, row, context) && canReach(edge, startVertex, Vertex.DIRECTION.OUT, endNodePattern, context)
+              && matchesNodePattern(edge.getInVertex(), endNodePattern, row, context))
             return true;
         } catch (final RecordNotFoundException e) {
           // Ghost edge: segment pointer exists but the backing edge/target record is gone. Skip it.
@@ -550,7 +552,8 @@ public class PatternPredicateExpression implements BooleanExpression {
         guard = checkWalk(++walked, guard, context);
         final Edge edge = inEdges.next();
         try {
-          if (matchesRelationship(edge, relPattern, row, context) && matchesNodePattern(edge.getOutVertex(), endNodePattern, row, context))
+          if (matchesRelationship(edge, relPattern, row, context) && canReach(edge, startVertex, Vertex.DIRECTION.IN, endNodePattern, context)
+              && matchesNodePattern(edge.getOutVertex(), endNodePattern, row, context))
             return true;
         } catch (final RecordNotFoundException e) {
           GhostEdgeReporter.reportSkipped(e);
@@ -559,6 +562,12 @@ public class PatternPredicateExpression implements BooleanExpression {
     }
 
     return false;
+  }
+
+  private static boolean canReach(final Edge edge, final Vertex from, final Vertex.DIRECTION direction, final NodePattern nodePattern,
+      final CommandContext context) {
+    return nodePattern == null || LinkedPatterns.canReach(context.getDatabase(), edge, from, direction, nodePattern.getLabels(),
+        nodePattern.isLabelDisjunction());
   }
 
   /**
@@ -756,7 +765,7 @@ public class PatternPredicateExpression implements BooleanExpression {
           edge.getIn();
       // A light edge has no record to read
       if (edge.getIdentity().getPosition() >= 0 && (namesNoLabel(first)
-          || Labels.matches(DatabaseLinks.typeOf(database, far), first.getLabels(), first.isLabelDisjunction())))
+          || Labels.matches(DatabaseLinks.typeOf(database, far, first.getLabels()), first.getLabels(), first.isLabelDisjunction())))
         database.checkPermissionsOnFile(edge.getIdentity().getBucketId(), SecurityDatabaseUser.ACCESS.READ_RECORD);
     }
   }
