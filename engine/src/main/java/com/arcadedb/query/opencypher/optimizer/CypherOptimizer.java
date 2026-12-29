@@ -1009,6 +1009,8 @@ public class CypherOptimizer {
    *   where the first rows of the index are the answer: with a filter, the index order could read the whole label one
    *   random access at a time to find the few rows a sort of the label would have found.</li>
    * </ul>
+   * The range seek of a relationship index does too, see {@link #orderByEdgeIndex}.
+   * <p>
    * Only under a LIMIT: without one the whole range is read anyway, and the adaptive range scan of #8333 reads it faster
    * out of index order and sorts it.
    *
@@ -1016,6 +1018,9 @@ public class CypherOptimizer {
    */
   private PhysicalOperator orderByIndex(final LogicalPlan logicalPlan, final PhysicalOperator rootOperator,
       final PhysicalOperator anchorOperator, final OrderedProjection projection) {
+    if (anchorOperator instanceof EdgeIndexSeek seek)
+      return orderByEdgeIndex(seek, rootOperator, projection) ? rootOperator : null;
+
     final String variable;
     final String label;
     if (anchorOperator instanceof NodeIndexRangeScan rangeScan) {
@@ -1122,6 +1127,27 @@ public class CypherOptimizer {
         index.getPropertyNames(), anchorOperator.getEstimatedCost(), anchorOperator.getEstimatedCardinality());
     scan.setIndexOrder(ascending, nullKeys);
     return scan;
+  }
+
+  /**
+   * Has the range seek of a relationship return its edges in the order of its keys when that is the order asked for (issue #15654):
+   * the leading column of its index is the one ORDER BY item. No edge without a value there is in a range, and an undirected hop
+   * makes the two rows of an edge one after the other. The seek keeps that order whatever its bounds turn out to be when it runs.
+   */
+  private boolean orderByEdgeIndex(final EdgeIndexSeek seek, final PhysicalOperator rootOperator, final OrderedProjection projection) {
+    final EdgeIndexSeedPlanner.TypeSeek range = seek.getOnlyRangeSeek();
+    if (range == null || seek.getRelationshipVariable() == null || !preservesInputOrder(rootOperator, seek))
+      return false;
+    final List<String> orderedProperties = new ArrayList<>(1);
+    final Boolean ascending = orderedPropertiesOf(seek.getRelationshipVariable(), orderedProperties, projection);
+    if (ascending == null || !orderedProperties.equals(List.of(range.propertyNames()[0])))
+      return false;
+    // The planner of the seek refuses an index whose keys are in another order than its values
+    final Property property = database.getSchema().getType(range.edgeType()).getPolymorphicPropertyIfExists(range.propertyNames()[0]);
+    if (property == null || !INDEX_ORDERED_KEY_TYPES.contains(property.getType()))
+      return false;
+    seek.answerOrderBy(ascending);
+    return true;
   }
 
   /**
@@ -1758,12 +1784,15 @@ public class CypherOptimizer {
         continue;
 
       final Map<String, Object> predicates = new LinkedHashMap<>();
+      final Map<String, List<EdgeIndexSeedPlanner.RangeBoundExpr>> rangePredicates = new LinkedHashMap<>();
       if (named)
-        for (final WhereClause where : logicalPlan.getWhereFilters())
+        for (final WhereClause where : logicalPlan.getWhereFilters()) {
           EdgeIndexSeedPlanner.collectWherePredicates(relVar, where.getConditionExpression(), predicates);
+          EdgeIndexSeedPlanner.collectWhereRangePredicates(relVar, where.getConditionExpression(), rangePredicates);
+        }
       EdgeIndexSeedPlanner.collectInlinePredicates(relProperties, predicates);
       final List<EdgeIndexSeedPlanner.TypeSeek> seeks = EdgeIndexSeedPlanner.planSeeks(database.getSchema(), rel.getTypes(),
-          predicates);
+          predicates, rangePredicates);
       if (seeks == null) {
         // No index answers the predicates: a scan of the types does when the property map or the WHERE clause requires a property of
         // the relationship, or when the statement only aggregates properties of it
@@ -1776,9 +1805,13 @@ public class CypherOptimizer {
 
       long keys = 0;
       boolean uniqueKeys = true;
+      boolean range = false;
+      boolean onlyRanges = true;
       for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks) {
         keys += seek.keyCount();
         uniqueKeys &= seek.exact();
+        range |= seek.isRange();
+        onlyRanges &= seek.isRange();
       }
 
       // An undirected hop answers each edge in both orders of its endpoints
@@ -1789,6 +1822,9 @@ public class CypherOptimizer {
 
       final LogicalNode source = logicalPlan.getPatternNode(rel.getSourceVariable());
       final LogicalNode target = logicalPlan.getPatternNode(rel.getTargetVariable());
+      // A range can hold most of its type: it is left out where the scan of the type is, for the walk from a narrowed source (#15654)
+      if (range && source != null && source.getLabels().isEmpty() && isNarrowed(logicalPlan, rel.getSourceVariable()))
+        continue;
       final String seededVariable = seededVariable(rel, needsEdgeTracking);
       final EdgeIndexSeek operator = new EdgeIndexSeek(seeks, relProperties, rel.getDirection(), rel.getSourceVariable(), seededVariable,
           rel.getTargetVariable(),
@@ -1797,6 +1833,16 @@ public class CypherOptimizer {
           target != null ? EdgeIndexSeedPlanner.EndpointFilter.ofLabels(target.getLabels(), target.isLabelDisjunction()) :
               EdgeIndexSeedPlanner.EndpointFilter.NONE,
           database.getSchema(), cost, rows);
+      if (range) {
+        final List<BooleanExpression> conjuncts = new ArrayList<>();
+        for (final WhereClause where : logicalPlan.getWhereFilters())
+          conjuncts.addAll(EdgeTypeScanPlanner.relationshipOnlyConjuncts(relVar, where.getConditionExpression()));
+        // The order of the keys is kept where it can show, as it is for a range of a node index
+        final List<String> scanTypes = onlyRanges && segment == null && statement.isReadOnly() && rowOrderIsInvisible(statement) ?
+            EdgeTypeScanPlanner.scanTypes(database.getSchema(), rel.getTypes()) : null;
+        operator.decideConjuncts(conjuncts, scanTypes == null ? null : new MatchEdgeByTypeScanStep.Pattern(scanTypes, rel.getDirection(),
+            rel.getSourceVariable(), seededVariable, rel.getTargetVariable(), operator.getSourceFilter(), operator.getTargetFilter()));
+      }
       if (best == null || cost < best.operator().getEstimatedCost())
         best = new EdgeSeedPlan(rel, operator, new AnchorSelection(rel.getSourceVariable(), source, cost, rows), seededVariable,
             uniqueKeys);
@@ -2663,6 +2709,8 @@ public class CypherOptimizer {
       // The scan of the relationship's types decided its conjuncts on every row it passes on
       if (anchorOperator instanceof EdgeTypeScan scan)
         filterExpression = WhereClause.withoutConjuncts(filterExpression, scan.getDecidedConjuncts());
+      else if (anchorOperator instanceof EdgeIndexSeek seek)
+        filterExpression = WhereClause.withoutConjuncts(filterExpression, seek.getDecidedConjuncts());
       // and the filter of the input rows of a segment the conjuncts that read only them
       else if (anchorOperator instanceof InputRows && decidedOnInput != null)
         filterExpression = WhereClause.withoutConjuncts(filterExpression, decidedOnInput);
