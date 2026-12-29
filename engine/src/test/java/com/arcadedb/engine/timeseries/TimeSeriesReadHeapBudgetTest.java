@@ -116,11 +116,17 @@ class TimeSeriesReadHeapBudgetTest extends TestHelper {
 
   @Test
   void theUpkeepIsNotCharged() throws Exception {
+    final String create = "CREATE CONTINUOUS AGGREGATE perSecond AS SELECT ts.timeBucket('1s', ts) AS t, avg(value) AS a, sum(value) AS s "
+        + "FROM S1 GROUP BY t";
     GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(BUDGET);
-    database.command("sql", "CREATE CONTINUOUS AGGREGATE perSecond AS SELECT ts.timeBucket('1s', ts) AS t, avg(value) AS a, sum(value) AS s "
-        + "FROM S1 GROUP BY t").close();
+    // The read passes, though the same query of a user is refused: what has no room is the transaction that writes its rows
+    assertThatThrownBy(() -> database.command("sql", create)).isInstanceOf(HeapLimitExceededException.class)
+        .hasMessageContaining("The transaction is too large");
+    assertThat(database.getSchema().existsType("perSecond")).isFalse();
+    assertThat(QueryHeapBudget.getReservedBytes()).isZero();
     engine(1).compactAll();
     GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(budgetMb);
+    database.command("sql", create).close();
 
     try (final ResultSet rs = database.query("sql", "SELECT count(*) AS c FROM perSecond")) {
       assertThat(rs.next().<Long>getProperty("c")).isEqualTo(ROWS);
