@@ -76,6 +76,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.IntPredicate;
+import java.util.function.LongSupplier;
 import java.util.logging.Level;
 
 public class LocalDocumentType implements DocumentType {
@@ -1180,7 +1181,7 @@ public class LocalDocumentType implements DocumentType {
       schema.saveConfiguration();
       publishRename(fileManager, oldName, newName, componentNamesBefore);
       return null;
-    });
+    }, () -> schema.growthOfTypeRename(oldName, newName) + sizeOfFormerFileNames(database));
   }
 
   /**
@@ -1265,6 +1266,14 @@ public class LocalDocumentType implements DocumentType {
    * document type.
    */
   protected void collectOwnedComponentFiles(final Collection<Integer> fileIds) {
+  }
+
+  /** The schema document keeps the name each file had before a rename, with the suffixes of the component. */
+  private long sizeOfFormerFileNames(final DatabaseInternal database) {
+    long size = 0L;
+    for (final String componentName : componentNamesOfFiles(database.getFileManager()).values())
+      size += SchemaValueSize.of(componentName) + 64L;
+    return size;
   }
 
   /**
@@ -1721,7 +1730,7 @@ public class LocalDocumentType implements DocumentType {
       // instanceOf() either sees the whole previous set or the whole new one.
       this.aliases = Set.copyOf(aliases);
       return this;
-    });
+    }, () -> sizeOfNames(aliases) - sizeOfNames(this.aliases));
   }
 
   /**
@@ -2148,7 +2157,7 @@ public class LocalDocumentType implements DocumentType {
       // AFTER THE PROPERTY IS VISIBLE: AN ANSWER DERIVED FROM THE PROPERTIES BEFORE IT IS NEVER SERVED AGAIN (#9997)
       schema.typesChanged();
       return property;
-    });
+    }, () -> sizeOfNewProperty(propertyName, ofType));
   }
 
   /**
@@ -2234,7 +2243,7 @@ public class LocalDocumentType implements DocumentType {
 
         dropProperty(propertyName);
         return createProperty(propertyName, propertyType, ofType);
-      });
+      }, () -> sizeOfNewProperty(propertyName, ofType) - sizeOfProperty(propertyName));
     }
     return createProperty(propertyName, propertyType, ofType);
   }
@@ -2473,7 +2482,7 @@ public class LocalDocumentType implements DocumentType {
     return recordFileChanges(() -> {
       checkPropertyCanBeDropped(propertyName, List.of());
       return removeProperty(propertyName);
-    });
+    }, () -> -sizeOfProperty(propertyName));
   }
 
   /**
@@ -2521,7 +2530,7 @@ public class LocalDocumentType implements DocumentType {
 
       removeProperty(propertyName);
       return indexNames;
-    });
+    }, () -> -sizeOfProperty(propertyName));
   }
 
   /** Removes the property, once {@link #checkPropertyCanBeDropped} let it go. Runs inside a {@link #recordFileChanges} frame. */
@@ -2668,7 +2677,7 @@ public class LocalDocumentType implements DocumentType {
         setPropertyHasDefault(newPropertyName, true);
       }
       return renamed;
-    });
+    }, () -> SchemaValueSize.of(newPropertyName) - SchemaValueSize.of(propertyName));
   }
 
   /**
@@ -2801,7 +2810,7 @@ public class LocalDocumentType implements DocumentType {
     recordFileChanges(() -> {
       addBucketInternal(bucket);
       return null;
-    });
+    }, () -> SchemaDocumentSize.PROPERTY_SIZE + 3L * SchemaValueSize.of(bucket.getName()) + sizeOfIndexesOn(this, 1));
     return this;
   }
 
@@ -4487,12 +4496,26 @@ public class LocalDocumentType implements DocumentType {
     checkForSchemaMutation();
     if (SchemaValueNesting.isTooDeep(value))
       throw SchemaValueNesting.refusal("the custom value '" + key + "' of type '" + name + "'");
+    requireCustomValueSize(key, value);
     return recordFileChanges(() -> {
+      // Again under the lock: the value it replaces may be another one by now
+      requireCustomValueSize(key, value);
       final Map<String, Object> copy = new HashMap<>(custom);
       final Object previous = value == null ? copy.remove(key) : copy.put(key, value);
       custom = Collections.unmodifiableMap(copy);
       return previous;
-    });
+    }, () -> SchemaValueSize.ofEntry(key, value) - SchemaValueSize.ofEntry(key, custom.get(key)));
+  }
+
+  /** Not for the load: a value a schema file already holds is restored as it is, whatever its size. */
+  private void requireCustomValueSize(final String key, final Object value) {
+    if (!schema.isReadingFromFile())
+      SchemaValueSize.requireWithinLimit("the custom value '" + key + "' of type '" + name + "'", key, value, custom.get(key));
+  }
+
+  /** What setting {@code values}, a null value removing its key, adds to the schema document, negative when it removes some. */
+  long growthOfCustomValues(final Map<String, Object> values) {
+    return AbstractProperty.growthOfCustomValues(custom, values);
   }
 
   /**
@@ -4507,12 +4530,31 @@ public class LocalDocumentType implements DocumentType {
     for (final Map.Entry<String, Object> entry : values.entrySet())
       if (SchemaValueNesting.isTooDeep(entry.getValue()))
         throw SchemaValueNesting.refusal("the custom value '" + entry.getKey() + "' of type '" + name + "'");
+    for (final Map.Entry<String, Object> entry : values.entrySet())
+      requireCustomValueSize(entry.getKey(), entry.getValue());
+    putCustomValues(values, true);
+  }
+
+  /**
+   * As {@link #setCustomValues}, for values the type had before a statement that is taken back: they are not checked again, because
+   * one a database already held can be larger or nested deeper than a new one may be.
+   */
+  public void restoreCustomValues(final Map<String, Object> values) {
+    checkForSchemaMutation();
+    putCustomValues(values, false);
+  }
+
+  private void putCustomValues(final Map<String, Object> values, final boolean checkSize) {
     if (values.isEmpty())
       return;
     recordFileChanges(() -> {
+      if (checkSize)
+        // Again under the lock: the values they replace may be others by now
+        for (final Map.Entry<String, Object> entry : values.entrySet())
+          requireCustomValueSize(entry.getKey(), entry.getValue());
       custom = AbstractProperty.withCustomValues(custom, values);
       return null;
-    });
+    }, () -> growthOfCustomValues(values));
   }
 
   @Override
@@ -4651,6 +4693,51 @@ public class LocalDocumentType implements DocumentType {
 
   protected <RET> RET recordFileChanges(final Callable<Object> callback) {
     return schema.recordFileChanges(callback);
+  }
+
+  /** @param documentGrowth see {@link LocalSchema#recordFileChanges(Callable, LongSupplier)} */
+  protected <RET> RET recordFileChanges(final Callable<Object> callback, final LongSupplier documentGrowth) {
+    return schema.recordFileChanges(callback, documentGrowth);
+  }
+
+  /** The mappings {@link #ensureExternalBucketsRecursive} adds, for the buckets of this type and of the ones below it that have none. */
+  long sizeOfMissingExternalBuckets() {
+    long size = missingExternalBuckets();
+    for (final DocumentType sub : TypeHierarchy.allSubTypes(this))
+      size += ((LocalDocumentType) sub).missingExternalBuckets();
+    return size;
+  }
+
+  private long missingExternalBuckets() {
+    long size = 0L;
+    for (final Bucket bucket : buckets)
+      if (!externalBucketIdByPrimaryBucketId.containsKey(bucket.getFileId()))
+        size += 2L * SchemaValueSize.of(bucket.getName()) + 32L;
+    return size;
+  }
+
+  private static long sizeOfNames(final Set<String> names) {
+    long size = 0L;
+    for (final String name : names)
+      size += SchemaValueSize.of(name) + 1L;
+    return size;
+  }
+
+  private static long sizeOfNewProperty(final String propertyName, final String ofType) {
+    return SchemaDocumentSize.PROPERTY_SIZE + SchemaValueSize.of(propertyName) + SchemaValueSize.of(ofType);
+  }
+
+  private long sizeOfProperty(final String propertyName) {
+    final Property property = properties.get(propertyName);
+    return property != null ? SchemaValueSize.ofEntry(propertyName, property.toJSON()) : 0L;
+  }
+
+  /** The definitions of the indexes of {@code type} and of its super types on {@code buckets} more buckets. */
+  static long sizeOfIndexesOn(final LocalDocumentType type, final int buckets) {
+    long size = 0L;
+    for (final TypeIndex index : type.getAllIndexes(true))
+      size += SchemaDocumentSize.ofIndex(index.getMetadata(), buckets);
+    return size;
   }
 
   /**
@@ -5269,7 +5356,9 @@ public class LocalDocumentType implements DocumentType {
       MaterializedViewRefresher.refreshViewsOverHierarchyChange(schema, this, embeddedSuperType);
 
       return null;
-    });
+    }, () -> SchemaValueSize.of(superType.getName()) + (createIndexes ?
+        sizeOfIndexesOn((LocalDocumentType) superType, getBuckets(true).size()) :
+        0L) + (((LocalDocumentType) superType).hasExternalProperties() ? sizeOfMissingExternalBuckets() : 0L));
   }
 
   /**

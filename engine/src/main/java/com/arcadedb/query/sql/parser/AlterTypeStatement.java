@@ -350,7 +350,11 @@ public class AlterTypeStatement extends DDLStatement {
       // what asks for it inside: the link of a super type and the shape of an edge type
       try (final AsyncQuiesce asyncPaused = lightweight != null || unique != null || lastItem("supertype") >= frameStart ?
           context.getDatabase().quiesceAsync() : NOTHING_TO_QUIESCE) {
-        context.getDatabase().getSchema().getEmbedded().recordTypeAlteration(
+        final Map<String, Object> valuesToSet = new LinkedHashMap<>();
+        for (int i = frameStart; i < customValues.length; i++)
+          if (items.get(i).property == null)
+            valuesToSet.put(items.get(i).customKey.getStringValue(), customValues[i]);
+        context.getDatabase().getSchema().getEmbedded().recordTypeAlteration(type, valuesToSet,
             () -> refusal[0] = applyChanges(context, type, customValues, framed, result, new ArrayDeque<>()));
         if (refusal[0] != null)
           throw refusal[0];
@@ -682,7 +686,12 @@ public class AlterTypeStatement extends DDLStatement {
       previous.put(key, type.getCustomValue(key));
 
     setCustomValues(type, values);
-    undo.push(() -> setCustomValues(type, previous));
+    undo.push(() -> {
+      if (type instanceof LocalDocumentType local)
+        local.restoreCustomValues(previous);
+      else
+        setCustomValues(type, previous);
+    });
   }
 
   private static void setCustomValues(final DocumentType type, final Map<String, Object> values) {
@@ -707,7 +716,12 @@ public class AlterTypeStatement extends DDLStatement {
   private static void takeBack(final DocumentType type, final Deque<Runnable> undo, final RuntimeException refusal) {
     while (!undo.isEmpty())
       try {
-        undo.pop().run();
+        final Runnable step = undo.pop();
+        if (type instanceof LocalDocumentType local)
+          // never refused for the size of the schema document: the step puts back what was there
+          local.getSchema().getEmbedded().recordTakeBack(step);
+        else
+          step.run();
       } catch (final RuntimeException e) {
         LogManager.instance().log(AlterTypeStatement.class, Level.SEVERE,
             "ALTER TYPE '%s' was refused (%s) and one of the changes it had applied could not be taken back: check the type "

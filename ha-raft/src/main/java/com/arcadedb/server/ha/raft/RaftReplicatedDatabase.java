@@ -374,6 +374,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    */
   private volatile     long                                              lastSchemaDeltaWithheldLog = 0L;
   private volatile     long                                              lastSchemaDeltaDeclinedLog = 0L;
+  private volatile     long                                              lastCompactionSkippedLog   = 0L;
 
   /**
    * Memoized unreferenced-file count behind the (file modification count, schema version) gate (issue #6168).
@@ -4154,6 +4155,53 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     }
   }
 
+  @Override
+  public boolean limitsSchemaDocumentSize() {
+    return raftHAServer != null;
+  }
+
+  @Override
+  public String refuseSchemaDocumentSize(final long size, final long growth, final long sizeBefore, final boolean publishes) {
+    final RaftHAServer raft = raftHAServer;
+    final RaftTransactionBroker broker = raft != null ? raft.getTransactionBroker() : null;
+    if (broker == null || !isLeader())
+      // Nothing is published from here: the session reports it
+      return null;
+
+    final long entryCap = broker.maxEntrySize();
+    final long after = size + growth;
+    final long limit = maxSchemaDocumentSize(entryCap);
+    if (growth > 0L && after > limit && after > sizeBefore)
+      return schemaDocumentRefusal(after, limit);
+    // A document over what one entry carries, written before the limit or under a larger entry size: only a delta can publish it
+    if (publishes && after > maxPublishableSchemaDocumentSize(entryCap) && !baseIsUsable(schemaDeltaEnabled(), lastReplicatedSchema != null,
+        lastReplicatedSchemaTerm, currentRaftTerm()))
+      return schemaDocumentRefusal(after, maxPublishableSchemaDocumentSize(entryCap));
+    return null;
+  }
+
+  private String schemaDocumentRefusal(final long size, final long limit) {
+    return "Schema change refused: the schema document of database '" + getName() + "' would take " + size + " bytes, above the maximum of "
+        + limit + " bytes the servers of the cluster can replicate. Remove what the schema does not need, or raise "
+        + "arcadedb.ha.appendBufferSize - and with it arcadedb.ha.writeBufferSize, which must stay >= appendBufferSize + 8 bytes";
+  }
+
+  /**
+   * The size a schema change may not grow the schema document past. The whole document has to fit one Raft entry whatever the change was
+   * sent as: the first change of a new leader and every compaction send it whole. The rest of the entry is left to what goes with it
+   * (the file maps, the last slices of the sealed stores) and to what a change adds beyond its estimate.
+   */
+  // @VisibleForTesting
+  static long maxSchemaDocumentSize(final long entryCap) {
+    return entryCap - entryCap / 4;
+  }
+
+  /** The largest schema document one Raft entry is taken to carry, its header and its file maps aside. */
+  // @VisibleForTesting
+  static long maxPublishableSchemaDocumentSize(final long entryCap) {
+    return entryCap - entryCap / 16;
+  }
+
   /**
    * Whether the marker of a schema session must outlive it (issue #14592). A DDL run inside a transaction (every HTTP command is
    * one) postpones the save of schema.json to the end of that transaction (issue #8635), which is AFTER the entry is published: a
@@ -5186,6 +5234,29 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     compactionSealedBuffer.get().add(new RaftLogEntryCodec.TsSealedBlob(typeName, shardIndex, sealedFileName, sealedBytes));
   }
 
+  /** Whether one Raft entry carries the schema document as it is. Reports, throttled, that it does not. */
+  private boolean canPublishWholeSchemaDocument() {
+    final RaftHAServer raft = raftHAServer;
+    final RaftTransactionBroker broker = raft != null ? raft.getTransactionBroker() : null;
+    if (broker == null)
+      return true;
+    final long size = proxied.getSchema().getEmbedded().getDocumentSize();
+    final long limit = maxPublishableSchemaDocumentSize(broker.maxEntrySize());
+    if (size <= limit)
+      return true;
+
+    final long now = System.currentTimeMillis();
+    if (now - lastCompactionSkippedLog >= SCHEMA_DELTA_WITHHELD_LOG_THROTTLE_MS) {
+      // Racy by design, as logSchemaDeltaWithheld: a duplicate line is cheaper than a lock on this path.
+      lastCompactionSkippedLog = now;
+      LogManager.instance().log(this, Level.WARNING,
+          "Compactions of database '%s' are skipped: its schema document takes %d bytes, above the maximum of %d bytes the servers of "
+              + "the cluster can replicate. Remove what the schema does not need, or raise arcadedb.ha.appendBufferSize - and with it "
+              + "arcadedb.ha.writeBufferSize, which must stay >= appendBufferSize + 8 bytes", null, getName(), size, limit);
+    }
+    return false;
+  }
+
   @Override
   public boolean runWithCompactionReplication(final Callable<Boolean> compaction) throws IOException, InterruptedException {
     if (!isLeader()) {
@@ -5215,6 +5286,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           getName());
       return false;
     }
+
+    // The entry of a compaction carries the whole schema document. One it could not carry is known before the compaction swaps a file
+    if (!canPublishWholeSchemaDocument())
+      return false;
 
     if (!proxied.getFileManager().startRecordingChanges()) {
       // Another recordFileChanges/runWithCompactionReplication session is already active on this
