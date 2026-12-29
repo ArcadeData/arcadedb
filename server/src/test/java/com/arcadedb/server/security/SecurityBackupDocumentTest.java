@@ -287,6 +287,15 @@ class SecurityBackupDocumentTest {
   }
 
   @Test
+  void refusesARootWithoutAPasswordInBothModes() {
+    final JSONObject absent = new JSONObject().put("name", "root");
+    for (final JSONObject root : new JSONObject[] { absent, user("root", HASH).put("password", JSONObject.NULL), user("root", "") })
+      for (final SecurityImportMode mode : SecurityImportMode.values())
+        assertThat(SecurityBackupDocument.problems(withUsers(root), mode)).singleElement().asString()
+            .contains("users[0]", "'root'", "password");
+  }
+
+  @Test
   void refusesAPasswordThatIsNotAnEncodedHashAndNeverRepeatsIt() {
     final String[] bad = { "clearTextSecret", "PBKDF2WithHmacSHA256$65536$c2FsdA==", "MD5$65536$c2FsdA==$aGFzaA==",
         "PBKDF2WithHmacSHA256$0$c2FsdA==$aGFzaA==", "PBKDF2WithHmacSHA256$x$c2FsdA==$aGFzaA==",

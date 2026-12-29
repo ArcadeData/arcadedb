@@ -201,7 +201,11 @@ public final class SecurityBackupDocument {
           problems.add(entry + ": " + problem);
       }
 
-      if (user.has("password") && !isEncodedPassword(user.opt("password")))
+      final Object password = user.opt("password");
+      // An imported root may replace the current one (includeRoot): without a password it would lock the administrator out
+      if (ROOT_USER.equals(user.opt("name")) && (password == null || "".equals(password)))
+        problems.add(entry + ": 'root' cannot be imported without a 'password'");
+      else if (user.has("password") && !isEncodedPassword(password))
         problems.add(entry + ": 'password' is not a password hash as this server encodes it");
     }
   }
