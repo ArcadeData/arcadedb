@@ -19,13 +19,18 @@
 package com.arcadedb.remote.grpc;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.remote.RemoteException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.grpc.UserInfo;
+import com.arcadedb.server.security.SecurityUserFileRepository;
+import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.io.File;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 
@@ -108,6 +113,50 @@ class Issue7304RemoteGrpcServerControlPlaneIT extends BaseGrpcClientServerTest {
       if (getServer(0).getSecurity().existsUser(user))
         getServer(0).getSecurity().dropUser(user);
     }
+  }
+
+  /** Issue #15716. */
+  @Test
+  void securityExportImportRoundTrip() {
+    final String user = "client15716user";
+    try {
+      server.createUser(user, "client15716password", Map.of(getDatabaseName(), List.of("admin")));
+      final JSONObject document = server.exportSecurity();
+      server.dropUser(user);
+
+      final JSONObject imported = server.importSecurity(document, "merge", false);
+
+      assertThat(imported.getInt("users")).isEqualTo(1);
+      assertThat(imported.getInt("groups")).isGreaterThan(0);
+      assertThat(imported.getInt("apiTokens")).isZero();
+      assertThat(getServer(0).getSecurity().authenticate(user, "client15716password", null)).isNotNull();
+
+      assertThatThrownBy(() -> server.importSecurity(document, "overwrite", false)).hasMessageContaining("merge and replace");
+      // The admin service takes 1 MiB at most: the refusal has to say so to the caller
+      assertThatThrownBy(() -> server.importSecurity(document.copy().put("padding", "x".repeat(1024 * 1024)), "merge", false))
+          .isInstanceOf(RemoteException.class).hasMessageContaining("maximum size of 1048576 bytes");
+    } finally {
+      if (getServer(0).getSecurity().existsUser(user))
+        getServer(0).getSecurity().dropUser(user);
+    }
+  }
+
+  /** Issue #15716: an import that stopped halfway keeps its sentence, as the type that says asking again is safe. */
+  @Test
+  void anIncompleteSecurityImportIsRetryableAndNamesWhatWasApplied() {
+    final JSONObject document = server.exportSecurity();
+    final File usersFile = Path.of(getServer(0).getRootPath(), "config", SecurityUserFileRepository.FILE_NAME).toFile();
+    assertThat(usersFile.delete()).isTrue();
+    // A directory that is not empty cannot be renamed over, whoever runs the test
+    assertThat(new File(usersFile, "blocker").mkdirs()).isTrue();
+    try {
+      assertThatThrownBy(() -> server.importSecurity(document, "merge", false)).isInstanceOf(NeedRetryException.class)
+          .hasMessageContaining("Applied: groups.").hasMessageContaining("may still be applied: users.")
+          .hasMessageContaining("Not applied: API tokens.");
+    } finally {
+      FileUtils.deleteRecursively(usersFile);
+    }
+    server.importSecurity(document, "merge", false);
   }
 
   @Test

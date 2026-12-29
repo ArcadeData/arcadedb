@@ -563,8 +563,10 @@ public class RemoteHttpComponent extends RWLockContext {
    *
    * @param body     the request body, or null for none
    * @param urlGuard called with each URL before the request is sent, or null
+   * @param replacesCredentials whether the request can change the password it is sent with: a resend that is refused for its
+   *                            credentials then does not hide the answer it was sent again for
    */
-  record ControlPlaneRequest(JSONObject body, Consumer<String> urlGuard) {
+  record ControlPlaneRequest(JSONObject body, Consumer<String> urlGuard, boolean replacesCredentials) {
   }
 
   /**
@@ -578,10 +580,16 @@ public class RemoteHttpComponent extends RWLockContext {
    */
   JSONObject controlPlaneRequest(final String method, final String path, final JSONObject body, final String operation,
       final Consumer<String> urlGuard) {
+    return controlPlaneRequest(method, path, body, operation, urlGuard, false);
+  }
+
+  /** @param replacesCredentials see {@link ControlPlaneRequest} */
+  JSONObject controlPlaneRequest(final String method, final String path, final JSONObject body, final String operation,
+      final Consumer<String> urlGuard, final boolean replacesCredentials) {
     // Leader-preferred like every server command (list databases included): that keeps the same-server retry budget, which
     // a read spread over a stale replica list would lose. isReplayable only looks at the method (GET); the path has a query string.
     return (JSONObject) httpCommand(method, null, path, null, null, null, true, true, (response, json) -> json, operation,
-        isReplayable(method, path), new ControlPlaneRequest(body, urlGuard), null);
+        isReplayable(method, path), new ControlPlaneRequest(body, urlGuard, replacesCredentials), null);
   }
 
   private Object httpCommand(final String method,
@@ -602,6 +610,7 @@ public class RemoteHttpComponent extends RWLockContext {
     final String messageLabel = controlPlane != null ? errorOperation : operation;
 
     Exception lastException = null;
+    NeedRetryException answerBeforeResend = null;
 
     final Pair<String, Integer> stickyPin = getStickyPin();
     final boolean stickyPinned = stickyPin != null;
@@ -835,9 +844,16 @@ public class RemoteHttpComponent extends RWLockContext {
         // server after a delay. Bounded by the election budget only, never by maxRetry, so the FIXED
         // strategy's maxRetry of 1 does not reduce this to a single attempt.
         if (retry >= maxElectionRetries) {
-          lastException = e;
+          if (answerBeforeResend != null && provablyRefusedBeforeRunning(e)) {
+            // This attempt changed nothing, so the answer of the one that ran still says what is in force (issue #15716)
+            answerBeforeResend.addSuppressed(e);
+            lastException = answerBeforeResend;
+          } else
+            lastException = e;
           break;
         }
+        if (controlPlane != null && !replayable && !provablyRefusedBeforeRunning(e))
+          answerBeforeResend = e;
         // THE SERVER'S Retry-After, WHEN IT SENT ONE, IS A FLOOR ON THE CONFIGURED DELAY (ISSUE #8617)
         final long retryDelayMs = Math.max(electionRetryDelayMs, retryAfterPauseMs(e));
         try {
@@ -849,6 +865,13 @@ public class RemoteHttpComponent extends RWLockContext {
         LogManager.instance().log(this, Level.WARNING,
             "Server asked to retry, retrying after %dms (retry=%d/%d)...", null, retryDelayMs, retry,
             maxElectionRetries);
+      } catch (final SecurityException e) {
+        if (answerBeforeResend == null || !controlPlane.replacesCredentials())
+          throw e;
+        // The credentials were good for the previous attempt, so that attempt replaced them: its answer is the one that says
+        // what is in force (issue #15716)
+        answerBeforeResend.addSuppressed(e);
+        throw answerBeforeResend;
       } catch (final RuntimeException e) {
         // Propagate any RuntimeException unchanged (issue #4580): a callback-side bug (e.g. NPE), a
         // malformed-response RemoteException, or a typed ArcadeDB exception (DuplicatedKeyException,
@@ -866,6 +889,17 @@ public class RemoteHttpComponent extends RWLockContext {
 
     throw new RemoteException(
         "Error on executing remote operation '" + messageLabel + "' (server=" + server + " retry=" + maxRetry + ")", lastException);
+  }
+
+  /** The refusal of a node that did not run the request, nor check its credentials, such as one that installs a snapshot. */
+  private static final class RefusedBeforeRunningException extends NeedRetryException {
+    private RefusedBeforeRunningException(final String message) {
+      super(message);
+    }
+  }
+
+  private static boolean provablyRefusedBeforeRunning(final NeedRetryException e) {
+    return e instanceof RefusedBeforeRunningException;
   }
 
   /**
@@ -1664,7 +1698,7 @@ public class RemoteHttpComponent extends RWLockContext {
       } else if (RETRY_LATER_EXCEPTION.equals(exception)) {
         // A NODE REFUSED THE REQUEST BEFORE RUNNING IT AND SAID HOW LONG TO WAIT, IN exceptionArgs AS WELL AS IN THE
         // Retry-After HEADER, SO THE BACK-OFF SURVIVES A HOP THAT DROPS THE HEADER (ISSUES #8355, #8617)
-        final NeedRetryException retryLater = new NeedRetryException(detail);
+        final NeedRetryException retryLater = new RefusedBeforeRunningException(detail);
         retryLater.setRetryAfterMs(retryAfterMs(exceptionArgs, System.currentTimeMillis()));
         return retryLater;
       }

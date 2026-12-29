@@ -53,6 +53,9 @@ import com.arcadedb.server.http.HttpSessionManager;
 import com.arcadedb.server.monitor.ServerQueryProfiler;
 import com.arcadedb.server.security.ApiTokenConfiguration;
 import com.arcadedb.server.security.SecurityDefinitionCheck;
+import com.arcadedb.server.security.SecurityImportIncompleteException;
+import com.arcadedb.server.security.SecurityImportMode;
+import com.arcadedb.server.security.SecurityImportResult;
 import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
@@ -1981,6 +1984,80 @@ public class ServerControlPlane {
 
     if (!server.getSecurity().deleteApiTokenClusterWide(tokenHash))
       throw new NotFoundException("Token not found");
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Security: export and import
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * The users, groups and API tokens of this server as one document, for {@link #importSecurity} (issue #15716). It carries the
+   * password hashes: the transport must protect it as it protects a token it mints.
+   */
+  public JSONObject exportSecurity() {
+    return server.getSecurity().exportSecurity();
+  }
+
+  /**
+   * Installs a document {@link #exportSecurity} built and refreshes the permissions of every open database.
+   * <p>
+   * On an HA cluster the caller makes sure this is the leader, as for the other security changes.
+   *
+   * @param mode {@code merge} or {@code replace}
+   *
+   * @throws IllegalArgumentException           when the mode is missing or unknown, or the document cannot be imported: nothing
+   *                                            was changed
+   * @throws ClusterCapabilityNotReadyException when a peer has not proved it can decode the groups, the first document: nothing
+   *                                            was changed
+   * @throws SecurityImportIncompleteException  when some of the documents were not applied
+   */
+  public SecurityImportResult importSecurity(final JSONObject document, final String mode, final boolean includeRoot) {
+    final SecurityImportMode importMode = SecurityImportMode.parse(mode);
+    final SecurityImportResult result;
+    try {
+      result = server.getSecurity().importSecurityClusterWide(document, importMode, includeRoot);
+    } catch (final SecurityImportIncompleteException e) {
+      // The groups may be in force all the same, and what the caller needs to know is what is missing
+      if (!e.notApplied().contains("groups"))
+        refreshPermissionsAfterImport().forEach(e::addSuppressed);
+      logIncompleteImport(e);
+      throw e;
+    }
+    refreshPermissionsAfterImport();
+    return result;
+  }
+
+  /** Here and not in a protocol handler: this runs on the node that did the import, once, whoever asked for it. */
+  private void logIncompleteImport(final SecurityImportIncompleteException failure) {
+    final StringBuilder refreshes = new StringBuilder();
+    for (final Throwable refresh : failure.getSuppressed())
+      refreshes.append(refreshes.isEmpty() ? ". Permissions of open databases not refreshed: " : "; ")
+          .append(SecurityImportIncompleteException.describeCause(refresh));
+
+    LogManager.instance().log(this, Level.WARNING,
+        "The import of the security document is incomplete: applied %s, unconfirmed %s, not applied %s. Cause: %s%s",
+        failure.applied(), failure.unconfirmed(), failure.notApplied(),
+        SecurityImportIncompleteException.describeCause(failure.getCause()), refreshes);
+  }
+
+  /**
+   * As {@link #refreshPermissionsOf} for every open database, except that one that fails is logged and does not stop the others:
+   * the import is in force whatever happens here, and its caller needs the outcome of the import.
+   *
+   * @return the failures
+   */
+  private List<RuntimeException> refreshPermissionsAfterImport() {
+    final List<RuntimeException> failures = new ArrayList<>(0);
+    for (final String databaseName : server.getDatabaseNames())
+      try {
+        server.getSecurity().updateSchema((DatabaseInternal) server.getDatabaseForOperator(databaseName));
+      } catch (final RuntimeException e) {
+        LogManager.instance().log(this, Level.WARNING,
+            "Security was imported, but the permissions of the open database '%s' could not be refreshed: its connected users keep "
+                + "the previous ones until the database is opened again", e, databaseName);
+        failures.add(e);
+      }
+    return failures;
   }
 
   /**

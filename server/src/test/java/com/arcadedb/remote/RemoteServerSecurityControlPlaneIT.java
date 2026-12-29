@@ -300,6 +300,46 @@ class RemoteServerSecurityControlPlaneIT extends BaseGraphServerTest {
     }
   }
 
+  /** Issue #15716: {@code GET /server/security/export} then {@code POST /server/security/import}, through the client. */
+  @Test
+  void exportAndImportSecurityRoundTrip() {
+    final RemoteServer server = server();
+    final String userName = "issue15716-user";
+    try {
+      server.createUser(userName, "exportedPassword1", Map.of(getDatabaseName(), "admin"));
+      final JSONObject document = server.exportSecurity();
+      assertThat(document.getJSONArray("users").toString()).contains(userName);
+      server.updateUserPassword(userName, "changedPassword1");
+
+      final JSONObject counts = server.importSecurity(document, "merge", false);
+
+      assertThat(counts.getInt("users")).as("the user, and not root").isEqualTo(1);
+      assertThat(counts.getInt("groups")).isPositive();
+      assertThat(counts.getInt("apiTokens")).isZero();
+      try (final RemoteDatabase database = new RemoteDatabase("127.0.0.1", getServer(0).getHttpServer().getPort(),
+          getDatabaseName(), userName, "exportedPassword1")) {
+        assertThat(database.query("sql", "select 1 as one").hasNext()).isTrue();
+      }
+    } finally {
+      dropQuietly(server, userName);
+      server.close();
+    }
+  }
+
+  @Test
+  void aRefusedSecurityImportNamesEveryProblem() {
+    final RemoteServer server = server();
+    try {
+      assertThatThrownBy(() -> server.importSecurity(new JSONObject().put("version", 1), "merge", false))
+          .isInstanceOf(RuntimeException.class)
+          .hasMessageContainingAll("'users'", "'groups'", "'apiTokens'");
+      assertThatThrownBy(() -> server.importSecurity(server.exportSecurity(), "overwrite", false))
+          .hasMessageContaining("overwrite");
+    } finally {
+      server.close();
+    }
+  }
+
   private JSONObject grantsOf(final RemoteServer server, final String userName) {
     return server.listUsers().stream().filter(u -> userName.equals(u.getString("name"))).findFirst().orElseThrow()
         .getJSONObject("databases");
