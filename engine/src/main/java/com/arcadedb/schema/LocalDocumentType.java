@@ -2156,6 +2156,7 @@ public class LocalDocumentType implements DocumentType {
       forgetUnrestorableProperty(propertyName);
       // AFTER THE PROPERTY IS VISIBLE: AN ANSWER DERIVED FROM THE PROPERTIES BEFORE IT IS NEVER SERVED AGAIN (#9997)
       schema.typesChanged();
+      property.declared();
       return property;
     }, () -> sizeOfNewProperty(propertyName, ofType));
   }
@@ -2672,6 +2673,8 @@ public class LocalDocumentType implements DocumentType {
       properties.remove(propertyName);
       properties.put(newPropertyName, renamed);
       schema.typesChanged();
+      // a declaration the values under the new name were not held to
+      renamed.declared();
       if (propertiesWithDefaultDefined.get().contains(propertyName)) {
         setPropertyHasDefault(propertyName, false);
         setPropertyHasDefault(newPropertyName, true);

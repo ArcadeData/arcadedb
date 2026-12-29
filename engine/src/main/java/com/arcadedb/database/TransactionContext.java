@@ -525,6 +525,8 @@ public class TransactionContext implements Transaction {
   // writes into one bucket, the common case; it is reset wherever the map is (begin() and reset(), which a rollback reaches)
   private       LongLongHashMap                      bucketFirstWriteSequences;
   private       int                                  lastNotedBucket = -1;
+  // #14770: whether records were validated without the lock that excludes a schema change, see validatesOutsideTheLock()
+  private       boolean                              validatesOutsideTheLock;
   // #16118: the types this commit was let through for with a record its partition key does not map to, to tell them when it ends
   private       List<LocalDocumentType>              misplacedIn;
   // #8610: identifies the transaction a vertex was read in. Drawn from one JVM-wide sequence, not counted per context,
@@ -725,6 +727,7 @@ public class TransactionContext implements Transaction {
     vertexDeleteEpoch = database.getTransactionManager().getVertexDeleteSequence();
     bucketFirstWriteSequences = null;
     lastNotedBucket = -1;
+    validatesOutsideTheLock = false;
     begunUnderWriteRefusal = database instanceof LocalDatabase local ? local.getWriteRefusal() : null;
 
     // Read once per transaction (DATABASE-scope, constant for the DB lifetime): keeps the per-append hot path
@@ -5540,6 +5543,9 @@ public class TransactionContext implements Transaction {
     // Issue #16118: before any entry is queued for a transaction it refuses
     refuseRecordsMisplacedByAPartitioningChange();
 
+    // Issue #14770: here for the same reason
+    refuseRecordsViolatingADeclaration();
+
     // Issue #10588: while the transaction is still BEGUN, the one state an index queues an entry instead of writing it
     reconcileIndexesRegisteredSinceBegin(isLeader);
 
@@ -8149,6 +8155,74 @@ public class TransactionContext implements Transaction {
       rollback();
       throw new TransactionException("Transaction error on commit", e);
     }
+  }
+
+  /**
+   * Refuses a transaction that wrote a record violating a property, or a constraint of one, declared after the record was saved (issue
+   * #14770). The statement that declared it checked the committed records and could not find the ones of this transaction, whose saves had
+   * validated them against the schema as it was. Committed as they are, they could take no later update, and the planners trust MANDATORY and
+   * NOTNULL to mean that an index holds every record. Not retryable: the same records would violate it again.
+   * <p>
+   * Asked while the database read lock is held, which a schema change excludes: a commit that passes is published before the next
+   * declaration checks the records. Costs one volatile read to a transaction no property was declared under.
+   */
+  private void refuseRecordsViolatingADeclaration() {
+    if (database.getTransactionManager().getLastConstraintDeclaration() <= indexRegistrationSequenceAtBegin)
+      return;
+
+    try {
+      deriveAgainWhatWasAssignedAfterItsSave();
+      new PendingRecordsCheck(database, this, indexRegistrationSequenceAtBegin).requireDeclarations(newRecords, updatedRecords,
+          immediateWrites);
+    } catch (final ArcadeDBException e) {
+      rollback();
+      throw e;
+    } catch (final Exception e) {
+      rollback();
+      throw new TransactionException("Transaction error on commit", e);
+    }
+  }
+
+  /**
+   * The derived properties of a record assigned after its save are the ones of the values the save found, and the commit writes the ones of
+   * the values the record holds now (see {@link #indexPropertiesAssignedAfterTheirSave}, which computes them after it validated the record).
+   * Computed here already, so that the check of the declarations, and that validation, read what is written. The check itself cannot
+   * wait for that step: the entries owed to an index created since are queued before it, from values the declaration can refuse.
+   */
+  private void deriveAgainWhatWasAssignedAfterItsSave() {
+    if (updatedRecords == null)
+      return;
+
+    for (final Record rec : updatedRecords.values())
+      if (rec instanceof MutableDocument document && document.isAssignedAfterSave() && document.isDirty())
+        try {
+          ((LocalDocumentType) document.getType()).applyDerivedProperties(document);
+        } catch (final RuntimeException e) {
+          // Computed from values nothing validated yet: what is wrong with them comes first, as it does in a save
+          document.validate();
+          throw e;
+        }
+  }
+
+  /**
+   * Called by a writer that validates its records without the database read lock (the asynchronous executor): a property can be declared
+   * between the validation and the write, so its commit checks every record it wrote against what was declared since it began.
+   */
+  public void validatesOutsideTheLock() {
+    validatesOutsideTheLock = true;
+  }
+
+  /**
+   * The declaration sequence every record of this transaction in the bucket was validated at, or after (issue #14770). The begin of the
+   * transaction once a reload of the schema declared something: a document read before it keeps its type as it was, and is validated
+   * against that one whenever it is saved.
+   */
+  long getValidatedSince(final int bucketId) {
+    if (database.getTransactionManager().getLastReloadedDeclaration() > indexRegistrationSequenceAtBegin)
+      return indexRegistrationSequenceAtBegin;
+    final long firstWrite =
+        validatesOutsideTheLock || bucketFirstWriteSequences == null ? -1L : bucketFirstWriteSequences.get(bucketId, -1L);
+    return firstWrite >= 0L ? firstWrite : indexRegistrationSequenceAtBegin;
   }
 
   /**

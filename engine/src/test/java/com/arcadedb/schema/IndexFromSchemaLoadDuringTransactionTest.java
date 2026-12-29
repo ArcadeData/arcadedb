@@ -25,6 +25,7 @@ import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.TransactionManager;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.FileUtils;
@@ -135,12 +136,11 @@ class IndexFromSchemaLoadDuringTransactionTest {
         "CREATE INDEX ON T (v) LSM_VECTOR METADATA {dimensions: 2, similarity: 'COSINE'}");
     startReplica();
     writeOnReplica();
-    final long sequence = manager().getIndexRegistrationSequence();
 
     onLeader("CREATE PROPERTY U.other STRING");
     apply(fullLoad);
 
-    assertThat(manager().getIndexRegistrationSequence()).isEqualTo(sequence);
+    // the property took numbers of the sequence (issue #14770), no index did
     assertThat(manager().getIndexesRegisteredSince(-1)).isEmpty();
     assertReadsItsWrites();
     assertThat(plan("SELECT id FROM T WHERE n = 5")).contains("FETCH FROM INDEX");
@@ -217,7 +217,7 @@ class IndexFromSchemaLoadDuringTransactionTest {
     onLeader("CREATE VERTEX TYPE W EXTENDS T", "CREATE PROPERTY W.name STRING", "CREATE INDEX ON W (name) UNIQUE");
     writeOnReplica();
     apply(false);
-    assertThat(manager().getIndexRegistrationSequence()).isZero();
+    assertThat(manager().getIndexesRegisteredSince(-1)).isEmpty();
 
     replica.command("sql", "INSERT INTO W SET id = 7, n = 7, name = 'x'").close();
     assertThat(ids("sql", "SELECT id FROM T WHERE n = 7")).containsExactly(7);
@@ -260,6 +260,37 @@ class IndexFromSchemaLoadDuringTransactionTest {
     assertThatThrownBy(() -> tx.commit1stPhase(asLeader))
         .isInstanceOf(asLeader ? DuplicatedKeyException.class : ConcurrentModificationException.class);
     assertThat(tx.isActive()).isFalse();
+  }
+
+  /**
+   * One load brings an index and a constraint (issue #14770), and each keeps its own answer: a record that violates the constraint is
+   * refused for good on every node, whatever the new index makes of it, and one that meets it is refused by the index alone, or stored.
+   */
+  @ParameterizedTest
+  @CsvSource({ "50,false,VIOLATION", "50,true,VIOLATION", "3,false,DUPLICATE", "3,true,DUPLICATE", "5,true,STORED" })
+  void anIndexAndAConstraintOfTheSameLoadKeepTheirAnswers(final int n, final boolean asLeader, final String outcome) throws Exception {
+    startReplica();
+    replica.begin();
+    // the second record is a duplicate too when the first one violates the constraint
+    replica.command("sql", "INSERT INTO T SET id = 2, n = " + n).close();
+    if (outcome.equals("VIOLATION"))
+      replica.command("sql", "INSERT INTO T SET id = 4, n = 3").close();
+    onLeader("CREATE INDEX ON T (n) UNIQUE", "ALTER PROPERTY T.n MAX 10");
+    apply(false);
+
+    assertThat(replica.getSchema().getType("T").getProperty("n").getMax()).isEqualTo("10");
+    assertThat(((TypeIndex) replica.getSchema().getIndexByName("T[n]")).isHiddenFromTransaction()).isTrue();
+    final TransactionContext tx = replica.getTransaction();
+    switch (outcome) {
+    case "VIOLATION" -> assertThatThrownBy(() -> tx.commit1stPhase(asLeader)).isInstanceOf(ValidationException.class);
+    case "DUPLICATE" -> assertThatThrownBy(() -> tx.commit1stPhase(asLeader))
+        .isInstanceOf(asLeader ? DuplicatedKeyException.class : ConcurrentModificationException.class);
+    default -> {
+      replica.commit();
+      assertThat(replica.getSchema().getIndexByName("T[n]").countEntries()).isEqualTo(3);
+    }
+    }
+    assertThat(replica.isTransactionActive()).isFalse();
   }
 
   /** The locks were taken before the index existed: that its files are not among them is no fault of the caller. */
