@@ -1941,7 +1941,6 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       ((RecordInternal) record).unsetDirty();
 
-      success = true;
       countCreatedRecord(record);
       transaction.countCompletedRecordWrite();
       if (DeferredExistenceChecks.anyScopeArmed())
@@ -1957,6 +1956,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       } finally {
         resumeEdgeAppendAfterListeners(edgeAppendAfter);
       }
+
+      // #16240: SET AFTER THE LISTENERS, SO ONE THAT THROWS ROLLS BACK THE IMPLICIT TRANSACTION
+      success = true;
 
     } finally {
       if (implicitTransaction) {
@@ -2122,7 +2124,6 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
           ((LocalDocumentType) doc.getType()).applyDerivedProperties(doc);
 
         final RID restoredRid = restoreRecordInTransaction(record, bucket, position);
-        success = true;
         countCreatedRecord(record);
         getTransaction().countCompletedRecordWrite();
 
@@ -2131,6 +2132,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         if (record instanceof Document doc)
           ((LocalDocumentType) doc.getType()).fireAfterCreate(record);
 
+        success = true;
         return restoredRid;
       } finally {
         if (implicitTransaction) {
@@ -2314,8 +2316,31 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   /**
    * The write half of {@link #updateRecord(Record, boolean, boolean, boolean)}, after the before-update listeners let it through.
+   * With no transaction open, the implicit one covers the AFTER UPDATE listeners too, so one that throws rolls the write back
+   * (issue #16240).
    */
   private boolean applyUpdate(final Record record, final boolean writeNow, final boolean discardRecordAfter,
+      final boolean fireEvents) {
+    if (isTransactionActive())
+      return applyUpdateInTransaction(record, writeNow, discardRecordAfter, fireEvents);
+
+    checkTransactionIsActive(autoTransaction);
+    boolean success = false;
+    try {
+      checkRecordIsStillTheOneRead(record);
+      // written now: nothing would flush a deferred write before the AFTER UPDATE listeners run
+      final boolean updated = applyUpdateInTransaction(record, true, discardRecordAfter, fireEvents);
+      success = true;
+      return updated;
+    } finally {
+      if (success)
+        wrappedDatabaseInstance.commit();
+      else
+        wrappedDatabaseInstance.rollback();
+    }
+  }
+
+  private boolean applyUpdateInTransaction(final Record record, final boolean writeNow, final boolean discardRecordAfter,
       final boolean fireEvents) {
     deriveProperties(record, fireEvents);
 
@@ -2595,20 +2620,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     final boolean implicitTransaction = checkTransactionIsActive(autoTransaction);
 
     try {
-      if (implicitTransaction) {
-        // #6950: the transaction was opened by THIS call, so the record was read before it existed and nothing has
-        // put its page under the MVCC check yet. Pin it and verify it still holds the image this update is diffed
-        // against: a concurrent commit that landed in between would otherwise be overwritten silently, since the
-        // page loaded here is already the newer one and the commit-time version check has nothing to refuse. The
-        // transactional path does the same at the moment the record is taken for update (addUpdatedRecord).
-        final RID rid = record.getIdentity();
-        final LocalBucket bucket = (LocalBucket) schema.getBucketById(rid.getBucketId());
-        try {
-          TransactionContext.checkRecordIsStillTheOneRead(bucket, rid, bucket.fetchPageInTransaction(rid), record);
-        } catch (final IOException e) {
-          throw new DatabaseOperationException("Error on update the record " + rid, e);
-        }
-      }
+      if (implicitTransaction)
+        checkRecordIsStillTheOneRead(record);
 
       // #8983: the commit-time flush of a deferred update runs in COMMIT_1ST_PHASE, and the index changes of that update
       // were already queued by updateRecord() when it was saved. Indexing again here diffs against the committed buffer
@@ -2651,6 +2664,23 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         else
           wrappedDatabaseInstance.rollback();
       }
+    }
+  }
+
+  /**
+   * #6950: the transaction was opened for this one update, so the record was read before it existed and nothing has put its page
+   * under the MVCC check yet. Pin it and verify it still holds the image this update is diffed against: a concurrent commit that
+   * landed in between would otherwise be overwritten silently, since the page loaded here is already the newer one and the
+   * commit-time version check has nothing to refuse. The transactional path does the same at the moment the record is taken for
+   * update (addUpdatedRecord).
+   */
+  private void checkRecordIsStillTheOneRead(final Record record) {
+    final RID rid = record.getIdentity();
+    final LocalBucket bucket = (LocalBucket) schema.getBucketById(rid.getBucketId());
+    try {
+      TransactionContext.checkRecordIsStillTheOneRead(bucket, rid, bucket.fetchPageInTransaction(rid), record);
+    } catch (final IOException e) {
+      throw new DatabaseOperationException("Error on update the record " + rid, e);
     }
   }
 
@@ -2920,7 +2950,6 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         throw e;
       }
 
-      success = true;
       stats.deleteRecord.incrementAndGet();
 
       // COUNTED BEFORE THE LISTENERS THAT RUN ONCE THE DELETE IS APPLIED, as a create and an update are: a listener that fails leaves a
@@ -2939,6 +2968,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       events.onAfterDelete(record);
       if (record instanceof Document document && document.getType() instanceof LocalDocumentType type)
         type.fireAfterDelete(record);
+
+      success = true;
 
     } finally {
       if (implicitTransaction) {
