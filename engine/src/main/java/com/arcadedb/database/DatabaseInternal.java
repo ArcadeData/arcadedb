@@ -53,7 +53,6 @@ import java.io.IOException;
 import java.util.Collection;
 import java.util.Map;
 import java.util.concurrent.Callable;
-import java.util.concurrent.ConcurrentMap;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.logging.Level;
@@ -929,7 +928,10 @@ public interface DatabaseInternal extends Database {
    * {@code null} key or value with a {@code NullPointerException}, so a removal is a {@code remove}, never a {@code put} of
    * {@code null} as {@link #setGlobalVariable} accepts.
    * <p>
+   * Raw, but not open: a write through this map asks the permission and is held to the size limit of {@link GlobalVariableStore}
+   * like one through the accessors above.
+   * <p>
    * <b>Not replicated in an HA cluster</b> - see {@link #getGlobalVariable(String)}.
    */
-  ConcurrentMap<String, Object> getGlobalVariableStore();
+  GlobalVariableStore getGlobalVariableStore();
 }

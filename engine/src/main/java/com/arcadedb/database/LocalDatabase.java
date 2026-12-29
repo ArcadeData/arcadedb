@@ -387,7 +387,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   private            FileLock                                  lockFileLock;
   private final      RecordEventsRegistry                      events                    = new RecordEventsRegistry();
   private final      ConcurrentHashMap<String, QueryEngine>    reusableQueryEngines      = new ConcurrentHashMap<>();
-  private final      ConcurrentHashMap<String, Object>         globalVariables           = new ConcurrentHashMap<>();
+  private final      GlobalVariableStore                       globalVariables           = new GlobalVariableStore(this);
   private            TRANSACTION_ISOLATION_LEVEL               transactionIsolationLevel = TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED;
   private            long                                      openedOn;
   private            long                                      lastUpdatedOn;
@@ -1443,7 +1443,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    * open flag before it does: a thread that finds no user on a closed instance is refused with the exception any other operation on
    * a closed database gets, the retryable one when it was closed to be reopened.
    */
-  private SecurityDatabaseUser getBoundUserIfOpen() {
+  SecurityDatabaseUser getBoundUserIfOpen() {
     final DatabaseContext.DatabaseContextTL dbContext = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
     final SecurityDatabaseUser user = dbContext != null ? dbContext.getCurrentUser() : null;
     if (user == null && !open)
@@ -4450,7 +4450,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   @Override
-  public ConcurrentMap<String, Object> getGlobalVariableStore() {
+  public GlobalVariableStore getGlobalVariableStore() {
     return globalVariables;
   }
 

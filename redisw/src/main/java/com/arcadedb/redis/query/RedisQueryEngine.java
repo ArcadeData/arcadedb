@@ -21,6 +21,7 @@ package com.arcadedb.redis.query;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.GlobalVariableStore;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
@@ -55,7 +56,6 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.CollectionUtils;
 
 import java.util.*;
-import java.util.concurrent.ConcurrentMap;
 import java.util.function.UnaryOperator;
 import java.util.logging.Level;
 import java.util.regex.Matcher;
@@ -265,6 +265,9 @@ public class RedisQueryEngine implements QueryEngine {
       // The answer did not fit the heap budget the queries share: refused as such (HTTP 503 while other queries hold it), not as a
       // command that could not be read, and not logged as an error of the server
       throw e;
+    } catch (final SecurityException e) {
+      // The refusal of the user: answered as such, as every other surface does
+      throw e;
     } catch (final NeedRetryException | DuplicatedKeyException e) {
       // Unwrapped rather than folded into the branch below: a conflict a write command's own
       // `database.transaction(...)` (or the HTTP auto-commit wrapper around this whole call) is set up to
@@ -403,7 +406,10 @@ public class RedisQueryEngine implements QueryEngine {
    * writing straight through.
    */
   private static final class RamOverlay {
-    private final Map<String, Object> values = new HashMap<>();
+    private final Map<String, Object> values  = new HashMap<>();
+    // What every buffered write adds to the global variables, and their sum: asked for when the command runs, not at commit
+    private final Map<String, Long>   growths = new HashMap<>();
+    private       long                pending;
 
     boolean hasKey(final String key) {
       return values.containsKey(key);
@@ -413,18 +419,22 @@ public class RedisQueryEngine implements QueryEngine {
       return values.get(key);
     }
 
-    void set(final String key, final Object value) {
+    void set(final GlobalVariableStore store, final String key, final Object value) {
+      final long growth = value != null ? store.growthOf(key, value) : 0L;
+      final Long previous = growths.get(key);
+      final long total = pending - (previous != null ? previous : 0L) + growth;
+      if (total > pending)
+        store.requireRoom(key, total);
+      pending = total;
+      growths.put(key, growth);
       values.put(key, value);
     }
 
     void publishTo(final DatabaseInternal database) {
-      final ConcurrentMap<String, Object> store = database.getGlobalVariableStore();
+      final GlobalVariableStore store = database.getGlobalVariableStore();
       for (final Map.Entry<String, Object> entry : values.entrySet())
         // a buffered null is GETDEL's delete
-        if (entry.getValue() == null)
-          store.remove(entry.getKey());
-        else
-          store.put(entry.getKey(), entry.getValue());
+        store.publishAccepted(entry.getKey(), entry.getValue());
     }
   }
 
@@ -659,26 +669,30 @@ public class RedisQueryEngine implements QueryEngine {
    * same starting value - applied once per {@link RamSlot}.
    */
   private Object computeRamVariable(final String key, final UnaryOperator<Object> remapping, final RamSlot slot) {
+    final GlobalVariableStore store = database.getGlobalVariableStore();
+    store.checkMayWrite();
     if (slot != null && slot.reserved)
       return slot.value;
     final RamOverlay overlay = ramOverlay();
     if (overlay != null && overlay.hasKey(key)) {
       final Object newValue = remapping.apply(overlay.get(key));
-      overlay.set(key, newValue);
+      overlay.set(store, key, newValue);
       return newValue;
     }
-    final Object newValue = database.getGlobalVariableStore().compute(key, (k, current) -> remapping.apply(current));
+    final Object newValue = store.compute(key, (k, current) -> remapping.apply(current));
     return slot != null ? slot.reserve(newValue) : newValue;
   }
 
   private String set(final List<String> parts) {
     final String key = parts.get(1);
     final String value = parts.get(2);
+    final GlobalVariableStore store = database.getGlobalVariableStore();
+    store.checkMayWrite();
     final RamOverlay overlay = ramOverlay();
     if (overlay != null)
-      overlay.set(key, value);
+      overlay.set(store, key, value);
     else
-      database.getGlobalVariableStore().put(key, value);
+      store.put(key, value);
     return "OK";
   }
 
@@ -689,17 +703,19 @@ public class RedisQueryEngine implements QueryEngine {
   /** See {@link #computeRamVariable} for when GETDEL stays in the transaction and when it claims from the shared map. */
   private Object getDel(final List<String> parts, final RamSlot slot) {
     final String key = parts.get(1);
+    final GlobalVariableStore store = database.getGlobalVariableStore();
+    store.checkMayWrite();
     if (slot != null && slot.reserved)
       return slot.value;
     final RamOverlay overlay = ramOverlay();
     if (overlay != null && overlay.hasKey(key)) {
       final Object previous = overlay.get(key);
-      overlay.set(key, null);
+      overlay.set(store, key, null);
       return previous;
     }
     // remove atomically returns the previous value - the same reason GETDEL needs it that INCR needs compute (issue #8248): two
     // concurrent GETDEL calls on the same key must not both read it.
-    final Object previous = database.getGlobalVariableStore().remove(key);
+    final Object previous = store.remove(key);
     return slot != null ? slot.reserve(previous) : previous;
   }
 
