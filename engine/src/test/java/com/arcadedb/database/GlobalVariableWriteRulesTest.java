@@ -19,8 +19,10 @@
 package com.arcadedb.database;
 
 import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -163,6 +165,25 @@ class GlobalVariableWriteRulesTest {
       list.add(Map.of("a", List.of(List.of(List.of(List.of(List.of(large)))))));
       return list;
     });
+  }
+
+  @Test
+  void theNamesOfAJSONObjectCount() {
+    final JSONObject json = new JSONObject().put("a", new JSONArray().put(new JSONObject().put("n".repeat(CHARS), 1)));
+    fill(() -> json);
+  }
+
+  @Test
+  void aLongChainOfResultsIsMeasuredOrRefused() {
+    Object chain = "end";
+    for (int i = 0; i < 200_000; i++)
+      chain = new ResultInternal(chain);
+    final Object value = chain;
+    try {
+      database.setGlobalVariable("chain", value);
+    } catch (final HeapLimitExceededException e) {
+      assertThat(database.getGlobalVariable("chain")).isNull();
+    }
   }
 
   @Test
