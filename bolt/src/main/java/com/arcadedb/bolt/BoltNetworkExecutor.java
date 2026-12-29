@@ -41,6 +41,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.index.Index;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.database.DatabaseContext;
@@ -1003,6 +1004,17 @@ public class BoltNetworkExecutor extends Thread {
     final long statementTimeoutMs = explicitTransaction ?
         remainingTransactionMillis() :
         txTimeoutMillis(message.getExtra());
+
+    // Asked before anything reads the text: the system queries below are answered without the engine
+    try {
+      StatementLengthLimit.checkCypher(database, query);
+    } catch (final CommandParsingException e) {
+      stream.close(this, "RUN failure");
+      sendExecutionFailure(classifyExecutionError(e, BoltErrorCodes.DATABASE_ERROR),
+          clientMessage(failureText(e, "Query parsing error"), e), e);
+      state = State.FAILED;
+      return;
+    }
 
     // Intercept known system queries (CALL dbms.components(), SHOW DATABASES, etc.)
     if (handleSystemQuery(query, stream)) {

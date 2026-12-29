@@ -120,7 +120,7 @@ final class PassThroughWithFolder {
 
     return new SimpleCypherStatement(simple.getOriginalQuery(), matches, simple.getWhereClause(), simple.getReturnClause(),
         simple.getOrderByClause(), simple.getSkip(), simple.getLimit(), null, null, null, null, null, null, null, null,
-        entries, false, false, false, false);
+        entries, false, false, false, false).withTextLength(simple.getTextLength());
   }
 
   private static boolean hasWith(final List<ClauseEntry> clauses) {

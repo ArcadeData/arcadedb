@@ -67,6 +67,9 @@ public class SimpleCypherStatement implements CypherStatement {
   private final boolean            hasWriteBeforeMatch;
   private final boolean            hasFinishClause;
 
+  // Set by the parser before the statement is handed out, see getTextLength()
+  private int textLength;
+
   private volatile CypherReferencedVariables referencedVariables;
   private volatile CypherStatement           countPushDownForm;
 
@@ -678,5 +681,16 @@ public class SimpleCypherStatement implements CypherStatement {
 
   public String getOriginalQuery() {
     return originalQuery;
+  }
+
+  /** The characters of the text this statement was parsed from, the part of the query it is when it is a subquery body. */
+  public int getTextLength() {
+    return textLength > 0 ? textLength : originalQuery != null ? originalQuery.length() : 0;
+  }
+
+  /** Records {@link #getTextLength()}. Called while the statement is built only. */
+  public SimpleCypherStatement withTextLength(final int textLength) {
+    this.textLength = textLength;
+    return this;
   }
 }

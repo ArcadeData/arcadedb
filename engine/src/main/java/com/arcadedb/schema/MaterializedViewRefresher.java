@@ -27,6 +27,7 @@ import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 
@@ -545,7 +546,7 @@ public class MaterializedViewRefresher {
       int reused = 0;
 
       // Execute the defining query and write its rows over the previous snapshot's records
-      try (final ResultSet rs = database.query("sql", view.getQuery())) {
+      try (final ResultSet rs = StatementLengthLimit.query(database, "sql", view.getQuery(), null)) {
         while (rs.hasNext()) {
           final Result result = rs.next();
           final MutableDocument doc = reused < previousSnapshot.size() ?
