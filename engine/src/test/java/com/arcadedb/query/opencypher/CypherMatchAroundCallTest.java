@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
 import com.arcadedb.query.opencypher.paths.BothPaths;
 import com.arcadedb.query.opencypher.paths.LegacySteps;
@@ -36,8 +37,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
@@ -160,6 +164,29 @@ class CypherMatchAroundCallTest extends TestHelper {
     assertPlannedAlike(query);
   }
 
+  /** The columns of a procedure called without a YIELD are on the row a RETURN * hands out, so the MATCH after it reads them. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "CALL { MATCH (a:A {id: 0}) %s RETURN * } MATCH (node:B) RETURN node",
+      "CALL { MATCH (a:A {id: 0}) %s RETURN * } MATCH (node)-[:S]->(c) RETURN node, c",
+      "CALL { MATCH (a:A {id: 0}) %s WITH * RETURN * } MATCH (node:B) RETURN node",
+      "CALL { CALL { MATCH (a:A {id: 0}) %s RETURN * } RETURN * } MATCH (node:B) RETURN node",
+      "CALL { MATCH (a:A {id: 0}) %s RETURN * UNION MATCH (a:A {id: 1}) %1$s RETURN * } MATCH (node:B) RETURN node" })
+  void aSubqueryReturningTheColumnsOfAProcedureWithoutAYield(final String query) {
+    final String statement = query.formatted("CALL path.subgraphNodes(a, {relationshipFilter: 'R>', minLevel: 1, maxLevel: 1})");
+    assertPlannedAlike(statement);
+    final Set<Object> reached = new HashSet<>();
+    try (final ResultSet rows = database.query("opencypher", "MATCH (a:A)-[:R]->(b) WHERE a.id IN [0, 1] RETURN b.id AS id")) {
+      while (rows.hasNext())
+        reached.add(rows.next().getProperty("id"));
+    }
+    try (final ResultSet rows = database.query("opencypher", statement)) {
+      assertThat(rows.hasNext()).as(statement).isTrue();
+      while (rows.hasNext())
+        assertThat(rows.next().<Vertex>getProperty("node").get("id")).as(statement).isIn(reached);
+    }
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {
       "MATCH (a:A) CALL (a) { MATCH (a)-[:R]->(b) RETURN b } SET b.n = a.id",
@@ -239,6 +266,73 @@ class CypherMatchAroundCallTest extends TestHelper {
     }
   }
 
+  /** The branches of a UNION may leave different names on the row: a procedure called without a YIELD in one of them. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "CALL { MATCH (a:A {id: 0}) %s RETURN * UNION MATCH (a:A {id: 1}) RETURN * } MATCH (node:B) RETURN a, node",
+      "CALL { MATCH (a:A {id: 1}) RETURN * UNION MATCH (a:A {id: 0}) %s RETURN * } MATCH (node:B) RETURN a, node",
+      "CALL { MATCH (a:A {id: 1}) RETURN a UNION ALL MATCH (a:A {id: 0}) %s RETURN * } MATCH (node:B) RETURN a, node",
+      "CALL { MATCH (a:A {id: 99}) %s RETURN * UNION MATCH (a:A {id: 1}) RETURN * } MATCH (node:B) RETURN a, node",
+      "CALL { CALL { MATCH (a:A {id: 0}) %s RETURN * UNION MATCH (a:A {id: 1}) RETURN * } RETURN * } MATCH (node:B) RETURN a, node" })
+  void aUnionWhoseBranchesLeaveDifferentNames(final String query) {
+    final String statement = query.formatted("CALL path.subgraphNodes(a, {relationshipFilter: 'R>', minLevel: 1, maxLevel: 1})");
+    final Outcome outcome = compare(statement);
+    assertThat(outcome.verdict()).as("%s: %s", statement, outcome.detail()).isIn(Verdict.AGREE, Verdict.NOT_OPTIMIZED);
+    // The row of the branch without the procedure is matched with each of the 8 nodes B
+    try (final ResultSet rows = database.query("opencypher", statement)) {
+      assertThat(rows.stream().filter(row -> row.<Vertex>getProperty("a").getInteger("id") == 1)).as(statement).hasSize(8);
+    }
+  }
+
+  /** An OPTIONAL CALL without a row leaves the columns of its body null, and no output of a procedure called without a YIELD. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "CALL { OPTIONAL CALL { MATCH (a:A {id: 99}) %s RETURN * } RETURN * } MATCH (node:B) RETURN node",
+      "OPTIONAL CALL { MATCH (a:A {id: 99}) %s RETURN * } MATCH (node:B) RETURN node",
+      "OPTIONAL CALL { MATCH (a:A {id: 99}) %s WITH * RETURN * } MATCH (node:B) RETURN node",
+      "MATCH (x:A {id: 0}) OPTIONAL CALL (x) { MATCH (a:A {id: 99}) %s RETURN * } MATCH (node:B) RETURN node" })
+  void anOptionalCallWithoutARow(final String query) {
+    final String statement = query.formatted("CALL path.subgraphNodes(a, {relationshipFilter: 'R>', minLevel: 1, maxLevel: 1})");
+    final Outcome outcome = compare(statement);
+    assertThat(outcome.verdict()).as("%s: %s", statement, outcome.detail()).isIn(Verdict.AGREE, Verdict.NOT_OPTIMIZED);
+    try (final ResultSet rows = database.query("opencypher", statement)) {
+      assertThat(rows.stream()).as(statement).hasSize(8);
+    }
+  }
+
+  /** The same for the procedure itself, whose outputs are null then: a null matches no node. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "MATCH (a:A) OPTIONAL CALL path.subgraphNodes(a, {relationshipFilter: 'S>', minLevel: 1, maxLevel: 1}) MATCH (node:B) RETURN a, node",
+      "MATCH (a:A) OPTIONAL CALL path.subgraphNodes(a, {relationshipFilter: 'S>', minLevel: 1, maxLevel: 1}) YIELD * MATCH (node:B) RETURN a, node" })
+  void anOptionalProcedureWithoutARow(final String query) {
+    final Outcome outcome = compare(query);
+    assertThat(outcome.verdict()).as("%s: %s", query, outcome.detail()).isIn(Verdict.AGREE, Verdict.NOT_OPTIMIZED);
+  }
+
+  /** A procedure may answer {@code null} for its outputs instead of an empty list: it has none, and leaves nothing on the row. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "CALL { UNWIND [1, 2] AS x CALL probe15593.count() RETURN * } MATCH (a:A {id: x}) RETURN x, a",
+      "CALL { MATCH (a:A) CALL probe15593.count() RETURN * } MATCH (a)-[:R]->(b) RETURN a, b",
+      "UNWIND [1, 2] AS x CALL probe15593.count() MATCH (a:A {id: x}) RETURN x, a" })
+  void aProcedureWithoutOutputs(final String query) {
+    for (final List<String> outputs : Arrays.asList(List.<String>of(), null)) {
+      final CountingProcedure procedure = new CountingProcedure(outputs);
+      CypherProcedureRegistry.registerOrReplace(procedure);
+      try {
+        final Outcome outcome = compare(query);
+        assertThat(outcome.verdict()).as("%s: %s", query, outcome.detail()).isIn(Verdict.AGREE, Verdict.NOT_OPTIMIZED);
+        try (final ResultSet rows = database.query("opencypher", query)) {
+          assertThat(rows.stream()).as(query).isNotEmpty();
+        }
+        assertThat(procedure.calls).isPositive();
+      } finally {
+        CypherProcedureRegistry.unregister(CountingProcedure.NAME);
+      }
+    }
+  }
+
   /** A LIMIT stops the CALL as early as it does on the steps: a procedure may be slow. */
   @ParameterizedTest
   @ValueSource(strings = {
@@ -248,7 +342,7 @@ class CypherMatchAroundCallTest extends TestHelper {
       "UNWIND range(1, 20000) AS i CALL probe15593.count() YIELD n MATCH (a:A)-[:R]->(b:B {id: 10}) RETURN b, n LIMIT 1",
       "UNWIND range(1, 20000) AS i CALL (i) { CALL probe15593.count() YIELD n RETURN n } MATCH (a:A)-[:R]->(b) RETURN b, n LIMIT 1" })
   void aLimitStopsTheCall(final String query) {
-    final CountingProcedure procedure = new CountingProcedure();
+    final CountingProcedure procedure = new CountingProcedure(List.of("n"));
     CypherProcedureRegistry.registerOrReplace(procedure);
     try {
       try (final ResultSet rows = LegacySteps.query(database, query)) {
@@ -277,8 +371,13 @@ class CypherMatchAroundCallTest extends TestHelper {
 
   /** Answers the number of its own calls. */
   private static final class CountingProcedure implements CypherProcedure {
-    private static final String NAME = "probe15593.count";
-    private              int    calls;
+    private static final String       NAME = "probe15593.count";
+    private final        List<String> outputs;
+    private              int          calls;
+
+    private CountingProcedure(final List<String> outputs) {
+      this.outputs = outputs;
+    }
 
     @Override
     public String getName() {
@@ -302,7 +401,7 @@ class CypherMatchAroundCallTest extends TestHelper {
 
     @Override
     public List<String> getYieldFields() {
-      return List.of("n");
+      return outputs;
     }
 
     @Override

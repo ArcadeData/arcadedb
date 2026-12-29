@@ -186,7 +186,7 @@ class AlterTypeRefusedItemConcurrentInsertTest extends TestHelper {
       insert[0] = otherThread.submit(() -> {
         database.transaction(() -> {
           for (int i = 0; i < RECORDS; i++)
-            database.command("sql", "INSERT INTO " + type.getName() + " SET id = ?", i).close();
+            insertUnderItsLiveName(type, i);
           created.countDown();
           try {
             commit.await();
@@ -212,6 +212,17 @@ class AlterTypeRefusedItemConcurrentInsertTest extends TestHelper {
     assertThatThrownBy(() -> alter(firstItem)).isInstanceOf(CommandSQLParsingException.class);
     commit.countDown();
     insert[0].get(60, TimeUnit.SECONDS);
+  }
+
+  /**
+   * The name is read and used under one hold of the read lock. A rename runs under the write lock, so it cannot be taken back in
+   * between and leave the insert with a name that no longer exists.
+   */
+  private void insertUnderItsLiveName(final DocumentType type, final int id) {
+    database.executeInReadLock(() -> {
+      database.command("sql", "INSERT INTO " + type.getName() + " SET id = ?", id).close();
+      return null;
+    });
   }
 
   private void checkEveryRecordIsFoundByKey() {
