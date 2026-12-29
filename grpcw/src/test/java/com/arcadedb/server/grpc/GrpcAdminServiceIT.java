@@ -18,22 +18,38 @@
  */
 package com.arcadedb.server.grpc;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.log.Logger;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.security.SecurityImportIncompleteException;
+import com.arcadedb.server.security.SecurityImportMode;
+import com.arcadedb.server.security.SecurityUserFileRepository;
 import com.arcadedb.server.security.ServerSecurity;
+import com.arcadedb.server.security.credential.DefaultCredentialsValidator;
+import com.arcadedb.utility.FileUtils;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import io.grpc.stub.StreamObserver;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import java.io.File;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
 public class GrpcAdminServiceIT extends BaseGrpcServerTest {
 
@@ -379,6 +395,230 @@ public class GrpcAdminServiceIT extends BaseGrpcServerTest {
 
       // The database must still exist after the denied drop.
       assertThat(getServer(0).existsDatabase(targetDb)).isTrue();
+    }
+  }
+
+  /** Issue #15716: {@code ExportSecurity} and {@code ImportSecurity}, the counterparts of the two HTTP routes. */
+  @Nested
+  class SecurityDocument {
+    private static final String ALICE    = "alice15716";
+    private static final String PASSWORD = "alice-password";
+
+    private final List<String> audit = Collections.synchronizedList(new ArrayList<>());
+    private       Logger       previousLogger;
+    private       JSONObject   original;
+
+    @BeforeEach
+    void captureTheLogAndTheSecurity() {
+      original = security().exportSecurity();
+      previousLogger = LogManager.instance().getLogger();
+      LogManager.instance().setLogger(new AuditLogger());
+    }
+
+    @AfterEach
+    void restoreTheLogAndTheSecurity() {
+      LogManager.instance().setLogger(previousLogger);
+      // The files outlive the server of one test
+      security().importSecurityClusterWide(original, SecurityImportMode.REPLACE, true);
+    }
+
+    @Test
+    void aRoundTripBringsTheUsersBack() {
+      createAlice();
+      final String hash = security().getUser(ALICE).getPassword();
+
+      final String document = adminStub.exportSecurity(exportRequest(credentials())).getDocumentJson();
+      assertThat(document).contains(ALICE, hash).doesNotContain(PASSWORD);
+
+      security().dropUser(ALICE);
+
+      final ImportSecurityResponse imported = adminStub.importSecurity(importRequest(credentials(), document, "merge"));
+
+      assertThat(imported.getUsers()).as("alice, and not root").isEqualTo(1);
+      assertThat(imported.getGroups()).isGreaterThan(0);
+      assertThat(imported.getApiTokens()).isZero();
+      assertThat(security().authenticate(ALICE, PASSWORD, null)).isNotNull();
+
+      assertThat(audit).hasSize(2);
+      assertThat(audit.getFirst()).contains("export completed").contains("'root'").contains("127.0.0.1").contains("users 2");
+      assertThat(audit.getLast()).contains("import completed (users 1, ").contains("mode merge").contains("includeRoot false");
+      assertThat(audit).noneMatch(line -> line.contains(hash));
+    }
+
+    @Test
+    void rootChangesOnlyWithIncludeRoot() {
+      final JSONObject document = security().exportSecurity();
+      final String previous = security().getUser("root").getPassword();
+      final String other = security().encodePassword("another-root-password");
+      final JSONArray users = document.getJSONArray("users");
+      for (int i = 0; i < users.length(); i++)
+        if ("root".equals(users.getJSONObject(i).getString("name")))
+          users.getJSONObject(i).put("password", other);
+
+      adminStub.importSecurity(importRequest(credentials(), document.toString(), "replace"));
+      assertThat(security().getUser("root").getPassword()).as("absent means false").isEqualTo(previous);
+
+      adminStub.importSecurity(importRequest(credentials(), document.toString(), "replace").toBuilder().setIncludeRoot(true).build());
+      assertThat(security().getUser("root").getPassword()).isEqualTo(other);
+    }
+
+    @Test
+    void onlyRootMayCallThem() {
+      createAlice();
+      final DatabaseCredentials alice = DatabaseCredentials.newBuilder().setUsername(ALICE).setPassword(PASSWORD).build();
+      final String document = security().exportSecurity().toString();
+
+      assertRefused(() -> adminStub.exportSecurity(exportRequest(alice)), Status.Code.PERMISSION_DENIED);
+      assertRefused(() -> adminStub.importSecurity(importRequest(alice, document, "replace")), Status.Code.PERMISSION_DENIED);
+
+      assertThat(security().existsUser(ALICE)).isTrue();
+      assertThat(audit).hasSize(2);
+      assertThat(audit.getFirst()).contains("export refused (not root)").contains(ALICE).contains("127.0.0.1");
+      assertThat(audit.getLast()).contains("import refused (not root)").contains("mode replace");
+    }
+
+    @Test
+    void aBadRequestIsAnInvalidArgumentThatQuotesNoSecret() {
+      final String document = security().exportSecurity().toString();
+      final JSONObject clearText = security().exportSecurity();
+      clearText.getJSONArray("users").put(new JSONObject().put("name", "mallory").put("password", "a-secret-value"));
+      final String before = security().exportSecurity().toString();
+
+      final String[][] requests = { //
+          { document, "" }, //
+          { document, "a-secret-value\nforged" }, //
+          { "", "merge" }, //
+          { "{\"users\": \"a-secret-value", "merge" }, //
+          { "[\"a-secret-value\"]", "merge" }, //
+          { clearText.toString(), "replace" } };
+      for (final String[] request : requests) {
+        audit.clear();
+        final StatusRuntimeException refusal = assertRefused(
+            () -> adminStub.importSecurity(importRequest(credentials(), request[0], request[1])), Status.Code.INVALID_ARGUMENT);
+
+        // A mode is the client's own word, and the answer may repeat it: the document it may not
+        if (!request[1].startsWith("a-secret-value"))
+          assertThat(refusal.getStatus().getDescription()).isNotBlank().doesNotContain("a-secret-value");
+        assertThat(audit).hasSize(1);
+        assertThat(audit.getFirst()).contains("import refused (bad request)").doesNotContain("a-secret-value", "forged", "mallory",
+            "\n");
+      }
+      assertThat(security().exportSecurity().toString()).isEqualTo(before);
+    }
+
+    @Test
+    void anIncompleteImportIsUnavailableAndNamesWhatWasApplied() throws Exception {
+      createAlice();
+      final String document = security().exportSecurity().toString();
+      final File usersFile = Path.of(getServer(0).getRootPath(), "config", SecurityUserFileRepository.FILE_NAME).toFile();
+      assertThat(usersFile.delete()).isTrue();
+      // A directory that is not empty cannot be renamed over, whoever runs the test
+      assertThat(new File(usersFile, "blocker").mkdirs()).isTrue();
+      try {
+        final StatusRuntimeException failure = assertRefused(
+            () -> adminStub.importSecurity(importRequest(credentials(), document, "merge")), Status.Code.UNAVAILABLE);
+
+        assertThat(failure.getStatus().getDescription()).contains("Applied: groups.", "Not applied: users, API tokens.", "again");
+        assertThat(failure.getTrailers().get(GrpcErrorMapper.EXCEPTION_CLASS_KEY)).as("named, so no client reads a lost connection")
+            .isEqualTo(SecurityImportIncompleteException.class.getName());
+        assertThat(audit).hasSize(1);
+        assertThat(audit.getFirst()).contains("import incomplete (applied [groups]").contains("not applied [users, API tokens]");
+      } finally {
+        FileUtils.deleteRecursively(usersFile);
+      }
+      adminStub.importSecurity(importRequest(credentials(), document, "merge"));
+    }
+
+    /** The admin service takes a request of 1 MiB at most, which HTTP does not: the refusal has to say it. */
+    @Test
+    void aDocumentOverTheRequestLimitIsRefusedByName() {
+      final String document = security().exportSecurity().put("padding", "x".repeat(GrpcRequestSizeLimit.MAX_REQUEST_BYTES))
+          .toString();
+
+      final StatusRuntimeException refusal = assertRefused(
+          () -> adminStub.importSecurity(importRequest(credentials(), document, "merge")), Status.Code.RESOURCE_EXHAUSTED);
+
+      assertThat(refusal.getStatus().getDescription()).contains("maximum size of " + GrpcRequestSizeLimit.MAX_REQUEST_BYTES);
+    }
+
+    /** A loopback peer is always safe, so the service is called without the interceptor that vouches for the transport. */
+    @Test
+    void aTransportNobodyVouchesForIsRefusedAndLogged() {
+      final ArcadeDbGrpcAdminService service = new ArcadeDbGrpcAdminService(getServer(0), new DefaultCredentialsValidator());
+      final List<Throwable> failures = new ArrayList<>();
+
+      service.exportSecurity(exportRequest(credentials()), collectingFailures(failures));
+      service.importSecurity(importRequest(credentials(), "{}", "merge"), collectingFailures(failures));
+
+      assertThat(failures).hasSize(2).allSatisfy(failure -> {
+        assertThat(Status.fromThrowable(failure).getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+        assertThat(Status.fromThrowable(failure).getDescription()).contains("security document").doesNotContain("API token material");
+      });
+      assertThat(audit).hasSize(2).allSatisfy(line -> assertThat(line).contains("refused (transport)"));
+    }
+
+    private <T> StreamObserver<T> collectingFailures(final List<Throwable> failures) {
+      return new StreamObserver<>() {
+        @Override
+        public void onNext(final T value) {
+          throw new AssertionError("The call must not be answered");
+        }
+
+        @Override
+        public void onError(final Throwable t) {
+          failures.add(t);
+        }
+
+        @Override
+        public void onCompleted() {
+        }
+      };
+    }
+
+    private StatusRuntimeException assertRefused(final ThrowingCallable call, final Status.Code code) {
+      final StatusRuntimeException failure = catchThrowableOfType(StatusRuntimeException.class, call);
+      assertThat(failure).isNotNull();
+      assertThat(failure.getStatus().getCode()).as(failure.getMessage()).isEqualTo(code);
+      return failure;
+    }
+
+    private void createAlice() {
+      security().createUser(new JSONObject().put("name", ALICE).put("password", security().encodePassword(PASSWORD))
+          .put("databases", new JSONObject().put(getDatabaseName(), new JSONArray().put("admin"))));
+    }
+
+    private ServerSecurity security() {
+      return getServer(0).getSecurity();
+    }
+
+    private ExportSecurityRequest exportRequest(final DatabaseCredentials credentials) {
+      return ExportSecurityRequest.newBuilder().setCredentials(credentials).build();
+    }
+
+    private ImportSecurityRequest importRequest(final DatabaseCredentials credentials, final String document, final String mode) {
+      return ImportSecurityRequest.newBuilder().setCredentials(credentials).setDocumentJson(document).setMode(mode).build();
+    }
+
+    /** Keeps the audit lines and passes nothing else on. */
+    private final class AuditLogger implements Logger {
+      @Override
+      public void log(final Object requester, final Level level, final String message, final Throwable e, final String context,
+          final Object a1, final Object a2, final Object a3, final Object a4, final Object a5, final Object a6, final Object a7,
+          final Object a8, final Object a9, final Object a10, final Object a11, final Object a12, final Object a13, final Object a14,
+          final Object a15, final Object a16, final Object a17) {
+        log(requester, level, message, e, context, new Object[] { a1, a2, a3, a4, a5 });
+      }
+
+      @Override
+      public void log(final Object requester, final Level level, final String message, final Throwable e, final String context,
+          final Object... args) {
+        if (level == Level.INFO && message.startsWith("Security %s "))
+          audit.add(message.formatted(args));
+      }
+
+      @Override
+      public void flush() {
+      }
     }
   }
 }

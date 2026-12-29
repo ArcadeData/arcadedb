@@ -18,6 +18,9 @@
  */
 package com.arcadedb.server.security;
 
+import com.arcadedb.serializer.json.JSONException;
+import com.arcadedb.server.ErrorConcealment;
+
 import java.util.List;
 
 /**
@@ -34,11 +37,20 @@ public class SecurityImportIncompleteException extends RuntimeException {
       final List<String> notApplied, final Throwable cause) {
     super("The import of the security document is incomplete. Applied: " + names(applied)
         + ". Not confirmed, may still be applied: " + names(unconfirmed) + ". Not applied: " + names(notApplied)
-        + ". Run the same import again to complete it. Reason: "
-        + (cause.getMessage() != null ? cause.getMessage() : cause.getClass().getSimpleName()), cause);
+        + ". Run the same import again to complete it. Reason: " + describeCause(cause), cause);
     this.applied = List.copyOf(applied);
     this.unconfirmed = List.copyOf(unconfirmed);
     this.notApplied = List.copyOf(notApplied);
+  }
+
+  /**
+   * The failure behind an import as a client and the log may read it, on one line: the class and the message, or only the class
+   * when the message quotes a value of the document, which can be a hash.
+   */
+  public static String describeCause(final Throwable failure) {
+    final String type = failure.getClass().getSimpleName();
+    return failure instanceof JSONException || failure instanceof NumberFormatException || failure.getMessage() == null ? type :
+        type + ": " + ErrorConcealment.singleLine(failure.getMessage());
   }
 
   /** The documents that are in force. */

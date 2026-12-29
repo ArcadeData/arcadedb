@@ -18,12 +18,27 @@
  */
 package com.arcadedb.server.security;
 
+import java.util.Locale;
+
 /** How an imported security document is combined with what the server already holds (issue #15716). */
 public enum SecurityImportMode {
   /** Imported entries win on a clash, the others stay. */
   MERGE,
   /** Only the imported entries stay, plus {@code root}. */
   REPLACE;
+
+  /**
+   * How a log line names a requested mode: a value only when it is one of those allowed, because any other text is the
+   * client's and could be a secret.
+   */
+  public static String describe(final String value) {
+    if (value == null)
+      return "missing";
+    for (final SecurityImportMode mode : values())
+      if (mode.name().equalsIgnoreCase(value))
+        return mode.name().toLowerCase(Locale.ROOT);
+    return "invalid";
+  }
 
   /**
    * @throws IllegalArgumentException when {@code value} is {@code null} or names no mode

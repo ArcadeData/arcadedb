@@ -26,8 +26,6 @@ import com.arcadedb.server.security.SecurityImportMode;
 import com.arcadedb.server.security.SecurityImportResult;
 import io.undertow.server.HttpServerExchange;
 
-import java.util.Locale;
-
 /**
  * {@code POST /server/security/import?mode=merge|replace&includeRoot=false}: installs a document
  * {@link GetSecurityExportHandler} returned (issue #15716). A document that cannot be imported is a 400 with every reason, and
@@ -67,7 +65,7 @@ public class PostSecurityImportHandler extends AbstractSecurityDocumentHandler {
 
     return new Outcome(new ExecutionResponse(200, new JSONObject().put("result",
         new JSONObject().put("users", result.users()).put("groups", result.groups()).put("apiTokens", result.apiTokens())).toString()),
-        describeCounts(result.users(), result.groups(), result.apiTokens()));
+        SecurityImportResult.describeCompleted(result.users(), result.groups(), result.apiTokens()));
   }
 
   private static Outcome refused(final String error) {
@@ -84,18 +82,8 @@ public class PostSecurityImportHandler extends AbstractSecurityDocumentHandler {
   @Override
   protected String describeOptions(final HttpServerExchange exchange) {
     final Boolean includeRoot = includeRoot(exchange);
-    return ", mode " + describeMode(getQueryParameter(exchange, MODE)) + ", includeRoot " + (includeRoot != null ? includeRoot :
-        "invalid");
-  }
-
-  private static String describeMode(final String value) {
-    if (value == null)
-      return "missing";
-    try {
-      return SecurityImportMode.parse(value).name().toLowerCase(Locale.ROOT);
-    } catch (final IllegalArgumentException e) {
-      return "invalid";
-    }
+    return ", mode " + SecurityImportMode.describe(getQueryParameter(exchange, MODE)) + ", includeRoot "
+        + (includeRoot != null ? includeRoot : "invalid");
   }
 
   /**

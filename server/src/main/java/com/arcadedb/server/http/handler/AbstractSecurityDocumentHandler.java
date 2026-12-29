@@ -20,6 +20,7 @@ package com.arcadedb.server.http.handler;
 
 import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.ErrorConcealment;
 import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.security.ServerSecurityUser;
@@ -93,13 +94,9 @@ abstract class AbstractSecurityDocumentHandler extends AbstractServerHttpHandler
       return result.response();
     } finally {
       LogManager.instance().log(this, Level.INFO, "Security %s %s: user '%s', remote address %s%s", operation.request, outcome,
-          BackupArchiveHandler.printable(user.getName()),
-          BackupArchiveHandler.printable(String.valueOf(exchange.getSourceAddress())), describeOptions(exchange));
+          ErrorConcealment.printable(user.getName()),
+          ErrorConcealment.printable(String.valueOf(exchange.getSourceAddress())), describeOptions(exchange));
     }
-  }
-
-  protected static String describeCounts(final int users, final int groups, final int apiTokens) {
-    return "completed (users " + users + ", groups " + groups + ", API tokens " + apiTokens + ")";
   }
 
   @Override

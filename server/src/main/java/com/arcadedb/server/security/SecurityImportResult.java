@@ -23,4 +23,8 @@ package com.arcadedb.server.security;
  * had expired.
  */
 public record SecurityImportResult(int users, int groups, int apiTokens) {
+  /** How a log line words a completed export or import, the same on every protocol. */
+  public static String describeCompleted(final int users, final int groups, final int apiTokens) {
+    return "completed (users " + users + ", groups " + groups + ", API tokens " + apiTokens + ")";
+  }
 }

@@ -21,6 +21,7 @@ package com.arcadedb.server.http.handler;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.security.SecurityBackupDocument;
+import com.arcadedb.server.security.SecurityImportResult;
 import io.undertow.server.HttpServerExchange;
 
 /**
@@ -38,7 +39,8 @@ public class GetSecurityExportHandler extends AbstractSecurityDocumentHandler {
   protected Outcome run(final HttpServerExchange exchange, final JSONObject payload) {
     final JSONObject document = controlPlane.exportSecurity();
     return new Outcome(new ExecutionResponse(200, document.toString()),
-        describeCounts(document.getJSONArray("users").length(), SecurityBackupDocument.countGroups(document.getJSONObject("groups")),
+        SecurityImportResult.describeCompleted(document.getJSONArray("users").length(),
+            SecurityBackupDocument.countGroups(document.getJSONObject("groups")),
             document.getJSONObject("apiTokens").getJSONArray("tokens").length()));
   }
 }

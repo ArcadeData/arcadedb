@@ -907,6 +907,26 @@ class SecurityExportImportTest {
     return contents;
   }
 
+  /** The reason reaches the client: a parse failure quotes the value it could not read, which can be a hash (issue #15716). */
+  @Test
+  void theReasonOfAnIncompleteImportNeverQuotesTheDocument() {
+    for (final RuntimeException cause : List.of(new JSONException("Invalid JSON object format: a-secret-hash"),
+        new NumberFormatException("For input string: \"a-secret-hash\""))) {
+      final SecurityImportIncompleteException failure = new SecurityImportIncompleteException(List.of("groups"), List.of(),
+          List.of("users"), cause);
+
+      assertThat(failure.getMessage()).endsWith("Reason: " + cause.getClass().getSimpleName()).doesNotContain("a-secret-hash");
+    }
+  }
+
+  @Test
+  void theReasonOfAnIncompleteImportStaysOnOneLine() {
+    final SecurityImportIncompleteException failure = new SecurityImportIncompleteException(List.of(), List.of(), List.of("users"),
+        new IllegalStateException("consensus lost\r\nforged line"));
+
+    assertThat(failure.getMessage()).contains("IllegalStateException: consensus lost  forged line").doesNotContain("\n", "\r");
+  }
+
   private static void assertLists(final SecurityImportIncompleteException failure, final List<String> applied,
       final List<String> unconfirmed, final List<String> notApplied) {
     assertThat(failure).isNotNull();
