@@ -5870,9 +5870,10 @@ public class TransactionContext implements Transaction {
 
     } catch (final DuplicatedKeyException | ExplicitLockViolationException e) {
       // Read before the rollback clears it
-      final boolean madeUpEntries = indexesReconciled != null;
+      final boolean ofANewIndex = !isLeader && indexesReconciled != null
+          && (!(e instanceof DuplicatedKeyException duplicate) || isIndexReconciled(duplicate.getIndexName()));
       rollback();
-      if (!isLeader && madeUpEntries)
+      if (ofANewIndex)
         throw refusedByAnIndexOfTheLeader(e);
       throw e;
     } catch (final NeedRetryException e) {
@@ -8096,11 +8097,17 @@ public class TransactionContext implements Transaction {
    * schema, and can find the record that holds the key instead of creating another.
    * <p>
    * Whatever the failure is: the retry begins after the registration of the index, so it makes up no entry for it and does not come back
-   * here. What is wrong with the records themselves, or a duplicate in an index that was there before, is then refused for good.
+   * here. What is wrong with the records themselves is then refused for good. A duplicate in an index that was there before is refused for
+   * good at once.
    */
   private static ConcurrentModificationException refusedByAnIndexOfTheLeader(final Exception cause) {
     return new ConcurrentModificationException("An index was created on a type while this transaction was writing to it, and refuses "
         + "what the transaction wrote (" + cause.getMessage() + "). Please retry the transaction", cause);
+  }
+
+  /** Whether the commit made up entries for the index of that name, of a bucket or of a type. */
+  private boolean isIndexReconciled(final String indexName) {
+    return database.getSchema().getEmbedded().isIndexRegisteredSince(indexName, indexRegistrationSequenceAtBegin, this::isIndexReconciled);
   }
 
   /**

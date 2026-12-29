@@ -144,6 +144,7 @@ import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongPredicate;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.logging.Level;
@@ -5317,6 +5318,22 @@ public class LocalSchema implements Schema {
 
     for (final IndexInternal index : owed)
       IndexBuildCallerChanges.apply(database, tx, index, null, 0L);
+  }
+
+  /**
+   * Whether a bucket index bound after {@code sequence}, whose registration is one of {@code registrations}, has that name or belongs to
+   * the type index that has it: a duplicate names either.
+   */
+  public boolean isIndexRegisteredSince(final String indexName, final long sequence, final LongPredicate registrations) {
+    for (final Map.Entry<String, Long> registration : database.getTransactionManager().getIndexesRegisteredSince(sequence).entrySet())
+      if (registrations.test(registration.getValue())) {
+        if (registration.getKey().equals(indexName))
+          return true;
+        final IndexInternal index = lookupIndex(registration.getKey());
+        if (index != null && index.getTypeIndex() != null && index.getTypeIndex().getName().equals(indexName))
+          return true;
+      }
+    return false;
   }
 
   /** Whether one of the indexes bound after {@code sequence} is hidden from the transaction, see {@link TransactionContext#isIndexHidden}. */

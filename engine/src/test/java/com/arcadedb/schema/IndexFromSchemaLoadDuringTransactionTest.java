@@ -306,13 +306,18 @@ class IndexFromSchemaLoadDuringTransactionTest {
     assertThatThrownBy(() -> replica.getTransaction().commit1stPhase(false)).isInstanceOf(ConcurrentModificationException.class);
   }
 
-  /** A duplicate in an index that was there is the answer it has always been. */
-  @Test
-  void aDuplicateInAnIndexThatWasThereIsNotRetryable() throws Exception {
+  /** A duplicate in an index that was there is the answer it has always been, whether or not another index is new. */
+  @ParameterizedTest
+  @ValueSource(strings = { "", "NOTUNIQUE", "UNIQUE" })
+  void aDuplicateInAnIndexThatWasThereIsNotRetryable(final String newIndex) throws Exception {
     onLeader("CREATE INDEX ON T (id) UNIQUE");
     startReplica();
     replica.begin();
     replica.command("sql", "INSERT INTO T SET id = 3, n = 9").close();
+    if (!newIndex.isEmpty()) {
+      onLeader("CREATE INDEX ON T (n) " + newIndex);
+      apply(false);
+    }
 
     assertThatThrownBy(() -> replica.getTransaction().commit1stPhase(false)).isInstanceOf(DuplicatedKeyException.class);
   }
