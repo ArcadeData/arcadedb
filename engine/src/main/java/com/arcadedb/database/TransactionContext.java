@@ -8094,6 +8094,9 @@ public class TransactionContext implements Transaction {
    * place (issue #16289). The leader refuses the transaction whatever it holds, retryably, because it was prepared before the schema
    * change (issue #8686). The failure of the entries made up here must not turn that into a final one: the retry runs under the new
    * schema, and can find the record that holds the key instead of creating another.
+   * <p>
+   * Whatever the failure is: the retry begins after the registration of the index, so it makes up no entry for it and does not come back
+   * here. What is wrong with the records themselves, or a duplicate in an index that was there before, is then refused for good.
    */
   private static ConcurrentModificationException refusedByAnIndexOfTheLeader(final Exception cause) {
     return new ConcurrentModificationException("An index was created on a type while this transaction was writing to it, and refuses "
