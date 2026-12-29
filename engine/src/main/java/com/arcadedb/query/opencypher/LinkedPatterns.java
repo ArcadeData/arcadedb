@@ -109,32 +109,51 @@ public final class LinkedPatterns {
     return false;
   }
 
-  /** Whether the pattern has to be walked from its last node: its first one is in a linked database, and the last one is not. */
+  /**
+   * Whether the pattern has to be walked from its last node: its first one is in a linked database, and the last one is not. Not when the
+   * first one is only taken for linked because of its neighbour, by a type this database has too, and the last one can be linked as well:
+   * the walk as written finds what is here, the one from the last node can find nothing.
+   */
   public static boolean startsElsewhere(final Schema schema, final PathPattern pattern) {
     if (!DatabaseLinks.hasLinks(schema) || pattern.getRelationshipCount() == 0)
       return false;
-    final int last = pattern.getRelationshipCount() - 1;
-    return isElsewhere(schema, pattern, 0, 1, pattern.getRelationship(0), false) && !isElsewhere(schema, pattern, last + 1, last,
-        pattern.getRelationship(last), true);
+    final int last = pattern.getRelationshipCount();
+    final RelationshipPattern first = pattern.getRelationship(0);
+    if (!isElsewhere(schema, pattern, 0, 1, first, false) || isElsewhere(schema, pattern, last, last - 1, pattern.getRelationship(last - 1), true))
+      return false;
+    final boolean canStartHere = !pattern.getFirstNode().hasLabels() && hasAnyType(schema, first.getTypes());
+    return last == 1 || !canStartHere || !canEndElsewhere(schema, pattern);
   }
 
   /**
-   * The position of the node a pattern has to be walked from in both directions, because both its ends are in a linked database and that one
-   * is not; -1 when an end will do, or no node is known to be here.
+   * Whether the last hop goes to the last node over edges of this database. They can end in a linked one, which keeps no trace of them, also
+   * when this database has the label of the node: a walk from the vertices it has here misses them.
+   */
+  private static boolean canEndElsewhere(final Schema schema, final PathPattern pattern) {
+    final RelationshipPattern hop = pattern.getRelationship(pattern.getRelationshipCount() - 1);
+    return hop.getDirection() != Direction.IN && !areStoredElsewhere(schema, hop.getTypes());
+  }
+
+  /**
+   * The position of the node a pattern has to be walked from in both directions, because both its ends are, or the first one is and the last
+   * one can be, in a linked database and that one is not; -1 when an end will do, or no node is known to be here.
    */
   public static int middleToStartFrom(final Schema schema, final PathPattern pattern) {
     final int last = pattern.getRelationshipCount();
-    if (last < 2 || !DatabaseLinks.hasLinks(schema) || !isElsewhere(schema, pattern, 0, 1, pattern.getRelationship(0), false)
-        || !isElsewhere(schema, pattern, last, last - 1, pattern.getRelationship(last - 1), true))
+    if (last < 2 || !DatabaseLinks.hasLinks(schema) || !isElsewhere(schema, pattern, 0, 1, pattern.getRelationship(0), false))
+      return -1;
+    final boolean endsElsewhere = isElsewhere(schema, pattern, last, last - 1, pattern.getRelationship(last - 1), true);
+    if (!endsElsewhere && !canEndElsewhere(schema, pattern))
       return -1;
     for (int i = 1; i < last; i++) {
       final RelationshipPattern before = pattern.getRelationship(i - 1);
       final RelationshipPattern after = pattern.getRelationship(i);
       if (isElsewhere(schema, pattern, i, i + 1, after, false) || isElsewhere(schema, pattern, i, i - 1, before, true))
         continue;
+      // Without a label it is a scan of every vertex: only when no end will do
       if (hasAnyType(schema, pattern.getNode(i).getLabels())
-          || before.getDirection() == Direction.OUT && areStoredElsewhere(schema, before.getTypes())
-          || after.getDirection() == Direction.IN && areStoredElsewhere(schema, after.getTypes()))
+          || endsElsewhere && (before.getDirection() == Direction.OUT && areStoredElsewhere(schema, before.getTypes())
+          || after.getDirection() == Direction.IN && areStoredElsewhere(schema, after.getTypes())))
         return i;
     }
     return -1;

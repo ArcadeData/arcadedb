@@ -232,6 +232,49 @@ class CrossDatabaseLinkPatternsTest {
     assertThat(names("MATCH (o:Order)<-[:Shares]-(x) RETURN x.name AS n")).containsExactly("bike", "shop");
   }
 
+  /**
+   * The bike the order holds is in the linked database whether or not this one has a type Bike too, so a chain that ends in it is walked from
+   * the order. A path and a comprehension cannot be, and find at least what starts here.
+   */
+  @Test
+  void aChainThatCanEndInTheLinkedDatabaseIsWalkedFromItsMiddle() {
+    shareTheOrder(true);
+
+    final List<String> wrong = new ArrayList<>();
+    for (final boolean bikesHereToo : new boolean[] { false, true }) {
+      if (bikesHereToo)
+        orders.getSchema().createVertexType("Bike");
+      for (final String query : new String[] { //
+          "MATCH (x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) RETURN x.name AS n", //
+          "MATCH (x)-[r:Shares]->(o:Order)-[h:Holds]->(b:Bike) RETURN x.name AS n", //
+          "MATCH (x)-[:Shares]->(:Order)-[:Holds]->(b:Bike) RETURN x.name AS n", //
+          "MATCH (x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) WHERE b.name = 'bike' RETURN x.name AS n", //
+          "MATCH (x)-[:Shares]->(o:Order)-[:Holds]->(b {name: 'bike'}) RETURN x.name AS n", //
+          "MATCH (x)-[:Shares]->(o:Order)-[:Holds*1..1]->(b:Bike) RETURN x.name AS n", //
+          "MATCH (x)-[:Shares]->(o:Order)-[:Holds]-(b:Bike) RETURN x.name AS n", //
+          "MATCH (x)-->(o:Order)-[:Holds]->(b:Bike) WHERE x.name <> 'order' RETURN DISTINCT x.name AS n", //
+          "UNWIND [1] AS i MATCH (x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) RETURN x.name AS n", //
+          "MATCH (s:Shop) OPTIONAL MATCH (x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) RETURN x.name AS n" })
+        check(query, List.of("bike", "shop"), bikesHereToo, wrong);
+      for (final String query : new String[] { //
+          "MATCH p = (x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) RETURN nodes(p)[0].name AS n", //
+          "MATCH (s:Shop) RETURN [(x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) | x.name] AS n" }) {
+        final List<String> names = names(query);
+        if (!names.contains("shop"))
+          wrong.add(query + " -> " + names + ", a type Bike here: " + bikesHereToo);
+      }
+      // A LABEL ONLY THE LINKED DATABASE HAS
+      check("MATCH (x:Product)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) RETURN x.name AS n", List.of("bike"), bikesHereToo, wrong);
+    }
+    assertThat(wrong).isEmpty();
+  }
+
+  private void check(final String query, final List<String> expected, final boolean bikesHereToo, final List<String> wrong) {
+    final List<String> names = names(query);
+    if (!names.equals(expected))
+      wrong.add(query + " -> " + names + ", a type Bike here: " + bikesHereToo);
+  }
+
   /** Two edges of a type both databases have into the order: one from the shop, here, and one the other database stores, from the bike. */
   private void shareTheOrder(final boolean bidirectionalHere) {
     orders.getSchema().buildEdgeType().withName("Shares").withBidirectional(bidirectionalHere).create();
