@@ -36,6 +36,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -302,6 +303,28 @@ class TransactionSizeBudgetTest extends TestHelper {
       assertThat(result.stream().count()).isEqualTo(1);
     }
     assertThat(QueryHeapBudget.getReservedBytes()).isZero();
+  }
+
+  /** The recovery writes the pages of the log through {@code TransactionManager.applyChanges}, as a replica does those it receives. */
+  @Test
+  void theLogOfALargeTransactionIsAppliedWhateverTheBudget() {
+    database.transaction(() -> createVertices("Keyed", 20_000));
+    ((DatabaseInternal) database).kill();
+
+    database.close();
+    final AtomicBoolean recovered = new AtomicBoolean();
+    factory.registerCallback(DatabaseInternal.CALLBACK_EVENT.DB_NOT_CLOSED, () -> {
+      recovered.set(true);
+      return null;
+    });
+
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1L);
+    database = factory.open();
+    assertThat(recovered).isTrue();
+
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.reset();
+    assertThat(database.countType("Keyed", false)).isEqualTo(20_000);
+    assertThat(count("SELECT count() AS total FROM Keyed")).isEqualTo(20_000);
   }
 
   @Test
