@@ -466,7 +466,7 @@ class CypherMatchNodeRangeSeekTest {
   }
 
   /**
-   * A DATE key holds a day and a DATETIME key a millisecond: a temporal bound finer than that (a time of day against a DATE, a
+   * A DATE key holds a day and a DATETIME key a millisecond (the other precisions a second, a microsecond, a nanosecond): a temporal bound finer than that (a time of day against a DATE, a
    * fraction of a millisecond against a DATETIME) is truncated when it is turned into a key, and the range then starts or ends one
    * key off: {@code n.p < 00:00:00.0005} sought as {@code < 00:00:00.000} misses the vertex that holds 00:00:00.000.
    */
@@ -476,6 +476,12 @@ class CypherMatchNodeRangeSeekTest {
     final Map<String, List<Object>> stored = new LinkedHashMap<>();
     stored.put("DATE", List.of(LocalDate.of(2019, 12, 31), LocalDate.of(2020, 1, 1), LocalDate.of(2020, 1, 2)));
     stored.put("DATETIME", List.of(midnight.minusNanos(1_000_000), midnight, midnight.plusNanos(1_000_000), midnight.plusHours(12),
+        midnight.plusDays(1)));
+    stored.put("DATETIME_SECOND", List.of(midnight.minusSeconds(1), midnight, midnight.plusSeconds(1), midnight.plusHours(12),
+        midnight.plusDays(1)));
+    stored.put("DATETIME_MICROS", List.of(midnight.minusNanos(1_000), midnight, midnight.plusNanos(1_000), midnight.plusHours(12),
+        midnight.plusDays(1)));
+    stored.put("DATETIME_NANOS", List.of(midnight.minusNanos(1), midnight, midnight.plusNanos(1), midnight.plusHours(12),
         midnight.plusDays(1)));
     for (final Map.Entry<String, List<Object>> entry : stored.entrySet())
       for (final String prefix : new String[] { "I_", "N_" }) {
@@ -517,6 +523,9 @@ class CypherMatchNodeRangeSeekTest {
     final String finer = "WITH $x AS x MATCH (n:I_DATETIME) WHERE n.p < x RETURN n.id AS id";
     assertThat(profile(finer, Map.of("x", midnight.plusNanos(500_000)))).contains("[index: I_DATETIME[p], range");
     assertThat(run(finer, Map.of("x", midnight.plusNanos(500_000)))).isEqualTo("rows [0, 1]");
+    for (final String property : List.of("DATETIME_SECOND", "DATETIME_MICROS", "DATETIME_NANOS"))
+      assertThat(profile(finer.replace("I_DATETIME", "I_" + property), Map.of("x", midnight))).contains(
+          "[index: I_" + property + "[p], range");
   }
 
   @Test
