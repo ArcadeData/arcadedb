@@ -99,6 +99,8 @@ class ClusterTokenProvider {
   private final    File                     appliedByEveryPeerFile;
   // Whether every peer has advertised that it checks a derived token too. Kept while a peer is merely unreachable
   private volatile boolean                  appliedByEveryPeer;
+  // Whether the file does not say what appliedByEveryPeer does: its last update failed, and the next review() repeats it
+  private          boolean                  appliedByEveryPeerUnsaved;
   // Only for a derived token: the password it was derived from, and its last comparison with the root user's
   private volatile String                   derivedFromPassword;
   private volatile RootPasswordCheck        rootPasswordCheck;
@@ -185,8 +187,9 @@ class ClusterTokenProvider {
   }
 
   private void setAppliedByEveryPeer(final boolean value) {
-    if (value == appliedByEveryPeer)
+    if (value == appliedByEveryPeer && !appliedByEveryPeerUnsaved)
       return;
+    final boolean retry = value == appliedByEveryPeer;
     appliedByEveryPeer = value;
     if (appliedByEveryPeerFile == null)
       return;
@@ -197,9 +200,11 @@ class ClusterTokenProvider {
         Files.writeString(path, "", StandardCharsets.UTF_8);
       } else
         Files.deleteIfExists(path);
+      appliedByEveryPeerUnsaved = false;
     } catch (final IOException e) {
-      LogManager.instance().log(this, Level.WARNING,
-          "Cannot update '%s': after a restart this node asks its peers again before it checks a derived cluster token", e,
+      appliedByEveryPeerUnsaved = true;
+      LogManager.instance().log(this, retry ? Level.FINE : Level.WARNING,
+          "Cannot update '%s': until it can be, after a restart this node asks its peers again before it checks a derived cluster token", e,
           appliedByEveryPeerFile.getAbsolutePath());
     }
   }

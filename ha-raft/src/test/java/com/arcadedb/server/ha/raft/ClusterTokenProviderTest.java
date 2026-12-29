@@ -613,6 +613,25 @@ class ClusterTokenProviderTest {
   }
 
   @Test
+  void aMarkerThatCouldNotBeWrittenIsWrittenByALaterRound(@TempDir final Path tmp) throws Exception {
+    final ServerSecurity users = new ServerSecurity(null, new ContextConfiguration(), tmp.toString());
+    setRootPassword(users, "Secret-v2!");
+    // A plain file where the directory of the marker should be: it cannot be created
+    final Path directory = tmp.resolve("raft");
+    Files.writeString(directory, "");
+    final File marker = directory.resolve("checked").toFile();
+    final ClusterTokenProvider provider = derivedWithUsers(users, marker);
+
+    provider.review(true, false);
+    assertThat(provider.isTokenInForce()).isFalse();
+    assertThat(marker).doesNotExist();
+
+    Files.delete(directory);
+    provider.review(true, false);
+    assertThat(marker).exists();
+  }
+
+  @Test
   void anExplicitTokenIsInForceWhateverTheRootUsersPassword(@TempDir final Path tmp) {
     final ServerSecurity users = new ServerSecurity(null, new ContextConfiguration(), tmp.toString());
     setRootPassword(users, "Secret-v2!");

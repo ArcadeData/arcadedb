@@ -260,16 +260,16 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
   public void stopService() {
     if (raftHAServer != null) {
       final String clusterToken = raftHAServer.getClusterToken();
-      if (clusterToken != null) {
-        stoppedClusterTokenInForce = raftHAServer.isClusterTokenInForce();
+      if (clusterToken != null)
         stoppedClusterToken = clusterToken;
-      }
       // Never issue leaveCluster() on shutdown: the K8s auto-leave (formerly in RaftHAServer.stop())
       // silently shrank the committed Raft membership on every pod recreation and the node was never
       // re-added (issue #5275); a duplicate leave here also caused redundant reconfig work and a
       // spurious WARNING on every pod shutdown (issue #4837). Membership changes are explicit-only:
       // POST /api/v1/cluster/leave or DELETE /api/v1/cluster/peer/<id>.
       raftHAServer.stop();
+      // Read once the server has stopped: it can still change while it does
+      stoppedClusterTokenInForce = raftHAServer.isClusterTokenInForce();
       raftHAServer = null;
     }
     // Clear the wrapper so databases loaded during restart don't capture a stale/null raftHAServer.

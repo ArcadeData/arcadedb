@@ -130,6 +130,15 @@ public class PostCapabilitiesHandler extends AbstractServerHttpHandler {
     return true;
   }
 
+  /**
+   * The answer is this node's state at the moment it is asked, so it is always computed: never one recorded for a request
+   * id or for the key of another request.
+   */
+  @Override
+  protected boolean bodyReachesIdempotencyKey() {
+    return false;
+  }
+
   @Override
   public ExecutionResponse execute(final HttpServerExchange exchange, final ServerSecurityUser user,
       final JSONObject payload) {

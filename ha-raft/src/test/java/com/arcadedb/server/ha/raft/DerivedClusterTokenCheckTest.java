@@ -20,7 +20,10 @@ package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
+import com.arcadedb.server.ForwardedRequestIdContext;
 import com.arcadedb.server.PeerRequest;
+import com.arcadedb.server.http.HttpServer;
+import com.arcadedb.server.http.IdempotencyCache;
 import com.arcadedb.server.security.ServerSecurity;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -80,9 +83,13 @@ class DerivedClusterTokenCheckTest extends BaseRaftHATest {
     setRootPassword(NEW_PASSWORD);
     assertAccepted(token, 401);
 
-    // The endpoint the nodes negotiate on still answers, with nothing about the other nodes
+    // The endpoint the nodes negotiate on still answers, with nothing about the other nodes and never a recorded answer
     for (int i = 0; i < getServerCount(); i++) {
-      final HttpResponse<String> answer = send(i, "/api/v1/cluster/capabilities", token, "");
+      final HttpServer http = getServer(i).getHttpServer();
+      final String key = "a1b2c3d4".repeat(8);
+      http.getIdempotencyCache().complete(key, http.getIdempotencyCache().reserve(key), 200, "{\"recorded\":true}", null, "root");
+      final HttpResponse<String> answer = send(i, "/api/v1/cluster/capabilities", token, "",
+          ForwardedRequestIdContext.CLIENT_KEY_HEADER, key, IdempotencyCache.HEADER_REQUEST_ID, "a-request-id");
       assertThat(answer.statusCode()).as("body: %s", answer.body()).isEqualTo(200);
       final JSONObject json = new JSONObject(answer.body());
       assertThat(json.getJSONArray("capabilities").toList()).contains(PeerCapabilities.DERIVED_TOKEN_CHECK);
@@ -153,14 +160,16 @@ class DerivedClusterTokenCheckTest extends BaseRaftHATest {
     }
   }
 
-  private HttpResponse<String> send(final int serverIndex, final String path, final String token, final String body)
-      throws Exception {
+  private HttpResponse<String> send(final int serverIndex, final String path, final String token, final String body,
+      final String... headers) throws Exception {
     final HttpRequest.Builder request = HttpRequest.newBuilder()
         .uri(URI.create(getServerHttpUrl(serverIndex, path)))
         .timeout(Duration.ofSeconds(60))
         .header("Content-Type", "application/json")
         .header(PeerRequest.CLUSTER_TOKEN_HEADER, token)
         .header(PeerRequest.FORWARDED_USER_HEADER, "root");
+    for (int i = 0; i < headers.length; i += 2)
+      request.header(headers[i], headers[i + 1]);
     if (body != null)
       request.POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
     return HTTP.send(request.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.ISO_8859_1));
