@@ -64,6 +64,7 @@ import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.GraphBatchInProgressException;
 import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.InvalidDatabaseInstanceException;
+import com.arcadedb.exception.LinkedCommitIncompleteException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -1095,6 +1096,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
           markModified();
         } else
           stats.readTx.incrementAndGet();
+      } catch (final LinkedCommitIncompleteException e) {
+        // COMMITTED HERE, WHATEVER A LINKED DATABASE MISSES
+        stats.writeTx.incrementAndGet();
+        markModified();
+        throw e;
       } finally {
         // A COMMIT REFUSED BEFORE IT STARTED (ROLLBACK-ONLY AFTER A STATEMENT THAT COULD NOT BE TAKEN BACK, A TERMINATED QUERY, A NODE
         // THAT CANNOT TAKE WRITES) LEAVES THE TRANSACTION BEGUN, FOR THE CALLER TO ROLL BACK (TransactionContext.commit1stPhase). A

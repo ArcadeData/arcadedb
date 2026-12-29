@@ -21,6 +21,7 @@ package com.arcadedb.database;
 import com.arcadedb.event.BeforeRecordReadListener;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseLinkException;
+import com.arcadedb.exception.LinkedCommitIncompleteException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.exception.TransactionOutcomeUnknownException;
@@ -162,6 +163,21 @@ class LinkedCommitReplicatedTest {
     assertReleased();
   }
 
+  /** The other database missed its part: the edges are counted, and completed by the leader instead of being written again. */
+  @Test
+  void aLoadDoesNotRepeatACommitTheOtherDatabaseMissed() {
+    products.failPublish = true;
+    try (final GraphBatch batch = orders.local.batch().withBatchSize(2).build()) {
+      batch.newEdge(order, "Contains", linkedBike());
+      assertThatThrownBy(() -> batch.newEdge(order, "Contains", linkedBike())).isInstanceOf(LinkedCommitIncompleteException.class);
+      assertThat(batch.getTotalEdgesCreated()).isEqualTo(2);
+      products.failPublish = false;
+    }
+    assertEdges(2, 0);
+    assertThat(LinkedCommit.settleInterrupted(orders.served, 0L)).isTrue();
+    assertEdges(2, 2);
+  }
+
   /** The cluster can have committed it or not: the edges are not counted, and not written again. */
   @Test
   void aLoadDoesNotRepeatACommitOfUnknownOutcome() {
@@ -179,7 +195,7 @@ class LinkedCommitReplicatedTest {
   @Test
   void aHiddenRecordIsNotTakenForADeletedOne() {
     products.failPublish = true;
-    connect();
+    connectIncomplete();
     products.failPublish = false;
     final BeforeRecordReadListener hiding = rid -> false;
     products.local.getSchema().getType("Product").getEvents().registerListener(hiding);
@@ -200,7 +216,7 @@ class LinkedCommitReplicatedTest {
   @Test
   void theLeaderCompletesWhatTheOtherDatabaseMissed() {
     products.failPublish = true;
-    connect();
+    connectIncomplete();
     assertEdges(1, 0);
     assertReleased();
     assertThat(notes()).isEqualTo(1);
@@ -222,7 +238,7 @@ class LinkedCommitReplicatedTest {
   @Test
   void aFailureWhileCompletingIsTriedAgainLater() {
     products.failPublish = true;
-    connect();
+    connectIncomplete();
     products.failLocalCommits = Integer.MAX_VALUE;
     assertThat(LinkedCommit.settleInterrupted(orders.served, 0L)).isFalse();
     products.failLocalCommits = 0;
@@ -243,7 +259,7 @@ class LinkedCommitReplicatedTest {
     orders.failPublish = true;
     products.served.begin();
     products.served.lookupByRID(bike, true).asVertex().delete();
-    products.served.commit();
+    assertThatThrownBy(products.served::commit).isInstanceOf(LinkedCommitIncompleteException.class).hasMessageContaining("orders");
     orders.failPublish = false;
     assertThat(products.local.countType("Product", false)).isZero();
     assertThat(orders.local.countType("Contains", false)).isEqualTo(1);
@@ -268,16 +284,18 @@ class LinkedCommitReplicatedTest {
   @Test
   void anEdgeIsRepairedOnlyByTheLeader() {
     products.failPublish = true;
-    connect();
+    connectIncomplete();
     products.failPublish = false;
     final RID edge = orders.local.iterateType("Contains", false).next().getIdentity();
     final LinkedCommit.CrossEdge broken = new LinkedCommit.CrossEdge(orders.served, products.served, new RID(edge.getBucketId(), edge.getPosition()),
         new RID(bike.getBucketId(), bike.getPosition()), true);
     assertThat(LinkedCommit.brokenSideOf(broken)).isEqualTo(LinkedCommit.BrokenSide.POINTER);
     orders.term = -1;
-    assertThat(LinkedCommit.repair(broken)).isFalse();
+    assertThat(LinkedCommit.repair(broken, written -> {
+    })).isFalse();
     orders.term = 1;
-    assertThat(LinkedCommit.repair(broken)).isTrue();
+    assertThat(LinkedCommit.repair(broken, written -> {
+    })).isTrue();
     assertThat(LinkedCommit.brokenSideOf(broken)).isNull();
     assertEdges(1, 1);
   }
@@ -294,6 +312,12 @@ class LinkedCommitReplicatedTest {
       if (orders.served.isTransactionActive())
         orders.served.rollback();
     }
+  }
+
+  /** The first database has the edge, the other one refused its part: the caller is told that it is committed, not to write it again. */
+  private void connectIncomplete() {
+    assertThatThrownBy(this::connect).isInstanceOf(LinkedCommitIncompleteException.class).hasMessageContaining("products").hasNoCause()
+        .satisfies(e -> assertThat(e.getSuppressed()).hasSize(1));
   }
 
   private void assertNothingWritten() {

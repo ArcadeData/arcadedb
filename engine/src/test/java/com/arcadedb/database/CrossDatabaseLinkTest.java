@@ -57,7 +57,10 @@ class CrossDatabaseLinkTest {
     FileUtils.deleteRecursively(new File(ROOT));
     orders = new DatabaseFactory(ROOT + "/orders").create();
     products = new DatabaseFactory(ROOT + "/products").create();
+    populate();
+  }
 
+  private void populate() {
     products.getSchema().createVertexType("Product");
     products.getSchema().createEdgeType("Has");
     products.transaction(() -> {
@@ -528,6 +531,14 @@ class CrossDatabaseLinkTest {
   /** The value of an EXTERNAL property is in a bucket of its own, read when it is asked: with the user of the target, as the record is. */
   @Test
   void externalPropertiesAreReadWithTheGrantsOfTheCaller() {
+    // WITH NO SECURITY MANAGER NOTHING ASKS THE USER FOR A GRANT
+    products.drop();
+    orders.drop();
+    orders = new DatabaseFactory(ROOT + "/orders").create();
+    products = new DatabaseFactory(ROOT + "/products").setSecurity(database -> {
+    }).create();
+    populate();
+
     products.getSchema().getType("Product").createProperty("external", Type.LIST).setExternal(true);
     products.transaction(() -> bike.asVertex().modify().set("external", List.of(wheel)).save());
     final List<SecurityDatabaseUser> readers = new ArrayList<>();
@@ -543,7 +554,7 @@ class CrossDatabaseLinkTest {
       try {
         final Vertex vertex = linkedBike();
         assertThat(vertex.getList("external")).hasSize(1);
-        assertThat(readers).allMatch(reader -> reader == recording);
+        assertThat(readers).isNotEmpty().allMatch(reader -> reader == recording);
       } finally {
         context(orders).setCurrentUser(null);
       }
@@ -616,7 +627,6 @@ class CrossDatabaseLinkTest {
     };
   }
 
-  /** Every grant on whatever database. */
   /** The databases are opened with their bare names, relative to the folder the process runs in. */
   @Test
   void aDatabaseOpenedWithItsBareNameIsLinked() {
@@ -633,6 +643,7 @@ class CrossDatabaseLinkTest {
     }
   }
 
+  /** Every grant on whatever database. */
   abstract static class StubUser implements SecurityDatabaseUser {
     @Override
     public boolean requestAccessOnDatabase(final DATABASE_ACCESS access) {

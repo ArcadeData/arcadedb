@@ -29,8 +29,14 @@ public class LinkedRecordsNotSupportedException extends IllegalArgumentException
 
   /** @param header the header a client declares its support with, on the protocol of the call */
   public static LinkedRecordsNotSupportedException undeclared(final String header) {
+    return undeclared(header, false);
+  }
+
+  /** @param committed whether the command committed something by itself before its answer was refused: that part is not rolled back */
+  public static LinkedRecordsNotSupportedException undeclared(final String header, final boolean committed) {
     return new LinkedRecordsNotSupportedException("The result holds records of a linked database, and this client did not declare that it can read their RIDs "
-        + "(#link:bucket:position). Upgrade the client, or send the header '" + header + ": true' if it treats RIDs as plain text");
+        + "(#link:bucket:position). Upgrade the client, or send the header '" + header + ": true' if it treats RIDs as plain text"
+        + (committed ? ". What the command committed by itself before this answer stays committed: sent again, it is applied twice" : ""));
   }
 
   /** @param property the property of the subscribe message a client declares its support with */

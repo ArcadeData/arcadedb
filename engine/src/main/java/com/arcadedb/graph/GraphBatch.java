@@ -33,6 +33,7 @@ import com.arcadedb.database.async.DatabaseAsyncExecutor;
 import com.arcadedb.engine.Dictionary;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.WALFile;
+import com.arcadedb.exception.DatabaseLinkException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.NeedRetryException;
@@ -309,7 +310,8 @@ public class GraphBatch implements AutoCloseable {
   private int        edgeCount;
 
   // --- Edges into the linked databases (issue #15819), written one by one: they are not what a bulk load is mostly made of ---
-  private record LinkedEdgeToLoad(RID source, String type, RID destination, Object[] properties) {
+  /** @param target the linked database that was open when the edge was handed over, null when none was */
+  private record LinkedEdgeToLoad(RID source, String type, RID destination, Object[] properties, DatabaseInternal target) {
   }
 
   private static final Object[] NO_PROPERTIES               = new Object[0];
@@ -992,7 +994,8 @@ public class GraphBatch implements AutoCloseable {
     if (typeIsBidirectional)
       LinkedCommit.checkDestination(database, destVertexRID);
 
-    linkedEdges.add(new LinkedEdgeToLoad(sourceVertexRID, edgeTypeName, destVertexRID, hasProps ? propertyPairs(properties) : NO_PROPERTIES));
+    linkedEdges.add(new LinkedEdgeToLoad(sourceVertexRID, edgeTypeName, destVertexRID, hasProps ? propertyPairs(properties) : NO_PROPERTIES,
+        DatabaseLinks.openTargetOf(database, destVertexRID)));
 
     if (linkedEdges.size() >= batchSize)
       flushAll();
@@ -1050,7 +1053,7 @@ public class GraphBatch implements AutoCloseable {
           try {
             commitLinkedEdges(written, to, committed);
           } catch (final TransactionCommittedRemotelyException e) {
-            // The cluster has them: an error to report, not edges to write again
+            // They are committed: an error to report, not edges to write again
             totalEdgesCreated += to - written;
             written = to;
             throw e;
@@ -1078,6 +1081,27 @@ public class GraphBatch implements AutoCloseable {
     }
   }
 
+  /**
+   * Refuses the buffered edges when a database they end in was closed and opened again since they were handed to the batch: it can be another
+   * copy, where their RIDs are the ones of other vertices.
+   */
+  private void checkLinkedDatabasesAreTheSame(final int from, final int to) {
+    int lastLink = 0;
+    DatabaseInternal lastTarget = null;
+    for (int i = from; i < to; i++) {
+      final LinkedEdgeToLoad edge = linkedEdges.get(i);
+      final int link = RID.linkOf(edge.destination.getBucketId());
+      if (edge.target == null || link == lastLink && edge.target == lastTarget)
+        continue;
+      if (DatabaseLinks.openTargetOf(database, edge.destination) != edge.target)
+        throw new DatabaseLinkException("The database '" + edge.target.getName() + "', linked from '" + database.getName()
+            + "', was closed or opened again while the batch was loading edges into it: the ones not written yet are refused, because their vertices can be "
+            + "others by now");
+      lastLink = link;
+      lastTarget = edge.target;
+    }
+  }
+
   /** @param committed its first element is set once the edges are stored in this database, whatever fails after that */
   private void commitLinkedEdges(final int from, final int to, final boolean[] committed) {
     for (int attempt = 1; ; ++attempt)
@@ -1089,10 +1113,13 @@ public class GraphBatch implements AutoCloseable {
         tx.setWALFlush(savedWALFlush);
         // The first one, so an error of another callback does not keep it from running
         tx.addAfterCommitCallback(() -> committed[0] = true);
+        checkLinkedDatabasesAreTheSame(from, to);
         for (int i = from; i < to; i++) {
           final LinkedEdgeToLoad edge = linkedEdges.get(i);
           database.lookupByRID(edge.source, true).asVertex().newEdge(edge.type, edge.destination, edge.properties);
         }
+        // Again: from here on the commit itself refuses one that is replaced
+        checkLinkedDatabasesAreTheSame(from, to);
         database.commit();
         return;
       } catch (final NeedRetryException e) {
