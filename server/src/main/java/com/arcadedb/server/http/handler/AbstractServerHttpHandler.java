@@ -99,6 +99,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.net.InetSocketAddress;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
@@ -1025,10 +1026,20 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
                 // thread before it got here whenever one of them was about to (issue #9864), so on the IO thread
                 // neither has to. What is left is the request whose answer changed in between, and mayDial keeps
                 // that one off the network too: a lease that fell due is served as it stands and renewed by the next
-                // request, a token that would now need its issuer is refused as it is when the lookups are
+                // request, a token that would now need its issuer is answered 503 as it is when the lookups are
                 // saturated. The same lookup serves the gRPC endpoint, so both apply one set of lease rules.
                 final boolean mayDial = !exchange.isInIoThread();
-                final HttpAuthSession authSession = clusterResolver.sessionFor(token, true, mayDial);
+                final HttpAuthSession authSession;
+                try {
+                  final InetSocketAddress source = exchange.getSourceAddress();
+                  authSession = clusterResolver.sessionFor(token, true, mayDial,
+                      source != null ? source.getAddress() : null);
+                } catch (final RetryLaterException ex) {
+                  // Not judged rather than invalid: a 401 would make the client discard a token that may be good
+                  exchange.getResponseHeaders().put(RETRY_AFTER_HEADER, String.valueOf(ex.getRetryAfterSeconds()));
+                  sendErrorResponse(exchange, 503, ex.getMessage(), ex, String.valueOf(ex.getRetryAfterSeconds()));
+                  return;
+                }
                 if (authSession == null) {
                   exchange.setStatusCode(401);
                   sendErrorResponse(exchange, 401, "Invalid or expired authentication token", null, null);

@@ -1264,11 +1264,19 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
   }
 
   @Override
-  public void revokeAuthSession(final String token) {
+  public boolean revokeAuthSession(final String token) {
     final RaftHAServer raft = raftHAServer;
     if (raft == null)
-      return;
-    PeerAuthSessionQuery.revokeEverywhere(raft, token, authSessionRpcTimeoutMs());
+      // Nobody was asked
+      return false;
+    return PeerAuthSessionQuery.revokeEverywhere(raft, token, authSessionRpcTimeoutMs());
+  }
+
+  @Override
+  public String authSessionIssuerKey(final String issuerServerName) {
+    final RaftHAServer raft = raftHAServer;
+    final RaftPeerId issuer = raft != null ? raft.resolvePeerIdByServerName(issuerServerName) : null;
+    return issuer != null ? issuer.toString() : issuerServerName;
   }
 
   /**
