@@ -19,8 +19,8 @@
 package com.arcadedb.database.async;
 
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.log.LogManager;
 

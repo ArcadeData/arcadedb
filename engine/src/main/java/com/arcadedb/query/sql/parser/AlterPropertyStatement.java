@@ -152,13 +152,11 @@ public class AlterPropertyStatement extends DDLStatement {
         oldValue = property.getMax();
         // MAX null clears the bound, it does not store the text "null" (#9172)
         final String max = finalValue == null ? null : "" + finalValue;
-        declareStoredValuesWithin(db, typez, property, property.getMax(), max, null, max, null, "MAX " + finalValue,
-            () -> property.setMax(max));
+        declareStoredValuesWithin(db, typez, property, "MAX", property.getMax(), max, () -> property.setMax(max));
       } else if ("min".equalsIgnoreCase(setting)) {
         oldValue = property.getMin();
         final String min = finalValue == null ? null : "" + finalValue;
-        declareStoredValuesWithin(db, typez, property, property.getMin(), min, min, null, null, "MIN " + finalValue,
-            () -> property.setMin(min));
+        declareStoredValuesWithin(db, typez, property, "MIN", property.getMin(), min, () -> property.setMin(min));
       } else if ("default".equalsIgnoreCase(setting)) {
         // Issue #6134: report the definition rather than evaluating the outgoing default. Evaluating it would make
         // ALTER PROPERTY - the one statement that can repair a broken default - fail on exactly the schemas that
@@ -168,8 +166,7 @@ public class AlterPropertyStatement extends DDLStatement {
       } else if ("regexp".equalsIgnoreCase(setting)) {
         oldValue = property.getRegexp();
         final String regexp = finalValue == null ? null : "" + finalValue;
-        declareStoredValuesWithin(db, typez, property, property.getRegexp(), regexp, null, null, regexp, "REGEXP " + finalValue,
-            () -> property.setRegexp(regexp));
+        declareStoredValuesWithin(db, typez, property, "REGEXP", property.getRegexp(), regexp, () -> property.setRegexp(regexp));
       } else {
         // unreachable: requireSupportedSetting() refused it above. Kept for a setting added there without an arm here
         throw new CommandSQLParsingException("Setting '" + setting + "' not supported");
@@ -237,19 +234,21 @@ public class AlterPropertyStatement extends DDLStatement {
    * ({@code null}) needs no scan.
    */
   private static void declareStoredValuesWithin(final Database db, final DocumentType type, final Property property,
-      final String oldValue, final String newValue, final String min, final String max, final String regexp, final String what,
-      final Runnable declaration) {
+      final String constraint, final String oldValue, final String newValue, final Runnable declaration) {
     if (newValue == null) {
       declaration.run();
       return;
     }
+    final String min = "MIN".equals(constraint) ? newValue : null;
+    final String max = "MAX".equals(constraint) ? newValue : null;
+    final String regexp = "REGEXP".equals(constraint) ? newValue : null;
     DocumentValidator.requireReadableBound(db, type, property, min, "MIN");
     DocumentValidator.requireReadableBound(db, type, property, max, "MAX");
     // compiled first, so an invalid pattern is reported as one before it is judged against the type
     final StoredValueConstraints constraints = StoredValueConstraints.of(db, false, min, max, regexp);
     // before the scan: a pattern the type cannot use is refused for what it is, not for the first record it meets (#9808)
     DocumentValidator.requireUsableRegexp(db, type, property, regexp);
-    final Runnable check = () -> ExistingRecordsCheck.requireValues(db, type, property, constraints, what);
+    final Runnable check = () -> ExistingRecordsCheck.requireValues(db, type, property, constraints, constraint + " " + newValue);
     if (newValue.equals(oldValue)) {
       // Declared already: the records are checked again, and there is no change to publish
       check.run();

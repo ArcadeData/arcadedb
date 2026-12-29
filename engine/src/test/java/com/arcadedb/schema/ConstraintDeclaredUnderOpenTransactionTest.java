@@ -188,7 +188,6 @@ class ConstraintDeclaredUnderOpenTransactionTest extends TestHelper {
     database.setReadYourWrites(false);
     try {
       beginOnTheOtherThread("INSERT INTO D SET n = 50");
-      System.gc();
       sql("ALTER PROPERTY D.n MAX 10");
       checkCommitIsRefused(ValidationException.Kind.MAX);
     } finally {
