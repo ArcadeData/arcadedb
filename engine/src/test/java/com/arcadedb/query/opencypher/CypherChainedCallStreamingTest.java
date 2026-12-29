@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.Record;
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.graph.Vertex;
@@ -38,6 +39,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -403,7 +405,7 @@ class CypherChainedCallStreamingTest extends TestHelper {
     assertThat(writeProbe.mostOpenStreams).as("the streams open at once: the rows are held, not the streams").isEqualTo(1);
     assertThat(writeProbe.openStreams).isZero();
     assertThat(database.isTransactionActive()).isFalse();
-    assertThat(database.countType("Made", true)).isZero();
+    assertThat(recordsOf("Made")).isZero();
   }
 
   @Test
@@ -421,7 +423,8 @@ class CypherChainedCallStreamingTest extends TestHelper {
     assertThat(database.isTransactionActive()).isTrue();
     database.commit();
 
-    assertThat(database.countType("Made", true)).isEqualTo(1L);
+    assertThat(recordsOf("Made")).isEqualTo(1L);
+    assertThat(database.iterateType("Made", true).next().asDocument().getBoolean("byTheCaller")).isTrue();
   }
 
   @Test
@@ -436,10 +439,10 @@ class CypherChainedCallStreamingTest extends TestHelper {
     final String statement =
         "UNWIND $pairs AS pair CALL merge.relationship(pair.a, 'LINKED', {}, {}, pair.b) YIELD rel RETURN count(rel) AS c";
     assertRefusedByTheBudget(() -> database.command("opencypher", statement, pairs).close());
-    assertThat(database.countType("LINKED", true)).isZero();
+    assertThat(recordsOf("LINKED")).isZero();
 
     assertRefusedByTheBudget(() -> database.transaction(() -> database.command("opencypher", statement, pairs).close()));
-    assertThat(database.countType("LINKED", true)).isZero();
+    assertThat(recordsOf("LINKED")).isZero();
     assertThat(count("MATCH (:Node)-[r]->(:Node) RETURN count(r) AS c")).isZero();
   }
 
@@ -457,7 +460,7 @@ class CypherChainedCallStreamingTest extends TestHelper {
         writeProbe.calls = 0;
         assertRefusedByTheBudget(() -> database.command("opencypher", prefix + statement).close());
         assertThat(writeProbe.calls).as("the barrier fits the budget: the rows of the calls do not").isPositive();
-        assertThat(database.countType("Made", true)).isZero();
+        assertThat(recordsOf("Made")).isZero();
       }
     }
   }
@@ -475,7 +478,7 @@ class CypherChainedCallStreamingTest extends TestHelper {
     assertRefusedByTheBudget(() -> database.command("opencypher",
         "UNWIND range(1, 20000) AS i WITH i, $text AS text CALL probe15808.write() RETURN sum(i) AS c, count(text) AS texts",
         Map.of("text", FILLER)).close());
-    assertThat(database.countType("Made", true)).isEqualTo(50L);
+    assertThat(recordsOf("Made")).isEqualTo(50L);
   }
 
   @Test
@@ -490,12 +493,12 @@ class CypherChainedCallStreamingTest extends TestHelper {
         "UNWIND $pairs AS pair CALL merge.relationship(pair.a, 'LINKED', {}, {}, pair.b) YIELD rel RETURN count(rel) AS c", pairs)) {
       assertThat(rs.next().<Number>getProperty("c").longValue()).isEqualTo(200L);
     }
-    assertThat(database.countType("LINKED", true)).isEqualTo(200L);
+    assertThat(recordsOf("LINKED")).isEqualTo(200L);
 
     assertThat(count("UNWIND range(1, 500) AS i CALL probe15808.write() YIELD made RETURN count(*) AS c")).isEqualTo(500L * ROWS_PER_CALL);
     assertThat(writeProbe.mostOpenStreams).isEqualTo(1);
     assertThat(writeProbe.openStreams).isZero();
-    assertThat(database.countType("Made", true)).isEqualTo(500L);
+    assertThat(recordsOf("Made")).isEqualTo(500L);
     assertThat(QueryHeapBudget.getReservedBytes()).isZero();
   }
 
@@ -508,7 +511,7 @@ class CypherChainedCallStreamingTest extends TestHelper {
     }
     assertThat(writeProbe.calls).isEqualTo(1000);
     assertThat(writeProbe.openStreams).isZero();
-    assertThat(database.countType("Made", true)).isEqualTo(1000L);
+    assertThat(recordsOf("Made")).isEqualTo(1000L);
     // The LIMIT left most of the held rows unread
     assertThat(QueryHeapBudget.getReservedBytes()).isZero();
   }
@@ -527,7 +530,7 @@ class CypherChainedCallStreamingTest extends TestHelper {
     assertThat(writeProbe.calls).isLessThan(20_000);
     assertThat(writeProbe.openStreams).isZero();
     assertThat(QueryHeapBudget.getReservedBytes()).isZero();
-    assertThat(database.countType("Made", true)).isZero();
+    assertThat(recordsOf("Made")).isZero();
   }
 
   @Test
@@ -593,6 +596,14 @@ class CypherChainedCallStreamingTest extends TestHelper {
     try (final ResultSet rs = database.query("opencypher", "MATCH (a:Node), (b:Node) WHERE a.id > 0 AND b.id = -a.id RETURN a, b")) {
       return rs.stream().map(row -> Map.of("a", row.getProperty("a"), "b", row.getProperty("b"))).toList();
     }
+  }
+
+  /** The records a scan finds, not the counters of the buckets, which a rollback restores on their own. */
+  private long recordsOf(final String type) {
+    long records = 0;
+    for (final Iterator<Record> iterator = database.iterateType(type, true); iterator.hasNext(); iterator.next())
+      ++records;
+    return records;
   }
 
   private long count(final String statement) {
