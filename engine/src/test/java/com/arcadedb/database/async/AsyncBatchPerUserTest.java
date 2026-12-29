@@ -317,6 +317,33 @@ class AsyncBatchPerUserTest extends TestHelper {
     assertThat(to.asVertex().countEdges(Vertex.DIRECTION.IN, "E")).isEqualTo(2 * turns);
   }
 
+  /** Twins have the same identity and are wired apart, as they are of two users: one entry left in the source is one edge. */
+  @Test
+  void aTwinOfAnotherUserDeletedBeforeTheIncomingSidesAreWiredGetsNone() throws Exception {
+    createGraph(2);
+    database.getSchema().buildEdgeType().withName("L").withLightweight(true).create();
+    final RID from = newVertexInSlot(0);
+    final RID to = newVertexInSlot(1);
+
+    final CountDownLatch release = hold(1);
+    for (final String user : new String[] { "first", "second" }) {
+      bind(user);
+      async().newEdge(from.asVertex(), "L", to, true, reportUser());
+    }
+    bind(null);
+    final DatabaseAsyncCompletion committed = new DatabaseAsyncCompletion();
+    async().scheduleTask(0, committed, true, 0);
+    assertThat(committed.waitCompletion(60_000)).isTrue();
+    assertThat(from.asVertex().countEdges(Vertex.DIRECTION.OUT, "L")).isEqualTo(2);
+    database.transaction(() -> from.asVertex().getEdges(Vertex.DIRECTION.OUT, "L").iterator().next().delete());
+    release.countDown();
+    waitCompletion();
+
+    assertThat(from.asVertex().countEdges(Vertex.DIRECTION.OUT, "L")).isEqualTo(1);
+    assertThat(to.asVertex().countEdges(Vertex.DIRECTION.IN, "L")).isEqualTo(1);
+    assertThat(ranAs).as("a deleted edge is not reported").hasSize(1);
+  }
+
   /** The worker of the destination left the pool meanwhile, so the one of the source does its part too, between two tasks. */
   @Test
   void whatACallbackWritesOnTheWorkerOfTheSourceIsNotInTheBatchOfAnotherUser() throws Exception {
