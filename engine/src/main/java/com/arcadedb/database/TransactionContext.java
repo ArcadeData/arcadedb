@@ -8149,6 +8149,7 @@ public class TransactionContext implements Transaction {
       return;
 
     try {
+      deriveAgainWhatWasAssignedAfterItsSave();
       new PendingRecordsCheck(database, this, indexRegistrationSequenceAtBegin).requireDeclarations(newRecords, updatedRecords,
           immediateWrites);
     } catch (final ArcadeDBException e) {
@@ -8158,6 +8159,27 @@ public class TransactionContext implements Transaction {
       rollback();
       throw new TransactionException("Transaction error on commit", e);
     }
+  }
+
+  /**
+   * The derived properties of a record assigned after its save are the ones of the values the save found, and the commit writes the ones of
+   * the values the record holds now (see {@link #indexPropertiesAssignedAfterTheirSave}, which computes them after it validated the record).
+   * Computed here already, so that the check of the declarations, and that validation, read what is written. The check itself cannot
+   * wait for that step: the entries owed to an index created since are queued before it, from values the declaration can refuse.
+   */
+  private void deriveAgainWhatWasAssignedAfterItsSave() {
+    if (updatedRecords == null)
+      return;
+
+    for (final Record rec : updatedRecords.values())
+      if (rec instanceof MutableDocument document && document.isAssignedAfterSave() && document.isDirty())
+        try {
+          ((LocalDocumentType) document.getType()).applyDerivedProperties(document);
+        } catch (final RuntimeException e) {
+          // Computed from values nothing validated yet: what is wrong with them comes first, as it does in a save
+          document.validate();
+          throw e;
+        }
   }
 
   /**

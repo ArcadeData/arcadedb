@@ -40,6 +40,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
@@ -211,6 +212,73 @@ class ConstraintDeclaredUnderOpenTransactionTest extends TestHelper {
     sql("ALTER PROPERTY D.n MAX 10");
     commitOnTheOtherThread();
     assertThat(database.query("sql", "SELECT FROM D WHERE n = 5").stream().count()).isEqualTo(1);
+  }
+
+  /** The commit computes the derived properties of a record assigned after its save again: what it writes is what counts, not what it held. */
+  @ParameterizedTest
+  @CsvSource({ "four, two, true", "two, four, false" })
+  void aDerivedPropertyIsCheckedAsTheCommitWritesIt(final String saved, final String assigned, final boolean accepted) throws Exception {
+    createType();
+    sql("CREATE PROPERTY D.upper STRING");
+    database.getSchema().getEmbedded().setDerivedPropertiesProvider(
+        type -> "D".equals(type.getName()) ? record -> record.set("upper", record.getString("name").toUpperCase(Locale.ENGLISH)) : null);
+    final RID[] stored = new RID[1];
+    database.transaction(() -> stored[0] = database.newDocument("D").set("name", "one").save().getIdentity());
+    onTheOtherThread(() -> {
+      database.begin();
+      final MutableDocument document = stored[0].asDocument(true).modify();
+      document.set("name", saved).save();
+      document.set("name", assigned);
+      return null;
+    });
+    sql("ALTER PROPERTY D.upper MAX 3");
+
+    if (accepted)
+      commitOnTheOtherThread();
+    else
+      checkCommitIsRefused(ValidationException.Kind.MAX_LENGTH);
+    assertThat(stored[0].asDocument().getString("upper")).isEqualTo(accepted ? "TWO" : "ONE");
+  }
+
+  /** What the derived properties are computed from is refused for what it is, not for what the computation makes of it. */
+  @Test
+  void aDerivedPropertyCannotBeComputed() throws Exception {
+    createType();
+    sql("CREATE PROPERTY D.name STRING");
+    sql("ALTER PROPERTY D.name MANDATORY true");
+    database.getSchema().getEmbedded().setDerivedPropertiesProvider(
+        type -> "D".equals(type.getName()) ? record -> record.set("upper", record.getString("name").toUpperCase(Locale.ENGLISH)) : null);
+    final RID[] stored = new RID[1];
+    database.transaction(() -> stored[0] = database.newDocument("D").set("name", "one").save().getIdentity());
+    onTheOtherThread(() -> {
+      database.begin();
+      final MutableDocument document = stored[0].asDocument(true).modify();
+      document.set("name", "two").save();
+      document.remove("name");
+      return null;
+    });
+    sql("ALTER PROPERTY D.n MAX 10");
+    checkCommitIsRefused(ValidationException.Kind.MANDATORY);
+    assertThat(stored[0].asDocument().getString("upper")).isEqualTo("ONE");
+  }
+
+  /** The commit owes the index the entries of its records, which hold a value the declaration refuses: that refusal is what is told. */
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+      "INSERT INTO D SET x = 'abc' | CREATE PROPERTY D.x INTEGER | CREATE INDEX ON D (x) NOTUNIQUE | TYPE",
+      "INSERT INTO D SET s = 'a' | ALTER PROPERTY D.n MANDATORY true | CREATE INDEX ON D (n) UNIQUE NULL_STRATEGY ERROR | MANDATORY",
+      "UPDATE D SET x = 'abc' | CREATE PROPERTY D.x INTEGER | CREATE INDEX ON D (x) NOTUNIQUE | TYPE" })
+  void anIndexIsCreatedOnThePropertyToo(final String write, final String declaration, final String index, final String kind)
+      throws Exception {
+    createType();
+    database.transaction(() -> sql("INSERT INTO D SET n = 5"));
+    beginOnTheOtherThread(write);
+    sql(declaration);
+    sql(index);
+    checkCommitIsRefused(ValidationException.Kind.valueOf(kind));
+    assertThat(storedRecords("D")).isEqualTo(1);
+    database.transaction(() -> sql("INSERT INTO D SET n = 6"));
+    assertThat(database.query("sql", "SELECT FROM D WHERE n = 6").stream().count()).isEqualTo(1);
   }
 
   /** Whoever creates a record may not read it: the check asks for no permission the create did not ask. */
