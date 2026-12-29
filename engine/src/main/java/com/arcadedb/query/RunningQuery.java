@@ -102,6 +102,8 @@ public final class RunningQuery implements AutoCloseable {
   /** The statement's text, for a protocol that would pay to build it on every request: computed only when listed. */
   private volatile Supplier<String>  textSupplier;
   private volatile String            terminatedBy;
+  /** Whether the termination is the one of the removal of the user: a name in {@link #terminatedBy} may be spelled like it. */
+  private volatile boolean           userRemoved;
   /** Which client connection runs the statement, in the protocol's own terms (a Postgres backend pid, a Bolt connection). */
   private volatile String            connectionId;
   private volatile String            clientAddress;
@@ -209,10 +211,24 @@ public final class RunningQuery implements AutoCloseable {
    * @return {@code false} if the statement had already been asked to stop
    */
   public boolean terminate(final String by) {
+    return terminate(by, false);
+  }
+
+  /**
+   * {@link #terminate(String)} because the user of the statement was removed: {@link #isUserRemoved()} answers {@code true} from
+   * then on.
+   */
+  public boolean terminateForUserRemoval() {
+    return terminate(RunningQueryRegistry.USER_REMOVAL, true);
+  }
+
+  private boolean terminate(final String by, final boolean forUserRemoval) {
     final List<Runnable> listeners;
     synchronized (this) {
       if (terminatedBy != null)
         return false;
+      // First, so whoever reads who terminated the statement reads why too
+      userRemoved = forUserRemoval;
       terminatedBy = by != null ? by : "unknown";
       listeners = terminationListeners;
       terminationListeners = null;
@@ -327,6 +343,11 @@ public final class RunningQuery implements AutoCloseable {
 
   public boolean isTerminated() {
     return terminatedBy != null;
+  }
+
+  /** Whether the statement was asked to stop because its user was removed. */
+  public boolean isUserRemoved() {
+    return userRemoved;
   }
 
   /** Fails the statement if it was asked to stop. {@code what} names the work that noticed, for the message. */

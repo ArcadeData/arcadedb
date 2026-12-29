@@ -84,8 +84,8 @@ public class ApiTokenConfiguration {
 
   /**
    * Has {@code listener} told the names of the tokens removed by every change of the token set: a deletion, a replicated
-   * document, a reload of the file. A token that had expired is not reported when a change retires it. The new set is in force
-   * by then. The listener runs under the monitor of this object, possibly on the Raft apply thread, so it must not block.
+   * document, a reload of the file. A token that had expired is reported as any other when a change retires it: the work it started before
+   * may still be running. The new set is in force by then. The listener runs under the monitor of this object, possibly on the Raft apply thread, so it must not block.
    */
   void onTokensRemoved(final Consumer<List<String>> listener) {
     onRemoved = listener;
@@ -99,10 +99,9 @@ public class ApiTokenConfiguration {
     final Consumer<List<String>> listener = onRemoved;
     if (listener == null)
       return;
-    final long now = System.currentTimeMillis();
     final List<String> removed = new ArrayList<>();
     for (final Map.Entry<String, JSONObject> entry : previous.entrySet())
-      if (!next.containsKey(entry.getKey()) && !isExpired(entry.getValue(), now))
+      if (!next.containsKey(entry.getKey()))
         removed.add(entry.getValue().getString("name", ""));
     if (!removed.isEmpty())
       listener.accept(removed);

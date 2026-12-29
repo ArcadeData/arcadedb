@@ -84,7 +84,7 @@ public final class RunningQueryRegistry {
     // Asked once the entry is listed: a removal that did not find it in the registry is one this sees, and the other way round.
     // The request may have waited a long time since its user was read (for its body, for an admission slot)
     if (user != null && removedUsers.test(user))
-      query.terminate(USER_REMOVAL);
+      query.terminateForUserRemoval();
     return query;
   }
 
@@ -108,7 +108,7 @@ public final class RunningQueryRegistry {
   public int terminateStatementsOf(final String user, final long openedBefore) {
     int terminated = 0;
     for (final RunningQuery query : running.values())
-      if (user.equals(query.getUser()) && !query.isOpenedAfter(openedBefore) && query.terminate(USER_REMOVAL))
+      if (user.equals(query.getUser()) && !query.isOpenedAfter(openedBefore) && query.terminateForUserRemoval())
         ++terminated;
     return terminated;
   }

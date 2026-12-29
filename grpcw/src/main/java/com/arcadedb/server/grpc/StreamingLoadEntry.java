@@ -203,7 +203,7 @@ final class StreamingLoadEntry {
 
   private boolean isUserRemoved() {
     final RunningQuery current = entry;
-    return current != null && RunningQueryRegistry.USER_REMOVAL.equals(current.getTerminatedBy());
+    return current != null && current.isUserRemoved();
   }
 
   /** Records that what the load wrote was rolled back, so the termination counts as having stopped it. */

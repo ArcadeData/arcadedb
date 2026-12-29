@@ -58,6 +58,16 @@ class StreamingLoadTerminationAnswerTest {
     entry.close();
   }
 
+  /** The name of an administrator may be spelled like the reason. */
+  @Test
+  void whoTerminatedALoadIsNotReadAsWhy() {
+    final StreamingLoadEntry entry = open();
+    entry.get().terminate(RunningQueryRegistry.USER_REMOVAL);
+
+    assertThat(entry.terminated("nothing was written")).isInstanceOf(QueryTerminatedException.class);
+    entry.close();
+  }
+
   @Test
   void aLoadThatWasNotTerminatedKeepsItsOwnFailure() {
     final Exception failure = new IllegalArgumentException("a chunk that cannot be read");

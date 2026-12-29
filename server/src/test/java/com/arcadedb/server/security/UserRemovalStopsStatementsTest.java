@@ -177,8 +177,8 @@ class UserRemovalStopsStatementsTest extends BaseGraphServerTest {
           + "\r\nContent-Type: application/json\r\nContent-Length: " + body.length + "\r\n\r\n").getBytes(StandardCharsets.UTF_8));
       out.write(body, 0, 10);
       out.flush();
-      // Long enough for the headers to be served. If it were not, the request would be answered 401, which is asserted below
-      Thread.sleep(2_000);
+      // The user is authenticated before the body is read
+      await().atMost(Duration.ofSeconds(60)).until(UserRemovalStopsStatementsTest::isABodyBeingRead);
 
       security.dropUser(USER);
       out.write(body, 10, body.length - 10);
@@ -253,6 +253,23 @@ class UserRemovalStopsStatementsTest extends BaseGraphServerTest {
     }
   }
 
+  /** An expired token authenticates nobody, but what it started before may still be running when it is deleted. */
+  @Test
+  void theStatementsOfAnExpiredApiTokenStopWhenItIsDeleted() throws Exception {
+    final JSONObject permissions = new JSONObject().put("types", new JSONObject().put("*", new JSONObject().put("access",
+        new JSONArray().put("createRecord").put("readRecord"))));
+    final long expiresAt = System.currentTimeMillis() + 5_000;
+    final String token = security.createApiTokenClusterWide("shortly", getDatabaseName(), expiresAt, permissions).getString("token");
+    assertThat(command("Bearer " + token, LONG_SCRIPT, false).statusCode()).isEqualTo(202);
+    final RunningQuery query = awaitRunning();
+    await().atMost(Duration.ofSeconds(30)).until(() -> System.currentTimeMillis() > expiresAt);
+    assertThat(query.isTerminated()).isFalse();
+
+    assertThat(security.deleteApiTokenClusterWide(ApiTokenConfiguration.hashToken(token))).isTrue();
+    awaitNothingRuns();
+    assertThat(query.isUserRemoved()).isTrue();
+  }
+
   @Test
   void theBackgroundJobsOfARemovedUserAreCancelled() throws Exception {
     final HttpResponse<String> started = client.send(HttpRequest.newBuilder(
@@ -309,9 +326,21 @@ class UserRemovalStopsStatementsTest extends BaseGraphServerTest {
   private RunningQuery awaitRunning() {
     await().atMost(Duration.ofSeconds(30)).until(() -> {
       final List<RunningQuery> running = registry.getRunning();
-      return running.size() == 1 && running.getFirst().getText().startsWith("LET i");
+      if (running.size() != 1)
+        return false;
+      // Null until the request has described its statement
+      final String text = running.getFirst().getText();
+      return text != null && text.startsWith("LET i");
     });
     return registry.getRunning().getFirst();
+  }
+
+  private static boolean isABodyBeingRead() {
+    for (final StackTraceElement[] stack : Thread.getAllStackTraces().values())
+      for (final StackTraceElement frame : stack)
+        if ("readRequestBody".equals(frame.getMethodName()))
+          return true;
+    return false;
   }
 
   private void awaitNothingRuns() {

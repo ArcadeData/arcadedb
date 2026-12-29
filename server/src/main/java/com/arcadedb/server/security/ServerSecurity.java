@@ -219,7 +219,11 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
    * removal: what {@link #isRemovedUser} answers from. A name in use again is told from a removed one by looking it up, so
    * nothing has to be taken out of here when a user is created.
    */
-  private final        Map<String, Long>                  removedUsers               = new ConcurrentHashMap<>();
+  private final        Map<String, Removal>               removedUsers               = new ConcurrentHashMap<>();
+
+  /** When a user was removed: the wall clock its memory is bounded by, and the {@link System#nanoTime()} its work is told by. */
+  private record Removal(long atMillis, long atNanos) {
+  }
 
   /**
    * Single daemon worker that stops the statements of the users a replicated or a reloaded document removed. The Raft
@@ -896,15 +900,18 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
    */
   public boolean dropUserLocally(final String userName) {
     refuseDroppingRoot(userName);
+    final long removedAt;
     synchronized (this) {
       if (!users.containsKey(userName))
         return false;
       // Persist before publishing, as in createUser()/updateUser(): a failed save must not leave a user
       // removed in memory and still present on disk, which a restart would resurrect.
       persistAndPublishLocalChange(userName, null, null);
+      // In the same step: a user created again under this name, and what it runs, come after it
+      removedAt = rememberRemoval(userName);
     }
     // Before the sessions: the rollback of a session waits for the statement running in it
-    stopWorkOf(userName, rememberRemoval(userName));
+    stopWorkOf(userName, removedAt);
     // Invalidate the dropped principal's live HTTP transaction sessions so a recreated same-name principal
     // cannot adopt (and commit) the prior principal's still-open session. Done OUTSIDE the security monitor:
     // session.cancel() waits (unbounded, by design) on the per-session lock for any in-flight command, and
@@ -1140,8 +1147,11 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     // Same rationale (and the same OUTSIDE-the-monitor placement) as dropUser(): a recreated same-name
     // principal must not adopt the prior principal's still-open transaction session. Local only - the peers
     // apply the replicated user list on their state machine thread, which must never block on a session lock. The
-    // statements first: the rollback of a session waits for the one running in it.
-    stopWorkOf(userName, rememberRemoval(userName));
+    // statements first: the rollback of a session waits for the one running in it. The time of the removal is the one the
+    // installation of the replicated list recorded: a later one would take in the work of a user created again since.
+    final Removal removal = removedUsers.get(userName);
+    if (removal != null)
+      stopWorkOf(userName, removal.atNanos());
     invalidateHttpSessions(userName);
     return true;
   }
@@ -1204,9 +1214,10 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
   private long rememberRemoval(final String name) {
     final long now = System.currentTimeMillis();
     if (removedUsers.size() >= REMOVED_USERS_KEPT)
-      removedUsers.values().removeIf(removedAt -> now - removedAt > REMOVED_USER_MEMORY_MS);
-    removedUsers.put(name, now);
-    return System.nanoTime();
+      removedUsers.values().removeIf(removal -> now - removal.atMillis() > REMOVED_USER_MEMORY_MS);
+    final Removal removal = new Removal(now, System.nanoTime());
+    removedUsers.put(name, removal);
+    return removal.atNanos();
   }
 
   /**

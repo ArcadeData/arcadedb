@@ -104,6 +104,8 @@ public final class PeriodicJobs {
     private volatile boolean        done;
     private volatile boolean        cancelled;
     private volatile ScheduledFuture<?> timer;
+    /** The entry of the run under way, or null. */
+    private volatile RunningQuery   running;
 
     private Job(final DatabaseInternal database, final String name, final String owner, final long delay, final long rate, final long intervalSeconds, final Run body) {
       this.database = database;
@@ -147,12 +149,19 @@ public final class PeriodicJobs {
       boolean again = false;
       try (final RunningQuery entry = submitter != null ? submitter.openDetached() : null;
           final RunningQuery.Binding ignored = entry != null ? entry.bind() : null) {
-        if (entry != null)
+        if (entry != null) {
+          // Published before the job is found cancelled or not: cancelForUserRemoval() writes and reads the two the other way round
+          running = entry;
           entry.checkNotTerminated("the background job");
+        }
+        if (cancelled)
+          return;
         again = body.run() && (entry == null || !entry.isTerminated());
       } catch (final Throwable e) {
         // As APOC: a run that throws ends the job
         LogManager.instance().log(this, Level.WARNING, "The background job '%s' of database '%s' failed and ends: %s", null, name, database.getName(), e.getMessage());
+      } finally {
+        running = null;
       }
       if (!again || cancelled || !database.isOpen()) {
         done = true;
@@ -169,6 +178,14 @@ public final class PeriodicJobs {
       final ScheduledFuture<?> future = timer;
       if (future != null)
         future.cancel(false);
+    }
+
+    /** {@link #cancel()}, and stops the run under way: it may have started after the user was removed, and its entry with it. */
+    private void cancelForUserRemoval() {
+      cancel();
+      final RunningQuery entry = running;
+      if (entry != null)
+        entry.terminateForUserRemoval();
     }
   }
 
@@ -241,8 +258,8 @@ public final class PeriodicJobs {
   }
 
   /**
-   * Cancels and forgets the jobs {@code owner} started through the server that owns {@code registry}, in every database. A run that is under way is terminated like any other
-   * running statement of that user, not here.
+   * Cancels and forgets the jobs {@code owner} started through the server that owns {@code registry}, in every database. A run that is under way is
+   * terminated too, whenever it started.
    *
    * @param startedBefore a reading of {@link System#nanoTime()}: a job started by a later statement is left alone, it may belong to a user created since under the same name
    *
@@ -257,7 +274,7 @@ public final class PeriodicJobs {
           if (!owner.equals(job.owner) || job.submitter == null || job.submitter.getRegistry() != registry || job.submitter.isOpenedAfter(startedBefore))
             continue;
           jobs.remove();
-          job.cancel();
+          job.cancelForUserRemoval();
           ++cancelled;
         }
       }
