@@ -1315,7 +1315,7 @@ public class TypeIndex implements RangeIndex, IndexInternal {
       final int bucketId = buckets.get(i).getFileId();
       boolean found = false;
       for (final IndexInternal onBucket : indexesOnBuckets)
-        if (onBucket.getAssociatedBucketId() == bucketId && !(filledOnly && onBucket.isAwaitingFill())) {
+        if (onBucket.getAssociatedBucketId() == bucketId && !(filledOnly && (onBucket.isAwaitingFill() || onBucket.isContentMissing()))) {
           found = true;
           break;
         }

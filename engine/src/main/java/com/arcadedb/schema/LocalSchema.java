@@ -253,6 +253,11 @@ public class LocalSchema implements Schema {
       LSMTreeIndexCompacted.NOTUNIQUE_INDEX_EXT, //
       LSMTreeIndexBloomFilter.FILE_EXT);
 
+  // The index files a load leaves out, making no component of them, while their first page is missing (issue #10046)
+  private static final Set<String> HEADER_PAGE_INDEX_EXTENSIONS = Set.of(//
+      LSMTreeIndexMutable.UNIQUE_INDEX_EXT, //
+      LSMTreeIndexMutable.NOTUNIQUE_INDEX_EXT);
+
   // The statuses an index is taken out of service from, and given back from, by the statements that drop indexes (executeDroppingFiles)
   private static final IndexInternal.INDEX_STATUS[]          AVAILABLE_ONLY                = { IndexInternal.INDEX_STATUS.AVAILABLE };
   private static final IndexInternal.INDEX_STATUS[]          UNAVAILABLE_ONLY              = { IndexInternal.INDEX_STATUS.UNAVAILABLE };
@@ -2091,6 +2096,9 @@ public class LocalSchema implements Schema {
    * True when a bucket index the last load left out for a missing header page (issue #10046) now has a page in its file. The
    * schema of a crashed database is loaded before the WAL replay, so an index created just before the crash, whose header page
    * the WAL holds but the asynchronous flush never wrote, is found headerless by that load and completed by the replay.
+   * <p>
+   * A manual index has no entry under a type to be missed by, so the files are asked too: one of an index the load made no
+   * component of, and that has a page (issue #16249). A HASH index is not left out: it stays, not valid, and is asked itself.
    */
   public boolean hasUnavailableIndexCompletedSinceLoad() {
     final Set<String> refused = refusedIndexDefinitionFiles;
@@ -2107,6 +2115,24 @@ public class LocalSchema implements Schema {
           LogManager.instance().log(this, Level.WARNING, "Cannot read the size of index file '%s'", e, fileName);
         }
       }
+
+    for (final ComponentFile file : database.getFileManager().getFiles())
+      if (file != null && HEADER_PAGE_INDEX_EXTENSIONS.contains(file.getFileExtension()) && getFileByIdIfExists(file.getFileId()) == null)
+        try {
+          if (file.getSize() > 0)
+            return true;
+        } catch (final IOException e) {
+          LogManager.instance().log(this, Level.WARNING, "Cannot read the size of index file '%s'", e, file.getFileName());
+        }
+
+    for (final Index index : indexMap.values())
+      if (index instanceof HashIndex hashIndex)
+        try {
+          if (hashIndex.isMetadataPageCompletedSinceLoad())
+            return true;
+        } catch (final IOException e) {
+          LogManager.instance().log(this, Level.WARNING, "Cannot read the metadata page of index '%s'", e, hashIndex.getName());
+        }
     return false;
   }
 
@@ -2120,13 +2146,20 @@ public class LocalSchema implements Schema {
    * this node alone is what a re-install from the cluster repairs. When the cluster holds the same refused definition the
    * re-install cannot repair it, but it cannot loop on it either: the HA node reads this list once, when its Raft server starts,
    * and the quarantine lifts when the re-install completes, so a restart costs one re-install and the cluster stays uniform.
+   * <p>
+   * A UNIQUE HASH index with no metadata page (issue #16249) is listed as well: it stays in the schema, but it can check nothing and
+   * refuses the writes of its bucket.
    */
   public List<String> getUnavailableUniqueIndexNames() {
+    final List<String> names = new ArrayList<>();
+    for (final Index index : indexMap.values())
+      if (index instanceof HashIndex hashIndex && hashIndex.isUnique() && hashIndex.isAutomatic() && hashIndex.isContentMissing())
+        names.add(hashIndex.getMostRecentFileName());
+
     final Map<String, Map<String, JSONObject>> unavailable = unavailableIndexDefinitions;
     if (unavailable.isEmpty())
-      return List.of();
+      return names;
 
-    final List<String> names = new ArrayList<>();
     for (final Map.Entry<String, Map<String, JSONObject>> typeEntry : unavailable.entrySet()) {
       final LocalDocumentType type = existsType(typeEntry.getKey()) ? getType(typeEntry.getKey()) : null;
       for (final Map.Entry<String, JSONObject> entry : typeEntry.getValue().entrySet()) {

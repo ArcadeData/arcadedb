@@ -355,6 +355,15 @@ public interface IndexInternal extends Index {
   }
 
   /**
+   * Whether the file of this bucket index lost the page that defines it (issue #16249), so it can answer nothing until it is rebuilt.
+   * Like one {@link #isAwaitingFill() awaiting its fill}, it does not cover its bucket and queries read the type instead; unlike it,
+   * writes are refused, because a unique constraint could not be checked. Only the HASH kind, whose damaged file stays in the schema.
+   */
+  default boolean isContentMissing() {
+    return false;
+  }
+
+  /**
    * See {@link #isAwaitingFill()}. A kind that starts or stops keeping the flag must change
    * {@code InPlaceRebuildStrategy.repairsMissingBucketIndexes()} with it (issue #13350).
    */
