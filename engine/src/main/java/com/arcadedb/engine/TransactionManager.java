@@ -136,6 +136,8 @@ public class TransactionManager {
   private final Map<String, Long>            indexRegisteredAt   = new ConcurrentHashMap<>();
   // The number the last change of the partitioning of a type took from the sequence above (#16118)
   private volatile long                      lastPartitioningChange;
+  // #14770: the sequence of the last constraint declared on a property, see constraintDeclared()
+  private volatile long                      lastConstraintDeclaration;
   private final AtomicLong                   logFileCounter      = new AtomicLong();
   private final LockManager<Integer, Object> fileIdsLockManager  = new LockManager<>();
   private final AtomicLong                   statsPagesWritten   = new AtomicLong();
@@ -522,6 +524,25 @@ public class TransactionManager {
   /** The sequence of the last {@link #partitioningChanged()} of any type, 0 when there was none since the database was opened. */
   public long getLastPartitioningChange() {
     return lastPartitioningChange;
+  }
+
+  /**
+   * Called when a property is declared, or a constraint of one is, under the schema's write lock (issue #14770). The statement checked the
+   * committed records, and a transaction that wrote records before this call checks its own at its commit (see
+   * {@code TransactionContext#refuseRecordsViolatingADeclaration}). Shares the sequence of the index registrations for the reason
+   * {@link #materializedViewListenersRegistered} gives.
+   *
+   * @return the sequence the declaration took
+   */
+  public long constraintDeclared() {
+    final long sequence = indexRegistrationSequence.incrementAndGet();
+    lastConstraintDeclaration = sequence;
+    return sequence;
+  }
+
+  /** The sequence of the last {@link #constraintDeclared()} of any property, 0 when there was none since the database was opened. */
+  public long getLastConstraintDeclaration() {
+    return lastConstraintDeclaration;
   }
 
   /** Called when an index is renamed (a type rename, a vector index compaction): the registration goes with it. */

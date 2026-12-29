@@ -1161,10 +1161,15 @@ public class LocalSchema implements Schema {
     // getInvolvedTypeByBucketId() therefore cannot be caught answering from two different generations, and the
     // maps the load built are safely published rather than handed over through a plain field (PR #8001 review).
     final SchemaState previous = published;
+    // Before the swap, so that no commit reads a changed declaration without its sequence...
+    final boolean declarationsChanged = takeDeclarationSequences(superseded, publishedTypes);
     published = new SchemaState(publishedTypes,
         stagedBucketId2TypeMap != null ? stagedBucketId2TypeMap : previous.bucketId2TypeMap(),
         stagedBucketId2InvolvedTypeMap != null ? stagedBucketId2InvolvedTypeMap : previous.bucketId2InvolvedTypeMap());
     publishedFromStaging = publishedTypes;
+    // ...and after it, for the records saved in between, validated against the previous generation
+    if (declarationsChanged)
+      takeDeclarationSequences(superseded, publishedTypes);
     publishStagedMembers();
     // The staged load rebuilt the bucket map before this swap, while readers still saw the previous graph: an answer
     // derived from the types in that window describes the old generation (issue #8625)
@@ -1218,6 +1223,37 @@ public class LocalSchema implements Schema {
     // do it while this publication still holds the window open
     if (namesToWarm != null)
       requestWarmUpOf(namesToWarm, warmUpDelayMs);
+  }
+
+  /**
+   * A reload replaces every property by a new instance: each takes over the declaration sequences of the one it replaces, and one the
+   * reload declared, or constrained in another way, gets a new sequence, as the statement that did it got where it ran (issue #14770).
+   *
+   * @return whether the reload changed any declaration
+   */
+  private boolean takeDeclarationSequences(final Map<String, LocalDocumentType> previousTypes,
+      final Map<String, LocalDocumentType> newTypes) {
+    // The open of the database: no transaction wrote anything yet
+    if (previousTypes == null || previousTypes.isEmpty())
+      return false;
+
+    long sequence = 0L;
+    for (final LocalDocumentType type : newTypes.values()) {
+      // by its name and not by the key, which can be an alias
+      final LocalDocumentType previousType = previousTypes.get(type.getName());
+      if (previousType == type)
+        continue;
+      for (final Property property : type.getProperties()) {
+        if (!(property instanceof LocalProperty local))
+          continue;
+        final LocalProperty previous = previousType != null
+            && previousType.getPropertyIfExists(local.getName()) instanceof LocalProperty replaced ? replaced : null;
+        if (sequence == 0L && local.declaresOtherThan(previous))
+          sequence = database.getTransactionManager().constraintDeclared();
+        local.takeDeclarationSequences(previous, sequence);
+      }
+    }
+    return sequence != 0L;
   }
 
   /**
@@ -2390,6 +2426,19 @@ public class LocalSchema implements Schema {
       change.run();
       return null;
     }, documentGrowth);
+  }
+
+  /**
+   * Runs {@code change}, one schema change preceded by the check of the records it is declared over, in one session: no transaction
+   * commits between the two (issue #14770), and on an HA leader the ones already past the first phase of their commit are published before.
+   * A refusal leaves the session with nothing to publish, so the check comes first and changes nothing.
+   */
+  public void recordCheckedChange(final Runnable change) {
+    // several changes: the frame of the change itself, nested in this one, asks whether the schema document has room for it
+    recordFileChanges(() -> {
+      change.run();
+      return null;
+    }, false, true, null);
   }
 
   /** Runs a change that takes back one made in the same session: it is never refused for the size of the schema document. */
