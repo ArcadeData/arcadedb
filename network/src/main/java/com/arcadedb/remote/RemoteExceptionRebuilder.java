@@ -46,6 +46,7 @@ import com.arcadedb.exception.DeletedEntityException;
 import com.arcadedb.exception.EncryptionException;
 import com.arcadedb.exception.EquivalentIndexException;
 import com.arcadedb.exception.ExplicitLockViolationException;
+import com.arcadedb.exception.ExternalBucketNotFoundException;
 import com.arcadedb.exception.ExternalResourceException;
 import com.arcadedb.exception.GraphBatchInProgressException;
 import com.arcadedb.exception.HeapLimitExceededException;
@@ -191,6 +192,8 @@ public final class RemoteExceptionRebuilder {
       Map.entry(ConfigurationException.class.getName(), ConfigurationException::new),
       Map.entry(EncryptionException.class.getName(), EncryptionException::new),
       Map.entry(SerializationException.class.getName(), SerializationException::new),
+      // A VALUE KEPT IN A BUCKET THE SERVER WAS STARTED WITHOUT (ISSUE #16270): STILL A SerializationException
+      Map.entry(ExternalBucketNotFoundException.class.getName(), ExternalBucketNotFoundException::new),
       Map.entry(BrokenChunkChainException.class.getName(), BrokenChunkChainException::new),
       Map.entry(PageSnapshotException.class.getName(), PageSnapshotException::new),
       Map.entry(IndexException.class.getName(), IndexException::new),
