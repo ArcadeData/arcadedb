@@ -739,6 +739,9 @@ public class RedisNetworkExecutor extends Thread {
         else
           variables.add(key);
       }
+      // before the records go: a refusal of the variables must not leave the command half done
+      if (!variables.isEmpty())
+        database.getGlobalVariableStore().checkMayWrite();
       if (!rids.isEmpty())
         database.transaction(() -> {
           // counted locally and published once: a transaction retried after a conflict must not add its discarded attempt
@@ -887,6 +890,8 @@ public class RedisNetworkExecutor extends Thread {
       // stored behind an error reply (#9837). The same order as the RID parsing of hDel's transient branch. The stores that follow
       // cannot fail, but they are still one put at a time: a concurrent reader may see some of the elements and not the others
       final DatabaseInternal database = getAuthorizedDatabase(databaseName);
+      final GlobalVariableStore store = database.getGlobalVariableStore();
+      store.checkMayWrite();
       final int count = list.size() - 2;
       final String[] keys = new String[count];
       final String[] values = new String[count];
@@ -898,7 +903,11 @@ public class RedisNetworkExecutor extends Thread {
         keys[i] = json.get("id").toString();
         values[i] = json.toString();
       }
-      final ConcurrentMap<String, Object> store = database.getGlobalVariableStore();
+      // the room for all of them, so the command does not stop half way
+      long growth = 0;
+      for (int i = 0; i < count; i++)
+        growth += store.growthOf(keys[i], values[i]);
+      store.requireRoom(keys[0], growth);
       for (int i = 0; i < count; i++)
         store.put(keys[i], values[i]);
       value.append(":");

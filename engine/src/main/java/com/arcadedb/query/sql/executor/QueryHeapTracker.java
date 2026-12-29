@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
+import com.arcadedb.query.RunningQuery;
 import com.arcadedb.utility.FileUtils;
 
 import java.lang.ref.Cleaner;
@@ -47,6 +48,8 @@ import java.util.function.Supplier;
  * good: whatever the tracker still holds goes back to the budget when the garbage collector finds the query
  * unreachable, which is also the moment its buffers stop taking heap.
  * <p>
+ * A reservation the budget has no room for closes the {@link SuspendedCursor}s that hold what it needs before it is refused.
+ * <p>
  * Thread-safe: the workers of a parallel scan charge the tracker of the query they work for. Charges arrive in batches
  * (see {@link OperationHeapLimit}), so the monitor is taken once per several kilobytes buffered, not per row.
  *
@@ -64,7 +67,7 @@ public final class QueryHeapTracker {
     return thread;
   });
 
-  private final Reservation       reservation = new Reservation();
+  private final Reservation       reservation;
   private       long              used;
   private       Cleaner.Cleanable cleanable;
   // What the variables of a script hold charged, so that a new value of one takes the place of the previous one
@@ -83,26 +86,39 @@ public final class QueryHeapTracker {
    * once the tracker is unreachable: an action that referenced the tracker would keep it reachable forever.
    */
   private static final class Reservation implements Runnable {
-    private volatile long bytes;
+    private final    RunningQuery statement;
+    private volatile long         bytes;
+
+    private Reservation(final RunningQuery statement) {
+      this.statement = statement;
+    }
 
     @Override
     public void run() {
       final long reserved = bytes;
       bytes = 0L;
       if (reserved > 0)
-        QueryHeapBudget.release(reserved);
+        giveBack(reserved);
+    }
+
+    private void giveBack(final long released) {
+      QueryHeapBudget.release(released);
+      if (statement != null)
+        statement.addReservedHeap(-released);
     }
   }
 
   public QueryHeapTracker() {
-    this(null);
+    this(null, null);
   }
 
   /**
+   * @param statement   the statement whose buffers are tracked, which adds up what its trackers reserve; null for none
    * @param transaction answers the tracker of the transaction the calling thread writes in, or null. A query and its transaction are
    *                    one work: when the two together need more than the whole budget, no other query can make room for them
    */
-  QueryHeapTracker(final Supplier<QueryHeapTracker> transaction) {
+  QueryHeapTracker(final RunningQuery statement, final Supplier<QueryHeapTracker> transaction) {
+    this.reservation = new Reservation(statement);
     this.transaction = transaction;
   }
 
@@ -116,19 +132,33 @@ public final class QueryHeapTracker {
    *                                          get what it needs: nothing is charged then
    * @throws CommandExecutionException        when the query alone needs more than the whole budget
    */
-  public synchronized void charge(final long bytes, final String operation) {
-    if (bytes <= 0 || tryCharge(bytes) || recountLiterals() && tryCharge(bytes))
+  public void charge(final long bytes, final String operation) {
+    if (bytes <= 0)
       return;
-    QueryHeapBudget.refused();
-    throw refusal(used + bytes - UNRESERVED_BYTES - reservation.bytes, reservation.bytes, QueryHeapBudget.getLimitBytes(), operation);
+    long missing = tryCharge(bytes);
+    // WHAT THIS QUERY WAS CHARGED FOR TOO MUCH COMES BACK FIRST, BEFORE ANY CURSOR OF ANOTHER CLIENT IS CLOSED
+    if (missing > 0 && recountLiterals())
+      missing = tryCharge(bytes);
+    // TRIED AGAIN ONLY WHEN THERE WAS ROOM A MOMENT AGO: ANOTHER QUERY MAY HAVE TAKEN IT, AND EVERY CURSOR CLOSED IS ONE LESS TO CLOSE
+    while (missing > 0) {
+      final long limit = QueryHeapBudget.getLimitBytes();
+      final long reserved = reservation.bytes;
+      // OUTSIDE THE MONITOR: A CURSOR THAT IS CLOSED TO MAKE ROOM GIVES BACK ITS OWN RESERVATION, AND CLOSING IT TAKES A WHILE
+      if (heldByTheSameWork(reserved) + missing > limit || !SuspendedCursor.reclaim(missing)) {
+        QueryHeapBudget.refused();
+        throw refusal(missing, reserved, limit, operation);
+      }
+      missing = tryCharge(bytes);
+    }
   }
 
-  private boolean tryCharge(final long bytes) {
+  /** Charges {@code bytes}, or charges nothing and answers how many bytes the budget has no room for. */
+  private synchronized long tryCharge(final long bytes) {
     final long missing = used + bytes - UNRESERVED_BYTES - reservation.bytes;
     if (missing > 0 && !reserve(missing))
-      return false;
+      return missing;
     used += bytes;
-    return true;
+    return 0L;
   }
 
   /** A list or map literal starts to be accounted: until {@link #literalEnded}, it is counted again before a charge is refused. */
@@ -210,7 +240,7 @@ public final class QueryHeapTracker {
     final long giveBack = needed == 0 ? reserved : reserved - needed - MIN_CHUNK_BYTES;
     if (needed == 0 || giveBack >= MIN_CHUNK_BYTES) {
       reservation.bytes = reserved - giveBack;
-      QueryHeapBudget.release(giveBack);
+      reservation.giveBack(giveBack);
     }
   }
 
@@ -224,7 +254,7 @@ public final class QueryHeapTracker {
     final long reserved = reservation.bytes;
     if (reserved > 0) {
       reservation.bytes = 0L;
-      QueryHeapBudget.release(reserved);
+      reservation.giveBack(reserved);
     }
   }
 
@@ -255,15 +285,22 @@ public final class QueryHeapTracker {
         return false;
     }
     reservation.bytes = reserved + granted;
+    if (reservation.statement != null)
+      reservation.statement.addReservedHeap(granted);
     if (cleanable == null)
       cleanable = CLEANER.register(this, reservation);
     return true;
   }
 
+  /** What this tracker holds, {@code reserved}, with what its transaction, or the query that writes in it, holds. */
+  private long heldByTheSameWork(final long reserved) {
+    final Reservation other = companion;
+    return other != null ? reserved + other.bytes : reserved;
+  }
+
   private CommandExecutionException refusal(final long missing, final long reserved, final long limit, final String operation) {
     final String setting = GlobalConfiguration.QUERY_MAX_HEAP_RAM.getKey();
-    final Reservation other = companion;
-    if (reserved + missing + (other != null ? other.bytes : 0L) > limit)
+    if (heldByTheSameWork(reserved) + missing > limit)
       // NOTHING THE OTHER QUERIES RELEASE CAN MAKE ROOM FOR THIS ONE: RETRYING IT IS POINTLESS. A LIMIT OF THE HEAP THE QUERY MAY
       // HOLD, AS THE ELEMENT CAP IS, SO NO CALLER READS IT AS AN ORDINARY FAILURE OF WHAT IT RAN (OPTIONAL CALL, #10160)
       return new HeapLimitExceededException(

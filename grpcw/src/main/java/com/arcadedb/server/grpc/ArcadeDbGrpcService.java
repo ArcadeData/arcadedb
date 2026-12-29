@@ -351,6 +351,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   static final int DEFAULT_MAX_CONCURRENT_TX               = 1_000;
   static final int DEFAULT_MAX_CONCURRENT_TX_PER_PRINCIPAL = 100;
 
+  // How long the thread of an InsertBidirectional stream that holds no transaction of its own outlives its last message
+  static final long BIDI_IDLE_THREAD_MS = 1_000L;
+
   // Sentinel used as the per-principal counter key when a transaction is opened on a security-disabled server
   // (no authenticated identity to bind to).
   private static final String ANONYMOUS_PRINCIPAL = "";
@@ -368,6 +371,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   private final int                            maxConcurrentTransactionsPerPrincipal;
   private final AtomicInteger                  globalTransactionCount     = new AtomicInteger();
   private final Map<String, AtomicInteger>     perPrincipalTransactionCount = new ConcurrentHashMap<>();
+  // The slots of the open InsertStream and InsertBidirectional calls that hold a transaction of their own
+  private final Set<StreamTransactionSlot>     streamTransactionSlots     = ConcurrentHashMap.newKeySet();
 
   public ArcadeDbGrpcService(String databasePath, ArcadeDBServer server) {
     this(databasePath, server, DEFAULT_TX_MAX_IDLE_MS, DEFAULT_TX_MAX_AGE_MS, DEFAULT_TX_REAPER_PERIOD_MS);
@@ -530,6 +535,89 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     globalTransactionCount.decrementAndGet();
     final String key = owner == null ? ANONYMOUS_PRINCIPAL : owner;
     perPrincipalTransactionCount.computeIfPresent(key, (k, counter) -> counter.decrementAndGet() <= 0 ? null : counter);
+  }
+
+  /** What a caller beyond the concurrent-transaction caps is answered, whatever asked for the transaction. */
+  private static Status tooManyTransactionsStatus() {
+    return Status.RESOURCE_EXHAUSTED.withDescription(
+        "Too many concurrent transactions; retry after committing or rolling back open transactions");
+  }
+
+  /**
+   * The slot of a streamed insert that holds a transaction of its own ({@link #holdsOwnTransaction}), reserved against the same
+   * caps as a transaction begun by {@code BeginTransaction} and before the stream begins anything. It also carries what the idle
+   * reaper needs: whether a message of the stream is being worked on, and when the last one was done.
+   * <p>
+   * Created with the message that reserved it counted as running: the handler closes every message with {@link #exit()}.
+   */
+  private final class StreamTransactionSlot {
+    private final String          owner;
+    // Ends the stream if it is still idle, answering whether it did. Runs on the reaper thread
+    private final BooleanSupplier endIfIdle;
+    private final AtomicInteger   runningMessages = new AtomicInteger(1);
+    private final AtomicBoolean   released        = new AtomicBoolean();
+    private volatile long         lastAccessMs    = System.currentTimeMillis();
+
+    private StreamTransactionSlot(final String owner, final BooleanSupplier endIfIdle) {
+      this.owner = owner;
+      this.endIfIdle = endIfIdle;
+    }
+
+    void enter() {
+      runningMessages.incrementAndGet();
+    }
+
+    void exit() {
+      // the idle window counts from the end of the message, not from its arrival
+      lastAccessMs = System.currentTimeMillis();
+      runningMessages.decrementAndGet();
+    }
+
+    boolean isIdle() {
+      return txMaxIdleMs > 0 && runningMessages.get() == 0 && System.currentTimeMillis() - lastAccessMs >= txMaxIdleMs;
+    }
+
+    /** Gives the slot back, once: every path that may be the last one of the stream calls it. */
+    void release() {
+      if (released.compareAndSet(false, true)) {
+        streamTransactionSlots.remove(this);
+        releaseTransactionSlot(owner);
+      }
+    }
+  }
+
+  /**
+   * Reserves the slot of a streamed insert that holds a transaction of its own, or answers {@code null} when the caller has as
+   * many open transactions as it may.
+   */
+  private StreamTransactionSlot reserveStreamTransactionSlot(final String rpc, final String owner, final BooleanSupplier endIfIdle) {
+    if (!tryReserveTransactionSlot(owner)) {
+      LogManager.instance().log(this, Level.WARNING,
+          "%s: rejected for principal=%s - concurrent transaction limit reached (caps: global=%s, perPrincipal=%s)", rpc,
+          owner != null ? owner : "<anonymous>", maxConcurrentTransactions, maxConcurrentTransactionsPerPrincipal);
+      return null;
+    }
+    final StreamTransactionSlot slot = new StreamTransactionSlot(owner, endIfIdle);
+    streamTransactionSlots.add(slot);
+    return slot;
+  }
+
+  /** What the client of a streamed insert is told when it sent nothing for the whole idle window. */
+  private Status idleStreamStatus(final String rpc) {
+    return Status.FAILED_PRECONDITION.withDescription(rpc + ": the stream was idle for more than " + txMaxIdleMs + " ms ("
+        + GlobalConfiguration.GRPC_TX_MAX_IDLE_MS.getKey() + "), so it was ended and what it had not committed yet was rolled back");
+  }
+
+  /** Whether a streamed insert with these options, outside a client transaction, keeps a transaction open between two messages. */
+  private static boolean holdsOwnTransaction(final InsertOptions options) {
+    // A dry run applies its rows in a transaction of its own under every mode (issue #14734)
+    return options.getValidateOnly() || beginsTransactionToCommit(options);
+  }
+
+  private static boolean beginsTransactionToCommit(final InsertOptions options) {
+    final TransactionMode mode = options.getTransactionMode();
+    return !options.getValidateOnly() && (mode == TransactionMode.PER_STREAM || mode == TransactionMode.PER_BATCH
+        || mode == TransactionMode.PER_REQUEST || mode == TransactionMode.PER_ROW);
   }
 
   /**
@@ -851,7 +939,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   /**
    * Scans the registered transactions and reclaims any that have been idle past {@code txMaxIdleMs}, or (when
    * configured) older than {@code txMaxAgeMs}. Each reaped transaction is removed atomically so the sweep never
-   * races a concurrent commit/rollback, then rolled back on its own dedicated thread and its executor shut down.
+   * races a concurrent commit/rollback, then rolled back on its own dedicated thread and its executor shut down. A streamed
+   * insert that holds a transaction of its own ends the same way once it has been idle for {@code txMaxIdleMs}.
    */
   private void reapIdleTransactions() {
     try {
@@ -898,6 +987,17 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             reaped);
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.WARNING, "Error while reaping idle gRPC transactions", e);
+    }
+
+    try {
+      int ended = 0;
+      for (final StreamTransactionSlot slot : streamTransactionSlots)
+        if (slot.isIdle() && slot.endIfIdle.getAsBoolean())
+          ended++;
+      if (ended > 0)
+        LogManager.instance().log(this, Level.WARNING, "Ended %s idle gRPC insert stream(s): rolled back what they held open", ended);
+    } catch (final Exception e) {
+      LogManager.instance().log(this, Level.WARNING, "Error while ending idle gRPC insert streams", e);
     }
   }
 
@@ -2371,9 +2471,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         LogManager.instance().log(this, Level.WARNING,
             "beginTransaction(): rejected for principal=%s - concurrent transaction limit reached (caps: global=%s, perPrincipal=%s)",
             owner != null ? owner : "<anonymous>", maxConcurrentTransactions, maxConcurrentTransactionsPerPrincipal);
-        responseObserver.onError(Status.RESOURCE_EXHAUSTED
-            .withDescription("Too many concurrent transactions; retry after committing or rolling back open transactions")
-            .asException());
+        responseObserver.onError(tooManyTransactionsStatus().asException());
         return;
       }
       reserved = true;
@@ -3365,12 +3463,41 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
     // Issue #9875: listed by "list queries" from the first chunk to the end of the stream, and stopped by "terminate query"
     final StreamingLoadEntry entry = new StreamingLoadEntry(runningQueries(), "InsertStream");
+
+    // The slot of the transaction the stream holds, from its first chunk to the end of that transaction. Null for a stream that
+    // holds none: one in a client transaction, which has its own, and one under NONE
+    final AtomicReference<StreamTransactionSlot> slotRef = new AtomicReference<>();
+    final Runnable releaseSlot = () -> {
+      final StreamTransactionSlot slot = slotRef.get();
+      if (slot != null)
+        slot.release();
+    };
+    // Ends a stream whose client sent nothing for the idle window, only between two chunks: a running chunk holds the entry
+    final BooleanSupplier endIfIdle = () -> {
+      final boolean[] ended = { false };
+      entry.runIfIdle(() -> {
+        final StreamTransactionSlot slot = slotRef.get();
+        // Asked again now that no chunk can run. A terminated load is ended by its own path
+        if (slot == null || !slot.isIdle() || entry.isTerminated() || !cancelled.compareAndSet(false, true))
+          return;
+        final InsertContext ctx = ctxRef.getAndSet(null);
+        if (ctx != null)
+          ctx.closeQuietly();
+        slot.release();
+        out.onError(idleStreamStatus("insertStream").asRuntimeException());
+        entry.close();
+        ended[0] = true;
+      });
+      return ended[0];
+    };
+
     // Ends a terminated load, on a thread of the call's own: what the mode can still retract is retracted, the client is
     // told, and the entry goes. Once: whatever runs it next finds no context left
     final Runnable endTerminated = () -> {
       final InsertContext ctx = ctxRef.getAndSet(null);
       if (ctx != null)
         retractTerminatedInsert(ctx, extTxCtxRef.get(), entry);
+      releaseSlot.run();
       out.onError(mapError(entry.terminated(terminatedInsertOutcome(firstOptsRef.get(), extTxCtxRef.get() != null)), "insertStream"));
       entry.close();
     };
@@ -3386,6 +3513,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       if (entry.isTerminated())
         endTerminated.run();
       entry.close();
+      releaseSlot.run();
     });
 
     // Pull the very first inbound message
@@ -3424,9 +3552,13 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         final StreamingLoadEntry.Bound bound = entry.enter();
         // Filled row by row, so a chunk that fails part way still tells what its rows did before the failure (issue #12130)
         final Counts chunk = new Counts();
+        final StreamTransactionSlot openSlot = slotRef.get();
+        if (openSlot != null)
+          openSlot.enter();
         try {
-          // Terminated between the check above and the lock: the finally below ends the load
-          if (entry.isTerminated())
+          // Terminated between the check above and the lock: the finally below ends the load. Ended as idle meanwhile: the
+          // client was told already
+          if (entry.isTerminated() || cancelled.get())
             return;
 
           InsertContext ctx = ctxRef.get();
@@ -3482,6 +3614,17 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               // manages the lifecycle on its dedicated executor thread.
               ctx = new InsertContext(txCtx.db, effective, txCtx.user);
             } else {
+              // The transaction the stream is about to begin counts against the caps like a client transaction
+              if (holdsOwnTransaction(effective)) {
+                final StreamTransactionSlot slot = reserveStreamTransactionSlot("insertStream()",
+                    resolvedUsername(c.hasCredentials() ? c.getCredentials() : effective.getCredentials()), endIfIdle);
+                if (slot == null) {
+                  cancelled.set(true);
+                  out.onError(tooManyTransactionsStatus().asRuntimeException());
+                  return;
+                }
+                slotRef.set(slot);
+              }
               ctx = new InsertContext(effective); // begins tx if PER_STREAM / PER_BATCH per your logic
             }
 
@@ -3564,6 +3707,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             final InsertContext ended = ctxRef.getAndSet(null);
             if (ended != null)
               ended.closeQuietly();
+            releaseSlot.run();
             endTransactionOfInvalidUserFrom(extTxCtxRef.get());
             out.onError(invalid);
             entry.close();
@@ -3591,6 +3735,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           final InsertContext failedCtx = ctxRef.get();
           if (failedCtx != null)
             failedCtx.abortTransaction();
+          // Whether the chunk failed in the transaction or before one was begun, the stream holds none from here on
+          releaseSlot.run();
           // Issue #12130: what the chunk's rows did before the failure stands - under PER_ROW, and under
           // PER_BATCH with batches smaller than the chunk, rows of this chunk were committed before it - and
           // the rows the client sent but the stream never reached are counted as received too, so the
@@ -3607,6 +3753,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             totals.failed += Math.max(c.getRowsCount() - chunk.received - 1, 0);
           }
         } finally {
+          final StreamTransactionSlot slot = slotRef.get();
+          if (slot != null)
+            slot.exit();
           bound.close();
           if (entry.isTerminated())
             // Seen by the chunk, or requested while it ran: the load ends here, on the thread its transaction is bound to
@@ -3631,10 +3780,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         if (entry.isTerminated())
           endTerminated.run();
         else {
-          InsertContext ctx = ctxRef.get();
+          // Taken, not read: the idle reaper may be ending the stream at the same moment
+          final InsertContext ctx = ctxRef.getAndSet(null);
           if (ctx != null)
             ctx.closeQuietly();
         }
+        releaseSlot.run();
         entry.close();
       }
 
@@ -3699,6 +3850,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           // Deliberately do NOT call abortTransaction()/rollback() on this (possibly different, pooled)
           // thread: it could roll back an unrelated transaction that another request left bound to it.
 
+          // The transaction is over before the client is told: with its answer in hand the client can begin the next one. A
+          // failed commit may have left it open, and a context without one has nothing to close
+          ctx.closeQuietly();
+          releaseSlot.run();
+
           if (!cancelled.get()) {
             out.onNext(ctx.summary(totals, startedAt));
             out.onCompleted();
@@ -3714,6 +3870,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           InsertContext ctx = ctxRef.get();
           if (ctx != null)
             ctx.closeQuietly();
+          releaseSlot.run();
           // LAST: THE ENTRY LEAVING THE LIST IS THE PROOF THE WORK IS OVER
           entry.close();
         }
@@ -4182,7 +4339,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             // caller can reconcile instead of re-sending a load that is partly in the database already. The
             // abandoned batch is still the one holding the flushed-edge count, and abandon() writes no edge of its own.
             final Metadata trailers = partialCommitTrailer(abandoned, counts, tempIdMap, startedAt);
-            out.onError(graphBatchLoadError(failure, trailers, ha(), conceal));
+            out.onError(graphBatchLoadError(entry.failureFor(failure), trailers, ha(), conceal));
           }
           // Requested while the chunk ran: the load ends here. endTerminated sets errorSent, so no chunk is asked for below
           if (entry.isTerminated())
@@ -4267,7 +4424,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           // close() is where the deferred incoming edges are connected, so a failure here can leave edges
           // buffered that the counters must not claim: the batch is asked what it actually flushed.
           final Metadata trailers = partialCommitTrailer(batchRef.get(), counts, tempIdMap, startedAt);
-          out.onError(graphBatchLoadError(e, trailers, ha(), conceal));
+          out.onError(graphBatchLoadError(entry.failureFor(e), trailers, ha(), conceal));
           closeQuietly(batchRef.getAndSet(null), dbRef.get(), principal[0], streamUser[0]);
         } finally {
           if (principalScope != null)
@@ -5469,11 +5626,18 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     // Single-threaded executor ensures all database operations for this stream happen on the same thread.
     // This is critical because ArcadeDB transactions are ThreadLocal - if begin() and commit() happen
     // on different threads, the transaction context is lost.
-    final ExecutorService streamExecutor = Executors.newSingleThreadExecutor(r -> {
-      Thread t = new Thread(r, "grpc-bidi-stream-" + System.nanoTime());
-      t.setDaemon(true);
-      return t;
-    });
+    // Created by the START message once the stream is admitted, so a call that is refused, or that never starts, has no thread.
+    // Set by the call's own callbacks, which gRPC runs one at a time
+    final AtomicReference<ExecutorService> executorRef = new AtomicReference<>();
+
+    // The slot of the transaction the stream holds. Null for a stream that holds none: one in a client transaction, which has
+    // its own, and one under NONE. Given back when the executor has ended at the latest, whichever path ends it
+    final AtomicReference<StreamTransactionSlot> slotRef = new AtomicReference<>();
+    final Runnable releaseSlot = () -> {
+      final StreamTransactionSlot slot = slotRef.get();
+      if (slot != null)
+        slot.release();
+    };
 
     // Send responses directly - gRPC handles backpressure internally for server-side.
     // Using a queue with isReady() check doesn't work well when sending from a non-gRPC thread
@@ -5482,6 +5646,18 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
     // Issue #9875: listed by "list queries" from START to the end of the stream, and stopped by "terminate query"
     final StreamingLoadEntry entry = new StreamingLoadEntry(runningQueries(), "InsertBidirectional");
+
+    // Drops the session, if one is open, and rolls back what it holds: on the thread of the stream, and before the client is told
+    // the outcome, so with its answer in hand the client can open the next stream
+    final Runnable closeSession = () -> {
+      final InsertContext ctx = ref.getAndSet(null);
+      if (ctx != null) {
+        sessionWatermark.remove(ctx.sessionId);
+        ctx.closeQuietly();
+      }
+      releaseSlot.run();
+      entry.close();
+    };
 
     // Ends a terminated load on the stream's executor, where its transaction lives: what the mode can still retract is
     // retracted, the client is told, and the entry goes. Once: whatever runs it next finds no context left
@@ -5493,9 +5669,45 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           sessionWatermark.remove(ctx.sessionId);
           retractTerminatedInsert(ctx, extTxCtxRef.get(), entry);
         }
+        releaseSlot.run();
         out.onError(mapError(entry.terminated(outcome), "insertBidirectional"));
       } finally {
         entry.close();
+        executorRef.get().shutdown();
+      }
+    };
+
+    // Ends a stream whose client sent nothing for the idle window. As a termination does, behind any message that slipped in
+    // meanwhile, which returns at once
+    final BooleanSupplier endIfIdle = () -> {
+      if (!cancelled.compareAndSet(false, true))
+        return false;
+      final ExecutorService streamExecutor = executorRef.get();
+      try {
+        streamExecutor.submit(grpcContext.wrap(() -> {
+          closeSession.run();
+          out.onError(idleStreamStatus("insertBidirectional").asRuntimeException());
+        }));
+      } catch (final RejectedExecutionException ignore) {
+        // The stream already ended
+        return false;
+      }
+      streamExecutor.shutdown();
+      return true;
+    };
+
+    // Runs the last work of a started stream on its thread, behind the messages it still has queued, and ends the thread
+    final Consumer<Runnable> runLast = work -> {
+      final ExecutorService streamExecutor = executorRef.get();
+      try {
+        streamExecutor.submit(grpcContext.wrap(work));
+      } catch (final RejectedExecutionException ignore) {
+        // Executor already shut down - cleanup was already done
+        entry.close();
+      } catch (final OutOfMemoryError noThread) {
+        // Only a stream that holds no transaction can be without a thread here, and any thread can close its session
+        work.run();
+      } finally {
         streamExecutor.shutdown();
       }
     };
@@ -5504,20 +5716,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final Runnable cleanupAndShutdown = () -> {
       cancelled.set(true);
       out.markTerminated();
-      try {
-        streamExecutor.submit(grpcContext.wrap(() -> {
-          final InsertContext ctx = ref.getAndSet(null);
-          if (ctx != null) {
-            sessionWatermark.remove(ctx.sessionId);
-            ctx.closeQuietly();
-          }
-          entry.close();
-        }));
-      } catch (RejectedExecutionException ignore) {
-        // Executor already shut down - cleanup was already done
-        entry.close();
-      }
-      streamExecutor.shutdown();
+      // Never started: nothing to clean up
+      if (executorRef.get() != null)
+        runLast.accept(closeSession);
     };
 
     call.setOnCancelHandler(cleanupAndShutdown);
@@ -5530,12 +5731,37 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         if (cancelled.get())
           return;
 
+        if (reqMsg.getMsgCase() == InsertRequest.MsgCase.MSG_NOT_SET) {
+          // Nothing to do, on this thread or on the stream's
+          call.request(1);
+          return;
+        }
+
+        final boolean starts = reqMsg.hasStart() && started.compareAndSet(false, true);
+        if (!starts && executorRef.get() == null) {
+          cancelled.set(true);
+          out.onError(mapError(Status.FAILED_PRECONDITION.withDescription("session not started").asRuntimeException(),
+              "insertBidirectional"));
+          return;
+        }
+        if (starts && !admit(reqMsg.getStart()))
+          return;
+
+        final ExecutorService streamExecutor = executorRef.get();
+        final StreamTransactionSlot slot = slotRef.get();
+        // The slot counts the START that reserved it as running already
+        if (slot != null && !starts)
+          slot.enter();
+
         // Process every message on the single-threaded executor so the transaction ThreadLocal
         // context is preserved. Issue #5041 (CON-1): the task is wrapped with the captured gRPC
         // Context at submit time so header/Bearer auth survives the thread hop.
         final Runnable task = () -> {
-          if (cancelled.get())
+          if (cancelled.get()) {
+            if (slot != null)
+              slot.exit();
             return;
+          }
 
           // Bound for the message: the rows' checks and the commits it attempts - on this thread or on the client
           // transaction's - obey a termination (issue #9875)
@@ -5544,17 +5770,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             switch (reqMsg.getMsgCase()) {
 
               case START -> {
-                if (!started.compareAndSet(false, true)) {
-                  out.onError(
-                      Status.FAILED_PRECONDITION.withDescription("insertBidirectional: START already received").asException());
+                if (!starts) {
                   // Issue #5041: this is a terminal error - clean up any in-flight context (rolling
                   // back its transaction) and stop the per-stream executor so its thread does not leak.
-                  final InsertContext existing = ref.getAndSet(null);
-                  if (existing != null) {
-                    sessionWatermark.remove(existing.sessionId);
-                    existing.closeQuietly();
-                  }
-                  entry.close();
+                  closeSession.run();
+                  out.onError(
+                      Status.FAILED_PRECONDITION.withDescription("insertBidirectional: START already received").asException());
                   streamExecutor.shutdown();
                   return;
                 }
@@ -5634,6 +5855,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                   endTransactionOfInvalidUserFrom(extTxCtxRef.get());
                   throw invalid;
                 }
+                // A stream that holds no transaction of its own may run each message on another thread. No-op on the same one
+                ctx.bindToCurrentThread();
 
                 // The chunks are numbered 1, 2, 3, ... (arcadedb-server.proto): an unset chunk_seq (the proto3 default 0) or a
                 // negative one read as a replay below the watermark, and its rows were dropped with status OK (issue #14529)
@@ -5781,20 +6004,23 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                     endTransactionOfInvalidUserFrom(extTxCtxRef.get());
                     throw invalid;
                   }
+                  ctx.bindToCurrentThread();
                   if (commitMsg.getRollback())
                     ctx.rollbackSession(ctx.totals);
                   else
                     ctx.flushCommit(true); // commit unless validate_only in your InsertContext logic
                   final InsertSummary sum = ctx.summary(ctx.totals, ctx.startedAt);
+                  // The transaction is over: with its answer in hand the client can begin the next one
+                  releaseSlot.run();
                   out.onNext(InsertResponse.newBuilder().setCommitted(Committed.newBuilder().setSummary(sum).build()).build());
                   out.onCompleted();
                 } catch (Exception e) {
-                  out.onError(mapError(e, "commit"));
-                } finally {
-                  sessionWatermark.remove(ctx.sessionId);
+                  // A failed commit may have left the transaction open
                   ctx.closeQuietly();
-                  ref.set(null);
-                  entry.close();
+                  releaseSlot.run();
+                  out.onError(mapError(entry.failureFor(e), "commit"));
+                } finally {
+                  closeSession.run();
                   // Issue #5041: COMMIT (success or failure) is terminal - stop the per-stream
                   // executor so its thread does not leak when the client does not half-close.
                   streamExecutor.shutdown();
@@ -5802,19 +6028,13 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               }
 
               case MSG_NOT_SET -> {
-                // ignore
-                call.request(1);
+                // answered in onNext()
               }
             }
           } catch (Exception unexpected) {
             // defensive: fail fast on unexpected exceptions
-            out.onError(mapError(unexpected, "insertBidirectional"));
-            final InsertContext ctx = ref.getAndSet(null);
-            if (ctx != null) {
-              sessionWatermark.remove(ctx.sessionId);
-              ctx.closeQuietly();
-            }
-            entry.close();
+            closeSession.run();
+            out.onError(mapError(entry.failureFor(unexpected), "insertBidirectional"));
             // Issue #5041: an unexpected failure is terminal - stop the per-stream executor so its
             // thread does not leak after the error is delivered to the client.
             streamExecutor.shutdown();
@@ -5823,6 +6043,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             // Seen by the message, or requested while it ran: the load ends here
             if (entry.isTerminated())
               endTerminated.run();
+            if (slot != null)
+              slot.exit();
           }
         };
 
@@ -5835,7 +6057,57 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           streamExecutor.submit(grpcContext.wrap(GrpcReadConsistencyInterceptor.clearingAfter(task)));
         } catch (final RejectedExecutionException ignore) {
           // a racing cancel shut the executor down; drop the message instead of throwing out of the callback
+          if (slot != null)
+            slot.exit();
+        } catch (final OutOfMemoryError e) {
+          // The thread of the stream could not be started: the message did not run and nothing else will. Shut down before the
+          // session is closed here, so that a stream that holds a transaction gives its slot back
+          cancelled.set(true);
+          streamExecutor.shutdown();
+          closeSession.run();
+          out.onError(mapError(e, "insertBidirectional"));
         }
+      }
+
+      /**
+       * Admits the stream its START message opens: reserves the slot of the transaction the stream is about to hold, unless it
+       * holds none, and creates its executor. Answers the client, and {@code false}, when the slot is refused.
+       */
+      private boolean admit(final Start start) {
+        final InsertOptions options = defaults(start.getOptions());
+        // Like resolveAuthorizedTransaction: a blank id names no client transaction
+        final boolean ownTransaction = start.getTransaction().getTransactionId().isBlank() && holdsOwnTransaction(options);
+        if (ownTransaction) {
+          final StreamTransactionSlot reserved = reserveStreamTransactionSlot("insertBidirectional()",
+              resolvedUsername(start.hasCredentials() ? start.getCredentials() : options.getCredentials()), endIfIdle);
+          if (reserved == null) {
+            cancelled.set(true);
+            out.onError(tooManyTransactionsStatus().asRuntimeException());
+            return false;
+          }
+          slotRef.set(reserved);
+        }
+        final ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, BIDI_IDLE_THREAD_MS, TimeUnit.MILLISECONDS,
+            new LinkedBlockingQueue<>(), r -> {
+          final Thread t = new Thread(() -> {
+            try {
+              r.run();
+            } finally {
+              DatabaseContext.INSTANCE.releaseCurrentThreadContextsIfIdle();
+            }
+          }, "grpc-bidi-stream-" + System.nanoTime());
+          t.setDaemon(true);
+          return t;
+        }) {
+          @Override
+          protected void terminated() {
+            releaseSlot.run();
+          }
+        };
+        // The thread is kept between two messages for the transaction bound to it, and only for that
+        executor.allowCoreThreadTimeOut(!ownTransaction);
+        executorRef.set(executor);
+        return true;
       }
 
       @Override
@@ -5851,32 +6123,27 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // the "commit only on explicit COMMIT" contract. closeQuietly() -> close() rebinds and rolls
         // back the still-open transaction (a no-op if a prior per-batch commit already terminated it)
         // for every mode, then drops the thread-local context - a single rollback path.
-        try {
-          streamExecutor.submit(grpcContext.wrap(() -> {
-            final InsertContext ctx = ref.getAndSet(null);
-            if (ctx != null) {
-              sessionWatermark.remove(ctx.sessionId);
-              ctx.closeQuietly();
-            }
-            entry.close();
-            // The call ends here too, or a client without a deadline waited forever (issue #14529). A session still open is
-            // answered with what the half-close did, which the client has to know (it commits nothing; a client transaction is
-            // left to its owner, and nothing is said of its outcome, which the owner may have changed since); a COMMIT or a
-            // failure already ended the call and SynchronizedStreamObserver drops a second terminal
-            if (ctx != null)
-              out.onError(Status.FAILED_PRECONDITION.withDescription(extTxCtxRef.get() != null ?
-                  "insertBidirectional: the stream was half-closed without COMMIT, the half-close neither commits nor rolls back "
-                      + "the client transaction it wrote into, its owner ends it" :
-                  "insertBidirectional: the stream was half-closed without COMMIT, so what it had not committed yet was rolled back")
-                  .asRuntimeException());
-            else
-              out.onCompleted();
-          }));
-        } catch (RejectedExecutionException ignore) {
-          // Executor already shut down
-          entry.close();
+        if (executorRef.get() == null) {
+          // Never started: no session to answer for
+          out.onCompleted();
+          return;
         }
-        streamExecutor.shutdown();
+        runLast.accept(() -> {
+          final boolean sessionOpen = ref.get() != null;
+          closeSession.run();
+          // The call ends here too, or a client without a deadline waited forever (issue #14529). A session still open is
+          // answered with what the half-close did, which the client has to know (it commits nothing; a client transaction is
+          // left to its owner, and nothing is said of its outcome, which the owner may have changed since); a COMMIT or a
+          // failure already ended the call and SynchronizedStreamObserver drops a second terminal
+          if (sessionOpen)
+            out.onError(Status.FAILED_PRECONDITION.withDescription(extTxCtxRef.get() != null ?
+                "insertBidirectional: the stream was half-closed without COMMIT, the half-close neither commits nor rolls back "
+                    + "the client transaction it wrote into, its owner ends it" :
+                "insertBidirectional: the stream was half-closed without COMMIT, so what it had not committed yet was rolled back")
+                .asRuntimeException());
+          else
+            out.onCompleted();
+        });
       }
     };
   }
@@ -7061,9 +7328,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       this.updateCols = opts.getUpdateColumnsOnConflictList();
       this.externalTransaction = false;
 
-      final TransactionMode mode = opts.getTransactionMode();
-      this.ownsTransaction = !opts.getValidateOnly() && (mode == TransactionMode.PER_STREAM || mode == TransactionMode.PER_BATCH
-          || mode == TransactionMode.PER_REQUEST || mode == TransactionMode.PER_ROW);
+      this.ownsTransaction = beginsTransactionToCommit(opts);
       // Issue #14734: a dry run applies its rows in a transaction of its own as well, which is always rolled back
       if (opts.getValidateOnly())
         beginDryRunTransaction();

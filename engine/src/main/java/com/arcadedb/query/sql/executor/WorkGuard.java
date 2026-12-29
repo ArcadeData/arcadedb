@@ -26,6 +26,7 @@ import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.RunningQueryRegistry;
 
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Lock;
 
 /**
  * Cooperative abort check for a loop whose length is a property of the data rather than of the statement.
@@ -233,6 +234,57 @@ public final class WorkGuard {
       TimeUnit.NANOSECONDS.sleep(sliceNanos);
       remainingNanos = totalNanos - (System.nanoTime() - begin);
     }
+  }
+
+  /**
+   * Takes {@code lock} like {@link Lock#lock()}, but waits in short slices that each start with a {@link #check()}, so the wait for a
+   * lock held for long ends soon after the statement is terminated or the command deadline passes. A thread interrupt does not end the
+   * wait, as it does not end {@link Lock#lock()}: the flag is set again once the wait is over. A free lock is taken without a check, and
+   * a guard that has nothing to check waits in one piece.
+   */
+  public void lock(final Lock lock) {
+    if (lock.tryLock())
+      return;
+    if (!canAbort()) {
+      lock.lock();
+      return;
+    }
+
+    boolean interrupted = false;
+    try {
+      while (true)
+        try {
+          if (tryLock(lock, Long.MAX_VALUE))
+            return;
+        } catch (final InterruptedException e) {
+          interrupted = true;
+        }
+    } finally {
+      if (interrupted)
+        Thread.currentThread().interrupt();
+    }
+  }
+
+  /**
+   * Takes {@code lock} like {@link Lock#tryLock(long, TimeUnit)}, in the slices of {@link #lock(Lock)}.
+   *
+   * @param maxWaitMs the longest wait in milliseconds, {@link Long#MAX_VALUE} for no limit
+   *
+   * @return {@code false} when the lock was not free in time
+   */
+  public boolean tryLock(final Lock lock, final long maxWaitMs) throws InterruptedException {
+    final long maxWaitNanos = TimeUnit.MILLISECONDS.toNanos(maxWaitMs);
+    final long begin = System.nanoTime();
+    long remainingNanos = maxWaitNanos;
+    while (remainingNanos > 0) {
+      check();
+      final long sliceNanos = Math.min(remainingNanos,
+          Math.min(SLEEP_SLICE_NANOS, TimeUnit.MILLISECONDS.toNanos(Math.max(1L, millisToDeadline()))));
+      if (lock.tryLock(sliceNanos, TimeUnit.NANOSECONDS))
+        return true;
+      remainingNanos = maxWaitNanos - (System.nanoTime() - begin);
+    }
+    return false;
   }
 
   /**

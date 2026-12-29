@@ -818,6 +818,22 @@ public class BoltNetworkExecutor extends Thread {
   }
 
   /**
+   * Takes a stream back for the PULL or the DISCARD that names it ({@link BoltQueryStream#resume()}). Answers the failure and false
+   * when it was closed while it waited for one.
+   */
+  private boolean useStream(final BoltQueryStream stream) throws IOException {
+    if (stream.resume())
+      return true;
+    final RuntimeException failure = stream.closedFailure(stream.materialized && !explicitTransaction);
+    // The text of a stream closed for its room is this protocol's own: it names nothing a concealing server keeps to itself
+    sendExecutionFailure(classifyExecutionError(failure, BoltErrorCodes.DATABASE_ERROR),
+        stream.wasTerminated() ? clientMessage(failure.getMessage(), failure) : failure.getMessage(), failure);
+    closeStream(stream, "refused read");
+    state = State.FAILED;
+    return false;
+  }
+
+  /**
    * Registers a freshly executed query as an open stream and makes it the target of a qid-less PULL/DISCARD.
    */
   private void openStream(final BoltQueryStream stream) {
@@ -1183,6 +1199,7 @@ public class BoltNetworkExecutor extends Thread {
       addQidMetadata(metadata, stream);
 
       admission.close();
+      stream.suspend();
       sendSuccess(metadata);
       state = explicitTransaction ? State.TX_STREAMING : State.STREAMING;
 
@@ -1483,7 +1500,7 @@ public class BoltNetworkExecutor extends Thread {
       return;
 
     final BoltQueryStream stream = resolveStream(message.getQid());
-    if (stream == null)
+    if (stream == null || !useStream(stream))
       return;
 
     // The statement's work goes on while its rows are pulled: its entry is this thread's meanwhile (issue #9689)
@@ -1507,6 +1524,7 @@ public class BoltNetworkExecutor extends Thread {
       } else
         metadata = pullAdmitted(stream, n);
 
+      stream.suspend();
       sendSuccess(metadata);
 
     } catch (final Exception e) {
@@ -1588,7 +1606,7 @@ public class BoltNetworkExecutor extends Thread {
       return;
 
     final BoltQueryStream stream = resolveStream(discardMessage.getQid());
-    if (stream == null)
+    if (stream == null || !useStream(stream))
       return;
 
     final long n = discardMessage.getN();
@@ -1632,6 +1650,7 @@ public class BoltNetworkExecutor extends Thread {
 
     final Map<String, Object> metadata = hasMore ? new LinkedHashMap<>() : completeStream(stream, "DISCARD");
     metadata.put("has_more", hasMore);
+    stream.suspend();
     sendSuccess(metadata);
   }
 

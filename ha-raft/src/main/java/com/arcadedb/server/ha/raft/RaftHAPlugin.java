@@ -82,6 +82,8 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
   // the node in between must get the retryable "not the leader" answer, not 401 "Invalid cluster token". The token
   // never changes for the life of the process, so the kept value cannot go stale.
   private volatile String               stoppedClusterToken;
+  // Whether that token was in force when the Raft server stopped
+  private volatile boolean              stoppedClusterTokenInForce = true;
 
   // The threads inside awaitLeaderCommitApplied right now (issue #11739): what a test reads to know a forwarded command is
   // waiting for this node to apply it, instead of looking for the method on the stacks of every thread of the JVM
@@ -266,6 +268,8 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
       // spurious WARNING on every pod shutdown (issue #4837). Membership changes are explicit-only:
       // POST /api/v1/cluster/leave or DELETE /api/v1/cluster/peer/<id>.
       raftHAServer.stop();
+      // Read once the server has stopped: it can still change while it does
+      stoppedClusterTokenInForce = raftHAServer.isClusterTokenInForce();
       raftHAServer = null;
     }
     // Clear the wrapper so databases loaded during restart don't capture a stale/null raftHAServer.
@@ -1239,6 +1243,12 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
   }
 
   @Override
+  public boolean isClusterTokenInForce() {
+    final RaftHAServer s = raftHAServer;
+    return s != null ? s.isClusterTokenInForce() : stoppedClusterTokenInForce;
+  }
+
+  @Override
   public void onClusterTokenRefused(final String caller) {
     final RaftHAServer s = raftHAServer;
     if (s != null)
@@ -1264,11 +1274,19 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
   }
 
   @Override
-  public void revokeAuthSession(final String token) {
+  public boolean revokeAuthSession(final String token) {
     final RaftHAServer raft = raftHAServer;
     if (raft == null)
-      return;
-    PeerAuthSessionQuery.revokeEverywhere(raft, token, authSessionRpcTimeoutMs());
+      // Nobody was asked
+      return false;
+    return PeerAuthSessionQuery.revokeEverywhere(raft, token, authSessionRpcTimeoutMs());
+  }
+
+  @Override
+  public String authSessionIssuerKey(final String issuerServerName) {
+    final RaftHAServer raft = raftHAServer;
+    final RaftPeerId issuer = raft != null ? raft.resolvePeerIdByServerName(issuerServerName) : null;
+    return issuer != null ? issuer.toString() : issuerServerName;
   }
 
   /**

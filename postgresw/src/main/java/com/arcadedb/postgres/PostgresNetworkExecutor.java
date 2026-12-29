@@ -303,6 +303,8 @@ public class PostgresNetworkExecutor extends Thread {
   // same portal name re-bound without a new Parse) never share mutable per-execution state. `portals` above
   // holds only the independent, already-bound portals that describeCommand('P')/executeCommand() operate on.
   private final Map<String, PostgresPortal> preparedStatements    = new HashMap<>();
+  // The portal the message being served runs or describes, see usePortal()
+  private PostgresPortal                    portalInUse;
   // What this connection holds on the heap: its prepared statements, its portals, the rows read ahead of the client
   private final PostgresSessionHeap         heap                  = new PostgresSessionHeap();
   // Assigned in the constructor from the SERVER's configuration, not at field initialisation off the
@@ -640,26 +642,11 @@ public class PostgresNetworkExecutor extends Thread {
               if (type != 'X' && (!revalidateUser() || !rebindReplacedDatabase()))
                 return;
 
-              switch (type) {
-              case 'P' -> parseCommand(length);
-              case 'B' -> bindCommand(length);
-              case 'E' -> executeCommand(length);
-              case 'Q' -> queryCommand(length);
-              case 'S' -> syncCommand();
-              case 'D' -> describeCommand(length);
-              case 'C' -> closeCommand(length);
-              case 'H' -> flushCommand();
-              // CopyData, CopyDone and CopyFail outside a COPY: a client that is still sending a COPY's data after the server failed it. PostgreSQL
-              // reads and ignores them, and the client then reads the error that ended the COPY; closing the connection lost that error.
-              case 'd', 'c', 'f' -> ignoreCopyMessage(type, length);
-              case 'X' -> {
-                // TERMINATE
-                shutdown = true;
-                return;
+              try {
+                handleMessage(type, length);
+              } finally {
+                suspendPortalInUse();
               }
-              default -> throw new PostgresProtocolException("Message '" + type + "' not managed");
-              }
-
             }, NO_LENGTH_LIMIT, 'P', 'B', 'E', 'Q', 'S', 'D', 'C', 'H', 'X', 'd', 'c', 'f'))
               return;
 
@@ -718,6 +705,51 @@ public class PostgresNetworkExecutor extends Thread {
       ProtocolContext.clear();
       close();
     }
+  }
+
+  private void handleMessage(final char type, final long length) throws IOException {
+    switch (type) {
+    case 'P' -> parseCommand(length);
+    case 'B' -> bindCommand(length);
+    case 'E' -> executeCommand(length);
+    case 'Q' -> queryCommand(length);
+    case 'S' -> syncCommand();
+    case 'D' -> describeCommand(length);
+    case 'C' -> closeCommand(length);
+    case 'H' -> flushCommand();
+    // CopyData, CopyDone and CopyFail outside a COPY: a client that is still sending a COPY's data after the server failed it. PostgreSQL
+    // reads and ignores them, and the client then reads the error that ended the COPY; closing the connection lost that error.
+    case 'd', 'c', 'f' -> ignoreCopyMessage(type, length);
+    // TERMINATE
+    case 'X' -> shutdown = true;
+    default -> throw new PostgresProtocolException("Message '" + type + "' not managed");
+    }
+  }
+
+  /**
+   * Takes back the rows of a portal an Execute or a Describe is about to use ({@link PostgresPortal#resume()}), until the message is
+   * answered. Answers the error and false when they were closed while the portal waited.
+   */
+  private boolean usePortal(final PostgresPortal portal) {
+    if (portal.resume()) {
+      portalInUse = portal;
+      return true;
+    }
+    final RuntimeException failure = portal.closedFailure();
+    setExtendedProtocolError();
+    // The text of a cursor closed for its room is this protocol's own: it names nothing a concealing server keeps to itself
+    writeError(ERROR_SEVERITY.ERROR,
+        portal.wasTerminated() ? statementErrorMessage("executing", failure, portal.language, portal.query) : failure.getMessage(),
+        sqlStateFor(failure));
+    return false;
+  }
+
+  /** The message is answered: a portal it left with rows waits for its next Execute, and its rows can be closed meanwhile. */
+  private void suspendPortalInUse() {
+    final PostgresPortal portal = portalInUse;
+    portalInUse = null;
+    if (portal != null)
+      portal.suspend();
   }
 
   private void syncCommand() {
@@ -861,6 +893,8 @@ public class PostgresNetworkExecutor extends Thread {
         refuseMissingPortal(portalName);
       return;
     }
+    if (type == 'P' && !usePortal(portal))
+      return;
     statementConformingStrings = portal.standardConformingStrings;
 
     if (portal.copyStatement != null) {
@@ -1253,6 +1287,8 @@ public class PostgresNetworkExecutor extends Thread {
         refuseMissingPortal(portalName);
         return;
       }
+      if (!usePortal(portal))
+        return;
       statementConformingStrings = portal.standardConformingStrings;
 
       if (DEBUG)
@@ -7027,17 +7063,19 @@ public class PostgresNetworkExecutor extends Thread {
   private static void releasePortal(final PostgresPortal portal) {
     if (portal == null)
       return;
-    closePortalCursor(portal);
-    portal.releaseHeap();
+    final boolean withRows = portal.resume();
+    if (withRows)
+      closePortalCursor(portal);
+    portal.releaseHeap(withRows);
   }
 
   /**
    * Closes the live cursor of a portal, if it has one, and ends the statement it runs (issue #6659). Never throws: it runs
    * on every way out of a portal - the end of its rows, a Close, a Bind of its name, the end of its transaction block, of
    * the connection - and a cursor that fails to close must neither keep the others open nor skip what follows it (the
-   * rollback of a dropped connection, the ReadyForQuery a Sync owes).
+   * rollback of a dropped connection, the ReadyForQuery a Sync owes). Runs on another thread for a portal that is suspended.
    */
-  private static void closePortalCursor(final PostgresPortal portal) {
+  static void closePortalCursor(final PostgresPortal portal) {
     if (portal == null || portal.cursorStatement == null)
       return;
     final ResultSet cursor = portal.cursor;
