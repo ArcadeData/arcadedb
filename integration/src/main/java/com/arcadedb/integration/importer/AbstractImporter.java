@@ -245,7 +245,11 @@ public abstract class AbstractImporter {
         type = getOrCreateEdgeType(entity.getName());
         break;
       case DOCUMENT:
+        type = getOrCreateDocumentType(entity.getName());
+        break;
       case DATABASE:
+        if (!database.getSchema().existsType(entity.getName()))
+          context.placeholderTypes.add(entity.getName());
         type = getOrCreateDocumentType(entity.getName());
         break;
       default:

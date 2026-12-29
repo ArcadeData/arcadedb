@@ -550,7 +550,7 @@ public class LocalSchema implements Schema {
   private final       Set<String>                           reportedPendingIndexRebuildProblems = new HashSet<>();
   // Concurrent: its emptiness is read on every record write, to skip the trigger walk on a database without triggers
   private final       Map<String, TriggerListenerAdapter> triggerAdapters = new ConcurrentHashMap<>();
-  // The views, aggregates and SQL triggers with no creator the log has named already, so a schema reload does not repeat them
+  // The views, aggregates and triggers with no creator the log has named already, so a schema reload does not repeat them
   private final       Set<String>                         reportedWithoutCreator = ConcurrentHashMap.newKeySet();
   // INCREMENTAL MATERIALIZED VIEWS LISTENING ON THE POLYMORPHIC (TRIGGER) REGISTRIES OF THEIR SOURCE TYPES (issue #10205)
   private final       AtomicInteger                       polymorphicViewListeners = new AtomicInteger();
@@ -3759,10 +3759,10 @@ public class LocalSchema implements Schema {
 
   @Override
   public void createTrigger(final Trigger definition) {
-    // A JAVASCRIPT or JAVA trigger is arbitrary host code that fires with the engine's own privileges: the JS
-    // executor binds the real database object into a GraalVM context (HostAccess.ALL minus reflection), so the
-    // script reaches the public API of the database as whoever fires the trigger, and the JAVA executor
-    // loads and runs an arbitrary class. Creating one therefore requires security-admin (UPDATE_SECURITY), not
+    // A JAVASCRIPT or JAVA trigger is host code: the JS executor binds the real database object
+    // into a GraalVM context (HostAccess.ALL minus reflection), so the script reaches the public API of the
+    // database as the creator of the trigger, and the JAVA executor loads and runs an arbitrary class.
+    // Creating one therefore requires security-admin (UPDATE_SECURITY), not
     // merely UPDATE_SCHEMA - mirroring the DEFINE FUNCTION ... LANGUAGE js gate (GHSA-vwjc-v7x7-cm6g) and closing
     // the UPDATE_SCHEMA -> server-admin escalation (GHSA-38pf-6hp2-pxww). A declarative SQL trigger is not host
     // code and keeps the standard schema-level protection: its body runs with the permissions of its creator (see CreatorScope).
@@ -4158,9 +4158,9 @@ public class LocalSchema implements Schema {
     if (trigger.getActionType() == Trigger.ActionType.SQL) {
       executor = new SQLTriggerExecutor(trigger);
     } else if (trigger.getActionType() == Trigger.ActionType.JAVASCRIPT) {
-      executor = new ScriptTriggerExecutor(trigger.getName(), trigger.getActionCode());
+      executor = new ScriptTriggerExecutor(trigger);
     } else if (trigger.getActionType() == Trigger.ActionType.JAVA) {
-      executor = new JavaClassTriggerExecutor(trigger.getName(), trigger.getActionCode());
+      executor = new JavaClassTriggerExecutor(trigger);
     } else {
       throw new SchemaException("Unknown trigger action type: " + trigger.getActionType());
     }
@@ -7127,8 +7127,8 @@ public class LocalSchema implements Schema {
           // A schema written before #10750 can name the type by an alias: the trigger registered and saved below is the one bound
           // to the type's own name, so the next save repairs the file
           trigger = bindToTypeName(trigger);
-          if (trigger.getActionType() == Trigger.ActionType.SQL)
-            warnAboutMissingCreator("SQL trigger", triggerName, trigger.getCreator(), "its body runs as whoever fires it");
+          warnAboutMissingCreator(trigger.getActionType() + " trigger", triggerName, trigger.getCreator(),
+              "its body runs as whoever fires it");
 
           // A trigger of this name already installed is being REPLACED by this one, not joined by it - the map
           // holds one entry per name either way. The sweep above covers that on the replace path; on the MERGE

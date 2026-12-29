@@ -34,6 +34,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.StoredCodeUser;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ForwardedRequestIdContext;
 import com.arcadedb.server.HAReadConsistency;
@@ -241,6 +242,8 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
         final SecurityDatabaseUser currentUser = current.getCurrentUser();
         if (currentUser == null || !currentUser.equals(user.getDatabaseUser(database)))
           current.setCurrentUser(user != null ? user.getDatabaseUser(database) : null);
+        if (exchange.getAttachment(FORWARDED_STORED_CODE) != null)
+          current.setCurrentUser(StoredCodeUser.of(current.getCurrentUser()));
 
         // A session request attaches its QuerySession in setTransactionInThreadLocal above. A non-session
         // request must never inherit a stale session from a thread-context reused on this pooled thread,
