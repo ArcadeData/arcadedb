@@ -4242,7 +4242,8 @@ public class GraphBatch implements AutoCloseable {
     // A bucket keeps the page size it was created with
     int pageSize = database.getConfiguration().getValueAsInteger(GlobalConfiguration.BUCKET_DEFAULT_PAGE_SIZE);
     for (int b = 0; b <= maxBucket; b++)
-      if (bucketCounts[b] > 0) {
+      // A bucket that does not exist is reported by the task of its edges, which are cleaned up then
+      if (bucketCounts[b] > 0 && database.getSchema().getBucketByIdIfExists(b) != null) {
         final String name = database.getGraphEngine().getEdgesBucketName(b, direction);
         if (database.getSchema().existsBucket(name))
           pageSize = Math.max(pageSize, ((LocalBucket) database.getSchema().getBucketByName(name)).getPageSize());
