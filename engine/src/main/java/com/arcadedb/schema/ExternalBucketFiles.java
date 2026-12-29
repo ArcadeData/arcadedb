@@ -23,6 +23,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.NodeLocalFiles;
+import com.arcadedb.engine.PaginatedComponentFile;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
@@ -186,26 +187,36 @@ public final class ExternalBucketFiles {
   }
 
   /**
-   * Whether {@code file}, an external bucket an open has found, may be of another database with the same name: the database had its
-   * files in {@code recorded}, not there, and they were not moved, since one is still in its place or the place cannot be looked at.
+   * Whether {@code files}, external buckets an open has found in {@code directory}, may be of another database with the same name: the
+   * database had its files in {@code recorded}, not there, and they were not moved, since one is still in its place or the place cannot
+   * be looked at.
    */
-  static boolean isContested(final File file, final Set<File> recorded) {
-    final File found = file.getAbsoluteFile().getParentFile();
-    for (final File directory : recorded)
-      if (FileUtils.isSameFile(directory, found))
+  static boolean isContested(final File directory, final List<File> files, final Set<File> recorded) {
+    for (final File known : recorded)
+      if (FileUtils.isSameFile(known, directory))
         return false;
-    return mayHold(recorded, componentName(file));
+    final Set<String> names = new HashSet<>();
+    for (final File file : files)
+      names.add(componentName(file));
+    return mayHold(recorded, names);
   }
 
-  /** Whether the file of {@code bucketName} is in one of {@code directories}, or can be, since one of them cannot be looked at. */
-  static boolean mayHold(final Set<File> directories, final String bucketName) {
-    for (final File directory : directories)
-      if (directory.list() == null) {
+  /** Whether the file of a bucket in {@code names} is in one of {@code directories}, or can be, since one cannot be looked at. */
+  static boolean mayHold(final Set<File> directories, final Set<String> names) {
+    if (names.isEmpty())
+      return false;
+    for (final File directory : directories) {
+      // LISTED ONCE FOR ALL THE NAMES: THIS RUNS AT EVERY SAVE OF THE SCHEMA
+      final String[] entries = directory.list();
+      if (entries == null) {
         // ONLY A DIRECTORY KNOWN TO BE GONE, FROM A PLACE THAT IS THERE, HAS NO FILES: ONE THAT CANNOT BE LISTED MAY HAVE THEM
         if (!directory.getParentFile().isDirectory() || !Files.notExists(directory.toPath()))
           return true;
-      } else if (!declaredFiles(directory, Set.of(bucketName)).isEmpty())
-        return true;
+      } else
+        for (final String entry : entries)
+          if (entry.endsWith(BUCKET_EXTENSION) && names.contains(componentName(new File(directory, entry))))
+            return true;
+    }
     return false;
   }
 
@@ -283,7 +294,9 @@ public final class ExternalBucketFiles {
   public static void checkNoneInTheWay(final File incoming, final File target, final List<File> replaced) throws IOException {
     final File directory = directoryOf(incoming, target.getAbsoluteFile().getName());
     // INSIDE THE TARGET THE FILES ARE THE TARGET'S OWN: THEY GO WITH IT WHEN IT IS REPLACED, AND WHEN IT IS NOT THE MOVE REFUSES IT
-    if (directory == null || !directory.isDirectory() || isInDirectory(directory, target.getPath()))
+    // ALSO THROUGH A LINK
+    if (directory == null || !directory.isDirectory() || isInDirectory(directory, target.getPath())
+        || FileUtils.isInsideDirectory(directory.getPath(), target.getPath()))
       return;
 
     final Set<String> goingAway = new HashSet<>();
@@ -405,15 +418,22 @@ public final class ExternalBucketFiles {
     return parts != null ? Integer.parseInt(parts[1]) : -1;
   }
 
-  /** Name and id of a component file, {@code <name>.<id>.<page size>.v<version>.<extension>}: a name can hold dots. Null for others. */
+  /**
+   * Name and id of a component file, {@code <name>.<id>.<page size>.v<version>.<extension>}: a name can hold dots, and the version is
+   * not there before 21.10.2, see {@link PaginatedComponentFile}. Null for others.
+   */
   private static String[] parts(final File file) {
     final String name = file.getName();
-    int end = name.length();
-    for (int i = 0; i < 3; i++) {
-      end = name.lastIndexOf('.', end - 1);
-      if (end < 1)
-        return null;
-    }
+    int end = name.lastIndexOf('.');
+    if (end < 1)
+      return null;
+    final int versionStart = name.lastIndexOf('.', end - 1);
+    if (versionStart > 0 && name.charAt(versionStart + 1) == 'v')
+      end = versionStart;
+    // THE PAGE SIZE
+    end = name.lastIndexOf('.', end - 1);
+    if (end < 1)
+      return null;
     final int idStart = name.lastIndexOf('.', end - 1);
     if (idStart < 1 || !name.substring(idStart + 1, end).matches("\\d{1,9}"))
       return null;

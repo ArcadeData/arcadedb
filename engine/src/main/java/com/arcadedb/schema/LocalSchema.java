@@ -8468,13 +8468,15 @@ public class LocalSchema implements Schema {
 
   /** A bucket detached from its type keeps its external one, and no type is left to tell that an open did not find it. */
   private boolean mayHoldBucketsWithNoType(final Set<File> directories) {
-    for (final Bucket loaded : getBuckets()) {
-      final String externalName = InternalBucketNaming.externalPropertyBucketName(loaded.getName());
-      if (getTypeByBucketId(loaded.getFileId()) == null && !existsBucket(externalName)
-          && ExternalBucketFiles.mayHold(directories, externalName))
-        return true;
-    }
-    return false;
+    final Set<String> notFound = new HashSet<>();
+    for (final Bucket loaded : getBuckets())
+      if (getTypeByBucketId(loaded.getFileId()) == null
+          && !(loaded instanceof LocalBucket bucket && bucket.getPurpose() == LocalBucket.Purpose.EXTERNAL_PROPERTY)) {
+        final String externalName = InternalBucketNaming.externalPropertyBucketName(loaded.getName());
+        if (!existsBucket(externalName))
+          notFound.add(externalName);
+      }
+    return ExternalBucketFiles.mayHold(directories, notFound);
   }
 
   /** The setting can name the directory of another database with the same name by now, with files this one loads as its own. */
@@ -8482,12 +8484,15 @@ public class LocalSchema implements Schema {
     final Set<File> recorded = ExternalBucketFiles.recordedDirectories(databaseDirectory);
     if (recorded == null)
       return Set.of();
-    final Set<File> contested = new TreeSet<>();
     // EVERY BUCKET, AS WHEN THE RECORD IS WRITTEN
+    final Map<File, List<File>> found = new HashMap<>();
     for (final Bucket loaded : getBuckets())
-      if (loaded instanceof LocalBucket bucket && !ExternalBucketFiles.isInDirectory(bucket.getOSFile(), databasePath)
-          && ExternalBucketFiles.isContested(bucket.getOSFile(), recorded))
-        contested.add(bucket.getOSFile().getAbsoluteFile().getParentFile());
+      if (loaded instanceof LocalBucket bucket && !ExternalBucketFiles.isInDirectory(bucket.getOSFile(), databasePath))
+        found.computeIfAbsent(bucket.getOSFile().getAbsoluteFile().getParentFile(), k -> new ArrayList<>()).add(bucket.getOSFile());
+    final Set<File> contested = new TreeSet<>();
+    for (final Map.Entry<File, List<File>> entry : found.entrySet())
+      if (ExternalBucketFiles.isContested(entry.getKey(), entry.getValue(), recorded))
+        contested.add(entry.getKey());
     if (!contested.isEmpty())
       LogManager.instance().log(this, Level.SEVERE,
           "Database '%s' kept its external buckets in %s, and now loads the ones in %s, which can be those of another database with the same "

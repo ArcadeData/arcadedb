@@ -124,6 +124,22 @@ class RestoreTieredExternalBucketTest {
     }
   }
 
+  @Test
+  void anOverwriteOfADatabaseWithALinkToItsOwnDirectoryIsNotRefused() throws IOException {
+    final Path link = root.resolve("link");
+    Files.createSymbolicLink(link, new File(DATABASE_PATH).getAbsoluteFile().getParentFile().toPath());
+    GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.setValue(link.toString());
+
+    restore(true);
+
+    // NOT THROUGH THE ROOT, WHICH IS DELETED WITH WHAT IT HOLDS
+    Files.delete(link);
+    GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.setValue("");
+    try (final Database database = new DatabaseFactory(DATABASE_PATH).open()) {
+      assertThat(database.iterateType("Doc", false).next().asDocument().getString("blob")).isEqualTo("backed-up");
+    }
+  }
+
   private static void restore(final boolean overwrite) {
     final String url = "file://" + new File(ARCHIVE).getAbsolutePath();
     final String[] args = overwrite ?

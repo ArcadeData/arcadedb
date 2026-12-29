@@ -488,6 +488,21 @@ class TieredExternalBucketTest {
     }
   }
 
+  /** A file name of a version before 21.10.2 has no version in it. */
+  @Test
+  void theIdOfAComponentWithNoVersionInItsNameIsTheOneItIsLoadedWith() throws IOException {
+    final Path incoming = Files.createDirectories(root.resolve("incoming"));
+    Files.createFile(incoming.resolve("Doc.7.1.65536.bucket"));
+    final File target = new File(DATABASE_PATH + "Target");
+    final Path tier = Files.createDirectories(root.resolve(target.getName()));
+    Files.createFile(tier.resolve("Foreign_0_ext.7.65536.v2.bucket"));
+    ExternalBucketFiles.checkNoneInTheWay(incoming.toFile(), target, List.of());
+
+    final Path inTheWay = Files.createFile(tier.resolve("Foreign_1_ext.1.65536.v2.bucket"));
+    assertThatThrownBy(() -> ExternalBucketFiles.checkNoneInTheWay(incoming.toFile(), target, List.of()))
+        .isInstanceOf(IOException.class).hasMessageContaining(inTheWay.getFileName().toString());
+  }
+
   private static SecurityDatabaseUser userWhoCannotUpdate(final int bucketId) {
     return new SecurityDatabaseUser() {
       @Override
