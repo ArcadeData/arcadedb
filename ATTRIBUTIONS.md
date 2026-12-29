@@ -217,7 +217,7 @@ The `native` module compiles against these two jars of the image builder (`provi
 | Group ID | Artifact ID | Version | License | Homepage |
 |----------|-------------|---------|---------|----------|
 | org.apache.commons | commons-compress | 1.28.0 | Apache 2.0 | https://commons.apache.org/proper/commons-compress/ |
-| org.apache.commons | commons-lang3 | 3.18.0 | Apache 2.0 | https://commons.apache.org/proper/commons-lang/ |
+| org.apache.commons | commons-lang3 | 3.22.0 | Apache 2.0 | https://commons.apache.org/proper/commons-lang/ |
 | commons-codec | commons-codec | 1.23.0 | Apache 2.0 | https://commons.apache.org/proper/commons-codec/ |
 | commons-io | commons-io | 2.20.0 | Apache 2.0 | https://commons.apache.org/proper/commons-io/ |
 

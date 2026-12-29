@@ -23,32 +23,28 @@ import org.junit.jupiter.api.Test;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Regression test for #12503: the Meterian scan went red (security 53, minimum 90) on commons-codec 1.19.0, which
- * testcontainers reaches through commons-compress and which is affected by CVE-2026-119078 (Blake3 documentation,
- * affects 1.16.0 up to 1.23.0 excluded). The root pom manages commons-codec to a fixed version; this test pins that
- * management on the classpath of the module the scanner names. When commons-compress or testcontainers ship a fixed
- * commons-codec and the pin in the root pom is dropped, drop this test with it.
+ * The Meterian scan goes red (security below 90) when testcontainers reaches, through commons-compress, a commons library with a
+ * published advisory: commons-codec 1.19.0 with CVE-2026-119078 (#12503), then commons-lang3 3.18.0 with CVE-2026-159123,
+ * CVE-2026-159125 and CVE-2026-159126. The root pom manages both to a fixed version; this test pins that management on the
+ * classpath of the module the scanner names. When commons-compress or testcontainers ship a fixed version and its pin in the root
+ * pom is dropped, drop its test here with it.
  * <p>
  * The version is read from the manifest of the jar that provides the codec classes, never from the
- * {@code META-INF/maven/commons-codec} descriptor: Surefire's own shaded utilities jar carries a copy of that descriptor
+ * {@code META-INF/maven} descriptor: Surefire's own shaded utilities jar carries a copy of that descriptor
  * (of whatever version Surefire was built with) ahead of the project dependencies on the test classpath.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
-class CommonsCodecVersionTest {
-  private static final String FIXED_VERSION = "1.23.0";
-  private static final String CODEC_CLASS   = "org.apache.commons.codec.binary.Base64";
-
+class PinnedCommonsVersionsTest {
   @Test
   void commonsCodecOnTheClasspathIsNotAffectedByCve2026119078() throws ClassNotFoundException {
-    final Class<?> codec = Class.forName(CODEC_CLASS);
-    final String resolved = codec.getPackage().getImplementationVersion();
-    final Object location = codec.getProtectionDomain().getCodeSource().getLocation();
+    assertAtLeast("commons-codec", "org.apache.commons.codec.binary.Base64", "1.23.0");
+  }
 
-    assertThat(resolved).as("the jar %s declares no Implementation-Version", location).isNotNull();
-    assertThat(compareVersions(resolved, FIXED_VERSION)).as(
-        "commons-codec %s (%s) is on the classpath, CVE-2026-119078 is fixed in %s: manage it in the root pom dependencyManagement", resolved,
-        location, FIXED_VERSION).isGreaterThanOrEqualTo(0);
+  @Test
+  void commonsLang3OnTheClasspathIsNotAffectedByCve2026159126() throws ClassNotFoundException {
+    // 3.21.0 fixes the other two advisories
+    assertAtLeast("commons-lang3", "org.apache.commons.lang3.StringUtils", "3.22.0");
   }
 
   @Test
@@ -60,6 +56,17 @@ class CommonsCodecVersionTest {
     assertThat(compareVersions("1.23", "1.23.0")).isZero();
     assertThat(compareVersions("1.23.1", "1.23.0")).isPositive();
     assertThat(compareVersions("2.0.0", "1.23.0")).isPositive();
+  }
+
+  private static void assertAtLeast(final String library, final String className, final String fixedVersion) throws ClassNotFoundException {
+    final Class<?> type = Class.forName(className);
+    final String resolved = type.getPackage().getImplementationVersion();
+    final Object location = type.getProtectionDomain().getCodeSource().getLocation();
+
+    assertThat(resolved).as("the jar %s declares no Implementation-Version", location).isNotNull();
+    assertThat(compareVersions(resolved, fixedVersion)).as(
+        "%s %s (%s) is on the classpath, its advisories are fixed in %s: manage it in the root pom dependencyManagement", library, resolved,
+        location, fixedVersion).isGreaterThanOrEqualTo(0);
   }
 
   private static int compareVersions(final String left, final String right) {
