@@ -28,6 +28,7 @@ import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.QueryHeapBudgetTestSupport;
+import com.arcadedb.query.sql.executor.TimeSeriesQueryBounds;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.AfterEach;
@@ -71,10 +72,10 @@ class TimeSeriesReadBoundsTest extends TestHelper {
           engine.compactAll();
         for (final Map.Entry<String, BoundedRead> read : reads(engine).entrySet()) {
           // the bounds are the only difference between the read that ends and the one that does not
-          try (final TimeSeriesReadBounds unbounded = bounds(Long.MAX_VALUE)) {
+          try (final TimeSeriesQueryBounds unbounded = bounds(Long.MAX_VALUE)) {
             read.getValue().run(unbounded);
           }
-          try (final TimeSeriesReadBounds over = bounds(1L)) {
+          try (final TimeSeriesQueryBounds over = bounds(1L)) {
             final ThrowingCallable run = () -> read.getValue().run(over);
             assertThatThrownBy(run).as("%s, %d shard(s), compacted %s", read.getKey(), shards, compacted)
                 .isInstanceOf(TimeoutException.class).hasMessageContaining("the time of the test");
@@ -94,13 +95,15 @@ class TimeSeriesReadBoundsTest extends TestHelper {
           engine.compactAll();
         // 400 buckets hold 6 KB for each request, whatever the number of buckets a caller accepts
         GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(4L);
-        try (final TimeSeriesReadBounds bounds = bounds(Long.MAX_VALUE)) {
-          assertThat(engine.aggregateMulti(0, Long.MAX_VALUE, requests(5), 100_000L, 0L, null, null, null, 1_000, bounds).getBucketTimestamps())
+        try (final TimeSeriesQueryBounds bounds = bounds(Long.MAX_VALUE)) {
+          assertThat(engine.aggregateMulti(0, Long.MAX_VALUE, requests(5), 100_000L, 0L, null, null, null,
+              new AggregationLimits(1_000, bounds)).getBucketTimestamps())
               .hasSize(400);
         }
-        try (final TimeSeriesReadBounds bounds = bounds(Long.MAX_VALUE)) {
+        try (final TimeSeriesQueryBounds bounds = bounds(Long.MAX_VALUE)) {
           assertThatThrownBy(
-              () -> engine.aggregateMulti(0, Long.MAX_VALUE, requests(2_000), 100_000L, 0L, null, null, null, 1_000, bounds))
+              () -> engine.aggregateMulti(0, Long.MAX_VALUE, requests(2_000), 100_000L, 0L, null, null, null,
+                  new AggregationLimits(1_000, bounds)))
               .isInstanceOf(HeapLimitExceededException.class);
         }
         assertThat(QueryHeapBudget.getReservedBytes()).isZero();
@@ -115,13 +118,13 @@ class TimeSeriesReadBoundsTest extends TestHelper {
     for (final boolean compacted : new boolean[] { false, true }) {
       if (compacted)
         engine.compactAll();
-      try (final TimeSeriesReadBounds bounds = bounds(Long.MAX_VALUE)) {
+      try (final TimeSeriesQueryBounds bounds = bounds(Long.MAX_VALUE)) {
         assertThat(timestamps(engine.queryAscending(5_000, 900_000, null, null, 100, null, bounds)))
             .isEqualTo(timestamps(engine.queryAscending(5_000, 900_000, null, null, 100, null)));
         assertThat(timestamps(engine.queryDescending(5_000, 900_000, null, null, 100, null, bounds)))
             .isEqualTo(timestamps(engine.queryDescending(5_000, 900_000, null, null, 100, null)));
-        final MultiColumnAggregationResult bounded = engine.aggregateMulti(0, Long.MAX_VALUE, requests(2), 60_000L, 0L, null, null, null, 0,
-            bounds);
+        final MultiColumnAggregationResult bounded = engine.aggregateMulti(0, Long.MAX_VALUE, requests(2), 60_000L, 0L, null, null, null,
+            new AggregationLimits(0, bounds));
         final MultiColumnAggregationResult unbounded = engine.aggregateMulti(0, Long.MAX_VALUE, requests(2), 60_000L, null);
         assertThat(bounded.getBucketTimestamps()).isEqualTo(unbounded.getBucketTimestamps());
         for (final long bucket : unbounded.getBucketTimestamps())
@@ -141,7 +144,7 @@ class TimeSeriesReadBoundsTest extends TestHelper {
 
   @FunctionalInterface
   private interface BoundedRead {
-    void run(TimeSeriesReadBounds bounds) throws Exception;
+    void run(TimeSeriesQueryBounds bounds) throws Exception;
   }
 
   private Map<String, BoundedRead> reads(final TimeSeriesEngine engine) {
@@ -154,14 +157,16 @@ class TimeSeriesReadBoundsTest extends TestHelper {
     reads.put("forEachRow", bounds -> engine.forEachRow(0, to, null, null, null, row -> true, bounds));
     reads.put("forEachTagCombination", bounds -> engine.forEachTagCombination(0, to, new int[] { 0 }, null, row -> true, bounds));
     reads.put("collectDistinctTagValues", bounds -> engine.collectDistinctTagValues("host", 0, to, new HashSet<>(), null, bounds));
-    reads.put("aggregateMulti", bounds -> engine.aggregateMulti(0, to, requests(2), 60_000L, 0L, null, null, null, 0, bounds));
+    reads.put("aggregateMulti",
+        bounds -> engine.aggregateMulti(0, to, requests(2), 60_000L, 0L, null, null, null, new AggregationLimits(0, bounds)));
     reads.put("aggregateGrouped",
-        bounds -> engine.aggregateGrouped(0, to, requests(2), 60_000L, 0L, new int[] { 0 }, null, null, null, 0, bounds));
+        bounds -> engine.aggregateGrouped(0, to, requests(2), 60_000L, 0L, new int[] { 0 }, null, null, null,
+            new AggregationLimits(0, bounds)));
     reads.put("latest", bounds -> TimeSeriesGateway.latest(engine, null, null, bounds));
     // no type is read at all: the evaluation ends on its own
     reads.put("PromQL", bounds -> {
       final PromQLEvaluator evaluator = new PromQLEvaluator((DatabaseInternal) database);
-      evaluator.setReadBounds(bounds);
+      evaluator.setCommandContext(bounds.getContext(), bounds);
       evaluator.evaluateRange(new PromQLParser("1 + 1").parse(), 0, 10_000, 1_000);
     });
     return reads;
@@ -181,11 +186,11 @@ class TimeSeriesReadBoundsTest extends TestHelper {
     return requests;
   }
 
-  private TimeSeriesReadBounds bounds(final long deadline) {
+  private TimeSeriesQueryBounds bounds(final long deadline) {
     final BasicCommandContext context = new BasicCommandContext();
     context.setDatabase(database);
     context.setCommandDeadline(deadline, "the time of the test");
-    return TimeSeriesReadBounds.forCommand(context);
+    return TimeSeriesQueryBounds.forCommand(context);
   }
 
   private TimeSeriesEngine createType(final String name, final int shards) {

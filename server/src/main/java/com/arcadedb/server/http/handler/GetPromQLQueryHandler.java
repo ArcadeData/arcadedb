@@ -21,12 +21,12 @@ package com.arcadedb.server.http.handler;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.timeseries.AggregationMetrics;
-import com.arcadedb.engine.timeseries.TimeSeriesReadBounds;
 import com.arcadedb.engine.timeseries.promql.PromQLEvaluator;
 import com.arcadedb.engine.timeseries.promql.PromQLParser;
 import com.arcadedb.engine.timeseries.promql.PromQLResult;
 import com.arcadedb.engine.timeseries.promql.ast.PromQLExpr;
 import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.query.sql.executor.TimeSeriesQueryBounds;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.monitor.TimeSeriesReadMetrics;
@@ -92,7 +92,7 @@ public class GetPromQLQueryHandler extends AbstractObservabilityHandler {
 
     final DatabaseInternal database = (DatabaseInternal) db;
 
-    try (final TimeSeriesReadBounds bounds = TimeSeriesReadBounds.forCurrentUser(database)) {
+    try (final TimeSeriesQueryBounds bounds = TimeSeriesQueryBounds.forCurrentUser(database)) {
       final PromQLExpr expr = new PromQLParser(query).parse();
       final String lookbackStr = getQueryParameter(exchange, "lookback_delta");
       final PromQLEvaluator evaluator = lookbackStr != null && !lookbackStr.isBlank()
@@ -104,7 +104,7 @@ public class GetPromQLQueryHandler extends AbstractObservabilityHandler {
       // expression can select several metrics, so there is no single type to name here.
       final AggregationMetrics readMetrics = TimeSeriesReadMetrics.start();
       evaluator.setReadMetrics(readMetrics);
-      evaluator.setReadBounds(bounds);
+      evaluator.setCommandContext(bounds.getContext(), bounds);
       final PromQLResult result;
       try {
         result = evaluator.evaluateInstant(expr, evalTimeMs);

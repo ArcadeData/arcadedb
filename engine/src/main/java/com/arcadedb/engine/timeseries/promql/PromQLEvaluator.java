@@ -165,21 +165,14 @@ public class PromQLEvaluator {
   }
 
   /**
-   * Makes the evaluation charge what it holds in memory to the query of {@code context}, which is what {@code promql()} of SQL passes:
-   * the heap budget the running queries share is then one budget for the SQL query and for the evaluation inside it. Without one, the
-   * evaluation is a query of its own. Set it before evaluating.
+   * Makes the evaluation charge what it holds in memory to the query of {@code context}: the one {@code promql()} of SQL runs in, so the
+   * heap budget the running queries share is one budget for the SQL query and for the evaluation inside it, or the one a PromQL HTTP
+   * endpoint opened for its request. Without one, the evaluation is a query of its own. Set it before evaluating.
+   *
+   * @param bounds what every scan of the evaluation is held to and what ends it, closed by the caller; {@code null} for nothing
    */
-  public void setCommandContext(final CommandContext context) {
+  public void setCommandContext(final CommandContext context, final TimeSeriesReadBounds bounds) {
     this.heapContext = context;
-    this.bounds = TimeSeriesReadBounds.forCommand(context);
-  }
-
-  /**
-   * Holds the evaluation, and every scan it runs, to {@code bounds}, which is what the PromQL HTTP endpoints pass: it is charged to
-   * their query and ends when they say. The caller closes them. Set it before evaluating.
-   */
-  public void setReadBounds(final TimeSeriesReadBounds bounds) {
-    this.heapContext = bounds.getContext();
     this.bounds = bounds;
   }
 

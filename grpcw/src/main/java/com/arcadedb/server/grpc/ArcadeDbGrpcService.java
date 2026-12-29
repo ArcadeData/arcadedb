@@ -37,6 +37,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.StatementSavepoint;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.engine.timeseries.AggregationLimits;
 import com.arcadedb.engine.timeseries.AggregationMetrics;
 import com.arcadedb.engine.timeseries.AggregationType;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
@@ -79,6 +80,7 @@ import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.TimeSeriesQueryBounds;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Property;
@@ -4743,7 +4745,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         : TS_DEFAULT_BATCH_SIZE;
 
     // Closed once the stream has ended: the rows and the buckets are held until then
-    try (final TimeSeriesReadBounds bounds = TimeSeriesReadBounds.forCurrentUser(db)) {
+    try (final TimeSeriesQueryBounds bounds = TimeSeriesQueryBounds.forCurrentUser(db)) {
       if (req.hasAggregation())
         // The names the read counters are filed under are the resolved ones: the database field of a request that
         // names a transaction is not what the read ran against.
@@ -4957,7 +4959,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     try {
       result = engine.aggregateMulti(fromTs, toTs, requests, aggregation.getBucketIntervalMs(),
           TimeBucketGrid.normalizeOffset(aggregation.getBucketOriginMs(), aggregation.getBucketIntervalMs()), tagFilter,
-          null, readMetrics, configuredMax, bounds);
+          null, readMetrics, new AggregationLimits(configuredMax, bounds));
     } finally {
       TimeSeriesReadMetrics.publish(readMetrics, databaseName, typeName, TimeSeriesReadMetrics.SURFACE_GRPC);
     }
@@ -5081,7 +5083,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     // half-instrumented surface that makes a dashboard lie.
     final AggregationMetrics readMetrics = TimeSeriesReadMetrics.start();
     final Object[] latest;
-    try (final TimeSeriesReadBounds bounds = TimeSeriesReadBounds.forCurrentUser(db)) {
+    try (final TimeSeriesQueryBounds bounds = TimeSeriesQueryBounds.forCurrentUser(db)) {
       latest = TimeSeriesGateway.latest(resolved.engine(), tagFilter, readMetrics, bounds);
     } finally {
       TimeSeriesReadMetrics.publish(readMetrics, db.getName(), resolved.type().getName(),

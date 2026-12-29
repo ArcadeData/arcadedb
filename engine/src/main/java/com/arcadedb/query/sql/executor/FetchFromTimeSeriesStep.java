@@ -174,7 +174,7 @@ public class FetchFromTimeSeriesStep extends AbstractExecutionStep implements Ro
           // unbounded ascending read: it streams the sealed layer one block per shard (issue #9420), so a SELECT with
           // no LIMIT holds a block per shard and the mutable buckets, not the series.
           final int scanLimit = scanLimit();
-          bounds = TimeSeriesReadBounds.forCommand(context);
+          bounds = TimeSeriesQueryBounds.forCommand(context);
           resultIterator = descending
               ? engine.queryDescending(fromTs, toTs, null, tagFilter, scanLimit, null, bounds).iterator()
               : scanLimit > 0

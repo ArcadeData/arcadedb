@@ -18,8 +18,6 @@
  */
 package com.arcadedb.engine.timeseries;
 
-import com.arcadedb.query.sql.executor.HeapEstimator;
-
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -120,7 +118,7 @@ public final class GroupedAggregationResult {
     if (result == null) {
       if (account != null)
         // The group itself; its buckets are charged as they are created
-        account.charge(GROUP_BYTES + HeapEstimator.estimate(values));
+        account.chargeValue(values, GROUP_BYTES);
       // Flat only while the groups so far still fit the slot budget; the first group to cross it, and every later one, is map mode
       result = window > 0 && (long) (groups.size() + 1) * window <= MAX_FLAT_SLOTS
           ? new MultiColumnAggregationResult(requests, firstBucket, bucketIntervalMs, window, exact)

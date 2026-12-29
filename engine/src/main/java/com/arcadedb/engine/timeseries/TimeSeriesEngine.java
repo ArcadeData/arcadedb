@@ -892,19 +892,20 @@ public class TimeSeriesEngine implements AutoCloseable {
       final List<MultiColumnAggregationRequest> requests, final long bucketIntervalMs, final long bucketOffsetMs,
       final TagFilter tagFilter, final FieldFilter fieldFilter, final AggregationMetrics metrics, final int bucketCeiling)
       throws IOException {
-    return aggregateMulti(fromTs, toTs, requests, bucketIntervalMs, bucketOffsetMs, tagFilter, fieldFilter, metrics, bucketCeiling, null);
+    return aggregateMulti(fromTs, toTs, requests, bucketIntervalMs, bucketOffsetMs, tagFilter, fieldFilter, metrics,
+        new AggregationLimits(bucketCeiling, null));
   }
 
   /**
-   * Same as above, held to {@code bounds}: what the buckets take, which is their number TIMES the number of requests, stays charged
+   * Same as above, held to {@code limits}: what the buckets take, which is their number TIMES the number of requests, stays charged
    * until the bounds are closed.
-   *
-   * @param bounds may be {@code null}, see {@link TimeSeriesReadBounds}
    */
   public MultiColumnAggregationResult aggregateMulti(final long fromTs, final long toTs,
       final List<MultiColumnAggregationRequest> requests, final long bucketIntervalMs, final long bucketOffsetMs,
-      final TagFilter tagFilter, final FieldFilter fieldFilter, final AggregationMetrics metrics, final int bucketCeiling,
-      final TimeSeriesReadBounds bounds) throws IOException {
+      final TagFilter tagFilter, final FieldFilter fieldFilter, final AggregationMetrics metrics, final AggregationLimits limits)
+      throws IOException {
+    final int bucketCeiling = limits.bucketCeiling();
+    final TimeSeriesReadBounds bounds = limits.bounds();
     if (fieldFilter != null)
       fieldFilter.validate(columns);
     final int reqCount = requests.size();
@@ -1120,14 +1121,15 @@ public class TimeSeriesEngine implements AutoCloseable {
       final long bucketIntervalMs, final long bucketOffsetMs, final int[] groupColumns, final TagFilter tagFilter,
       final FieldFilter fieldFilter, final AggregationMetrics metrics, final int bucketCeiling) throws IOException {
     return aggregateGrouped(fromTs, toTs, requests, bucketIntervalMs, bucketOffsetMs, groupColumns, tagFilter, fieldFilter, metrics,
-        bucketCeiling, null);
+        new AggregationLimits(bucketCeiling, null));
   }
 
-  /** Same as above, held to {@code bounds} as {@link #aggregateMulti} is: the groups and the buckets of each stay charged until they are closed. */
+  /** Same as above, held to {@code limits} as {@link #aggregateMulti} is: the groups and the buckets of each stay charged until they are closed. */
   public GroupedAggregationResult aggregateGrouped(final long fromTs, final long toTs, final List<MultiColumnAggregationRequest> requests,
       final long bucketIntervalMs, final long bucketOffsetMs, final int[] groupColumns, final TagFilter tagFilter,
-      final FieldFilter fieldFilter, final AggregationMetrics metrics, final int bucketCeiling, final TimeSeriesReadBounds bounds)
-      throws IOException {
+      final FieldFilter fieldFilter, final AggregationMetrics metrics, final AggregationLimits limits) throws IOException {
+    final int bucketCeiling = limits.bucketCeiling();
+    final TimeSeriesReadBounds bounds = limits.bounds();
     if (fieldFilter != null)
       fieldFilter.validate(columns);
     if (groupColumns.length == 0 || groupColumns.length > MAX_GROUP_COLUMNS)

@@ -20,6 +20,7 @@ package com.arcadedb.server.http.handler;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.engine.timeseries.AggregationLimits;
 import com.arcadedb.engine.timeseries.AggregationMetrics;
 import com.arcadedb.engine.timeseries.AggregationType;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
@@ -29,6 +30,7 @@ import com.arcadedb.engine.timeseries.TagFilter;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.engine.timeseries.TimeSeriesReadBounds;
+import com.arcadedb.query.sql.executor.TimeSeriesQueryBounds;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.Type;
@@ -113,7 +115,7 @@ public class PostGrafanaQueryHandler extends AbstractObservabilityHandler {
     // dashboard sends one target per panel query, and a per-target ceiling would let twenty of them return twenty
     // times the maximum a single response may carry.
     // The resultSetLimit of the user's groups is one for the response as well, and so is their readTimeout.
-    try (final TimeSeriesReadBounds bounds = TimeSeriesReadBounds.forCurrentUser(database)) {
+    try (final TimeSeriesQueryBounds bounds = TimeSeriesQueryBounds.forCurrentUser(database)) {
       return executeTargets(database, targets, fromTs, toTs, maxDataPoints,
           new TimeSeriesHandlerUtils.RowBudget(getMaxResultRows(), bounds.getRowLimit()), bounds);
     }
@@ -375,7 +377,7 @@ public class PostGrafanaQueryHandler extends AbstractObservabilityHandler {
       // queryAscending when the ceiling is what bounds it - what the budget can still carry, plus the row that proves it carried more - which as a
       // stopping point is one bucket wider than strictly needed and cannot stop a request that fits.
       aggResult = engine.aggregateMulti(fromTs, toTs, requests, bucketInterval, bucketOffset, tagFilter, null, readMetrics,
-          budget.bucketCeiling(), bounds);
+          new AggregationLimits(budget.bucketCeiling(), bounds));
     } finally {
       TimeSeriesReadMetrics.publish(readMetrics, databaseName, typeName, TimeSeriesReadMetrics.SURFACE_GRAFANA);
     }

@@ -28,6 +28,7 @@ import com.arcadedb.engine.timeseries.promql.PromQLEvaluator;
 import com.arcadedb.engine.timeseries.promql.PromQLEvaluator.RowMatchers;
 import com.arcadedb.engine.timeseries.promql.ast.PromQLExpr;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.executor.TimeSeriesQueryBounds;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -147,7 +148,7 @@ public class PostPrometheusReadHandler extends AbstractBinaryHttpHandler {
     // remote-read request carries one Query per selector and they all travel back in a single ReadResponse, so a
     // per-query ceiling would let a request with twenty selectors return twenty times the maximum.
     // The resultSetLimit of the user's groups is one for the response as well, and so is their readTimeout.
-    try (final TimeSeriesReadBounds bounds = TimeSeriesReadBounds.forCurrentUser(database)) {
+    try (final TimeSeriesQueryBounds bounds = TimeSeriesQueryBounds.forCurrentUser(database)) {
       return executeQueries(exchange, database, readRequest,
           new TimeSeriesHandlerUtils.RowBudget(getMaxResultRows(), bounds.getRowLimit()), bounds);
     }

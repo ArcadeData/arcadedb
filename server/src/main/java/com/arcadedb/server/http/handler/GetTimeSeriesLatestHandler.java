@@ -26,7 +26,7 @@ import com.arcadedb.engine.timeseries.TagFilter;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway.TypeResolution;
-import com.arcadedb.engine.timeseries.TimeSeriesReadBounds;
+import com.arcadedb.query.sql.executor.TimeSeriesQueryBounds;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.http.HttpServer;
@@ -117,7 +117,7 @@ public class GetTimeSeriesLatestHandler extends DatabaseAbstractHandler {
     // null - and therefore free - whenever metrics are off.
     final AggregationMetrics readMetrics = TimeSeriesReadMetrics.start();
     final Object[] lastRow;
-    try (final TimeSeriesReadBounds bounds = TimeSeriesReadBounds.forCurrentUser(database)) {
+    try (final TimeSeriesQueryBounds bounds = TimeSeriesQueryBounds.forCurrentUser(database)) {
       lastRow = TimeSeriesGateway.latest(engine, tagFilter, readMetrics, bounds);
     } finally {
       TimeSeriesReadMetrics.publish(readMetrics, database.getName(), typeName, TimeSeriesReadMetrics.SURFACE_TS_LATEST);

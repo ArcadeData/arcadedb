@@ -21,6 +21,7 @@ package com.arcadedb.server.http.handler;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.engine.timeseries.AggregationLimits;
 import com.arcadedb.engine.timeseries.AggregationMetrics;
 import com.arcadedb.engine.timeseries.AggregationType;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
@@ -32,6 +33,7 @@ import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway.TypeResolution;
 import com.arcadedb.engine.timeseries.TimeSeriesReadBounds;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.executor.TimeSeriesQueryBounds;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.http.HttpServer;
@@ -141,7 +143,7 @@ public class PostTimeSeriesQueryHandler extends DatabaseAbstractHandler {
     // Check if aggregation is requested. isNull rather than has: an explicit "aggregation": null means the caller
     // stated no aggregation, the same reading the optional 'tags' and 'fields' members get, and the same one the
     // Grafana endpoint gives a target's own "aggregation": null.
-    try (final TimeSeriesReadBounds bounds = TimeSeriesReadBounds.forCurrentUser(database)) {
+    try (final TimeSeriesQueryBounds bounds = TimeSeriesQueryBounds.forCurrentUser(database)) {
       if (!payload.isNull("aggregation"))
         return executeAggregation(payload, engine, database.getName(), columns, typeName, fromTs, toTs, tagFilter, bounds);
 
@@ -319,8 +321,8 @@ public class PostTimeSeriesQueryHandler extends DatabaseAbstractHandler {
     final AggregationMetrics readMetrics = TimeSeriesReadMetrics.start();
     final MultiColumnAggregationResult aggResult;
     try {
-      aggResult = engine.aggregateMulti(fromTs, toTs, requests, bucketInterval, bucketOffset, tagFilter, null, readMetrics, maxResultRows,
-          bounds);
+      aggResult = engine.aggregateMulti(fromTs, toTs, requests, bucketInterval, bucketOffset, tagFilter, null, readMetrics,
+          new AggregationLimits(maxResultRows, bounds));
     } finally {
       TimeSeriesReadMetrics.publish(readMetrics, databaseName, typeName, TimeSeriesReadMetrics.SURFACE_TS_QUERY);
     }

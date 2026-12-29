@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.sql.executor;
 
+import com.arcadedb.engine.timeseries.AggregationLimits;
 import com.arcadedb.engine.timeseries.AggregationMetrics;
 import com.arcadedb.engine.timeseries.AggregationType;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
@@ -200,10 +201,11 @@ public class AggregateFromTimeSeriesStep extends AbstractExecutionStep {
           // A NON-POSITIVE CAP MEANS NO LIMIT, WHICH IS ALSO WHAT A CEILING OF 0 MEANS TO THE ENGINE
           final int ceiling = (int) Math.min(Math.max(limit.getMaxElements(), 0L), Integer.MAX_VALUE);
           // THE CAP COUNTS BUCKETS, WHATEVER THE NUMBER OF AGGREGATES EACH ONE HOLDS: WHAT THEY TAKE IS CHARGED TO THE QUERY AS WELL
-          bounds = TimeSeriesReadBounds.forCommand(context);
+          bounds = TimeSeriesQueryBounds.forCommand(context);
+          final AggregationLimits limits = new AggregationLimits(ceiling, bounds);
           if (groupColumns != null) {
             final GroupedAggregationResult grouped = engine.aggregateGrouped(fromTs, toTs, requests, bucketIntervalMs, bucketOffsetMs,
-                groupColumns, tagFilter, fieldFilter, aggregationMetrics, ceiling, bounds);
+                groupColumns, tagFilter, fieldFilter, aggregationMetrics, limits);
             limit.check(grouped.getUsedBucketCount());
             resultIterator = groupedRows(grouped, context);
             fetched = true;
@@ -211,7 +213,7 @@ public class AggregateFromTimeSeriesStep extends AbstractExecutionStep {
             return resultSet(nRecords);
           }
           final MultiColumnAggregationResult aggResult = engine.aggregateMulti(fromTs, toTs, requests, bucketIntervalMs, bucketOffsetMs,
-              tagFilter, fieldFilter, aggregationMetrics, ceiling, bounds);
+              tagFilter, fieldFilter, aggregationMetrics, limits);
           // THE SCAN STOPS ONE BLOCK PAST THE CEILING AT MOST, AND WHAT COMES BACK OVER IT IS REFUSED HERE
           limit.check(aggResult.getUsedBucketCount());
 

@@ -30,6 +30,7 @@ import com.arcadedb.engine.timeseries.promql.PromQLEvaluator.RowMatchers;
 import com.arcadedb.engine.timeseries.promql.PromQLParser;
 import com.arcadedb.engine.timeseries.promql.ast.PromQLExpr;
 import com.arcadedb.engine.timeseries.promql.ast.PromQLExpr.VectorSelector;
+import com.arcadedb.query.sql.executor.TimeSeriesQueryBounds;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -110,7 +111,7 @@ public class GetPromQLSeriesHandler extends AbstractObservabilityHandler {
           PromQLResponseFormatter.formatError("bad_data", "end timestamp must not be before start timestamp"));
 
     final DatabaseInternal database = (DatabaseInternal) db;
-    try (final TimeSeriesReadBounds bounds = TimeSeriesReadBounds.forCurrentUser(database)) {
+    try (final TimeSeriesQueryBounds bounds = TimeSeriesQueryBounds.forCurrentUser(database)) {
       return findSeries(database, matchParams, startMs, endMs, bounds);
     }
   }

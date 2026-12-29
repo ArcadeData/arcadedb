@@ -18,8 +18,6 @@
  */
 package com.arcadedb.engine.timeseries;
 
-import com.arcadedb.query.sql.executor.HeapEstimator;
-
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -595,7 +593,7 @@ public final class MultiColumnAggregationResult {
     if (exact != null)
       bytes += 16L + 16L * requestCount;
     if (!flatMode)
-      bytes += (exact != null ? 3L : 2L) * HeapEstimator.HASH_ENTRY_BYTES;
+      bytes += (exact != null ? 3L : 2L) * TimeSeriesReadBounds.MAP_ENTRY_BYTES;
     this.bucketBytes = bytes;
     if (flatMode && account != null)
       // The slots of the window, there whatever the number of buckets that get used

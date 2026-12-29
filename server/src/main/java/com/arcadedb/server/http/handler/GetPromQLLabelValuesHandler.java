@@ -23,6 +23,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.timeseries.AggregationMetrics;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
 import com.arcadedb.engine.timeseries.TimeSeriesReadBounds;
+import com.arcadedb.query.sql.executor.TimeSeriesQueryBounds;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.security.SecurityHelper;
@@ -119,7 +120,7 @@ public class GetPromQLLabelValuesHandler extends AbstractObservabilityHandler {
 
     final boolean rangeRequested = startMs != Long.MIN_VALUE || endMs != Long.MAX_VALUE;
 
-    try (final TimeSeriesReadBounds bounds = TimeSeriesReadBounds.forCurrentUser(database)) {
+    try (final TimeSeriesQueryBounds bounds = TimeSeriesQueryBounds.forCurrentUser(database)) {
       return findValues(database, labelName, rangeRequested, startMs, endMs, bounds);
     }
   }

@@ -25,13 +25,13 @@ import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
-import com.arcadedb.engine.timeseries.TimeSeriesReadBounds;
 import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.TimeSeriesQueryBounds;
 import com.arcadedb.utility.DateUtils;
 
 import java.time.format.DateTimeParseException;
@@ -512,7 +512,7 @@ public class ContinuousAggregateRefresher {
    * then saved with.
    */
   private static ResultSet querySource(final Database database, final String query) {
-    TimeSeriesReadBounds.enterInternal();
+    TimeSeriesQueryBounds.enterInternal();
     try {
       final ResultSet rs = database.query("sql", query);
       try {
@@ -524,7 +524,7 @@ public class ContinuousAggregateRefresher {
         throw e;
       }
     } finally {
-      TimeSeriesReadBounds.exitInternal();
+      TimeSeriesQueryBounds.exitInternal();
     }
   }
 

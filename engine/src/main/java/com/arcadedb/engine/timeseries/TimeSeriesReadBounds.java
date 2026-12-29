@@ -18,21 +18,13 @@
  */
 package com.arcadedb.engine.timeseries;
 
-import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.query.sql.executor.BasicCommandContext;
-import com.arcadedb.query.sql.executor.CommandContext;
-import com.arcadedb.query.sql.executor.HeapEstimator;
-import com.arcadedb.query.sql.executor.OperationHeapLimit;
-import com.arcadedb.query.sql.executor.QueryHeapBudget;
-import com.arcadedb.query.sql.executor.QueryHeapTracker;
-import com.arcadedb.query.sql.executor.WorkGuard;
-
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * What one read of a TimeSeries type is held to: the heap its rows and buckets take, charged to the budget the running queries share
- * ({@code arcadedb.queryMaxHeapRAM}), the instant it has to end at, and how many rows the groups of its user let it answer.
+ * What one read of a TimeSeries type is held to: the heap its rows and buckets take, the instant it has to end at, and how many rows
+ * the groups of its user let it answer. The engine only needs to know that much: which query the heap is charged to, and where the
+ * deadline comes from, is up to the subclass the query layer passes in.
  * <p>
  * The engine reads take one as an optional last argument. {@code null} means a read nothing is charged for and nothing stops, which is
  * what the internal readers pass: compaction, retention, the checks and the export.
@@ -43,70 +35,42 @@ import java.util.List;
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
-public final class TimeSeriesReadBounds implements AutoCloseable {
-  private static final String             OPERATION = "time series read";
-  private static final ThreadLocal<int[]> INTERNAL  = ThreadLocal.withInitial(() -> new int[1]);
+public abstract class TimeSeriesReadBounds implements AutoCloseable {
+  /** What a reference to a row takes in the list that holds it. */
+  static final int REFERENCE_BYTES = 8;
+  /** What an entry of a hash map takes beside its key and its value. */
+  static final int MAP_ENTRY_BYTES = 48;
 
-  private final CommandContext   context;
-  private final QueryHeapTracker tracker;
-  private final WorkGuard        guard;
-  private final long             rowLimit;
-  private final List<Account>    accounts = new ArrayList<>(4);
+  private final long          rowLimit;
+  private final List<Account> accounts = new ArrayList<>(4);
 
-  private TimeSeriesReadBounds(final CommandContext context, final long rowLimit) {
-    this.context = context;
-    this.tracker = QueryHeapBudget.isEnabled() ? context.getQueryHeapTracker() : null;
-    this.guard = WorkGuard.forCommandDeadline(context);
+  /** Where one account charges the heap it holds. Used by one thread at a time. */
+  protected interface Heap {
+    /** {@code bytes} more held: refused when there is no room for them, and then not counted. */
+    void charge(long bytes);
+
+    /** Charges the size of one more element held, which may be worked out from a sample of them, and {@code overheadBytes} around it. */
+    void chargeElement(Object element, int overheadBytes);
+
+    /** The estimated size of {@code value}, which is not charged. */
+    long sizeOf(Object value);
+
+    long getChargedBytes();
+
+    /** Gives {@code bytes} back, at most what is charged. */
+    void release(long bytes);
+  }
+
+  /** @param rowLimit the most rows the current user's groups let one answer carry, negative for no limit */
+  protected TimeSeriesReadBounds(final long rowLimit) {
     this.rowLimit = rowLimit;
   }
 
-  /**
-   * The bounds of a read a wire protocol asks the engine for directly, with no statement around it: a query of its own for the heap
-   * budget, ended by the {@code readTimeout} of the current user's groups, which starts now, and answering at most their
-   * {@code resultSetLimit}. As in SQL and openCypher, a timeout that is not positive adds no bound.
-   */
-  public static TimeSeriesReadBounds forCurrentUser(final DatabaseInternal database) {
-    final BasicCommandContext context = new BasicCommandContext();
-    context.setDatabase(database);
+  /** A heap for one more account, with nothing charged. */
+  protected abstract Heap newHeap();
 
-    final long readTimeout = database.getReadTimeout();
-    if (readTimeout > 0) {
-      // Saturating, and one below Long.MAX_VALUE, which stands for "no deadline at all"
-      final long now = System.currentTimeMillis();
-      context.setCommandDeadline(readTimeout > Long.MAX_VALUE - 1 - now ? Long.MAX_VALUE - 1 : now + readTimeout,
-          "group readTimeout of " + readTimeout + "ms");
-    } else
-      context.setCommandDeadline(Long.MAX_VALUE, "timeout");
-
-    return new TimeSeriesReadBounds(context, database.getResultSetLimit());
-  }
-
-  /**
-   * The bounds of a read that is a part of a statement: its heap is charged to the query of {@code context} and it ends with the
-   * command. The statement caps the rows it answers on its own.
-   *
-   * @return {@code null} inside {@link #enterInternal()}
-   */
-  public static TimeSeriesReadBounds forCommand(final CommandContext context) {
-    return INTERNAL.get()[0] > 0 ? null : new TimeSeriesReadBounds(context, -1L);
-  }
-
-  /**
-   * From here to {@link #exitInternal()}, the statements this thread runs read the TimeSeries types for the engine's own upkeep (the
-   * refresh of a continuous aggregate), so {@link #forCommand} bounds none of them.
-   */
-  public static void enterInternal() {
-    ++INTERNAL.get()[0];
-  }
-
-  public static void exitInternal() {
-    --INTERNAL.get()[0];
-  }
-
-  /** The context the read is accounted in, for what else the same request holds in memory. */
-  public CommandContext getContext() {
-    return context;
-  }
+  /** Ends the read when its time is over or its statement was terminated. */
+  public abstract void check();
 
   /**
    * The most rows the current user's groups let one answer carry, {@code -1} for no limit; {@code 0} answers none.
@@ -142,11 +106,6 @@ public final class TimeSeriesReadBounds implements AutoCloseable {
     return sorted.subList(0, (int) limit);
   }
 
-  /** Ends the read when its time is over or its statement was terminated. */
-  public void check() {
-    guard.check();
-  }
-
   /** The account of one thread, for something held until these bounds are closed or the account is released. */
   public synchronized Account open() {
     final Account account = openScoped();
@@ -156,7 +115,7 @@ public final class TimeSeriesReadBounds implements AutoCloseable {
 
   /** Like {@link #open()} for something that does not outlive the calling method, which releases the account in a {@code finally}. */
   Account openScoped() {
-    return new Account(OperationHeapLimit.ofBytes(tracker, OPERATION), guard);
+    return new Account(this, newHeap());
   }
 
   /** Gives back everything still charged. Idempotent; called once every thread of the read is done. */
@@ -172,25 +131,25 @@ public final class TimeSeriesReadBounds implements AutoCloseable {
     /** How many units of work go by between two checks. */
     private static final int CHECK_EVERY = 1024;
 
-    private final OperationHeapLimit heap;
-    private final WorkGuard          guard;
-    private       long               rows;
-    private       int                work;
+    private final TimeSeriesReadBounds bounds;
+    private final Heap                 heap;
+    private       long                 rows;
+    private       int                  work;
 
-    private Account(final OperationHeapLimit heap, final WorkGuard guard) {
+    private Account(final TimeSeriesReadBounds bounds, final Heap heap) {
+      this.bounds = bounds;
       this.heap = heap;
-      this.guard = guard;
     }
 
     /** One more row held: refused when the heap budget has no room for it. */
     public void add(final Object[] row) {
-      heap.chargeElement(row, HeapEstimator.REFERENCE_BYTES);
+      heap.chargeElement(row, REFERENCE_BYTES);
       ++rows;
     }
 
     /** One more {@code element} the read keeps in a map of its own, a series it answers for one. */
     public void hold(final Object element) {
-      heap.chargeElement(element, HeapEstimator.HASH_ENTRY_BYTES);
+      heap.chargeElement(element, MAP_ENTRY_BYTES);
     }
 
     /** {@code count} of the rows held were let go of: the share they had of what the rows are charged is given back. */
@@ -210,8 +169,13 @@ public final class TimeSeriesReadBounds implements AutoCloseable {
       heap.charge(bytes);
     }
 
+    /** {@code value} and {@code overheadBytes} around it more held, the size of the value being always estimated. */
+    void chargeValue(final Object value, final int overheadBytes) {
+      heap.charge(overheadBytes + heap.sizeOf(value));
+    }
+
     void check() {
-      guard.check();
+      bounds.check();
     }
 
     /** Counts {@code units} of work, and checks whether the read has to end once enough of it went by. */
@@ -219,13 +183,13 @@ public final class TimeSeriesReadBounds implements AutoCloseable {
       work += units;
       if (work >= CHECK_EVERY) {
         work = 0;
-        guard.check();
+        bounds.check();
       }
     }
 
     /** Gives back everything charged to this account, which stays usable. */
     void release() {
-      heap.release();
+      heap.release(heap.getChargedBytes());
       rows = 0L;
     }
   }
