@@ -49,7 +49,14 @@ public class SelectExecutionPlan implements InternalExecutionPlan {
 
   @Override
   public ResultSet fetchNext(final int n) {
-    return lastStep.syncPull(context, n);
+    final StatementDeadlineScope.Scope outer = StatementDeadlineScope.enter(context);
+    final ResultSet rows;
+    try {
+      rows = lastStep.syncPull(context, n);
+    } finally {
+      StatementDeadlineScope.exit(outer);
+    }
+    return StatementDeadlineScope.bind(context, rows);
   }
 
   @Override
