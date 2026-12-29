@@ -46,8 +46,8 @@ public final class SecurityBackupDocument {
   private static final int     VERSION    = 1;
   /** What {@link ApiTokenConfiguration#hashToken} produces. */
   private static final Pattern TOKEN_HASH     = Pattern.compile("[0-9a-f]{64}");
-  /** What may be quoted back as an algorithm name: anything else could be a piece of a clear-text password. */
-  private static final Pattern ALGORITHM_NAME = Pattern.compile("[A-Za-z0-9_/-]{1,64}");
+  /** The only algorithm names quoted back: any other text could be a piece of a clear-text password. */
+  private static final Pattern ALGORITHM_NAME = Pattern.compile("PBKDF2WithHmacSHA(1|224|256|384|512|512/224|512/256)");
   /** Added to the name of an entry whose value cannot be parsed, such as a number like 1e5000. */
   private static final String  UNREADABLE     = " holds a number that cannot be read";
 

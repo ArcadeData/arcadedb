@@ -506,6 +506,20 @@ class SecurityBackupDocumentTest {
   }
 
   @Test
+  void quotesOnlyAStandardAlgorithmName() {
+    for (final String first : new String[] { "Tr0ub4dor", "PBKDF2secret", "PBKDF2WithHmacSHA2561" }) {
+      final List<String> problems = assertProblem(withUsers(user("bob", first + "$2024$Pass$word")), "'bob'",
+          "an unrecognized algorithm", ALGORITHM, GlobalConfiguration.SERVER_SECURITY_ALGORITHM.getKey());
+      // "password" is the name of the field, not a piece of this one
+      assertThat(String.join("\n", problems).replace("'password'", "")).doesNotContain(first, "2024", "Pass", "word");
+    }
+
+    for (final String standard : new String[] { "PBKDF2WithHmacSHA1", "PBKDF2WithHmacSHA224", "PBKDF2WithHmacSHA384",
+        "PBKDF2WithHmacSHA512", "PBKDF2WithHmacSHA512/224", "PBKDF2WithHmacSHA512/256" })
+      assertProblem(withUsers(user("bob", HASH.replace(ALGORITHM, standard))), "'bob'", "'" + standard + "'", ALGORITHM);
+  }
+
+  @Test
   void groupsReturnsADatabaseEntryWithoutGroupsWithAnEmptyOne() {
     final JSONObject imported = groupsOf(2, new JSONObject().put("db1", new JSONObject()));
     final JSONObject current = groupsOf(2, new JSONObject().put("db2", new JSONObject()));
