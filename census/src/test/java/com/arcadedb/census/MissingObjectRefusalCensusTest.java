@@ -145,6 +145,9 @@ class MissingObjectRefusalCensusTest {
       Map.entry("index/lsm/LSMTreeIndexExternalSorter$RunReader#advance", INTERNAL),
       Map.entry("index/vector/ContiguousPageReader#ensurePageHolds", INTERNAL),
       Map.entry("serializer/BinarySerializer#deserializeValue", INTERNAL),
+      Map.entry("serializer/BinarySerializer#serializeProperties",
+          "the server is configured without the path of an external bucket the schema declares: a fault of its setup, not of the caller "
+              + "(issue #16270)"),
       Map.entry("schema/LocalSchema#load", INTERNAL),
       Map.entry("server/ha/raft/RaftLogEntryCodec#readTxPreparedAtIndex", INTERNAL),
       Map.entry("query/sql/executor/ColumnarGroupByStep#accelerate",

@@ -169,7 +169,7 @@ public class LocalSchema implements Schema {
    * see {@link PendingIndexRebuilds}. Reserved: {@link #setExtension} refuses it.
    */
   public static final String                                 PENDING_INDEX_REBUILD         = "pendingIndexRebuild";
-  private static final String                                TYPES                         = "types";
+  static final         String                                TYPES                         = "types";
   /**
    * Format version of {@link #STATISTICS_FILE_NAME}, written as a reserved top-level key and bumped whenever a
    * value the file carries stops being trustworthy when written by an older build. Version 1 means "the cached
@@ -6545,6 +6545,8 @@ public class LocalSchema implements Schema {
             Collections.emptyMap();
       }
 
+      reserveIdsOfMissingExternalBuckets(root);
+
       // CREATE THE PROPERTIES AFTER ALL THE TYPES HAVE BEEN CREATED TO FIND ALL THE REFERENCES LINKED WITH `TO`
       for (final String typeName : types.keySet()) {
         final JSONObject schemaType = types.getJSONObject(typeName);
@@ -6988,6 +6990,8 @@ public class LocalSchema implements Schema {
       // The files on disk rebuild the id slots, so the ids of the highest files dropped before are free again unless the
       // schema says they were used (issue #11240)
       database.getFileManager().reserveFileIdsBelow(root.getInt(NEXT_FILE_ID, 0));
+
+      recordExternalBucketDirectories();
 
     } catch (final Exception e) {
       readable = false;
@@ -7899,6 +7903,7 @@ public class LocalSchema implements Schema {
         counterGenerations.computeIfAbsent(ftIndex.getFullTextMetadata(), FullTextIndexMetadata::getCountersGeneration);
     final long schemaVersion = versionSerial.get() + 1;
     writeSchemaFile(serializeSchema(schemaVersion), schemaVersion);
+    recordExternalBucketDirectories();
     counterGenerations.forEach(FullTextIndexMetadata::markCountersSaved);
   }
 
@@ -8066,7 +8071,14 @@ public class LocalSchema implements Schema {
     }
 
     // Only past the highest file held (issue #11240): ids of dropped files are never handed out again after a reopen
-    final int nextFileId = database.getFileManager().getNextFileIdPastDroppedFiles();
+    // or when an open can miss a file, one of an external bucket kept elsewhere: its id is not to be taken either (issue #16270)
+    int nextFileId = database.getFileManager().getNextFileIdPastDroppedFiles();
+    if (nextFileId < 0)
+      for (final LocalDocumentType type : typeMap().values())
+        if (type.keepsExternalBucketsElsewhere()) {
+          nextFileId = database.getFileManager().getNextFileId();
+          break;
+        }
     if (nextFileId > -1)
       root.put(NEXT_FILE_ID, nextFileId);
 
@@ -8472,6 +8484,121 @@ public class LocalSchema implements Schema {
 
   /** Key of {@link #formerFileNames}, written only once a file of the database has been renamed. */
   static final String FORMER_FILE_NAMES = "formerFileNames";
+
+  /**
+   * Ids kept free past the last known file when a bucket was not found and the schema does not say which ids were handed out (saved by
+   * a version before issue #16270): the id of the missing file is only in its name. More files than these would have to be created and
+   * dropped before the external bucket, with no later one left, for its id to be past them.
+   */
+  private static final int IDS_RESERVED_FOR_MISSING_FILES = 16_384;
+
+  /** What {@link #recordExternalBucketDirectories()} wrote last, null before the first time. */
+  private Set<File> recordedExternalBucketDirectories;
+
+  /** The directories an open found external buckets in that may be of another database, null before the first look. */
+  private volatile Set<File> contestedExternalBucketDirectories;
+
+  /** Whether the external buckets in {@code directory} may be of another database: they are used, but not moved or deleted. */
+  public boolean isExternalBucketDirectoryContested(final File directory) {
+    final Set<File> contested = contestedExternalBucketDirectories;
+    return contested != null && contested.contains(directory.getAbsoluteFile());
+  }
+
+  /**
+   * Writes down where the external buckets of this database are when it is not in its directory, for whoever deletes or replaces the
+   * database once it is closed (issue #16272). A failure is only reported: the files are then left where they are.
+   */
+  private synchronized void recordExternalBucketDirectories() {
+    if (database.getMode() == ComponentFile.MODE.READ_ONLY)
+      return;
+    final File databaseDirectory = new File(databasePath);
+    if (contestedExternalBucketDirectories == null)
+      contestedExternalBucketDirectories = findContestedExternalBucketDirectories(databaseDirectory);
+    final Set<File> directories = new TreeSet<>();
+    // THE RECORD OF AN EARLIER OPEN STANDS UNTIL IT IS KNOWN WHOSE FILES THESE ARE
+    boolean missing = !contestedExternalBucketDirectories.isEmpty();
+    for (final LocalDocumentType type : typeMap().values())
+      missing |= !type.getMissingExternalBuckets().isEmpty();
+    // EVERY BUCKET AND NOT THE ONES OF THE TYPES: ONE CAN OUTLIVE ITS TYPE, AND ANOTHER TAKE IT LATER
+    for (final Bucket loaded : getBuckets())
+      if (loaded instanceof LocalBucket bucket && !ExternalBucketFiles.isInDirectory(bucket.getOSFile(), databasePath)
+          && !isExternalBucketDirectoryContested(bucket.getOSFile().getAbsoluteFile().getParentFile()))
+        directories.add(bucket.getOSFile().getAbsoluteFile().getParentFile());
+    final Set<File> before = ExternalBucketFiles.recordedDirectories(databaseDirectory);
+    if (before == null && new File(databaseDirectory, ExternalBucketFiles.RECORD_FILE_NAME).exists())
+      // IT CANNOT BE READ: WITHOUT IT THE NEXT OPEN WOULD TAKE WHATEVER FILES IT FINDS FOR ITS OWN
+      return;
+    if (missing || before != null && mayHoldBucketsWithNoType(before)) {
+      // THE BUCKETS THIS OPEN DID NOT FIND ARE STILL WHERE AN EARLIER ONE FOUND THEM
+      if (before == null && directories.isEmpty())
+        return;
+      if (before != null)
+        directories.addAll(before);
+    }
+    if (directories.equals(recordedExternalBucketDirectories))
+      return;
+    try {
+      ExternalBucketFiles.record(databaseDirectory, directories);
+      recordedExternalBucketDirectories = directories;
+    } catch (final IOException e) {
+      LogManager.instance().log(this, Level.WARNING,
+          "Cannot record where the external buckets of database '%s' are: their files will be left there when it is replaced or deleted while closed",
+          e, database.getName());
+    }
+  }
+
+  /** A bucket detached from its type keeps its external one, and no type is left to tell that an open did not find it. */
+  private boolean mayHoldBucketsWithNoType(final Set<File> directories) {
+    final Set<String> notFound = new HashSet<>();
+    for (final Bucket loaded : getBuckets())
+      if (getTypeByBucketId(loaded.getFileId()) == null
+          && !(loaded instanceof LocalBucket bucket && bucket.getPurpose() == LocalBucket.Purpose.EXTERNAL_PROPERTY)) {
+        final String externalName = InternalBucketNaming.externalPropertyBucketName(loaded.getName());
+        if (!existsBucket(externalName))
+          notFound.add(externalName);
+      }
+    return ExternalBucketFiles.mayHold(directories, notFound);
+  }
+
+  /** The setting can name the directory of another database with the same name by now, with files this one loads as its own. */
+  private Set<File> findContestedExternalBucketDirectories(final File databaseDirectory) {
+    final Set<File> recorded = ExternalBucketFiles.recordedDirectories(databaseDirectory);
+    if (recorded == null && !new File(databaseDirectory, ExternalBucketFiles.RECORD_FILE_NAME).exists())
+      // CREATED NOW, OR LAST OPENED BY A VERSION THAT KEPT NO RECORD: THE FILES IT IS OPENED WITH ARE ITS OWN
+      return Set.of();
+    // EVERY BUCKET, AS WHEN THE RECORD IS WRITTEN
+    final Map<File, List<File>> found = new HashMap<>();
+    for (final Bucket loaded : getBuckets())
+      if (loaded instanceof LocalBucket bucket && !ExternalBucketFiles.isInDirectory(bucket.getOSFile(), databasePath))
+        found.computeIfAbsent(bucket.getOSFile().getAbsoluteFile().getParentFile(), k -> new ArrayList<>()).add(bucket.getOSFile());
+    final Set<File> contested = new TreeSet<>();
+    for (final Map.Entry<File, List<File>> entry : found.entrySet())
+      // WITH A RECORD THAT CANNOT BE READ NOTHING SAYS WHERE THEY WERE
+      if (recorded == null || ExternalBucketFiles.isContested(entry.getKey(), entry.getValue(), recorded))
+        contested.add(entry.getKey());
+    if (!contested.isEmpty())
+      LogManager.instance().log(this, Level.SEVERE,
+          "Database '%s' kept its external buckets in %s, and now loads the ones in %s, which can be those of another database with the same "
+              + "name: check '%s'. They will not be deleted with this database. If they are its own, moved or copied there, delete '%s' in its "
+              + "directory while it is closed", null, database.getName(),
+          recorded != null ? recorded : "a place that cannot be read any more", contested,
+          GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.getKey(), ExternalBucketFiles.RECORD_FILE_NAME);
+    return contested;
+  }
+
+  /**
+   * Keeps the ids of the external buckets the load did not find from being handed out (issue #16270). Before the properties are
+   * restored, which can create the buckets of a type that has none.
+   */
+  private void reserveIdsOfMissingExternalBuckets(final JSONObject root) {
+    for (final LocalDocumentType type : typeMap().values())
+      if (!type.getMissingExternalBuckets().isEmpty()) {
+        final FileManager fileManager = database.getFileManager();
+        fileManager.reserveFileIdsBelow(
+            root.has(NEXT_FILE_ID) ? root.getInt(NEXT_FILE_ID) : fileManager.getNextFileId() + IDS_RESERVED_FOR_MISSING_FILES);
+        return;
+      }
+  }
 
   /** Records that the component file {@code fileId} was named {@code fileName} before a rename, see {@link #formerFileNames}. */
   public void addFormerFileName(final int fileId, final String fileName) {
