@@ -200,15 +200,20 @@ public final class SecurityBackupDocument {
     return count;
   }
 
-  /** How many groups {@code imported} defines, over all its databases. */
-  public static int countGroups(final JSONObject imported) {
-    final JSONObject databases = imported.getJSONObject("databases");
+  /**
+   * How many groups {@code document} defines, over all its databases. It never throws, whatever the shape of the document: an
+   * export counts what the server stores, where an entry that is not a JSON object is possible. Such an entry is not counted.
+   */
+  public static int countGroups(final JSONObject document) {
+    if (!(value(document, "databases") instanceof final JSONObject databases))
+      return 0;
+
     int count = 0;
-    for (final String database : databases.keySet()) {
-      final JSONObject groups = databases.getJSONObject(database).getJSONObject("groups", null);
-      if (groups != null)
-        count += groups.length();
-    }
+    for (final String database : databases.keySet())
+      if (value(databases, database) instanceof final JSONObject entry && value(entry, "groups") instanceof final JSONObject groups)
+        for (final String name : groups.keySet())
+          if (value(groups, name) instanceof JSONObject)
+            ++count;
     return count;
   }
 

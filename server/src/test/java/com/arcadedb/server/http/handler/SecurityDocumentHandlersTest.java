@@ -19,11 +19,14 @@
 package com.arcadedb.server.http.handler;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.log.Logger;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
 import com.arcadedb.server.LeaderForwardContext;
 import com.arcadedb.server.http.handler.ReplicaForwardedPrincipalHttpTest.ReplicaStub;
+import com.arcadedb.server.security.SecurityBackupDocument;
 import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
 import com.sun.net.httpserver.HttpServer;
@@ -45,6 +48,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
+import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -170,6 +174,62 @@ class SecurityDocumentHandlersTest extends BaseGraphServerTest {
     assertThat(answer.body()).isEqualTo(leaderAnswer);
     assertThat(answer.headers().allValues("Cache-Control")).containsExactly("no-store");
     assertThat(relayed).containsExactly("POST " + IMPORT + "?mode=replace&includeRoot=true {\"version\":7}");
+  }
+
+  // --------------------------------------------------------------------------------------------------------------------- EXPORT
+
+  /** The loader of the groups file accepts these entries: the warning names them, and what counts the groups must not fail on them. */
+  @Test
+  void anExportWithGroupEntriesThatAreNotObjectsSucceedsAndNamesThem() throws Exception {
+    getServer(0).setHA(null);
+    final String original = getServer(0).getSecurity().getGroupsJsonPayload();
+    final JSONObject stored = new JSONObject(original);
+    final int groups = SecurityBackupDocument.countGroups(stored);
+    stored.getJSONObject("databases").put("anArray", new JSONArray()).put("aText", "x")
+        .put("groupsArray", new JSONObject().put("groups", new JSONArray().put("y")))
+        .put("oneOfTwo", new JSONObject().put("groups", new JSONObject().put("good", new JSONObject()).put("bad", new JSONArray())));
+    final List<String> lines = Collections.synchronizedList(new ArrayList<>());
+    final Logger previous = LogManager.instance().getLogger();
+    try {
+      getServer(0).getSecurity().applyReplicatedGroups(stored.toString());
+      LogManager.instance().setLogger(new SecurityLines(lines));
+
+      final ExecutionResponse answer = exporter().execute(exchange("https", remote()), root(), null);
+
+      assertThat(answer.getCode()).isEqualTo(200);
+      assertThat(new JSONObject(answer.getResponse()).getJSONObject("groups").getJSONObject("databases").toMap())
+          .isEqualTo(stored.getJSONObject("databases").toMap());
+    } finally {
+      LogManager.instance().setLogger(previous);
+      getServer(0).getSecurity().applyReplicatedGroups(original);
+    }
+
+    assertThat(lines).hasSize(2);
+    assertThat(lines.getFirst()).startsWith("WARNING The exported security document holds entries that an import refuses")
+        .contains("'anArray'", "'aText'", "'groupsArray'", "'oneOfTwo' group 'bad'");
+    assertThat(lines.getLast()).startsWith("INFO Security export completed").contains("groups " + (groups + 1) + ",");
+  }
+
+  /** The audit lines and the warning of the export, each after its level. */
+  private record SecurityLines(List<String> lines) implements Logger {
+    @Override
+    public void log(final Object requester, final Level level, final String message, final Throwable e, final String context,
+        final Object a1, final Object a2, final Object a3, final Object a4, final Object a5, final Object a6, final Object a7,
+        final Object a8, final Object a9, final Object a10, final Object a11, final Object a12, final Object a13, final Object a14,
+        final Object a15, final Object a16, final Object a17) {
+      log(requester, level, message, e, context, new Object[] { a1, a2, a3, a4, a5, a6, a7, a8 });
+    }
+
+    @Override
+    public void log(final Object requester, final Level level, final String message, final Throwable e, final String context,
+        final Object... args) {
+      if (message.startsWith("Security %s ") || message.startsWith("The exported security document"))
+        lines.add(level + " " + message.formatted(args));
+    }
+
+    @Override
+    public void flush() {
+    }
   }
 
   private HttpResponse<String> send(final String method, final String path, final String body) throws Exception {

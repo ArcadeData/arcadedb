@@ -25,6 +25,7 @@ import com.arcadedb.log.Logger;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.security.SecurityDatabaseUser.DATABASE_ACCESS;
 import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.HAServerPlugin;
@@ -422,6 +423,44 @@ class SecurityExportImportTest {
   }
 
   @Test
+  void anIncompleteImportIsLoggedOnceWithItsCauseAndTheFailedRefreshes() {
+    aliceConnectedToAnOpenDatabase();
+    final JSONObject document = security.exportSecurity();
+    ha.failing.put("users", new IllegalStateException("consensus lost"));
+    server.setHA(ha);
+    server.databaseFailure = new IllegalArgumentException("database not available");
+
+    final List<String> warnings = incompleteWarningsOf(document);
+
+    assertThat(warnings).hasSize(1);
+    assertThat(warnings.getFirst()).contains("applied [groups]", "unconfirmed [users]", "not applied [API tokens]")
+        .contains("IllegalStateException: consensus lost").contains("IllegalArgumentException: database not available")
+        .doesNotContain(security.getUser("alice").getPassword());
+  }
+
+  /** Such an exception quotes the value it could not read, which in a security document can be a hash. */
+  @Test
+  void theLogOfAnIncompleteImportDoesNotRepeatAnUnreadableValue() {
+    final JSONObject document = documentWithAliceEditorsAndToken();
+    final String hash = security.getUser("alice").getPassword();
+    joinCluster();
+    for (final RuntimeException quoting : List.of(new JSONException("JSONObject[name] is not a number (" + hash + ")"),
+        new NumberFormatException("For input string: " + hash))) {
+      ha.failing.put("groups", quoting);
+
+      final List<String> warnings = incompleteWarningsOf(document);
+
+      assertThat(warnings).hasSize(1);
+      assertThat(warnings.getFirst()).contains(quoting.getClass().getSimpleName()).doesNotContain(hash);
+    }
+  }
+
+  private List<String> incompleteWarningsOf(final JSONObject document) {
+    return warningsOf(() -> assertThatThrownBy(() -> controlPlane.importSecurity(document, "merge", false))
+        .isInstanceOf(SecurityImportIncompleteException.class)).stream().filter(line -> line.contains("is incomplete")).toList();
+  }
+
+  @Test
   void aCompletedImportIsReportedAlsoWhenADatabaseCannotBeRefreshed() {
     aliceConnectedToAnOpenDatabase();
     final JSONObject document = security.exportSecurity();
@@ -763,7 +802,7 @@ class SecurityExportImportTest {
           final Object a1, final Object a2, final Object a3, final Object a4, final Object a5, final Object a6, final Object a7,
           final Object a8, final Object a9, final Object a10, final Object a11, final Object a12, final Object a13,
           final Object a14, final Object a15, final Object a16, final Object a17) {
-        log(requester, level, message, e, context, new Object[] { a1, a2, a3, a4 });
+        log(requester, level, message, e, context, new Object[] { a1, a2, a3, a4, a5, a6, a7, a8 });
       }
 
       @Override

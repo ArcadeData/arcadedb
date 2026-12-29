@@ -519,6 +519,16 @@ class SecurityBackupDocumentTest {
       assertProblem(withUsers(user("bob", HASH.replace(ALGORITHM, standard))), "'bob'", "'" + standard + "'", ALGORITHM);
   }
 
+  /** The export counts what is stored, which nothing has validated. */
+  @Test
+  void countsOnlyTheGroupsThatAreObjects() {
+    assertThat(SecurityBackupDocument.countGroups(new JSONObject("""
+        {"databases":{"a":[],"b":"x","c":null,"d":1e5000,"e":{},"f":{"groups":[1,2]},"g":{"groups":null},"h":{"groups":1e5000},
+        "i":{"groups":{"one":{},"two":[],"three":null,"four":1e5000,"five":{}}}}}"""))).isEqualTo(2);
+    assertThat(SecurityBackupDocument.countGroups(new JSONObject())).isZero();
+    assertThat(SecurityBackupDocument.countGroups(new JSONObject("{\"databases\":[]}"))).isZero();
+  }
+
   @Test
   void groupsReturnsADatabaseEntryWithoutGroupsWithAnEmptyOne() {
     final JSONObject imported = groupsOf(2, new JSONObject().put("db1", new JSONObject()));

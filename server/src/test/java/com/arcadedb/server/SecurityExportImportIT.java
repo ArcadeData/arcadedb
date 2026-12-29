@@ -56,8 +56,9 @@ class SecurityExportImportIT extends BaseGraphServerTest {
   private static final String PASSWORD = "alice-password";
   private static final String ALICE    = basic("alice", PASSWORD);
 
-  private final HttpClient   client = HttpClient.newHttpClient();
-  private final List<String> audit  = Collections.synchronizedList(new ArrayList<>());
+  private final HttpClient   client     = HttpClient.newHttpClient();
+  private final List<String> audit      = Collections.synchronizedList(new ArrayList<>());
+  private final List<String> incomplete = Collections.synchronizedList(new ArrayList<>());
   private       Logger       previousLogger;
   private       JSONObject   original;
 
@@ -237,6 +238,9 @@ class SecurityExportImportIT extends BaseGraphServerTest {
       assertThat(body.getJSONArray("notApplied").toList()).isEqualTo(List.of("users", "API tokens"));
       assertThat(audit).hasSize(1);
       assertThat(audit.getFirst()).contains("import incomplete");
+      assertThat(incomplete).as("the reason is logged, once").hasSize(1);
+      assertThat(incomplete.getFirst()).contains("applied [groups]").contains("not applied [users, API tokens]")
+          .contains("Exception: ").doesNotContain(security().getUser("alice").getPassword());
     } finally {
       FileUtils.deleteRecursively(usersFile);
     }
@@ -324,6 +328,8 @@ class SecurityExportImportIT extends BaseGraphServerTest {
         final Object... args) {
       if (level == Level.INFO && message.startsWith("Security %s "))
         audit.add(message.formatted(args));
+      else if (level == Level.WARNING && message.contains("is incomplete"))
+        incomplete.add(message.formatted(args));
     }
 
     @Override

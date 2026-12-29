@@ -2014,10 +2014,29 @@ public class ServerControlPlane {
       // The groups may be in force all the same, and what the caller needs to know is what is missing
       if (!e.notApplied().contains("groups"))
         refreshPermissionsAfterImport().forEach(e::addSuppressed);
+      logIncompleteImport(e);
       throw e;
     }
     refreshPermissionsAfterImport();
     return result;
+  }
+
+  /** Here and not in a protocol handler: this runs on the node that did the import, once, whoever asked for it. */
+  private void logIncompleteImport(final SecurityImportIncompleteException failure) {
+    final StringBuilder refreshes = new StringBuilder();
+    for (final Throwable refresh : failure.getSuppressed())
+      refreshes.append(refreshes.isEmpty() ? ". Permissions of open databases not refreshed: " : "; ").append(describe(refresh));
+
+    LogManager.instance().log(this, Level.WARNING,
+        "The import of the security document is incomplete: applied %s, unconfirmed %s, not applied %s. Cause: %s%s",
+        failure.applied(), failure.unconfirmed(), failure.notApplied(), describe(failure.getCause()), refreshes);
+  }
+
+  /** The class and the message, or only the class when the message quotes a value of the document, which can be a hash. */
+  private static String describe(final Throwable failure) {
+    final String type = failure.getClass().getSimpleName();
+    return failure instanceof JSONException || failure instanceof NumberFormatException || failure.getMessage() == null ? type :
+        type + ": " + failure.getMessage();
   }
 
   /**
