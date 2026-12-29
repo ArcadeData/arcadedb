@@ -311,7 +311,7 @@ final class PeerChannelRecovery {
           return;
 
         final RaftPeer target = selectChannelEscalationTarget(ha.getLivePeers(), ha.localPeerId, peerId, ha.clusterMonitor,
-            ha.handoffReachablePeers());
+            ha.handoffReachablePeers(), ha.peerCapabilities, ha.getAdvertisedCapabilities());
         if (target == null) {
           LogManager.instance().log(ha, Level.SEVERE,
               "Follower '%s' has a permanently dead replication channel and no healthy peer is eligible to take over "
@@ -516,7 +516,18 @@ final class PeerChannelRecovery {
    */
   static RaftPeer selectChannelEscalationTarget(final Collection<RaftPeer> livePeers, final RaftPeerId localPeerId,
       final String wedgedPeerId, final ClusterMonitor clusterMonitor, final Set<String> reachable) {
-    for (final RaftPeer candidate : StepDownTargets.selectStepDownTargets(livePeers, localPeerId, clusterMonitor, reachable))
+    return selectChannelEscalationTarget(livePeers, localPeerId, wedgedPeerId, clusterMonitor, reachable, null, null);
+  }
+
+  /**
+   * {@link #selectChannelEscalationTarget(Collection, RaftPeerId, String, ClusterMonitor, Set)} with rolling-upgrade
+   * capability preference (issue #15625).
+   */
+  static RaftPeer selectChannelEscalationTarget(final Collection<RaftPeer> livePeers, final RaftPeerId localPeerId,
+      final String wedgedPeerId, final ClusterMonitor clusterMonitor, final Set<String> reachable,
+      final PeerCapabilityRegistry peerCapabilities, final Set<String> localCapabilities) {
+    for (final RaftPeer candidate : StepDownTargets.selectStepDownTargets(livePeers, localPeerId, clusterMonitor, reachable,
+        peerCapabilities, localCapabilities))
       if (!candidate.getId().toString().equals(wedgedPeerId))
         return candidate;
     return null;

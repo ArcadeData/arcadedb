@@ -71,6 +71,29 @@ final class StepDownTargets {
    */
   static List<RaftPeer> selectStepDownTargets(final Collection<RaftPeer> livePeers, final RaftPeerId localPeerId,
       final ClusterMonitor clusterMonitor, final Set<String> reachable) {
+    return selectStepDownTargets(livePeers, localPeerId, clusterMonitor, reachable, null, null);
+  }
+
+  /**
+   * {@link #selectStepDownTargets(Collection, RaftPeerId, ClusterMonitor, Set)} that also prefers upgraded peers during
+   * a rolling upgrade (issue #15625), using only the negotiated capability sets (never version strings).
+   * <p>
+   * Eligibility screening (excluding self, priority-0 witnesses when real voters exist, lagging/stalled peers, and
+   * unreachable peers) runs unchanged first. Eligible targets are then ordered by:
+   * <ol>
+   *   <li>descending {@link #capabilityPreferenceRank}: peers advertising a strict superset of {@code localCapabilities}
+   *       (already upgraded while this leader still runs the older build) first, then peers advertising at least
+   *       {@code localCapabilities} (upgraded peers when this leader already runs the newer build), then peers missing
+   *       a capability or without a fresh advertisement;</li>
+   *   <li>descending Raft priority;</li>
+   *   <li>stable cluster iteration order.</li>
+   * </ol>
+   * When {@code peerCapabilities} or {@code localCapabilities} is {@code null}, every peer has the same capability rank
+   * and the ordering reduces to descending Raft priority and iteration order.
+   */
+  static List<RaftPeer> selectStepDownTargets(final Collection<RaftPeer> livePeers, final RaftPeerId localPeerId,
+      final ClusterMonitor clusterMonitor, final Set<String> reachable,
+      final PeerCapabilityRegistry peerCapabilities, final Set<String> localCapabilities) {
     final String localId = localPeerId.toString();
 
     // Highest priority among the other peers. When it is 0 the cluster runs with the default,
@@ -103,9 +126,38 @@ final class StepDownTargets {
       candidates.add(peer);
     }
 
-    // Strongest (highest priority) first; List.sort is stable so equal priorities keep iteration order.
-    candidates.sort((a, b) -> Integer.compare(b.getPriority(), a.getPriority()));
+    // Prefer upgraded peers (issue #15625), then strongest (highest priority); List.sort is stable so equal peers
+    // keep iteration order.
+    candidates.sort((a, b) -> {
+      final int capCmp = Integer.compare(
+          capabilityPreferenceRank(b.getId().toString(), peerCapabilities, localCapabilities),
+          capabilityPreferenceRank(a.getId().toString(), peerCapabilities, localCapabilities));
+      if (capCmp != 0)
+        return capCmp;
+      return Integer.compare(b.getPriority(), a.getPriority());
+    });
     return candidates;
+  }
+
+  /**
+   * Rolling-upgrade preference tier for {@code peerId} (issue #15625):
+   * <ul>
+   *   <li>{@code 2} when the peer's fresh advertisement is a strict superset of {@code localCapabilities};</li>
+   *   <li>{@code 1} when it is a superset of (or equal to) {@code localCapabilities};</li>
+   *   <li>{@code 0} when it is missing a capability, has no fresh advertisement, or capability ranking is disabled.</li>
+   * </ul>
+   */
+  static int capabilityPreferenceRank(final String peerId, final PeerCapabilityRegistry peerCapabilities,
+      final Set<String> localCapabilities) {
+    if (peerCapabilities == null || localCapabilities == null)
+      return 0;
+    final PeerCapabilityRegistry.Advertisement advertisement = peerCapabilities.freshAdvertisementOf(peerId);
+    if (advertisement == null)
+      return 0;
+    final Set<String> advertised = advertisement.capabilities();
+    if (advertised == null || !advertised.containsAll(localCapabilities))
+      return 0;
+    return advertised.size() > localCapabilities.size() ? 2 : 1;
   }
 
   /**

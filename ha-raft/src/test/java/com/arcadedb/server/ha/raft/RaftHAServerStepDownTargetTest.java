@@ -23,6 +23,8 @@ import org.apache.ratis.protocol.RaftPeerId;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -120,5 +122,95 @@ class RaftHAServerStepDownTargetTest {
     final List<RaftPeer> peers = List.of(peer("n0", 0));
     final List<RaftPeer> targets = StepDownTargets.selectStepDownTargets(peers, RaftPeerId.valueOf("n0"), null);
     assertThat(targets).isEmpty();
+  }
+
+  @Test
+  void prefersUpgradedPeerWithStrictSupersetWhenLeaderRunsOlderBuild() {
+    final Set<String> oldBuild = Set.of("cap-a");
+    final Set<String> newBuild = Set.of("cap-a", "cap-b");
+    final PeerCapabilityRegistry registry = new PeerCapabilityRegistry();
+    final long gen = registry.generation();
+    // n1 is still on oldBuild (appears first in cluster order); n2 is already upgraded to newBuild.
+    registry.record(gen, "n1", oldBuild, "1.0");
+    registry.record(gen, "n2", newBuild, "2.0");
+
+    final List<RaftPeer> peers = List.of(peer("n0", 0), peer("n1", 0), peer("n2", 0));
+    final List<RaftPeer> targets = StepDownTargets.selectStepDownTargets(peers, RaftPeerId.valueOf("n0"), null,
+        Set.of("n1", "n2"), registry, oldBuild);
+    assertThat(ids(targets)).containsExactly("n2", "n1");
+  }
+
+  @Test
+  void prefersUpgradedPeerWithEqualCapabilitiesWhenLeaderRunsNewerBuild() {
+    final Set<String> oldBuild = Set.of("cap-a");
+    final Set<String> newBuild = Set.of("cap-a", "cap-b");
+    final PeerCapabilityRegistry registry = new PeerCapabilityRegistry();
+    final long gen = registry.generation();
+    // Leader runs newBuild; n1 is still on oldBuild, n2 is also on newBuild.
+    registry.record(gen, "n1", oldBuild, "1.0");
+    registry.record(gen, "n2", newBuild, "2.0");
+
+    final List<RaftPeer> peers = List.of(peer("n0", 0), peer("n1", 0), peer("n2", 0));
+    final List<RaftPeer> targets = StepDownTargets.selectStepDownTargets(peers, RaftPeerId.valueOf("n0"), null,
+        Set.of("n1", "n2"), registry, newBuild);
+    assertThat(ids(targets)).containsExactly("n2", "n1");
+  }
+
+  @Test
+  void fallsBackToUnupgradedPeerWhenUpgradedPeerIsLaggingOrUnreachable() {
+    final Set<String> oldBuild = Set.of("cap-a");
+    final Set<String> newBuild = Set.of("cap-a", "cap-b");
+    final PeerCapabilityRegistry registry = new PeerCapabilityRegistry();
+    final long gen = registry.generation();
+    registry.record(gen, "n1", oldBuild, "1.0");
+    registry.record(gen, "n2", newBuild, "2.0");
+
+    final ClusterMonitor monitor = new ClusterMonitor(10L);
+    monitor.updateLeaderCommitIndex(1000L);
+    monitor.updateReplicaMatchIndex("n1", 1000L, 1L); // caught up, old build
+    monitor.updateReplicaMatchIndex("n2", 5L, 1L);    // lagging, upgraded build
+
+    final List<RaftPeer> peers = List.of(peer("n0", 0), peer("n1", 0), peer("n2", 0));
+    final List<RaftPeer> targets = StepDownTargets.selectStepDownTargets(peers, RaftPeerId.valueOf("n0"), monitor,
+        Set.of("n1", "n2"), registry, oldBuild);
+    assertThat(ids(targets)).containsExactly("n1");
+  }
+
+  @Test
+  void fallsBackWhenUpgradedPeerAdvertisementIsExpired() {
+    final Set<String> oldBuild = Set.of("cap-a");
+    final Set<String> newBuild = Set.of("cap-a", "cap-b");
+    final AtomicLong clock = new AtomicLong(1_000L);
+    final PeerCapabilityRegistry registry = new PeerCapabilityRegistry(5_000L);
+    registry.setClock(clock::get);
+    final long gen = registry.generation();
+    registry.record(gen, "n2", newBuild, "2.0");
+
+    // Advance past n2's TTL and refresh n1 only.
+    clock.addAndGet(10_000L);
+    registry.record(gen, "n1", oldBuild, "1.0");
+
+    final List<RaftPeer> peers = List.of(peer("n0", 0), peer("n1", 0), peer("n2", 0));
+    final List<RaftPeer> targets = StepDownTargets.selectStepDownTargets(peers, RaftPeerId.valueOf("n0"), null,
+        Set.of("n1", "n2"), registry, oldBuild);
+    assertThat(ids(targets)).containsExactly("n1", "n2");
+  }
+
+  @Test
+  void breaksTiesWithinSameCapabilityTierByPriorityAndIgnoresVersionStrings() {
+    final Set<String> oldBuild = Set.of("cap-a");
+    final Set<String> newBuild = Set.of("cap-a", "cap-b");
+    final PeerCapabilityRegistry registry = new PeerCapabilityRegistry();
+    final long gen = registry.generation();
+    // n1 advertises a higher version string ("99.0") but lacks cap-b; n2 and n3 have cap-b and differ in Raft priority.
+    registry.record(gen, "n1", oldBuild, "99.0");
+    registry.record(gen, "n2", newBuild, "1.0");
+    registry.record(gen, "n3", newBuild, "1.0");
+
+    final List<RaftPeer> peers = List.of(peer("n0", 1), peer("n1", 9), peer("n2", 2), peer("n3", 5));
+    final List<RaftPeer> targets = StepDownTargets.selectStepDownTargets(peers, RaftPeerId.valueOf("n0"), null,
+        Set.of("n1", "n2", "n3"), registry, oldBuild);
+    // Upgraded peers (n3 prio 5, n2 prio 2) precede non-upgraded n1 even though n1 has higher Raft priority & version string.
+    assertThat(ids(targets)).containsExactly("n3", "n2", "n1");
   }
 }
