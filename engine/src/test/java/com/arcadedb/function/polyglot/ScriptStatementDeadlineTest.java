@@ -316,6 +316,18 @@ class ScriptStatementDeadlineTest extends TestHelper {
     assertStillUsable();
   }
 
+  /** Such a trigger is handed the identity of the record only, and a clause that asks for the rows so far does not leave it half run. */
+  @Test
+  void aTriggerBeforeTheReadEndsWithTheStatementThatReads() {
+    write("INSERT INTO Item SET id = 1, ms = 1");
+    database.command("sql",
+        "CREATE TRIGGER beforeRead BEFORE READ ON TYPE Item EXECUTE JAVASCRIPT \"var ms = " + LONG_MS + "; " + BUSY + "\"");
+    final String select = "SELECT id FROM Item WHERE id = 1 TIMEOUT " + DEADLINE_MS;
+    assertEnded(() -> database.query("sql", select).stream().toList(), BY_CLAUSE);
+    assertEnded(() -> database.query("sql", select + " RETURN").stream().toList(), BY_CLAUSE);
+    assertStillUsable();
+  }
+
   /** The record is read, and the trigger is fired, by a worker of the scan. */
   @Test
   void aReadTriggerOfAParallelScanEndsWithTheStatement() {
