@@ -228,7 +228,18 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
 
    Two answers changed. A relationship only the `WHERE` of a `SEARCH` read was taken for an unused one, on both paths, and the search found nothing. And after a `CALL { ... RETURN * }` that hands out a relationship, the steps took its name in a later `MATCH` for a new relationship, and answered too many rows. Both paths now match the one on the row, as they do when the `RETURN` lists it.
 
-   Still on the steps: a run after a `FOREACH`, a procedure that may write or a body that writes (`MATCH_AFTER_WRITE`). `CALL_OR_FOREACH` is now only the reason a whole statement is planned by its runs.
+   Still on the steps after step 5a: a run after a `FOREACH`, a procedure that may write or a body that writes (`MATCH_AFTER_WRITE`). `CALL_OR_FOREACH` is now only the reason a whole statement is planned by its runs.
+
+   **Done in step 5b:** a run after a write is planned by the optimizer: after a `CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE` or `FOREACH`, a procedure that may write, or a subquery that writes, in a body too. `MATCH_AFTER_WRITE` is gone. What it needed:
+   - one barrier for the whole run. Where a write can change what any clause of the run reads, every row is written before the run starts. The step builder asked clause by clause, which would have put a barrier inside the run;
+   - the run reads its first input row before any operator opens a scan. A join may open its other side first, which was before the write;
+   - the nodes, relationships and paths a `CREATE` or a `MERGE` binds count as names of the input row;
+   - no Graph Analytical View in a run after a write: a view holds the graph from before the statement. For the same reason the labels of their ends do not prove two hops apart there: the statement may create the first node with both labels;
+   - a write of a subtype counts as a write of what the run reads by the name of the supertype. The analyzer compared names only. The steps hid most of that gap, as they look up again for each row, and a hash join does not. A `MERGE` that looks up a supertype still has the gap, on both paths.
+
+   Two answers changed. With a node that gets its second label in the statement, as in `CREATE (:A:N)-[:S]->(:M) WITH 1 AS o MATCH (x:A)-[:S]->(y)<-[:S]-(z:N)`, the steps used one relationship for both hops the first time the statement ran. The optimizer does not. And where the row holds a node the statement deleted, and the pattern of the later `MATCH` finds nothing from it, the steps could fail with a `DeletedEntityException` as they read a property of the node first. The optimizer answers no row.
+
+   Still on the steps: a run after a `CALL { } IN TRANSACTIONS` that writes (`MATCH_AFTER_COMMITTED_BATCHES`), as each batch commits before the run reads for its rows. A `MATCH` before a body that writes (`WRITES_IN_A_BODY`) and a statement with several `MERGE` are step 5c.
 8. Inline node `WHERE` and dynamic labels (line 315).
 9. Quantified path patterns (line 303). Deletes `QuantifiedPathStep`.
 10. `shortestPath`/`allShortestPaths` (line 279). Deletes `ShortestPathStep`.

@@ -244,12 +244,12 @@ public class CypherOptimizer {
    * CypherStatement, Map)} plans the statement.
    * <p>
    * In a statement that writes too (#15799) a hop of the segment may be served by an analytical view (#15961). The view holds the graph
-   * from before the statement, which is the graph the segment reads: no write comes before it, a write after it whose changes it could
+   * from before the statement, which is the graph a segment with no write before it reads: a write after it whose changes it could
    * meet waits for its rows, and a node bound through a view reads what the statement wrote (#15816). The view is looked up when the
    * plan is made, so the caller says when the plan runs where the records already differ.
    *
    * @param readsViews false for a branch of a UNION another branch of which writes: a branch before it has written by the time it runs,
-   *                   and one after it may delete a node its rows hold
+   *                   and one after it may delete a node its rows hold. False for a segment after a write too (#15593)
    */
   public static CypherOptimizer forSegment(final DatabaseInternal database, final CypherStatement statement,
       final MatchSegment segment, final Map<String, Object> parameters, final boolean readsViews) {
@@ -1489,7 +1489,8 @@ public class CypherOptimizer {
    * Returns the relationships that must store their edge in the row so subsequent
    * same-clause hops can enforce Cypher relationship uniqueness. A hop is included
    * when another hop in the same MATCH clause shares an edge type or either is untyped, unless the labels of their ends
-   * tell the two apart.
+   * tell the two apart. They prove nothing where the statement writes before the plan runs (as for a view, see
+   * {@link #forSegment}): it may create the first node that has both labels.
    */
   private Set<LogicalRelationship> computeNeedsEdgeTracking(final LogicalPlan logicalPlan) {
     final List<LogicalRelationship> orderedRels = logicalPlan.getRelationships();
@@ -1505,7 +1506,7 @@ public class CypherOptimizer {
       for (int left = 0; left < clauseRels.size(); left++)
         for (int right = left + 1; right < clauseRels.size(); right++)
           if (relationshipTypesMayOverlap(clauseRels.get(left), clauseRels.get(right))
-              && !endsAreDisjoint(logicalPlan, clauseRels.get(left), clauseRels.get(right))) {
+              && !(readsViews && endsAreDisjoint(logicalPlan, clauseRels.get(left), clauseRels.get(right)))) {
             needs.add(clauseRels.get(left));
             needs.add(clauseRels.get(right));
           }

@@ -957,7 +957,7 @@ public final class CypherEagernessAnalyzer {
       return false;
     final PathPattern pathPattern = mergeClause.getPathPattern();
     return readsCreated(pathPattern, boundVariables,
-        pathPattern.isSingleNode() && !mergeClause.hasOnCreateSet() && !mergeClause.hasOnMatchSet());
+        pathPattern.isSingleNode() && !mergeClause.hasOnCreateSet() && !mergeClause.hasOnMatchSet(), false);
   }
 
   /**
@@ -968,7 +968,8 @@ public final class CypherEagernessAnalyzer {
    * a scan that is the same for every row keeps that first answer for all of them: {@code UNWIND range(1, 250) AS i MERGE (a:P {id:
    * i}) WITH a MATCH (b:P) RETURN count(*)} answered 50000 rows where Neo4j answers 62500. The creations weighed are those of a
    * MERGE ({@link #observeMergeCreation}), of a CREATE ({@link #observeCreation}) and of a subquery body
-   * ({@link #observeSubqueryCreation}); a pattern element is weighed exactly as for a later MERGE, with no upsert exemption.
+   * ({@link #observeSubqueryCreation}); a pattern element is weighed as for a later MERGE, with no upsert exemption, and reads what
+   * is created in a subtype of what it names too.
    *
    * @param boundVariables the names already bound when this clause runs
    */
@@ -992,7 +993,7 @@ public final class CypherEagernessAnalyzer {
     if (matchClause.hasWhereClause() && matchClause.getWhereClause().getConditionExpression() != null)
       CypherExpressionWalker.walk(matchClause.getWhereClause().getConditionExpression(), collector);
     for (final PathPattern pathPattern : patterns)
-      if (readsCreated(pathPattern, boundVariables, false))
+      if (readsCreated(pathPattern, boundVariables, false, true))
         return true;
     return false;
   }
@@ -1144,9 +1145,11 @@ public final class CypherEagernessAnalyzer {
   /**
    * True when a pattern a clause looks up per row reads what the footprint of the creations since the last barrier holds.
    *
-   * @param upsert whether the pattern is the single node of a MERGE with no action, the one shape the same-key exemption applies to
+   * @param upsert   whether the pattern is the single node of a MERGE with no action, the one shape the same-key exemption applies to
+   * @param subtypes whether what is created in a subtype of a label or a type the pattern names counts as read
    */
-  private boolean readsCreated(final PathPattern pathPattern, final Set<String> boundVariables, final boolean upsert) {
+  private boolean readsCreated(final PathPattern pathPattern, final Set<String> boundVariables, final boolean upsert,
+      final boolean subtypes) {
     boolean startsPattern = true;
     for (final NodePattern node : pathPattern.getNodes()) {
       final boolean starts = startsPattern;
@@ -1165,7 +1168,7 @@ public final class CypherEagernessAnalyzer {
       for (final MergedNode merged : mergedNodes) {
         if (merged.labels() == null)
           return true;
-        if (Collections.disjoint(merged.labels(), labels))
+        if (Collections.disjoint(merged.labels(), labels) && !(subtypes && isSubtypeOfAny(merged.labels(), labels)))
           continue;
         if (upsertKeys != null && upsertKeys.equals(merged.upsertKeys()) && labels.equals(merged.labels()))
           continue;
@@ -1185,6 +1188,22 @@ public final class CypherEagernessAnalyzer {
       for (final String type : relationship.getTypes())
         if (mergedRelationshipTypes.contains(type))
           return true;
+      if (subtypes && isSubtypeOfAny(mergedRelationshipTypes, relationship.getTypes()))
+        return true;
+    }
+    return false;
+  }
+
+  /** Whether one of the {@code created} labels or types extends one of those {@code read}. A name with no type yet extends none. */
+  private boolean isSubtypeOfAny(final Set<String> created, final Collection<String> read) {
+    if (schema == null)
+      return false;
+    for (final String name : created) {
+      final DocumentType type = schema.getTypeOrNull(name);
+      if (type != null)
+        for (final String superName : read)
+          if (type.instanceOf(superName))
+            return true;
     }
     return false;
   }

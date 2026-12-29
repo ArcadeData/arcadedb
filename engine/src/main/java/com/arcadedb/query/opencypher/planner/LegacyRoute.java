@@ -73,10 +73,10 @@ public enum LegacyRoute {
   /** More than one MERGE, or a MERGE together with a DELETE. */
   SEVERAL_MERGES_OR_MERGE_WITH_DELETE,
   /**
-   * A run of MATCH clauses after a CREATE, MERGE, SET, REMOVE or DELETE (#15799), a FOREACH, or a CALL that may write (#15593): the
-   * steps read for each of its input rows what the write left for that row.
+   * A run of MATCH clauses after a CALL { } IN TRANSACTIONS that writes (#15593): each batch commits before the run reads for its
+   * rows, and the steps read for each of them what its batch left.
    */
-  MATCH_AFTER_WRITE,
+  MATCH_AFTER_COMMITTED_BATCHES,
   /**
    * A run of MATCH clauses after a CALL whose columns only the run knows (#15593): a {@code YIELD *}, or no YIELD, of a function or
    * of a procedure the engine does not know. A name of the pattern may be one of them.

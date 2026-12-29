@@ -346,6 +346,8 @@ public class OptimizedOptionalStep extends AbstractExecutionStep {
       part.waiting = false;
       planEnded = false;
       InputRows.feed(ctx, segment, part);
+      // The clauses before write as their rows are read, and a join may open its other side first (#15593)
+      part.hasNext();
       startPlan();
     }
 

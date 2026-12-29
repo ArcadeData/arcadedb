@@ -114,7 +114,7 @@ class CypherPlanningObserverTest extends TestHelper {
   @Test
   void hearsTheRouteOfEachRunOfAStatementThatWrites() {
     write("UNWIND [0, 1] AS x MATCH (c:A {id: x}) SET c.w = x WITH c MATCH (c)-[:R]->(d) RETURN d");
-    assertThat(events).containsExactly("segment 1:null:null", "segment 4:MATCH_AFTER_WRITE:null", "routed:null:null:true");
+    assertThat(events).containsExactly("segment 1:null:null", "segment 4:null:null", "routed:null:null:true");
 
     events.clear();
     write("MATCH (a:A) WITH a SET a.w = 1");

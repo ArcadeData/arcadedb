@@ -308,6 +308,9 @@ class CypherMatchAroundCallTest extends TestHelper {
   void anOptionalProcedureWithoutARow(final String query) {
     final Outcome outcome = compare(query);
     assertThat(outcome.verdict()).as("%s: %s", query, outcome.detail()).isIn(Verdict.AGREE, Verdict.NOT_OPTIMIZED);
+    try (final ResultSet rows = database.query("opencypher", query)) {
+      assertThat(rows.stream()).as(query).isEmpty();
+    }
   }
 
   /** A procedure may answer {@code null} for its outputs instead of an empty list: it has none, and leaves nothing on the row. */

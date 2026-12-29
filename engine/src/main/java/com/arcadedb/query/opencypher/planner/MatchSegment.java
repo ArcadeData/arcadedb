@@ -21,11 +21,13 @@ package com.arcadedb.query.opencypher.planner;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.CallClause;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
+import com.arcadedb.query.opencypher.ast.CreateClause;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.LoadCSVClause;
 import com.arcadedb.query.opencypher.ast.MatchClause;
+import com.arcadedb.query.opencypher.ast.MergeClause;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.OrderByClause;
 import com.arcadedb.query.opencypher.ast.PathPattern;
@@ -59,9 +61,8 @@ import java.util.Set;
  * @param lastClause  the position of its last MATCH clause there
  * @param matches     its MATCH clauses, in order
  * @param boundNodes  the node variables of its patterns the input row binds
- * @param boundNames  every name the input row holds, for an OPTIONAL MATCH the number of the row too. Exact after clauses that only
- *                    read, when {@code knowsItsInput}:
- *                    {@link CypherExecutionPlanner#segmentRoute} keeps a segment after any other clause on the steps
+ * @param boundNames  every name the input row holds, for an OPTIONAL MATCH the number of the row too. Exact when
+ *                    {@code knowsItsInput}: {@link CypherExecutionPlanner#segmentRoute} keeps any other segment on the steps
  * @param readLater   the names the row holds after the segment that a later clause may read. When a later clause reads what
  *                    cannot be listed (a {@code RETURN *}, a {@code WITH DISTINCT *}, a write), every name
  *                    the row holds counts as read
@@ -370,6 +371,8 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
   private static Set<String> scopeAfter(final ClauseEntry clause, final Set<String> scope) {
     switch (clause.getType()) {
     case UNWIND -> scope.add(clause.<UnwindClause>getTypedClause().getVariable());
+    case CREATE -> addVariablesOf(clause.<CreateClause>getTypedClause().getPathPatterns(), scope);
+    case MERGE -> addVariablesOf(List.of(clause.<MergeClause>getTypedClause().getPathPattern()), scope);
     case LOAD_CSV -> scope.add(clause.<LoadCSVClause>getTypedClause().getVariable());
     case WITH -> {
       final WithClause with = clause.getTypedClause();
@@ -530,16 +533,22 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
     final Set<String> variables = new LinkedHashSet<>();
     for (final MatchClause match : matches)
       if (match.hasPathPatterns())
-        for (final PathPattern path : match.getPathPatterns()) {
-          if (path.hasPathVariable())
-            variables.add(path.getPathVariable());
-          for (final NodePattern node : path.getNodes())
-            if (node.getVariable() != null)
-              variables.add(node.getVariable());
-          for (final RelationshipPattern relationship : path.getRelationships())
-            if (relationship.getVariable() != null)
-              variables.add(relationship.getVariable());
-        }
+        addVariablesOf(match.getPathPatterns(), variables);
     return variables;
+  }
+
+  private static void addVariablesOf(final List<PathPattern> paths, final Set<String> variables) {
+    if (paths == null)
+      return;
+    for (final PathPattern path : paths) {
+      if (path.hasPathVariable())
+        variables.add(path.getPathVariable());
+      for (final NodePattern node : path.getNodes())
+        if (node.getVariable() != null)
+          variables.add(node.getVariable());
+      for (final RelationshipPattern relationship : path.getRelationships())
+        if (relationship.getVariable() != null)
+          variables.add(relationship.getVariable());
+    }
   }
 }
