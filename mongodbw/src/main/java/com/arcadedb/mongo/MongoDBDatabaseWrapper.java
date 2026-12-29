@@ -32,6 +32,7 @@ import com.arcadedb.exception.ValidationException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.query.ProfiledLimitScope;
+import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.parser.Identifier;
@@ -1452,8 +1453,12 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       if (id == 0L)
         continue;
       cursor.register(id, owner, collectionName, noTimeout, now);
-      if (findCursors.putIfAbsent(id, cursor) == null)
+      if (findCursors.putIfAbsent(id, cursor) == null) {
+        final RunningQuery statement = RunningQuery.current();
+        if (statement != null)
+          cursor.suspend(statement, () -> findCursors.remove(id, cursor));
         return id;
+      }
     }
   }
 
@@ -1519,8 +1524,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     final List<Document> documents;
     final boolean exhausted;
     synchronized (cursor) {
-      if (cursor.isClosed() || findCursors.get(id) != cursor)
-        // killed (or reaped) between the lookup and here
+      if (cursor.isClosed() || findCursors.get(id) != cursor || !cursor.resume())
+        // killed (or reaped, or closed to make room for other queries) between the lookup and here
         return null;
       // in use is not idle: a batch slow to read must not leave a cursor the reaper closes under it
       cursor.touch(System.nanoTime());
@@ -1533,6 +1538,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         throw e;
       }
       cursor.touch(System.nanoTime());
+      cursor.suspend();
     }
     if (exhausted)
       findCursors.remove(id, cursor);

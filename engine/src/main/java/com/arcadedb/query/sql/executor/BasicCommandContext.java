@@ -577,7 +577,7 @@ public class BasicCommandContext implements CommandContext {
     }
     synchronized (this) {
       if (queryHeapTracker == null)
-        queryHeapTracker = new QueryHeapTracker();
+        queryHeapTracker = new QueryHeapTracker(getRunningQuery());
       return queryHeapTracker;
     }
   }
