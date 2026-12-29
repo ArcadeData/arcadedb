@@ -1,0 +1,201 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.opencypher;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * A MATCH is read to its end before a {@code CALL { }} after it deletes a node the MATCH may still have to read (#16290). Streamed, the
+ * node a body deleted for one row was gone when the MATCH came to it: an index range of 250 nodes answered 150 rows, and a type of
+ * 20,000 nodes lost 204. A body that deletes the node of its own row, or a node of another type, keeps the rows streaming.
+ */
+class CypherDeleteInBodyDuringReadTest extends TestHelper {
+  private static final int NODES = 250;
+
+  @Override
+  protected void beginTest() {
+    for (final String type : new String[] { "A", "B", "Other" }) {
+      database.command("sql", "CREATE VERTEX TYPE " + type);
+      database.command("sql", "CREATE PROPERTY " + type + ".id INTEGER");
+      database.command("sql", "CREATE INDEX ON " + type + " (id) NOTUNIQUE");
+    }
+    database.command("sql", "CREATE VERTEX TYPE SubA EXTENDS A");
+    database.command("sql", "CREATE EDGE TYPE R");
+    database.command("sql", "CREATE EDGE TYPE NEXT");
+    database.command("sql", "CREATE PROPERTY A.x INTEGER");
+    database.command("sql", "CREATE INDEX ON A (x) NOTUNIQUE");
+    createNodes(NODES);
+  }
+
+  /** The row {@code i} of 250 deletes the node {@code i + 150}: 250 rows are answered, and 150 nodes are left. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "CALL (a) { MATCH (o:A {id: a.id + 150}) DETACH DELETE o }",
+      "CALL (a) { MATCH (o:A {id: a.id + 150}) OPTIONAL MATCH (o)-[r]-() WITH o, collect(r) AS l FOREACH (q IN l | DELETE q) DELETE o }",
+      "CALL { WITH a MATCH (o:A {id: a.id + 150}) DETACH DELETE o }",
+      "CALL (a) { MATCH (o:A) WHERE o.id = a.id + 150 WITH o AS z DETACH DELETE z }",
+      "CALL (a) { MATCH (o {id: a.id + 150}) DETACH DELETE o }",
+      "CALL (a) { MATCH (o:A|B {id: a.id + 150}) DETACH DELETE o }",
+      "CALL (a) { MATCH (o:A {id: a.id + 150}) WITH collect(o) AS l FOREACH (z IN l | DETACH DELETE z) }",
+      "CALL (a) { MATCH (o:A {id: a.id + 150}) WITH collect(o) AS l UNWIND l AS z DETACH DELETE z }",
+      "CALL (a) { MATCH (o:A {id: a.id + 150}) WITH collect(o) AS l DETACH DELETE l[0] }",
+      "CALL (a) { FOREACH (z IN COLLECT { MATCH (o:A {id: a.id + 150}) RETURN o } | DETACH DELETE z) }",
+      "CALL (a) { FOREACH (z IN [(a)-[:NEXT]->(o:A) | o] | DETACH DELETE z) }",
+      "CALL (a) { MATCH (a)-[r:NEXT]->(:A) DETACH DELETE endNode(r) }",
+      "CALL (a) { MATCH (o:$('A') {id: a.id + 150}) DETACH DELETE o }",
+      // the name was another node's before
+      "CALL (a) { OPTIONAL MATCH (o:B) WITH a, count(o) AS k MATCH (q:A {id: a.id + 150}) WITH collect(q) AS l UNWIND l AS o DETACH DELETE o }",
+      "CALL (a) { MATCH (o:A {id: a.id + 150}) FOREACH (z IN [1] | DETACH DELETE o) }",
+      "CALL (a) { MATCH (o:A {id: a.id + 150}) CALL (o) { DETACH DELETE o } }",
+      "CALL (a) { MATCH (o:Other) DETACH DELETE o UNION MATCH (o:A {id: a.id + 150}) DETACH DELETE o }",
+      "WITH a CALL (a) { MATCH (o:A {id: a.id + 150}) DETACH DELETE o }" })
+  void everyRowIsReadBeforeABodyDeletes(final String body) {
+    final String query = "MATCH (a:A) WHERE a.x > 0 " + body + " RETURN count(*) AS c";
+    assertThat(barriers(query)).as(query).isEqualTo(1);
+    database.begin();
+    assertThat(count(query)).as(query).isEqualTo(NODES);
+    assertThat(count("MATCH (a:A) RETURN count(a) AS c")).as(query).isEqualTo(150);
+    database.rollback();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "MATCH (o:A {id: a.id + 150}) DETACH DELETE o", "MATCH (o:A {id: a.id + 150}) WITH o AS z DETACH DELETE z",
+      "MATCH (o:A {id: a.id + 150}) WITH collect(o) AS l FOREACH (z IN l | DETACH DELETE z)",
+      "FOREACH (z IN COLLECT { MATCH (o:A {id: a.id + 150}) RETURN o } | DETACH DELETE z)",
+      "MATCH (a)-[r:NEXT]->(:A) DETACH DELETE endNode(r)",
+      // the label is in another pattern
+      "MATCH (a)-[:NEXT]->(o), (o:A) DETACH DELETE o", "MATCH (a)-[:NEXT]->(o) MATCH (o:A) DETACH DELETE o",
+      // no label, and no way from the row to the node
+      "MATCH (o {id: a.id + 150}) DETACH DELETE o" })
+  void inBatches(final String body) {
+    final String query = "MATCH (a:A) WHERE a.x > 0 CALL (a) { " + body + " } IN TRANSACTIONS OF 10 ROWS";
+    assertThat(barriers(query)).isEqualTo(1);
+    database.command("opencypher", query).close();
+    assertThat(count("MATCH (a:A) RETURN count(a) AS c")).isEqualTo(150);
+  }
+
+  /** A scan of the type loses rows as an index range does, once the type holds more pages than the scan reads ahead. */
+  @Test
+  void aScanOfALargeType() {
+    createNodes(20_000);
+    database.begin();
+    assertThat(count("MATCH (a:A) CALL (a) { MATCH (o:A {id: a.id + 150}) DETACH DELETE o } RETURN count(*) AS c")).isEqualTo(20_000);
+    assertThat(count("MATCH (a:A) RETURN count(a) AS c")).isEqualTo(150);
+    database.rollback();
+  }
+
+  /** A type above or below the one the MATCH reads holds its nodes too, and so does one a node may have besides it. */
+  @Test
+  void aTypeThatSharesNodesWithTheOneRead() {
+    assertThat(barriers("MATCH (a:A) CALL (a) { MATCH (o:SubA {id: a.id + 1}) DETACH DELETE o }")).isEqualTo(1);
+    assertThat(barriers("MATCH (a:SubA) CALL (a) { MATCH (o:A {id: a.id + 1}) DETACH DELETE o }")).isEqualTo(1);
+    assertThat(barriers("MATCH (a) CALL (a) { MATCH (o:B {id: a.id + 1}) DETACH DELETE o }")).isEqualTo(1);
+    assertThat(barriers("MATCH (a:A) CALL (a) { MATCH (o:B {id: a.id + 1}) DETACH DELETE o }")).isZero();
+    database.command("opencypher", "CREATE (:A:B {id: -1})").close();
+    assertThat(barriers("MATCH (a:A) CALL (a) { MATCH (o:B {id: a.id + 1}) DETACH DELETE o }")).isEqualTo(1);
+  }
+
+  /** A purge holds no row back: the node of the row itself, one of another type, a relationship, a node the body creates. */
+  @ParameterizedTest
+  @ValueSource(strings = { "CALL (a) { DETACH DELETE a }", "CALL { WITH a DETACH DELETE a }", "CALL (*) { DETACH DELETE a }",
+      "CALL (a) { DETACH DELETE a } IN TRANSACTIONS", "CALL (a) { WITH a WHERE a.y > 1 DETACH DELETE a } IN TRANSACTIONS",
+      "CALL (a) { FOREACH (z IN [a] | DETACH DELETE z) } IN TRANSACTIONS",
+      "CALL (a) { FOREACH (z IN CASE WHEN a.y > 1 THEN [1] ELSE [] END | DETACH DELETE a) } IN TRANSACTIONS",
+      "CALL (a) { MATCH (a)-[:R]->(o:B) DETACH DELETE o } IN TRANSACTIONS", "CALL (a) { MATCH (a)-[r:R]->() DELETE r } IN TRANSACTIONS",
+      "CALL (a) { CREATE (n:B) DELETE n }", "CALL (a) { WITH a AS z DETACH DELETE z }", "CALL (a) { UNWIND [a] AS z DETACH DELETE z }",
+      "CALL (a) { MATCH (a)-[:R]->(o:B) WITH o AS z DETACH DELETE z }",
+      "CALL (a) { MATCH (a)-[r:R]->() WITH collect(r) AS l FOREACH (q IN l | DELETE q) }",
+      "CALL (a) { MATCH (a)-[r:R]->(:B) DETACH DELETE endNode(r) }", "CALL (a) { MATCH p = (a)-[:R]->(:B) DETACH DELETE p }",
+      "CALL (*) { MATCH (a:A)-[:R]->(o:B) DETACH DELETE o, a } IN TRANSACTIONS",
+      "CALL (a) { MATCH (a)-[:NEXT]->(x:A) MATCH (x)-[:R]->(o) DETACH DELETE o } IN TRANSACTIONS",
+      "CALL (a) { MATCH p = (a)-[:NEXT]->(:A) FOREACH (r IN relationships(p) | DELETE r) } IN TRANSACTIONS",
+      "CALL (a) { FOREACH (z IN CASE WHEN EXISTS { (a)-[:NEXT]->(:A) } THEN [a] ELSE [] END | DETACH DELETE z) } IN TRANSACTIONS",
+      "CALL (a) { MATCH (a)-[:R]->(o) MATCH (o:B) DETACH DELETE o }", "CALL (a) { CREATE p = (:B) DETACH DELETE p }",
+      "CALL { WITH * MATCH (a:A)-[:R]->(o:B) DETACH DELETE o, a } IN TRANSACTIONS",
+      // the body names no label: a purge in batches is not made to hold every row for a node that may be of any type
+      "CALL (a) { MATCH (a)-[:R]->(o) DETACH DELETE o, a } IN TRANSACTIONS" })
+  void aPurgeStreams(final String body) {
+    assertThat(barriers("MATCH (a:A) WHERE a.x > 0 " + body)).as(body).isZero();
+  }
+
+  /** A predicate on the row's own node reads that node, not any node. */
+  @ParameterizedTest
+  @ValueSource(strings = { "WHERE NOT (a)-[:NEXT]->(:Other)", "WHERE EXISTS { (a)-[:NEXT]->(:A) }", "WHERE NOT (a)-[:NEXT]->()",
+      "WHERE NOT EXISTS { MATCH (a)-[:NEXT]->(m), (m)-[:NEXT]->(k) }", "WHERE NOT EXISTS { MATCH (a)-[:NEXT]->(m) MATCH (m)-[:NEXT]->(k) }",
+      "WITH a, COUNT { (a)-[:NEXT]->(:A) } AS k", "WITH a, size([(a)-[:NEXT]->(m:A) | 1]) AS k" })
+  void aPurgeBehindAPredicateOnTheRowStreams(final String predicate) {
+    final String query = "MATCH (a:A) " + predicate + " CALL (a) { MATCH (a)-[:R]->(o:B) DETACH DELETE o } IN TRANSACTIONS";
+    assertThat(barriers(query)).as(query).isZero();
+  }
+
+  /** A predicate that walks through nodes of any label, or of the label deleted, has to be read for every row first. */
+  @ParameterizedTest
+  @ValueSource(strings = { "WHERE (a)-[:NEXT|R*2..2]->(:Other)", "WHERE NOT (a)-[:R]->(:B)", "WHERE NOT (a)-[:R]->()" })
+  void aPredicateThatCanReadWhatTheBodyDeletes(final String predicate) {
+    assertThat(barriers("MATCH (a:A) " + predicate + " CALL (a) { MATCH (o:B {id: a.id + 1}) DETACH DELETE o }")).as(predicate).isEqualTo(1);
+  }
+
+  /** The label a node has in one pattern of a MATCH holds in the others. */
+  @Test
+  void aNodeOfSeveralPatterns() {
+    assertThat(barriers("MATCH (a:A), (a)-[:R]->(n:B) CALL (a) { MATCH (o:Other {id: a.id}) DELETE o }")).isZero();
+    assertThat(barriers("MATCH (a)-[:R]->(n:B), (a:A) CALL (a) { MATCH (o:Other {id: a.id}) DELETE o }")).isZero();
+  }
+
+  /** Rows no MATCH reads are held back by none. */
+  @Test
+  void rowsOfNoMatchStream() {
+    assertThat(barriers("UNWIND range(1, 10) AS i CALL (i) { MATCH (o:A {id: i}) DETACH DELETE o } IN TRANSACTIONS")).isZero();
+    assertThat(barriers("MATCH (a:A) WITH collect(a.id) AS l UNWIND l AS i CALL (i) { MATCH (o:A {id: i}) DETACH DELETE o }")).isZero();
+  }
+
+  private void createNodes(final int nodes) {
+    database.transaction(() -> {
+      database.command("sql", "DELETE FROM A").close();
+      final MutableVertex[] created = new MutableVertex[nodes + 1];
+      for (int i = 1; i <= nodes; i++) {
+        created[i] = database.newVertex("A");
+        created[i].set("id", i).set("x", i).set("y", i).save();
+      }
+      for (int i = 1; i + 150 <= nodes; i++)
+        created[i].newEdge("NEXT", created[i + 150]);
+    });
+  }
+
+  private int barriers(final String query) {
+    try (final ResultSet rows = database.command("opencypher", "EXPLAIN " + query)) {
+      return rows.getExecutionPlan().orElseThrow().prettyPrint(0, 2).split("\\+ EAGER", -1).length - 1;
+    }
+  }
+
+  private int count(final String query) {
+    try (final ResultSet rows = database.command("opencypher", query, Map.of())) {
+      return rows.next().<Number>getProperty("c").intValue();
+    }
+  }
+}
