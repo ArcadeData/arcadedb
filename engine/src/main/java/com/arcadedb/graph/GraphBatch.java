@@ -2982,7 +2982,7 @@ public class GraphBatch implements AutoCloseable {
     // Planned once per pinned prefix and reused by a retry, so the indexes in completedIncomingTasks keep naming the
     // same ranges (issue #10547). A destination vertex's group never straddles two tasks, see planConnectTasks.
     if (inEdgesTaskRanges == null)
-      inEdgesTaskRanges = planConnectTasks(inSortIndex, inDstPositions, maxBucket, parallelLevel);
+      inEdgesTaskRanges = planConnectTasks(inSortIndex, inDstPositions, maxBucket, parallelLevel, Vertex.DIRECTION.IN);
     final int[] tasks = inEdgesTaskRanges;
     final int taskCount = tasks.length / 2;
 
@@ -4066,7 +4066,7 @@ public class GraphBatch implements AutoCloseable {
     final int parallelLevel = async.getParallelLevel();
 
     // A source vertex's group never straddles two tasks, see planConnectTasks (issue #10547).
-    final int[] tasks = planConnectTasks(sortIndex, edgeSrcPositions, maxBucket, parallelLevel);
+    final int[] tasks = planConnectTasks(sortIndex, edgeSrcPositions, maxBucket, parallelLevel, Vertex.DIRECTION.OUT);
     final int taskCount = tasks.length / 2;
 
     // One local head-pointer map pair per scheduled task, merged into the class-level maps only for
@@ -4177,7 +4177,8 @@ public class GraphBatch implements AutoCloseable {
    * @param index     the sort index the partition was built into
    * @param positions vertex position per buffer row, read through {@code index}
    */
-  private int[] planConnectTasks(final int[] index, final long[] positions, final int maxBucket, final int parallelLevel) {
+  private int[] planConnectTasks(final int[] index, final long[] positions, final int maxBucket, final int parallelLevel,
+      final Vertex.DIRECTION direction) {
     int nonEmptyBuckets = 0;
     long total = 0;
     for (int b = 0; b <= maxBucket; b++)
@@ -4187,7 +4188,7 @@ public class GraphBatch implements AutoCloseable {
       }
 
     final boolean split = parallelLevel > 1 && nonEmptyBuckets < parallelLevel && total >= 2L * MIN_EDGES_PER_CONNECT_TASK;
-    final int maxEdges = maxEdgesPerConnectTask(parallelLevel);
+    final int maxEdges = maxEdgesPerConnectTask(parallelLevel, maxBucket, direction);
     int[] tasks = new int[(nonEmptyBuckets + (split ? parallelLevel : 0)) * 2];
     int n = 0;
 
@@ -4235,11 +4236,18 @@ public class GraphBatch implements AutoCloseable {
    * graph costs, so that the tasks open at once hold a quarter of {@link GlobalConfiguration#QUERY_MAX_HEAP_RAM}. They can hold half
    * of it rather than be smaller than {@link #MIN_EDGES_PER_CONNECT_TASK}.
    */
-  private int maxEdgesPerConnectTask(final int parallelLevel) {
+  private int maxEdgesPerConnectTask(final int parallelLevel, final int maxBucket, final Vertex.DIRECTION direction) {
     if (!QueryHeapBudget.isEnabled())
       return MAX_EDGES_PER_CONNECT_TASK;
-    final long edges = QueryHeapBudget.getLimitBytes() / (4L * parallelLevel * database.getConfiguration()
-        .getValueAsInteger(GlobalConfiguration.BUCKET_DEFAULT_PAGE_SIZE));
+    // A bucket keeps the page size it was created with
+    int pageSize = database.getConfiguration().getValueAsInteger(GlobalConfiguration.BUCKET_DEFAULT_PAGE_SIZE);
+    for (int b = 0; b <= maxBucket; b++)
+      if (bucketCounts[b] > 0) {
+        final String name = database.getGraphEngine().getEdgesBucketName(b, direction);
+        if (database.getSchema().existsBucket(name))
+          pageSize = Math.max(pageSize, ((LocalBucket) database.getSchema().getBucketByName(name)).getPageSize());
+      }
+    final long edges = QueryHeapBudget.getLimitBytes() / (4L * parallelLevel * pageSize);
     return (int) Math.max(1, Math.max(Math.min(MIN_EDGES_PER_CONNECT_TASK, edges * 2), Math.min(MAX_EDGES_PER_CONNECT_TASK, edges)));
   }
 

@@ -23,7 +23,9 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.TransactionException;
+import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.graph.GraphBatch;
+import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.QueryHeapBudgetTestSupport;
 import com.arcadedb.query.sql.executor.QueryHeapTracker;
@@ -303,6 +305,33 @@ class TransactionSizeBudgetTest extends TestHelper {
       assertThat(result.stream().count()).isEqualTo(1);
     }
     assertThat(QueryHeapBudget.getReservedBytes()).isZero();
+  }
+
+  @Test
+  void aRefusedRestoreLeavesARecordToRestoreAgain() {
+    final LocalBucket bucket = (LocalBucket) database.getSchema().getType("Notes").getBuckets(false).getFirst();
+    int refused = 0;
+    // Whatever asks for the heap that is not there: the pages of the record, or its place in the cache
+    for (int chars = 200_000; chars < 1_200_000; chars += 40_000) {
+      final String text = "x".repeat(chars);
+      final RID[] rid = new RID[1];
+      database.transaction(() -> rid[0] = database.newVertex("Notes").set("b", text).save(bucket.getName()).getIdentity());
+      database.transaction(() -> rid[0].asVertex().delete());
+
+      final MutableVertex again = database.newVertex("Notes").set("b", text);
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1L);
+      try {
+        database.transaction(() -> ((DatabaseInternal) database).restoreRecord(again, bucket, rid[0].getPosition()));
+      } catch (final HeapLimitExceededException e) {
+        refused++;
+        GlobalConfiguration.QUERY_MAX_HEAP_RAM.reset();
+        database.transaction(() -> ((DatabaseInternal) database).restoreRecord(again, bucket, rid[0].getPosition()));
+      } finally {
+        GlobalConfiguration.QUERY_MAX_HEAP_RAM.reset();
+      }
+      assertThat(again.getIdentity()).isEqualTo(rid[0]);
+    }
+    assertThat(refused).isPositive();
   }
 
   /** The recovery writes the pages of the log through {@code TransactionManager.applyChanges}, as a replica does those it receives. */
