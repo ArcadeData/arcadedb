@@ -37,6 +37,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.StatementSavepoint;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.engine.timeseries.AggregationLimits;
 import com.arcadedb.engine.timeseries.AggregationMetrics;
 import com.arcadedb.engine.timeseries.AggregationType;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
@@ -49,6 +50,7 @@ import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway.TypeResolution;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway.WriteReport;
+import com.arcadedb.engine.timeseries.TimeSeriesReadBounds;
 import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.DatabaseOperationException;
@@ -78,6 +80,7 @@ import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.TimeSeriesQueryBounds;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Property;
@@ -4898,14 +4901,17 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final int batchSize = req.getBatchSize() > 0 ? Math.min(req.getBatchSize(), TS_MAX_BATCH_SIZE)
         : TS_DEFAULT_BATCH_SIZE;
 
-    if (req.hasAggregation())
-      // The names the read counters are filed under are the resolved ones: the database field of a request that
-      // names a transaction is not what the read ran against.
-      streamTimeSeriesBuckets(call, cancelled, serverTimedOut, admission, req, db.getName(), resolved.type().getName(), engine,
-          columns, fromTs, toTs, tagFilter, batchSize);
-    else
-      streamTimeSeriesRows(call, cancelled, serverTimedOut, admission, req, engine, columns, fromTs, toTs, tagFilter,
-          batchSize);
+    // Closed once the stream has ended: the rows and the buckets are held until then
+    try (final TimeSeriesQueryBounds bounds = TimeSeriesQueryBounds.forCurrentUser(db)) {
+      if (req.hasAggregation())
+        // The names the read counters are filed under are the resolved ones: the database field of a request that
+        // names a transaction is not what the read ran against.
+        streamTimeSeriesBuckets(call, cancelled, serverTimedOut, admission, req, db.getName(), resolved.type().getName(), engine,
+            columns, fromTs, toTs, tagFilter, batchSize, bounds);
+      else
+        streamTimeSeriesRows(call, cancelled, serverTimedOut, admission, req, engine, columns, fromTs, toTs, tagFilter,
+            batchSize, bounds);
+    }
   }
 
   /**
@@ -4927,7 +4933,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   private void streamTimeSeriesRows(final ServerCallStreamObserver<TimeSeriesQueryResult> call,
       final AtomicBoolean cancelled, final AtomicBoolean serverTimedOut, final CallAdmission admission,
       final TimeSeriesQueryRequest req, final TimeSeriesEngine engine, final List<ColumnDefinition> columns, final long fromTs,
-      final long toTs, final TagFilter tagFilter, final int batchSize) throws Exception {
+      final long toTs, final TagFilter tagFilter, final int batchSize, final TimeSeriesReadBounds bounds) throws Exception {
 
     // requireColumnIndices, not resolveColumnIndices: a 'fields' name that matches no column is refused rather
     // than dropped (issue #7675), so a typo cannot silently narrow the projection - or, when NO name resolves,
@@ -4954,17 +4960,21 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     if (capEnabled && requestedLimit > configuredMax)
       throw timeSeriesCeilingExceeded(requestedLimit + " rows were requested, more than the maximum of "
           + configuredMax, TS_ROW_CEILING_REMEDY);
-    final boolean clientLimited = requestedLimit > 0;
+    // The resultSetLimit of the user's groups cuts the answer as a limit of the client does. One above the ceiling is not what bounds
+    // the answer: the ceiling still is
+    final int tighterLimit = bounds.tighterRowLimit(requestedLimit);
+    final int rowLimit = capEnabled && tighterLimit > configuredMax ? -1 : tighterLimit;
+    final boolean limited = rowLimit >= 0;
 
     // Issue #7663: the bound the client stated belongs to the FETCH, not to the emission. Reading it and then
     // asking the engine for the whole range is what the HTTP twin did before #7336.
     // The +1 is the row that decides `truncated` below and is never emitted. It cannot overflow while the ceiling
-    // is on - requestedLimit was proved <= configuredMax above - and the one case it could, a ceiling-less
+    // is on - rowLimit is <= configuredMax then - and the one case it could, a ceiling-less
     // Integer.MAX_VALUE limit, is a request for everything: fetch it unbounded rather than wrap to a negative.
-    final int fetchLimit = requestedLimit == Integer.MAX_VALUE ? 0 : requestedLimit + 1;
-    final Iterator<Object[]> rows = clientLimited
-        ? engine.queryAscending(fromTs, toTs, columnIndices, tagFilter, fetchLimit, null).iterator()
-        : engine.iterateQuery(fromTs, toTs, columnIndices, tagFilter);
+    final int fetchLimit = rowLimit == Integer.MAX_VALUE ? 0 : rowLimit + 1;
+    final Iterator<Object[]> rows = limited
+        ? engine.queryAscending(fromTs, toTs, columnIndices, tagFilter, fetchLimit, null, bounds).iterator()
+        : engine.iterateQuery(fromTs, toTs, columnIndices, tagFilter, null, null, bounds);
 
     final List<TimeSeriesRow> batch = new ArrayList<>(Math.min(batchSize, 1024));
     // Serialized size of what is in `batch`, so the message can be bounded by bytes and not only by rows.
@@ -4977,7 +4987,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       if (cancelled.get())
         return;
 
-      if (clientLimited && emitted >= requestedLimit) {
+      if (limited && emitted >= rowLimit) {
         // The loop condition already proved another row exists, so this answer really is cut short.
         truncated = true;
         break;
@@ -4998,7 +5008,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // More rows follow when they are read lazily, which a stream with no limit of its own does, and one is left to read: they
         // are read from the engine under a slot, taken again once the client reads on. Asked here, with the slot still held. A
         // stream with a limit holds its rows already
-        final boolean readsMore = !clientLimited && rows.hasNext();
+        final boolean readsMore = !limited && rows.hasNext();
         emitTimeSeriesBatch(call, cancelled, serverTimedOut, admission, readsMore, TimeSeriesQueryResult.newBuilder()
             .setType(req.getType())
             .addAllColumns(columnNames)
@@ -5052,7 +5062,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       final AtomicBoolean cancelled, final AtomicBoolean serverTimedOut, final CallAdmission admission,
       final TimeSeriesQueryRequest req, final String databaseName, final String typeName, final TimeSeriesEngine engine,
       final List<ColumnDefinition> columns, final long fromTs, final long toTs, final TagFilter tagFilter,
-      final int batchSize) throws Exception {
+      final int batchSize, final TimeSeriesReadBounds bounds) throws Exception {
 
     final TimeSeriesAggregation aggregation = req.getAggregation();
     // Both refusals moved into TimeSeriesGateway (issue #7675): the RULE is now the one the two HTTP endpoints
@@ -5061,7 +5071,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     // INVALID_ARGUMENT - so what moved is where the rule lives, not what this RPC answers.
     TimeSeriesGateway.requireBucketInterval(aggregation.getBucketIntervalMs(),
         "TimeSeriesAggregation.bucket_interval_ms");
-    TimeSeriesGateway.requireAggregationRequests(aggregation.getRequestsCount(), "TimeSeriesAggregation.requests");
+    TimeSeriesGateway.requireAggregationRequests(aggregation.getRequestsCount(), columns,
+        "TimeSeriesAggregation.requests");
 
     final List<MultiColumnAggregationRequest> requests = new ArrayList<>(aggregation.getRequestsCount());
     final List<String> aliases = new ArrayList<>(aggregation.getRequestsCount());
@@ -5105,15 +5116,18 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     try {
       result = engine.aggregateMulti(fromTs, toTs, requests, aggregation.getBucketIntervalMs(),
           TimeBucketGrid.normalizeOffset(aggregation.getBucketOriginMs(), aggregation.getBucketIntervalMs()), tagFilter,
-          readMetrics, configuredMax);
+          null, readMetrics, new AggregationLimits(configuredMax, bounds));
     } finally {
       TimeSeriesReadMetrics.publish(readMetrics, databaseName, typeName, TimeSeriesReadMetrics.SURFACE_GRPC);
     }
-    final List<Long> timestamps = result.getBucketTimestamps();
+    final List<Long> computed = result.getBucketTimestamps();
 
-    if (configuredMax > 0 && timestamps.size() > configuredMax)
-      throw timeSeriesCeilingExceeded("the aggregation produced " + timestamps.size() + " buckets, more than the "
+    if (configuredMax > 0 && computed.size() > configuredMax)
+      throw timeSeriesCeilingExceeded("the aggregation produced " + computed.size() + " buckets, more than the "
           + "maximum of " + configuredMax, "widen bucket_interval_ms or narrow the time range");
+
+    // Cut to what the groups of the user let one answer carry, once every bucket is complete
+    final List<Long> timestamps = TimeSeriesReadBounds.earliest(computed, bounds.getRowLimit());
 
     final List<TimeSeriesBucket> batch = new ArrayList<>(Math.min(batchSize, 1024));
     int batchBytes = 0;
@@ -5152,6 +5166,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         .addAllAggregations(aliases)
         .addAllBuckets(batch)
         .setRunningTotalEmitted(emitted)
+        .setTruncated(timestamps.size() < computed.size())
         .setLast(true));
   }
 
@@ -5225,8 +5240,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     // half-instrumented surface that makes a dashboard lie.
     final AggregationMetrics readMetrics = TimeSeriesReadMetrics.start();
     final Object[] latest;
-    try {
-      latest = TimeSeriesGateway.latest(resolved.engine(), tagFilter, readMetrics);
+    try (final TimeSeriesQueryBounds bounds = TimeSeriesQueryBounds.forCurrentUser(db)) {
+      latest = TimeSeriesGateway.latest(resolved.engine(), tagFilter, readMetrics, bounds);
     } finally {
       TimeSeriesReadMetrics.publish(readMetrics, db.getName(), resolved.type().getName(),
           TimeSeriesReadMetrics.SURFACE_TS_LATEST);

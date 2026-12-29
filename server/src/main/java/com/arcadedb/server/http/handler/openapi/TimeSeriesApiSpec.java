@@ -247,7 +247,7 @@ public class TimeSeriesApiSpec implements OpenApiContributor {
     schema.addProperty("aggregation", aggregation);
     schema.addProperty("limit", SpecBuilders.integer(
         "Maximum rows to return for a raw (non-aggregated) query. Defaults to 20000. Ignored when "
-            + "'aggregation' is present."));
+            + "'aggregation' is present. The 'resultSetLimit' of the user's groups applies when it is lower."));
     schema.setRequired(List.of("type"));
     return schema;
   }
@@ -284,6 +284,8 @@ public class TimeSeriesApiSpec implements OpenApiContributor {
         "Aliases of the computed aggregations, in bucket value order"));
     schema.addProperty("buckets", SpecBuilders.arrayOf(bucket, "Buckets, ordered by timestamp"));
     schema.addProperty("count", SpecBuilders.integer("Number of buckets returned"));
+    schema.addProperty("truncated", SpecBuilders.bool(
+        "Whether the 'resultSetLimit' of the user's groups cut the answer to its oldest buckets"));
     schema.setRequired(List.of("type", "aggregations", "buckets", "count"));
     return schema;
   }

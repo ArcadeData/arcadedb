@@ -32,6 +32,7 @@ import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.TimeSeriesQueryBounds;
 import com.arcadedb.utility.DateUtils;
 
 import java.time.format.DateTimeParseException;
@@ -212,7 +213,7 @@ public class ContinuousAggregateRefresher {
         // Execute and insert results
         long maxBucketTs = watermark;
         boolean maxBucketSeen = watermarkSet && !cleanRebuild;
-        try (final ResultSet rs = StatementLengthLimit.query(database, "sql", filteredQuery, null)) {
+        try (final ResultSet rs = querySource(database, filteredQuery)) {
           while (rs.hasNext()) {
             final Result result = rs.next();
 
@@ -507,6 +508,28 @@ public class ContinuousAggregateRefresher {
   }
 
   /**
+   * Runs the query of an aggregate over its source type. Its read is upkeep of the engine rather than the query of a user, so what it
+   * holds is not charged to the heap budget of the queries. The scope covers the opening of the read alone, not what the rows are
+   * then saved with.
+   */
+  private static ResultSet querySource(final Database database, final String query) {
+    TimeSeriesQueryBounds.enterInternal();
+    try {
+      final ResultSet rs = StatementLengthLimit.query(database, "sql", query, null);
+      try {
+        // The source is read at the first row
+        rs.hasNext();
+        return rs;
+      } catch (final RuntimeException e) {
+        rs.close();
+        throw e;
+      }
+    } finally {
+      TimeSeriesQueryBounds.exitInternal();
+    }
+  }
+
+  /**
    * Recomputes the buckets samples were removed from (issue #10428) or appended to behind the watermark (issue #10502): deletes their
    * rows from the backing type and runs the defining query over the samples of exactly those buckets. Only the buckets behind the
    * watermark are looked at, the ones at or after it are deleted and recomputed by the refresh anyway.
@@ -587,7 +610,7 @@ public class ContinuousAggregateRefresher {
     final String bucketColumn = ca.getBucketColumn();
     final ReplacedRows replaced = ReplacedRows.select(database, ca, bucketRangeSelect(ca), new Date(first), new Date(last));
 
-    try (final ResultSet rs = StatementLengthLimit.query(database, "sql", buildRangeQuery(ca, first, end), null)) {
+    try (final ResultSet rs = querySource(database, buildRangeQuery(ca, first, end))) {
       while (rs.hasNext()) {
         final Result result = rs.next();
         final Object bucketVal = result.getProperty(bucketColumn);
