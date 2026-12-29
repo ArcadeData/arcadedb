@@ -8309,6 +8309,25 @@ public class LocalSchema implements Schema {
   }
 
   /**
+   * Takes the creators of the default values out of {@code schema}, a schema document that comes from another server, as
+   * {@link #removeFunctionCreators} does for the functions.
+   *
+   * @return the names of the properties that had one, as {@code type.property}
+   */
+  public static Set<String> removeDefaultCreators(final JSONObject schema) {
+    final Set<String> changed = new TreeSet<>();
+    if (schema.get(TYPES, null) instanceof final JSONObject types)
+      for (final String typeName : types.keySet())
+        if (types.get(typeName, null) instanceof final JSONObject type
+            && type.get("properties", null) instanceof final JSONObject properties)
+          for (final String propertyName : properties.keySet())
+            if (properties.get(propertyName, null) instanceof final JSONObject property
+                && property.remove(AbstractProperty.DEFAULT_CREATOR) != null)
+              changed.add(typeName + "." + propertyName);
+    return changed;
+  }
+
+  /**
    * Takes the creators of the function libraries and of their functions out of {@code schema}, a schema document that comes from another
    * server: a creator is recorded by name, and the name is of a user of that server.
    *
