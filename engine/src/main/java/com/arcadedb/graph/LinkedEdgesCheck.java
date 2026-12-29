@@ -187,13 +187,7 @@ final class LinkedEdgesCheck {
     String outcome = "";
     if (fix)
       try {
-        if (found == BrokenSide.POINTER && edge.other() != database)
-          // THE ONLY REPAIR THAT WRITES IN THE OTHER DATABASE
-          DatabaseLinks.readAsCaller(database, edge.other(), () -> {
-            edge.other().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
-            return null;
-          });
-        if (LinkedCommit.repair(edge)) {
+        if (LinkedCommit.repair(edge, this::checkCanRepair)) {
           ++repaired;
           outcome = ", repaired";
         } else
@@ -209,6 +203,15 @@ final class LinkedEdgesCheck {
       case EDGE -> "vertex " + edge.vertex() + " of database '" + edge.other().getName() + "' lists the edge " + edge.edge()
           + " of the linked database '" + edge.holder().getName() + "', that does not exist or does not end in it";
     } + outcome);
+  }
+
+  /** The right to fix this database was asked by the command. */
+  private void checkCanRepair(final DatabaseInternal written) {
+    if (written != database)
+      DatabaseLinks.readAsCaller(database, written, () -> {
+        written.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+        return null;
+      });
   }
 
   /** The edges of {@code holder} are the only other place that knows what the lost part of the lists had: they are all read. */

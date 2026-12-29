@@ -991,7 +991,7 @@ public class LocalDocumentType implements DocumentType {
    */
   public void rename(final String newName) {
     checkForSchemaMutation();
-    LinkedCommit.checkNotPendingType(schema.getDatabase(), name);
+    LinkedCommit.checkNotPendingTypeInUse(schema.getDatabase(), name);
     LinkedCommit.checkNotPendingType(schema.getDatabase(), newName);
 
     // BEFORE A FILE MOVES: THE FILES ARE RENAMED FIRST AND THE FRAME THAT REFUSES A READ-ONLY DATABASE IS OPENED AFTER THEM, WHICH WOULD
@@ -2820,7 +2820,7 @@ public class LocalDocumentType implements DocumentType {
   @Override
   public DocumentType removeBucket(final Bucket bucket) {
     checkForSchemaMutation();
-    LinkedCommit.checkNotPendingType(schema.getDatabase(), name);
+    LinkedCommit.checkNotPendingTypeInUse(schema.getDatabase(), name);
     // A BUCKET OF NO TYPE IS GOVERNED BY NO TYPE'S PERMISSIONS: DETACHING ONE THAT HOLDS RECORDS MUST NOT OPEN THEM. A DROP OF
     // THE TYPE DETACHES ITS BUCKETS TO DROP THEM, RECORDS AND ALL, SO IT OPENS NOTHING
     recordFileChanges(() -> {

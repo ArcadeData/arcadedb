@@ -560,4 +560,32 @@ class PromQLParserTest {
   void anUnterminatedBacktickStringIsRefused() {
     assertThatThrownBy(() -> new PromQLParser("m{l=`abc}").parse()).isInstanceOf(IllegalArgumentException.class);
   }
+
+  // #16263
+  @Test
+  void infAndNanAreNumbersInAnyCase() {
+    for (final String query : new String[] { "Inf", "inf", "INF", "+Inf", "(Inf)" })
+      assertThat(new PromQLParser(query).parse()).as(query).isEqualTo(new NumberLiteral(Double.POSITIVE_INFINITY));
+    for (final String query : new String[] { "NaN", "nan", "NAN" })
+      assertThat(new PromQLParser(query).parse()).as(query).isEqualTo(new NumberLiteral(Double.NaN));
+    assertThat(new PromQLParser("-Inf").parse()).isEqualTo(new UnaryExpr('-', new NumberLiteral(Double.POSITIVE_INFINITY)));
+  }
+
+  // #16263
+  @Test
+  void infAndNanAreNoMetricOrFunction() {
+    for (final String query : new String[] { "inf{host=\"a\"}", "Inf[5m]", "Inf offset 5m", "inf()", "nan(m)" })
+      assertThatThrownBy(() -> new PromQLParser(query).parse()).as(query).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  // #16263
+  @Test
+  void infAndNanInsideALongerNameOrAsALabelAreNames() {
+    for (final String metric : new String[] { "Infra_total", "info", "nan_count", "inf:rate5m", "Inf2" })
+      assertThat(new PromQLParser(metric).parse()).as(metric).isEqualTo(new VectorSelector(metric, List.of(), 0));
+    assertThat(((VectorSelector) new PromQLParser("m{inf=\"x\"}").parse()).matchers())
+        .containsExactly(new LabelMatcher("inf", MatchOp.EQ, "x"));
+    // Prometheus refuses these two in a grouping; here every label name can be grouped by
+    assertThat(((AggregationExpr) new PromQLParser("sum by (inf, nan) (m)").parse()).groupLabels()).containsExactly("inf", "nan");
+  }
 }

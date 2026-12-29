@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.integration.TestHelper;
 import com.arcadedb.integration.backup.Backup;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FileUtils;
@@ -60,6 +61,7 @@ class RestoreDropsRecordedCreatorsTest {
     clean();
     try (final Database database = new DatabaseFactory(DATABASE_PATH).create()) {
       database.command("sql", "CREATE DOCUMENT TYPE Doc").close();
+      database.command("sql", "CREATE PROPERTY Doc.code STRING (default uuid())").close();
       database.command("sql", "CREATE DOCUMENT TYPE Log").close();
       database.command("sql", "CREATE TIMESERIES TYPE Sensor TIMESTAMP ts TAGS (id STRING) FIELDS (temperature DOUBLE)").close();
       database.command("sql", "CREATE TRIGGER T AFTER CREATE ON TYPE Doc EXECUTE SQL 'INSERT INTO Log SET name = $record.name'").close();
@@ -92,11 +94,13 @@ class RestoreDropsRecordedCreatorsTest {
         for (final String name : schema.getJSONObject(section).keySet())
           assertThat(schema.getJSONObject(section).getJSONObject(name).has("creator")).as(file + " " + name).isFalse();
       }
+      assertThat(defaultedProperty(schema).has("defaultCreator")).as(file).isFalse();
+      assertThat(defaultedProperty(schema).getString("default")).as(file).isEqualTo("uuid()");
     }
   }
 
   @Test
-  void theRestoredTriggerAndViewWork() {
+  void theRestoredTriggerViewAndDefaultWork() {
     restore(0);
 
     try (final Database restored = new DatabaseFactory(RESTORED_PATH).open()) {
@@ -104,7 +108,14 @@ class RestoreDropsRecordedCreatorsTest {
       assertThat(restored.countType("Log", true)).isEqualTo(1);
       restored.command("sql", "REFRESH MATERIALIZED VIEW V").close();
       assertThat(restored.countType("V", true)).isEqualTo(1);
+      try (final ResultSet rs = restored.query("sql", "SELECT code FROM Doc")) {
+        assertThat(rs.next().<String>getProperty("code")).hasSize(36);
+      }
     }
+  }
+
+  private static JSONObject defaultedProperty(final JSONObject schema) {
+    return schema.getJSONObject("types").getJSONObject("Doc").getJSONObject("properties").getJSONObject("code");
   }
 
   private static void restore(final int threads) {
@@ -119,6 +130,7 @@ class RestoreDropsRecordedCreatorsTest {
       for (final String section : SECTIONS)
         for (final String name : schema.getJSONObject(section).keySet())
           schema.getJSONObject(section).getJSONObject(name).put("creator", "alice");
+      defaultedProperty(schema).put("defaultCreator", "alice");
 
       for (final ZipEntry entry : Collections.list(in.entries())) {
         if (LocalSchema.SCHEMA_FILE_NAME.equals(entry.getName()) || LocalSchema.SCHEMA_PREV_FILE_NAME.equals(entry.getName()))

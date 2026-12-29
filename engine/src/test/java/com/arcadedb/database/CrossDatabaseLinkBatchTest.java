@@ -20,6 +20,7 @@ package com.arcadedb.database;
 
 import com.arcadedb.engine.WALFile;
 import com.arcadedb.event.BeforeRecordCreateListener;
+import com.arcadedb.exception.DatabaseLinkException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphBatch;
 import com.arcadedb.graph.Vertex;
@@ -31,6 +32,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.util.Map;
@@ -235,6 +237,26 @@ class CrossDatabaseLinkBatchTest {
         assertThat(order[0].asVertex().countEdges(Vertex.DIRECTION.OUT, "Contains")).isEqualTo(2);
       });
     }
+  }
+
+  /** The vertex was looked at in a database that is not the one open now: another one can have its RID (#16109). */
+  @ParameterizedTest
+  @ValueSource(strings = { "Contains", "Likes" })
+  void aLinkedDatabaseReplacedMeanwhileRefusesTheBufferedEdges(final String type) {
+    final GraphBatch batch = orders.batch().build();
+    final RID[] order = batch.createVertices("Order", 2);
+    batch.newEdge(order[0], "Follows", order[1]);
+    batch.newEdge(order[0], type, linked(0));
+    products.drop();
+    products = new DatabaseFactory(ROOT + "/products").create();
+    products.getSchema().createVertexType("Product");
+    DatabaseLinks.createUnidirectional(products, "orders");
+    products.transaction(() -> assertThat(products.newVertex("Product").set("name", "stranger").save().getIdentity()).isEqualTo(product[0]));
+    assertThatThrownBy(batch::close).isInstanceOf(DatabaseLinkException.class).hasMessageContaining("'products'").hasMessageContaining("opened again");
+    assertThat(orders.countType(type, false)).isZero();
+    final RID stranger = new RID(product[0].getBucketId(), product[0].getPosition());
+    products.transaction(() -> assertThat(products.lookupByRID(stranger, true).asVertex().countEdges(Vertex.DIRECTION.IN, null)).isZero());
+    orders.transaction(() -> assertThat(order[1].asVertex().countEdges(Vertex.DIRECTION.IN, "Follows")).isEqualTo(1));
   }
 
   @Test

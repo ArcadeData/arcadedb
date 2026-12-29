@@ -1361,6 +1361,18 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     }
   }
 
+  /** What a client is told of a transaction that is committed although its commit ended with an error. */
+  public static String committedLabel(final TransactionCommittedRemotelyException committed) {
+    if (committed instanceof LinkedCommitIncompleteException)
+      return "Transaction committed, its changes to the edges of a linked database are being completed - do not retry";
+    // A subtype is a committed outcome whose local apply did NOT fail - the HA leader's "ALL quorum missed after the
+    // MAJORITY committed", which it completes locally before reporting (issue #8481) - so it gets a label that does
+    // not claim otherwise. The exception field names the exact type either way.
+    return committed.getClass() == TransactionCommittedRemotelyException.class ?
+        "Transaction committed cluster-wide but the local apply failed - do not retry" :
+        "Transaction committed cluster-wide - do not retry";
+  }
+
   /**
    * Turns any exception raised while serving a request into an HTTP status, a client-facing message and the
    * structured {@code exceptionArgs} of the wire contract. The <b>single</b> place that decision is taken.
@@ -1533,13 +1545,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final TransactionCommittedRemotelyException committedRemotely = firstOf(e, cause,
             TransactionCommittedRemotelyException.class);
     if (committedRemotely != null) {
-      // A subtype is a committed outcome whose local apply did NOT fail - the HA leader's "ALL quorum missed after the
-      // MAJORITY committed", which it completes locally before reporting (issue #8481) - so it gets a label that does
-      // not claim otherwise. The exception field names the exact type either way.
-      final String label = committedRemotely.getClass() == TransactionCommittedRemotelyException.class ?
-              "Transaction committed cluster-wide but the local apply failed - do not retry" :
-              "Transaction committed cluster-wide - do not retry";
-      return new ErrorClassification(409, label, committedRemotely, null, ErrorLogKind.USER);
+      return new ErrorClassification(409, committedLabel(committedRemotely), committedRemotely, null, ErrorLogKind.USER);
     }
 
     // 504 Gateway Timeout, before the TransactionException arm below, which it extends: the write was handed on - to the

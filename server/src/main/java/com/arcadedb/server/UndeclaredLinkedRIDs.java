@@ -19,8 +19,10 @@
 package com.arcadedb.server;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.LinkedRecordsNotSupportedException;
 import com.arcadedb.query.facet.FacetResults;
 import com.arcadedb.query.sql.executor.Result;
@@ -41,7 +43,20 @@ public final class UndeclaredLinkedRIDs {
 
   private enum Client {JSON, TYPED}
 
-  private static final ThreadLocal<Client> UNDECLARED = new ThreadLocal<>();
+  /**
+   * The command a thread is running.
+   *
+   * @param transaction the transaction it started in, null for none or when the database is not known
+   * @param commitCount the commits counted there by then: what the command commits by itself moves it
+   */
+  private record Command(Client client, Database database, TransactionContext transaction, long commitCount) {
+    private boolean hasCommitted() {
+      final TransactionContext current = transaction != null ? transaction : lastTransactionOf(database);
+      return TransactionContext.isPartiallyCommitted(current, commitCount);
+    }
+  }
+
+  private static final ThreadLocal<Command> UNDECLARED = new ThreadLocal<>();
 
   private UndeclaredLinkedRIDs() {
   }
@@ -52,22 +67,29 @@ public final class UndeclaredLinkedRIDs {
 
   /** Whether the client reads typed values, so only a RID is refused and not a text of the same form. */
   public static boolean isTyped() {
-    return UNDECLARED.get() == Client.TYPED;
+    final Command command = UNDECLARED.get();
+    return command != null && command.client == Client.TYPED;
   }
 
-  /** Runs {@code task} for a client that reads JSON and did not declare them. */
-  public static <T> T call(final Callable<T> task) throws Exception {
-    return call(Client.JSON, task);
+  /** Runs {@code task}, a command on {@code database}, for a client that reads JSON and did not declare them. */
+  public static <T> T call(final Database database, final Callable<T> task) throws Exception {
+    return call(Client.JSON, database, task);
   }
 
   /** {@link #call}, for a client that reads typed values. */
-  public static <T> T callTyped(final Callable<T> task) throws Exception {
-    return call(Client.TYPED, task);
+  public static <T> T callTyped(final Database database, final Callable<T> task) throws Exception {
+    return call(Client.TYPED, database, task);
   }
 
-  private static <T> T call(final Client client, final Callable<T> task) throws Exception {
-    final Client previous = UNDECLARED.get();
-    UNDECLARED.set(client);
+  /** {@link #callTyped(Database, Callable)}, where the database of the call is not known yet. */
+  public static <T> T callTyped(final Callable<T> task) throws Exception {
+    return callTyped(null, task);
+  }
+
+  private static <T> T call(final Client client, final Database database, final Callable<T> task) throws Exception {
+    final Command previous = UNDECLARED.get();
+    final TransactionContext transaction = lastTransactionOf(database);
+    UNDECLARED.set(new Command(client, database, transaction, transaction != null ? transaction.getCommitCount() : 0L));
     try {
       return task.call();
     } finally {
@@ -78,22 +100,38 @@ public final class UndeclaredLinkedRIDs {
     }
   }
 
+  private static TransactionContext lastTransactionOf(final Database database) {
+    final DatabaseContext.DatabaseContextTL context = database != null ?
+        DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath()) :
+        null;
+    return context != null ? context.getLastTransaction() : null;
+  }
+
+  /** The refusal of an answer to the command the thread is running, which tells whether a part of the command is committed already. */
+  public static LinkedRecordsNotSupportedException refusal() {
+    final Command command = UNDECLARED.get();
+    return LinkedRecordsNotSupportedException.undeclared(DatabaseAbstractHandler.LINKED_RIDS_HEADER, command != null && command.hasCommitted());
+  }
+
   /** Refuses {@code row}, about to be written as JSON for a node that serves a client with typed values, when it holds such a RID. */
   public static Result checked(final Database database, final Result row) {
-    if (canHold(database))
-      checkValue(row);
+    if (isTyped() && (canHold(database) ? DatabaseLinks.holdsLinkedRID(row) : DatabaseLinks.namesLinkedRID(row)))
+      throw refusal();
     return row;
   }
 
   /** {@link #checked(Database, Result)}, for a record about to be written with its properties. */
   public static void check(final Database database, final Document record) {
-    if (canHold(database))
+    if (isTyped() && canHold(database))
       checkValue(record);
   }
 
-  /** A database with no links has no such RID: its rows, and what is lazy in them, are not read twice. */
+  /**
+   * The records of a database with no links are not read twice, nor is what is lazy in a row: one can hold such a RID only when a command
+   * stored it by hand, and it leads nowhere. The query itself can still name one.
+   */
   private static boolean canHold(final Database database) {
-    return isTyped() && (database == null || DatabaseLinks.hasLinks(database));
+    return database == null || DatabaseLinks.hasLinks(database);
   }
 
   /** {@link #checked(Database, Result)}, for the values of the facets. */
@@ -108,6 +146,6 @@ public final class UndeclaredLinkedRIDs {
 
   private static void checkValue(final Object value) {
     if (DatabaseLinks.holdsLinkedRID(value))
-      throw LinkedRecordsNotSupportedException.undeclared(DatabaseAbstractHandler.LINKED_RIDS_HEADER);
+      throw refusal();
   }
 }

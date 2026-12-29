@@ -574,6 +574,12 @@ public class TransactionManager {
     indexRegisteredAt.remove(indexName);
   }
 
+  /** The sequence the bucket index took when it was bound to its type, -1 when it was not since the database was opened. */
+  public long getIndexRegisteredAt(final String indexName) {
+    final Long sequence = indexRegisteredAt.get(indexName);
+    return sequence != null ? sequence : -1L;
+  }
+
   /** The indexes bound to their type after {@code sequence} was taken, and still there, with the sequence each took. */
   public Map<String, Long> getIndexesRegisteredSince(final long sequence) {
     final Map<String, Long> registered = new HashMap<>();

@@ -92,7 +92,7 @@ final class IndexBuildCallerChanges {
     final List<RID> written = tx.getWrittenRecordIdsIn(bucketIds);
     // Whatever the transaction wrote to the bucket up to here is queued by the pass below, and what it writes from here on is
     // queued as it is written: its commit owes this index nothing more
-    tx.indexReconciled(index.getName());
+    tx.indexReconciled(database.getTransactionManager().getIndexRegisteredAt(index.getName()));
     if (written.isEmpty())
       return;
 

@@ -37,6 +37,7 @@ import com.arcadedb.exception.DatabaseIsReadOnlyException;
 import com.arcadedb.exception.DatabaseIsReopeningException;
 import com.arcadedb.exception.DatabaseLinkException;
 import com.arcadedb.exception.DatabaseMetadataException;
+import com.arcadedb.exception.LinkedCommitIncompleteException;
 import com.arcadedb.exception.LinkedRecordsNotSupportedException;
 import com.arcadedb.exception.DatabaseNotAvailableException;
 import com.arcadedb.exception.DatabaseNotFoundException;
@@ -170,6 +171,7 @@ public final class RemoteExceptionRebuilder {
       Map.entry(PartialResultTimeoutException.class.getName(), PartialResultTimeoutException::new),
       // A LINK TO ANOTHER DATABASE THAT CANNOT BE FOLLOWED, OR AN ANSWER WITH LINKED RIDS THE CLIENT DID NOT DECLARE (ISSUE #15819)
       Map.entry(DatabaseLinkException.class.getName(), DatabaseLinkException::new),
+      Map.entry(LinkedCommitIncompleteException.class.getName(), LinkedCommitIncompleteException::new),
       Map.entry(LinkedRecordsNotSupportedException.class.getName(), LinkedRecordsNotSupportedException::new),
       // RETRYABLE: THE SERVER SENDS THESE WITH 503, AND REBUILT AS THEMSELVES THEY STAY NeedRetryExceptions
       Map.entry(LockTimeoutException.class.getName(), LockTimeoutException::new),

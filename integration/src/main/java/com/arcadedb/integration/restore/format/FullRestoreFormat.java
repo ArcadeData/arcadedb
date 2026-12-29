@@ -21,6 +21,7 @@ package com.arcadedb.integration.restore.format;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseConfigurationFile;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
@@ -439,13 +440,14 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
   }
 
   /**
-   * Takes the creators of the triggers, of the materialized views and of the continuous aggregates out of the restored schema, and
-   * out of the previous copy of it the open can fall back to. A creator is recorded by name, and the name in an archive is of a user
-   * of the server the backup was made on. Restored, they are as the ones created before creators were recorded, and creating them
-   * again records the new one.
+   * Takes the creators of the triggers, of the materialized views, of the continuous aggregates and of the default values out of the
+   * restored schema, and out of the previous copy of it the open can fall back to. A creator is recorded by name, and the name in an
+   * archive is of a user of the server the backup was made on. Restored, they are as the ones created before creators were recorded,
+   * and creating them again records the new one.
    */
   private void removeCreators(final File databaseDirectory) throws IOException {
     final Set<String> names = new TreeSet<>();
+    final Set<String> defaults = new TreeSet<>();
     for (final String fileName : new String[] { LocalSchema.SCHEMA_FILE_NAME, LocalSchema.SCHEMA_PREV_FILE_NAME }) {
       final File file = new File(databaseDirectory, fileName);
       final JSONObject schema = isUsable(file) ? readSchema(file) : null;
@@ -453,7 +455,9 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
         // THE OPEN DOES NOT LOAD IT EITHER
         continue;
 
-      boolean changed = false;
+      final Set<String> changedDefaults = LocalSchema.removeDefaultCreators(schema);
+      defaults.addAll(changedDefaults);
+      boolean changed = !changedDefaults.isEmpty();
       for (final String section : SECTIONS_WITH_CREATOR) {
         if (!(schema.get(section, null) instanceof JSONObject definitions))
           continue;
@@ -473,6 +477,10 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
           "Restore of '%s': the creators recorded in the archive are not kept for %s. Their triggers run as the user who fires them, and "
               + "the scheduled refreshes of their views may only read records and write their own rows, until they are created again",
           null, settings.inputFileURL, names);
+    if (!defaults.isEmpty())
+      LogManager.instance().log(this, Level.WARNING,
+          "Restore of '%s': the creators recorded in the archive are not kept for the default values of %s. They are evaluated as the user "
+              + "who creates the record, until they are set again", null, settings.inputFileURL, defaults);
   }
 
   /**
@@ -496,11 +504,18 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
    * schema save makes the loss permanent, after a restore that reported success. The backup archives every registered page file, so
    * a bucket without its file means the archive was cut down, assembled by hand or damaged.
    * <p>
-   * Only a type's {@code buckets} are checked, the list the open resolves by name and prunes. The buckets of external properties
-   * are declared apart, under {@code externalBuckets}, and are not part of this check.
+   * A type declares the buckets of its records under {@code buckets}, and the ones holding the values of its EXTERNAL properties
+   * apart, under {@code externalBuckets} (issue #15249). Both are checked and each is reported for what it costs: without an
+   * external bucket the records are there and those values are not. The backup archives an external bucket flat, by its file name,
+   * also when it is kept in the directory of {@code arcadedb.externalPropertyBucketPath}, so the staged directory is the only
+   * place to look in.
+   * <p>
+   * Only the presence of the file is checked. While a property is EXTERNAL, an open of the source without that setting creates an
+   * empty bucket under the name of the one it does not find, and a backup taken then carries the empty file: it is not refused here.
    */
   private void checkEveryDeclaredBucketHasItsFile(final File databaseDirectory, final JSONObject schema) {
     final List<String> missing = new ArrayList<>();
+    final List<String> missingExternal = new ArrayList<>();
     try {
       final JSONObject types = schema.getJSONObject("types", null);
       if (types == null)
@@ -517,7 +532,17 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
       }
 
       for (final String typeName : types.keySet()) {
-        final JSONArray buckets = types.getJSONObject(typeName).getJSONArray("buckets", null);
+        final JSONObject type = types.getJSONObject(typeName);
+        // PRIMARY BUCKET NAME -> EXTERNAL BUCKET NAME
+        final JSONObject externalBuckets = type.getJSONObject("externalBuckets", null);
+        if (externalBuckets != null)
+          for (final String primary : externalBuckets.keySet()) {
+            final String bucket = externalBuckets.getString(primary);
+            if (!present.contains(bucket))
+              missingExternal.add(bucket);
+          }
+
+        final JSONArray buckets = type.getJSONArray("buckets", null);
         if (buckets == null)
           continue;
         for (int i = 0; i < buckets.length(); i++) {
@@ -534,10 +559,21 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
               e.toString());
     }
 
+    if (missing.isEmpty() && missingExternal.isEmpty())
+      return;
+
+    final StringBuilder reason = new StringBuilder();
     if (!missing.isEmpty())
-      throw new RestoreException(("Restore of '%s' aborted: the archive carries no page file for the bucket(s) %s that its schema "
-          + "declares, so the restored database would lose their records").formatted(
-          UrlRedaction.redact(settings.inputFileURL), missing));
+      reason.append("the archive carries no page file for the bucket(s) ").append(missing)
+          .append(" that its schema declares, so the restored database would lose their records");
+    if (!missingExternal.isEmpty())
+      reason.append(reason.isEmpty() ? "" : "; ").append("the archive carries no page file for the external bucket(s) ")
+          .append(missingExternal)
+          .append(" that its schema declares, so the restored database would lose the values of the EXTERNAL properties kept there, ")
+          .append("not the records themselves. An external bucket in the directory of '")
+          .append(GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.getKey())
+          .append("' is in the backup only when the source database was opened with that setting");
+    throw new RestoreException("Restore of '%s' aborted: %s".formatted(UrlRedaction.redact(settings.inputFileURL), reason));
   }
 
   private static boolean isUsable(final File file) {
@@ -689,6 +725,11 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
       throw new IOException("Bad zip entry");
     }
 
+    // configuration.json MAY HOLD A SECRET: NOBODY ELSE CAN OPEN IT UNTIL ITS CONTENT IS KNOWN TO HOLD NONE (ISSUE #15541)
+    final boolean configurationFile = DatabaseConfigurationFile.isConfigurationFile(fileName);
+    if (configurationFile)
+      DatabaseConfigurationFile.createForExtraction(uncompressedFile);
+
     try (final FileOutputStream fileOut = new FileOutputStream(uncompressedFile)) {
       int len;
       while ((len = inputFile.read(BUFFER)) > 0) {
@@ -697,6 +738,8 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
       // DURABLE BEFORE THE RESTORE REPORTS SUCCESS: SEE ParallelZipExtractor, WHICH DOES THE SAME PER ENTRY (ISSUE #8626)
       FileUtils.sync(fileOut.getFD());
     }
+    if (configurationFile)
+      DatabaseConfigurationFile.shareExtractedFile(uncompressedFile);
 
     final long origSize = uncompressedFile.length();
     final long compressedSize = compressedFile.getCompressedSize();
