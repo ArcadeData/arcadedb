@@ -26,6 +26,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.Arrays;
 
 /**
  * Who can read the {@code configuration.json} of a database (issue #15541). Every writer of the file goes through here.
@@ -72,9 +73,17 @@ public final class DatabaseConfigurationFile {
   /**
    * Shares a file extracted from a backup or from a snapshot into a new database directory, when it holds no secret. The
    * caller creates it owner-only and calls this once it is completely written: what an archive holds is known only then.
+   * <p>
+   * Only a file that is exactly what this class writes is shared. The parser is lenient, and does not report what it drops: of
+   * a member written twice it keeps the last, and it skips a comment. A secret left there by an edit is in the bytes, not in
+   * the document {@link #holdsNoSecret} sees.
    */
   public static void shareExtractedFile(final File file) throws IOException {
-    if (file.length() <= MAX_SHARED_SIZE && holdsNoSecret(Files.readString(file.toPath(), StandardCharsets.ISO_8859_1)))
+    if (file.length() > MAX_SHARED_SIZE)
+      return;
+    final byte[] bytes = Files.readAllBytes(file.toPath());
+    final String content = new String(bytes, StandardCharsets.UTF_8);
+    if (holdsNoSecret(content) && Arrays.equals(new JSONObject(content).toString().getBytes(StandardCharsets.UTF_8), bytes))
       FileUtils.atomicShareFile(file);
   }
 

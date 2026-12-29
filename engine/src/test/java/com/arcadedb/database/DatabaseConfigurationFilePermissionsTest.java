@@ -18,6 +18,7 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.serializer.json.JSONObject;
@@ -38,6 +39,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -167,18 +169,27 @@ class DatabaseConfigurationFilePermissionsTest {
     DatabaseConfigurationFile.createForExtraction(file.toFile());
     assertThat(permissions(file)).isEqualTo(PRIVATE);
 
-    // A document that cannot be judged is not shared: cut short, or with a member no version writes
+    // A document that cannot be judged is not shared: cut short, with a member no version writes, or with text the parser drops
     for (final String content : new String[] { "", "{\"configuration\":{\"txRetries\"", "{\"configuration\":\"x\"}",
-        "{\"configuration\":{},\"other\":\"x\"}" }) {
+        "{\"configuration\":{},\"other\":\"x\"}",
+        "{\"configuration\":{\"ssl.keyStorePassword\":\"s\"},\"configuration\":{\"txRetries\":7}}",
+        "{\"configuration\":{\"txRetries\":\"s\",\"txRetries\":7}}", "{\"configuration\":{/* s */\"txRetries\":7}}",
+        "{\"configuration\":{\"txRetries\":7}} s" }) {
       Files.writeString(file, content);
       DatabaseConfigurationFile.shareExtractedFile(file.toFile());
       assertThat(permissions(file)).as(content).isEqualTo(PRIVATE);
     }
 
-    Files.writeString(file, "{\"configuration\":{\"txRetries\":7}}");
+    // What a database writes is shared, whatever the types of its values and the characters in them
+    final ContextConfiguration settings = new ContextConfiguration();
+    settings.setValue(GlobalConfiguration.TX_RETRIES, 7);
+    settings.setValue(GlobalConfiguration.TX_WAL, false);
+    settings.setValue(GlobalConfiguration.DATE_FORMAT, "dd/MM/yyyy '\u00e8 <\u2028>'");
+    settings.setValue(GlobalConfiguration.DATE_IMPLEMENTATION, LocalDate.class);
+    Files.writeString(file, settings.toJSON());
     DatabaseConfigurationFile.shareExtractedFile(file.toFile());
     assertThat(permissions(file)).isEqualTo(normalCreatePermissions());
-    assertThat(Files.readString(file)).isEqualTo("{\"configuration\":{\"txRetries\":7}}");
+    assertThat(Files.readString(file)).isEqualTo(settings.toJSON());
   }
 
   /**
