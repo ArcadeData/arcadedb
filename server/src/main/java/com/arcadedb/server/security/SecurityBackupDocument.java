@@ -18,8 +18,10 @@
  */
 package com.arcadedb.server.security;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.security.SecurityManager;
 import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.ArrayList;
@@ -43,7 +45,11 @@ import static com.arcadedb.server.security.ServerSecurityUser.ROOT_USER;
 public final class SecurityBackupDocument {
   private static final int     VERSION    = 1;
   /** What {@link ApiTokenConfiguration#hashToken} produces. */
-  private static final Pattern TOKEN_HASH = Pattern.compile("[0-9a-f]{64}");
+  private static final Pattern TOKEN_HASH     = Pattern.compile("[0-9a-f]{64}");
+  /** What may be quoted back as an algorithm name: anything else could be a piece of a clear-text password. */
+  private static final Pattern ALGORITHM_NAME = Pattern.compile("[A-Za-z0-9_/-]{1,64}");
+  /** Added to the name of an entry whose value cannot be parsed, such as a number like 1e5000. */
+  private static final String  UNREADABLE     = " holds a number that cannot be read";
 
   private SecurityBackupDocument() {
   }
@@ -55,28 +61,31 @@ public final class SecurityBackupDocument {
   /**
    * Every reason why {@code document} cannot be imported in {@code mode}, or an empty list. It never throws, whatever the
    * shape of the document.
+   *
+   * @param passwordAlgorithm the algorithm this server hashes passwords with: a hash made with another one never matches
    */
-  public static List<String> problems(final JSONObject document, final SecurityImportMode mode) {
+  public static List<String> problems(final JSONObject document, final SecurityImportMode mode,
+      final String passwordAlgorithm) {
     final List<String> problems = new ArrayList<>();
     if (document == null) {
       problems.add("The security document is missing");
       return problems;
     }
 
-    if (!(document.opt("version") instanceof final Number version) || version.doubleValue() != VERSION)
+    if (!(value(document, "version") instanceof final Number version) || version.doubleValue() != VERSION)
       problems.add("The document 'version' is missing or unknown: this server reads version " + VERSION);
 
-    if (document.opt("users") instanceof final JSONArray users)
-      userProblems(users, problems);
+    if (value(document, "users") instanceof final JSONArray users)
+      userProblems(users, passwordAlgorithm, problems);
     else
       problems.add("The section 'users' is missing or is not a JSON array");
 
-    if (document.opt("groups") instanceof final JSONObject groups)
+    if (value(document, "groups") instanceof final JSONObject groups)
       groupProblems(groups, mode, problems);
     else
       problems.add("The section 'groups' is missing or is not a JSON object");
 
-    if (document.opt("apiTokens") instanceof final JSONObject apiTokens)
+    if (value(document, "apiTokens") instanceof final JSONObject apiTokens)
       tokenProblems(apiTokens, problems);
     else
       problems.add("The section 'apiTokens' is missing or is not a JSON object");
@@ -115,7 +124,7 @@ public final class SecurityBackupDocument {
     final JSONObject migrated = imported.copy();
     SecurityGroupFileRepository.migrateDocument(migrated);
     if (mode == SecurityImportMode.REPLACE)
-      return migrated;
+      return withGroupsInEveryDatabase(migrated);
 
     final JSONObject result = current.copy();
     final JSONObject databases = result.getJSONObject("databases");
@@ -139,7 +148,16 @@ public final class SecurityBackupDocument {
       for (final String name : importedGroups.keySet())
         groups.put(name, importedGroups.getJSONObject(name));
     }
-    return result.put("version", ServerSecurity.LATEST_VERSION);
+    return withGroupsInEveryDatabase(result.put("version", ServerSecurity.LATEST_VERSION));
+  }
+
+  /** The listing of the groups reads the {@code groups} of every database entry, so none is installed without it. */
+  private static JSONObject withGroupsInEveryDatabase(final JSONObject document) {
+    final JSONObject databases = document.getJSONObject("databases");
+    for (final String database : databases.keySet())
+      if (databases.get(database) instanceof final JSONObject entry && !entry.has("groups"))
+        entry.put("groups", new JSONObject());
+    return document;
   }
 
   /** The API token document to install. Imported tokens that are expired at {@code now} are left out. */
@@ -173,107 +191,131 @@ public final class SecurityBackupDocument {
     return new JSONObject().put("version", VERSION).put("tokens", tokens);
   }
 
-  private static void userProblems(final JSONArray users, final List<String> problems) {
+  private static void userProblems(final JSONArray users, final String passwordAlgorithm, final List<String> problems) {
     final Set<String> names = new HashSet<>();
     for (int i = 0; i < users.length(); i++) {
       String entry = "users[" + i + "]";
-      if (!(users.get(i) instanceof final JSONObject user)) {
-        problems.add(entry + " is not a JSON object");
-        continue;
-      }
-
-      if (!(user.opt("name") instanceof final String name) || name.isEmpty())
-        problems.add(entry + ": the user 'name' is missing or is not a string");
-      else {
-        final String problem = UserNameCheck.storedNameProblem(name);
-        if (problem != null)
-          problems.add(entry + ": the user name " + problem);
-        else {
-          entry += " '" + name + "'";
-          if (!names.add(name))
-            problems.add(entry + ": duplicate user name");
+      try {
+        if (!(users.get(i) instanceof final JSONObject user)) {
+          problems.add(entry + " is not a JSON object");
+          continue;
         }
-      }
 
-      if (user.has("databases")) {
-        final String problem = SecurityDefinitionCheck.userDatabasesProblem(user.opt("databases"));
-        if (problem != null)
-          problems.add(entry + ": " + problem);
-      }
+        final Object name = value(user, "name");
+        if (!(name instanceof final String userName) || userName.isEmpty())
+          problems.add(entry + ": the user 'name' is missing or is not a string");
+        else {
+          final String problem = UserNameCheck.storedNameProblem(userName);
+          if (problem != null)
+            problems.add(entry + ": the user name " + problem);
+          else {
+            entry += " '" + userName + "'";
+            if (!names.add(userName))
+              problems.add(entry + ": duplicate user name");
+          }
+        }
 
-      final Object password = user.opt("password");
-      // An imported root may replace the current one (includeRoot): without a password it would lock the administrator out
-      if (ROOT_USER.equals(user.opt("name")) && (password == null || "".equals(password)))
-        problems.add(entry + ": 'root' cannot be imported without a 'password'");
-      else if (user.has("password") && !isEncodedPassword(password))
-        problems.add(entry + ": 'password' is not a password hash as this server encodes it");
+        if (user.has("databases")) {
+          final String problem = SecurityDefinitionCheck.userDatabasesProblem(user.opt("databases"));
+          if (problem != null)
+            problems.add(entry + ": " + problem);
+        }
+
+        final Object password = user.opt("password");
+        // An imported root may replace the current one (includeRoot): without a password it would lock the administrator out
+        if (ROOT_USER.equals(name) && (password == null || "".equals(password)))
+          problems.add(entry + ": 'root' cannot be imported without a 'password'");
+        else if (user.has("password")) {
+          final String problem = passwordProblem(password, passwordAlgorithm);
+          if (problem != null)
+            problems.add(entry + ": " + problem);
+        }
+      } catch (final JSONException | NumberFormatException e) {
+        problems.add(entry + UNREADABLE);
+      }
     }
   }
 
-  /** {@code algorithm$iterations$salt$hash}, as {@link ServerSecurity#encodePassword(String)} writes it. */
-  private static boolean isEncodedPassword(final Object value) {
+  /**
+   * A password is {@code algorithm$iterations$salt$hash}, exactly as {@link ServerSecurity#encodePassword(String)} writes it:
+   * {@link ServerSecurity#passwordMatch} hashes with this server's algorithm and compares the whole text.
+   */
+  private static String passwordProblem(final Object value, final String passwordAlgorithm) {
+    final String notAHash = "'password' is not a password hash as this server encodes it";
     if (!(value instanceof final String password))
-      return false;
+      return notAHash;
 
     final String[] parts = password.split("\\$", -1);
-    if (parts.length != 4 || !parts[0].startsWith("PBKDF2") || !isBase64(parts[2]) || !isBase64(parts[3]))
-      return false;
+    if (parts.length != 4 || !isIterationCount(parts[1]) || !isBase64(parts[2]) || !isBase64(parts[3]))
+      return notAHash;
 
+    if (parts[0].equals(passwordAlgorithm))
+      return null;
+
+    final String algorithm = ALGORITHM_NAME.matcher(parts[0]).matches() ? "'" + parts[0] + "'" : "an unrecognized algorithm";
+    return "'password' is hashed with " + algorithm + " while this server uses '" + passwordAlgorithm + "' (setting '"
+        + GlobalConfiguration.SERVER_SECURITY_ALGORITHM.getKey() + "'), so it would never match";
+  }
+
+  private static boolean isIterationCount(final String value) {
     try {
-      return Integer.parseInt(parts[1]) > 0;
+      final int iterations = Integer.parseInt(value);
+      return iterations > 0 && Integer.toString(iterations).equals(value);
     } catch (final NumberFormatException e) {
       return false;
     }
   }
 
+  /** Whether {@code value} is base64 in the one form the encoder writes. */
   private static boolean isBase64(final String value) {
     if (value.isEmpty())
       return false;
     try {
-      Base64.getDecoder().decode(value);
-      return true;
+      return Base64.getEncoder().encodeToString(Base64.getDecoder().decode(value)).equals(value);
     } catch (final IllegalArgumentException e) {
       return false;
     }
   }
 
   private static void groupProblems(final JSONObject document, final SecurityImportMode mode, final List<String> problems) {
-    final String shapeProblem = SecurityGroupFileRepository.shapeProblem(document);
-    if (shapeProblem != null)
-      problems.add("groups: " + shapeProblem);
+    try {
+      final String shapeProblem = SecurityGroupFileRepository.shapeProblem(document);
+      if (shapeProblem != null)
+        problems.add("groups: " + shapeProblem);
+    } catch (final JSONException | NumberFormatException e) {
+      problems.add("groups" + UNREADABLE);
+    }
 
-    if (document.has("version") && (!(document.opt("version") instanceof final Number version)
+    if (document.has("version") && (!(value(document, "version") instanceof final Number version)
         || version.doubleValue() != version.intValue() || version.intValue() > ServerSecurity.LATEST_VERSION))
       problems.add("groups: the 'version' is not one this server can read, the latest is " + ServerSecurity.LATEST_VERSION);
 
-    if (!(document.opt("databases") instanceof final JSONObject databases))
+    if (!(value(document, "databases") instanceof final JSONObject databases))
       return;
 
     boolean hasAdmin = false;
     for (final String database : databases.keySet()) {
       final String entry = "groups.databases.'" + database + "'";
-      if (!(databases.opt(database) instanceof final JSONObject databaseEntry)) {
-        problems.add(entry + " is not a JSON object");
-        continue;
-      }
-      if (!databaseEntry.has("groups"))
-        continue;
-      if (!(databaseEntry.opt("groups") instanceof final JSONObject groups)) {
-        problems.add(entry + ": 'groups' is not a JSON object");
-        continue;
-      }
+      try {
+        if (!(databases.opt(database) instanceof final JSONObject databaseEntry)) {
+          problems.add(entry + " is not a JSON object");
+          continue;
+        }
+        if (!databaseEntry.has("groups"))
+          continue;
+        if (!(databaseEntry.opt("groups") instanceof final JSONObject groups)) {
+          problems.add(entry + ": 'groups' is not a JSON object");
+          continue;
+        }
 
-      for (final String name : groups.keySet()) {
-        if (groups.opt(name) instanceof final JSONObject group) {
-          final String problem = SecurityDefinitionCheck.groupProblem(group);
-          if (problem != null)
-            problems.add(entry + " group '" + name + "': " + problem);
-        } else
-          problems.add(entry + " group '" + name + "' is not a JSON object");
-      }
+        if (SecurityManager.ANY.equals(database) && groups.has("admin"))
+          hasAdmin = true;
 
-      if (SecurityManager.ANY.equals(database) && groups.has("admin"))
-        hasAdmin = true;
+        for (final String name : groups.keySet())
+          groupEntryProblems(groups, name, entry + " group '" + name + "'", problems);
+      } catch (final JSONException | NumberFormatException e) {
+        problems.add(entry + UNREADABLE);
+      }
     }
 
     // The server refuses to delete this group, so an import must not do it either
@@ -281,8 +323,29 @@ public final class SecurityBackupDocument {
       problems.add("groups: the 'admin' group of database '*' is missing, and replace mode cannot remove it");
   }
 
+  private static void groupEntryProblems(final JSONObject groups, final String name, final String entry,
+      final List<String> problems) {
+    try {
+      if (!(groups.opt(name) instanceof final JSONObject group)) {
+        problems.add(entry + " is not a JSON object");
+        return;
+      }
+
+      final String problem = SecurityDefinitionCheck.groupProblem(group);
+      if (problem != null)
+        problems.add(entry + ": " + problem);
+
+      // Read for every user of the group, so a value that cannot be read denies them all
+      for (final String key : new String[] { "resultSetLimit", "readTimeout" })
+        if (group.has(key) && !isLong(group, key))
+          problems.add(entry + ": '" + key + "' is not a number");
+    } catch (final JSONException | NumberFormatException e) {
+      problems.add(entry + UNREADABLE);
+    }
+  }
+
   private static void tokenProblems(final JSONObject document, final List<String> problems) {
-    if (!(document.opt("tokens") instanceof final JSONArray tokens)) {
+    if (!(value(document, "tokens") instanceof final JSONArray tokens)) {
       problems.add("apiTokens: 'tokens' is missing or is not a JSON array");
       return;
     }
@@ -291,41 +354,67 @@ public final class SecurityBackupDocument {
     final Set<String> names = new HashSet<>();
     for (int i = 0; i < tokens.length(); i++) {
       String entry = "apiTokens.tokens[" + i + "]";
-      if (!(tokens.get(i) instanceof final JSONObject token)) {
-        problems.add(entry + " is not a JSON object");
-        continue;
+      try {
+        if (!(tokens.get(i) instanceof final JSONObject token)) {
+          problems.add(entry + " is not a JSON object");
+          continue;
+        }
+
+        if (!(value(token, "name") instanceof final String name) || name.isBlank())
+          problems.add(entry + ": the token 'name' is missing or is not a string");
+        else {
+          entry += " '" + name + "'";
+          if (!names.add(name))
+            problems.add(entry + ": duplicate token name");
+        }
+
+        if (token.has("token"))
+          problems.add(entry + ": carries a clear-text 'token', only its hash can be imported");
+
+        if (!(token.opt("tokenHash") instanceof final String hash) || !TOKEN_HASH.matcher(hash).matches())
+          problems.add(entry + ": 'tokenHash' is missing or is not a token hash as this server produces it");
+        else if (!hashes.add(hash))
+          problems.add(entry + ": duplicate 'tokenHash'");
+
+        // The server reads these on every use and listing of a token
+        if (!(token.opt("database") instanceof String))
+          problems.add(entry + ": 'database' is missing or is not a string");
+
+        if (token.has("tokenSuffix") && !(token.opt("tokenSuffix") instanceof String))
+          problems.add(entry + ": 'tokenSuffix' is not a string");
+
+        if (token.opt("permissions") instanceof final JSONObject permissions) {
+          final String problem = SecurityDefinitionCheck.tokenPermissionsProblem(permissions);
+          if (problem != null)
+            problems.add(entry + ": " + problem);
+        } else
+          problems.add(entry + ": 'permissions' is missing or is not a JSON object");
+
+        for (final String key : new String[] { "expiresAt", "createdAt" })
+          if (token.has(key) && !isLong(token, key))
+            problems.add(entry + ": '" + key + "' is not a number");
+      } catch (final JSONException | NumberFormatException e) {
+        problems.add(entry + UNREADABLE);
       }
+    }
+  }
 
-      if (!(token.opt("name") instanceof final String name) || name.isBlank())
-        problems.add(entry + ": the token 'name' is missing or is not a string");
-      else {
-        entry += " '" + name + "'";
-        if (!names.add(name))
-          problems.add(entry + ": duplicate token name");
-      }
+  /** The value of {@code key}, or {@code null} when it is missing or cannot be parsed. */
+  private static Object value(final JSONObject object, final String key) {
+    try {
+      return object.opt(key);
+    } catch (final JSONException | NumberFormatException e) {
+      return null;
+    }
+  }
 
-      if (token.has("token"))
-        problems.add(entry + ": carries a clear-text 'token', only its hash can be imported");
-
-      if (!(token.opt("tokenHash") instanceof final String hash) || !TOKEN_HASH.matcher(hash).matches())
-        problems.add(entry + ": 'tokenHash' is missing or is not a token hash as this server produces it");
-      else if (!hashes.add(hash))
-        problems.add(entry + ": duplicate 'tokenHash'");
-
-      // The server reads both on every use and listing of a token
-      if (!(token.opt("database") instanceof String))
-        problems.add(entry + ": 'database' is missing or is not a string");
-
-      if (token.opt("permissions") instanceof final JSONObject permissions) {
-        final String problem = SecurityDefinitionCheck.tokenPermissionsProblem(permissions);
-        if (problem != null)
-          problems.add(entry + ": " + problem);
-      } else
-        problems.add(entry + ": 'permissions' is missing or is not a JSON object");
-
-      for (final String key : new String[] { "expiresAt", "createdAt" })
-        if (token.has(key) && !(token.opt(key) instanceof Number))
-          problems.add(entry + ": '" + key + "' is not a number");
+  /** Whether {@link JSONObject#getLong(String)}, which the server reads this value with, can read it. */
+  private static boolean isLong(final JSONObject object, final String key) {
+    try {
+      object.getLong(key);
+      return true;
+    } catch (final JSONException | NumberFormatException e) {
+      return false;
     }
   }
 }
