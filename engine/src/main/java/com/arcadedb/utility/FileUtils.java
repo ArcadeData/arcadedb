@@ -1365,4 +1365,13 @@ public class FileUtils {
 
     return new File(".");
   }
+
+  /** Whether the two paths lead to the same file or directory, also when one is relative or goes through a link. */
+  public static boolean isSameFile(final File one, final File other) {
+    try {
+      return Files.isSameFile(one.toPath(), other.toPath());
+    } catch (final IOException e) {
+      return one.getAbsoluteFile().equals(other.getAbsoluteFile());
+    }
+  }
 }

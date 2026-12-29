@@ -1235,7 +1235,7 @@ public enum GlobalConfiguration {
       a SET value, a CREATE EDGE endpoint: its bytes are charged to the budget while the list is built, and given back when it is returned) and the rows of a user defined SQL function (against this cap only: no bytes are charged for \
       the body of a function) and the elements of the arrays and objects a user defined JavaScript function answers, the records a MATCH prefetches, the vertices a MATCH while:/maxDepth: walk holds along its current path and the \
       values an aggregate that keeps them holds, like list(), set(), percentile() or the ts.* windows; in OpenCypher also the rows \
-      a Cartesian product or a hash join buffers, UNION, collect(), the eager materialization ahead of a write, the rows a CALL that only reads holds ahead of a write, and the rows the \
+      a Cartesian product or a hash join buffers, UNION, collect(), the eager materialization ahead of a write, the rows a CALL that only reads holds ahead of a write (those a CALL that can write holds count against arcadedb.queryMaxHeapRAM alone), and the rows the \
       YIELD/WHERE clause of a SHOW command produces, the objects a GraphQL query builds for one row of its answer, and the lists an expression builds, like a list comprehension or a concatenation, from 8192 elements on), the distinct dimensions a sparse vector search names, and in Gremlin the collections the steps build (fold(), group(), groupCount(), \
       tree(), aggregate(), an element counted once per occurrence in a list), the traversers order(), sample(), barrier(), tail() and the \
       passes of a repeat() hold, the values dedup() remembers and the results toList(), toSet() and next(n) collect in a script. If exceeded, the query fails with a CommandExecutionException. Negative number means no limit. \
@@ -1260,7 +1260,7 @@ public enum GlobalConfiguration {
       database: the rows an ORDER BY sorts, the keys a DISTINCT or a UNION remembers, the groups a GROUP BY keeps, the result \
       of a LET subquery, the records a TRAVERSE has visited and the rows it keeps queued to expand, the records a MATCH prefetches, the record addresses an UPDATE reads ahead \
       of its writes, the cursors a sparse vector search keeps open for the dimensions it names, the values an aggregate like list() or percentile() holds, and in OpenCypher also the values collect() gathers, the rows a Cartesian product or a hash join buffers, the eager \
-      materialization ahead of a write, the rows a CALL that only reads holds ahead of a write and the records a label write (SET n:Label, REMOVE n:Label) replaced until its statement ends, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, the rows and the buckets a TIMESERIES read holds, the rows of a buffered HTTP answer (application/json) and of an MCP answer until it has been sent, the rows, portals and prepared statements a Postgres connection holds and the row it is sending, the temporary ids a gRPC graph batch load keeps until it ends, the collections and the traversers the steps of a Gremlin traversal hold until it is closed, the record addresses an index range reads ahead of a write to its key, or what a transaction holds until it ends (the pages it creates or modifies, the records it writes and the index entries it queues); also the texts and lists an expression or a LET builds, from 64KB on (a single text an expression builds is limited to 100 million characters whatever the budget, and so are the JSON of a value in an HTTP or MCP answer and a list or map in a Postgres answer when the budget is disabled). Every \
+      materialization ahead of a write, the rows a CALL that only reads holds ahead of a write, the rows a CALL that can write holds while it runs for every input row, and the records a label write (SET n:Label, REMOVE n:Label) replaced until its statement ends, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, the rows and the buckets a TIMESERIES read holds, the rows of a buffered HTTP answer (application/json) and of an MCP answer until it has been sent, the rows, portals and prepared statements a Postgres connection holds and the row it is sending, the temporary ids a gRPC graph batch load keeps until it ends, the collections and the traversers the steps of a Gremlin traversal hold until it is closed, the record addresses an index range reads ahead of a write to its key, or what a transaction holds until it ends (the pages it creates or modifies, the records it writes and the index entries it queues); also the texts and lists an expression or a LET builds, from 64KB on (a single text an expression builds is limited to 100 million characters whatever the budget, and so are the JSON of a value in an HTTP or MCP answer and a list or map in a Postgres answer when the budget is disabled). Every \
       buffer reserves its estimated size from this budget as it grows and gives it \
       back when it is released, so many large queries running together cannot exhaust the heap even when each one stays \
       below arcadedb.queryMaxHeapElementsAllowedPerOp. When there is no room left, the results that wait for their client to \
@@ -2685,18 +2685,17 @@ public enum GlobalConfiguration {
       from a loopback peer - the same precondition the gRPC `CreateApiToken` RPC has applied since 26.10.1. The token \
       is the one response field on the HTTP API that the server can never reproduce and that authenticates its holder, \
       so over a cleartext listener to a remote client it is readable by anything on the path. \
-      Default is false, which keeps the behaviour this route has always had: Studio's own token UI mints over the very \
-      same route, so enforcing by default would break every Studio deployment served over plain HTTP from a host that \
-      is not the operator's own. When it is false and the transport is unprotected the mint is still logged at WARNING. \
+      Default is true since 27.1.1 (issue #7823): an unprotected mint is refused with HTTP 412, which Studio's token \
+      UI renders as an actionable message. This breaks any remote client, Studio included, that mints over plain HTTP \
+      from a host that is not the server's own; such a deployment moves to HTTPS, or sets this explicitly to false to \
+      restore the earlier behaviour, in which the mint is allowed and logged at WARNING. \
       `GET /api/v1/server/security/export` and `POST /api/v1/server/security/import`, whose document carries the password \
       hashes, always require such a connection, whatever this setting is. \
       A TLS-terminating reverse proxy in front of a cleartext listener presents as a remote cleartext peer unless the \
       operator lists it in `arcadedb.server.apiTokenTrustedProxies`: this setting reads the live connection, and the \
       X-Forwarded-Proto and RFC 7239 Forwarded headers only from a peer on that list, never from an arbitrary client \
-      (issues #7372, #7804, #7822). \
-      The default flips to true in 27.1.1. Until then an unprotected mint is allowed and logged; from 27.1.1 it is \
-      refused unless this is explicitly set back to false""",
-      Boolean.class, false),
+      (issues #7372, #7804, #7822)""",
+      Boolean.class, true),
 
   SERVER_API_TOKEN_TRUSTED_PROXIES("arcadedb.server.apiTokenTrustedProxies", SCOPE.SERVER,
       """

@@ -34,6 +34,7 @@ import com.arcadedb.exception.BrokenChunkChainException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseIsReadOnlyException;
 import com.arcadedb.exception.DatabaseOperationException;
+import com.arcadedb.exception.ExternalBucketNotFoundException;
 import com.arcadedb.exception.PageCorruptionException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.EdgeSegment;
@@ -1380,7 +1381,10 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
               }
 
             } catch (final Exception e) {
-              final boolean reThrowException = e instanceof DatabaseIsReadOnlyException;
+              // A SCAN THAT GOES ON WITHOUT THE RECORDS WHOSE EXTERNAL VALUES ARE NOT THERE WOULD PASS FOR COMPLETE, A REBUILD
+              // FOR DONE (ISSUE #16270)
+              final boolean reThrowException =
+                  e instanceof DatabaseIsReadOnlyException || errorRecordCallback == null && e instanceof ExternalBucketNotFoundException;
 
               if (errorRecordCallback != null) {
                 if (!errorRecordCallback.onErrorLoading(rid, e))

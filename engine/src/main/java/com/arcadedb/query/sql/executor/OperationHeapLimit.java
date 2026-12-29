@@ -97,8 +97,11 @@ public final class OperationHeapLimit {
     final long maxElements = database == null ?
         GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getValueAsLong() :
         database.getConfiguration().getValueAsLong(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP);
-    final QueryHeapTracker tracker = context != null && QueryHeapBudget.isEnabled() ? context.getQueryHeapTracker() : null;
-    return new OperationHeapLimit(maxElements, elementsName, operation, tracker, null);
+    return new OperationHeapLimit(maxElements, elementsName, operation, trackerOf(context), null);
+  }
+
+  private static QueryHeapTracker trackerOf(final CommandContext context) {
+    return context != null && QueryHeapBudget.isEnabled() ? context.getQueryHeapTracker() : null;
   }
 
   /**
@@ -118,6 +121,15 @@ public final class OperationHeapLimit {
    */
   public static OperationHeapLimit ofBytes(final QueryHeapTracker tracker, final String operation) {
     return new OperationHeapLimit(0L, "elements", operation, tracker, null);
+  }
+
+  /**
+   * Like {@link #of(CommandContext, String)} with no element cap: whatever the number of elements, only their estimated bytes are
+   * charged to the query of {@code context}. For a buffer that a statement working as it should fills past the cap: the rows of
+   * the calls of a bulk load that writes through a procedure (issue #15808).
+   */
+  public static OperationHeapLimit ofBytes(final CommandContext context, final String operation) {
+    return ofBytes(trackerOf(context), operation);
   }
 
   /**

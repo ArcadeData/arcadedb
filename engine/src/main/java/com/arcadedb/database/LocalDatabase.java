@@ -115,6 +115,7 @@ import com.arcadedb.query.sql.parser.ExecutionPlanCache;
 import com.arcadedb.query.sql.parser.StatementCache;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.ExternalBucketFiles;
 import com.arcadedb.schema.FullTextIndexMetadata;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalSchema;
@@ -164,6 +165,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Queue;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ConcurrentHashMap;
@@ -523,6 +525,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     // THE DEFERRAL IS DECIDED BY THE CALL THAT WINS THE CLOSING CAS AND HANDED BACK AS ITS RESULT, NEVER THROUGH A FIELD: A
     // close() RACING THIS DROP ON ANOTHER THREAD MUST NOT SEE THIS DROP'S INTENT, OR IT LEFT ITS UNREGISTRATION TO A DROP THAT
     // WAS REFUSED, AND THE CLOSED INSTANCE STAYED IN THE REGISTRY FOR THE REST OF THE JVM (THE #8316 SYMPTOM)
+    checkDatabaseIsOpen(true, "Cannot drop database");
+    final List<File> externalBucketFiles = getExternalBucketFilesOutsideDatabase();
     final boolean registrationKept = closeForDrop(true);
     try {
       final Consumer<LocalDatabase> afterDropCloseHook = TEST_AFTER_DROP_CLOSE_HOOK;
@@ -540,12 +544,42 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       // BACK. CHECKED WHILE THE PATH IS STILL HELD IN THE REGISTRY, SO NO create() CAN PUT NEW FILES THERE IN BETWEEN. AN EMPTY
       // DIRECTORY LEFT BEHIND (A MOUNT POINT, A PARENT THAT REFUSES THE UNLINK) HOLDS NO DATABASE AND IS NOT A FAILURE
       checkDatabaseDirectoryIsGone(databaseDirectory.toPath());
+
+      // THE EXTERNAL BUCKETS KEPT ON ANOTHER PATH GO WITH IT (ISSUE #16272). LAST, SO A DROP THAT IS REFUSED ABOVE LEAVES THEM. ONE THAT
+      // CANNOT BE DELETED IS LOGGED AND DOES NOT FAIL THE DROP: THE DATABASE IS GONE, AND A RESTORE THAT REPLACES IT MUST GO ON
+      ExternalBucketFiles.delete(externalBucketFiles);
     } finally {
       // WHATEVER BECAME OF THE DELETE: NOTHING IS LEFT TO KEEP THE PATH FOR. A DROP THAT LOST THE CLOSING CAS TO A CONCURRENT
       // close() HAS NOTHING TO UNREGISTER, THAT CLOSE DID IT
       if (registrationKept)
         unregisterClosedInstance();
     }
+  }
+
+  /**
+   * The files of the external-property buckets of this open database that are not in its directory, for whoever deletes the directory to
+   * delete them too. Without the ones in a directory the database is not allowed to use: these are reported and stay.
+   */
+  public List<File> getExternalBucketFilesOutsideDatabase() {
+    final List<File> result = new ArrayList<>();
+    final File databaseDirectory = new File(databasePath);
+    final Set<String> missing = new TreeSet<>();
+    for (final DocumentType type : schema.getTypes()) {
+      final LocalDocumentType localType = (LocalDocumentType) type;
+      missing.addAll(localType.getMissingExternalBuckets());
+      for (final LocalBucket bucket : localType.getExternalBuckets()) {
+        final File file = bucket.getOSFile();
+        if (!ExternalBucketFiles.isInDirectory(file, databasePath)
+            && !schema.isExternalBucketDirectoryContested(file.getAbsoluteFile().getParentFile())
+            && ExternalBucketFiles.isAllowed(file.getAbsoluteFile().getParentFile(), databaseDirectory))
+          result.add(file);
+      }
+    }
+    if (!missing.isEmpty())
+      LogManager.instance().log(this, Level.WARNING,
+          "Database '%s' is being removed, but the files of its external buckets %s were not found when it was opened: they stay where "
+              + "they are and are to be deleted by hand", null, name, missing);
+    return result;
   }
 
   /**
@@ -2247,6 +2281,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (record instanceof Document)
       checkPermissionsOnFile(record.getIdentity().getBucketId(), SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
 
+    final long declarationsValidated = transactionManager.getLastConstraintDeclaration();
     try {
       // A vertex whose edge-list head was set and whose properties were never decoded holds them exactly as they were stored: there is
       // nothing to validate or to check for lost content, and decoding them (a 1,024-float embedding among them) is what this skips
@@ -2289,7 +2324,19 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
     if (writeNow)
       return applyUpdate(record, true, discardRecordAfter, fireEvents);
-    return executeInReadLock(() -> applyUpdate(record, false, false, fireEvents));
+    return executeInReadLock(() -> {
+      // #14770: a property declared between the validation above and this lock. Its check of the stored records did not find this update,
+      // and the commit takes a record as validated against what was declared when the transaction first wrote to the bucket
+      if (transactionManager.getLastConstraintDeclaration() != declarationsValidated && record instanceof MutableDocument document
+          && !isEdgeListHeadOnlyWrite(record))
+        try {
+          document.validate();
+        } catch (final RuntimeException | Error e) {
+          countRefusedUpdateOfQueuedRecord(record);
+          throw e;
+        }
+      return applyUpdate(record, false, false, fireEvents);
+    });
   }
 
   /**

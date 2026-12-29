@@ -47,6 +47,7 @@ import com.arcadedb.exception.ConfigurationException;
 import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DatabaseLinkException;
 import com.arcadedb.exception.DatabaseOperationException;
+import com.arcadedb.exception.ExternalBucketNotFoundException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.SerializationException;
@@ -540,8 +541,9 @@ public class BinarySerializer {
           }
 
           values.put(propertyName, propertyValue);
-        } catch (final DatabaseIsClosedException | DatabaseLinkException | ConcurrentModificationException e) {
-          // NOR IS A VALUE A COMMIT IS CHANGING UNDER THE READ: THE CALLER RETRIES (ISSUE #15897, SAME AT THE CATCHES OF THE OTHER READS)
+        } catch (final DatabaseIsClosedException | DatabaseLinkException | ConcurrentModificationException | ExternalBucketNotFoundException e) {
+          // NOR IS A VALUE A COMMIT IS CHANGING UNDER THE READ: THE CALLER RETRIES (ISSUE #15897, SAME AT THE CATCHES OF THE OTHER READS).
+          // NOR IS ONE WHOSE BUCKET WAS NOT FOUND, WHICH null WOULD HIDE AND A LATER WRITE OF THE RECORD WOULD LOSE (ISSUE #16270)
           throw e;
         } catch (Exception e) {
           Interruptions.rethrowIfInterruption(e);
@@ -560,7 +562,7 @@ public class BinarySerializer {
           // ALL REQUESTED PROPERTIES ALREADY FOUND
           break;
       }
-    } catch (final DatabaseIsClosedException | DatabaseLinkException | ConcurrentModificationException e) {
+    } catch (final DatabaseIsClosedException | DatabaseLinkException | ConcurrentModificationException | ExternalBucketNotFoundException e) {
       throw e;
     } catch (Exception e) {
       Interruptions.rethrowIfInterruption(e);
@@ -660,7 +662,7 @@ public class BinarySerializer {
         buffer.position(headerEndOffset + contentPosition);
         return readPropertyValue(database, buffer, owner, fieldName);
       }
-    } catch (final DatabaseIsClosedException | DatabaseLinkException | ConcurrentModificationException e) {
+    } catch (final DatabaseIsClosedException | DatabaseLinkException | ConcurrentModificationException | ExternalBucketNotFoundException e) {
       throw e;
     } catch (final Exception e) {
       Interruptions.rethrowIfInterruption(e);
@@ -722,7 +724,7 @@ public class BinarySerializer {
     try {
       buffer.position(position);
       return readPropertyValue(database, buffer, owner, fieldName);
-    } catch (final DatabaseIsClosedException | DatabaseLinkException | ConcurrentModificationException e) {
+    } catch (final DatabaseIsClosedException | DatabaseLinkException | ConcurrentModificationException | ExternalBucketNotFoundException e) {
       throw e;
     } catch (final Exception e) {
       Interruptions.rethrowIfInterruption(e);
@@ -1657,6 +1659,15 @@ public class BinarySerializer {
           final Integer extBucketId = documentType instanceof LocalDocumentType localType ?
               localType.getExternalBucketIdFor(primaryBucketId) :
               null;
+          final String missingBucket = extBucketId == null && documentType instanceof LocalDocumentType localType ?
+              localType.getMissingExternalBucketFor(primaryBucketId) :
+              null;
+          if (missingBucket != null)
+            throw new ExternalBucketNotFoundException(
+                "Cannot write EXTERNAL property '" + propertyName + "' on type '" + documentType.getName() + "': external bucket '"
+                    + missingBucket + "' was not found when the database was opened. If the bucket was tiered to a secondary path, set '"
+                    + GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.getKey()
+                    + "' to the same value used at creation time and reopen the database.");
           if (extBucketId == null)
             throw new SerializationException(
                 "Cannot serialize EXTERNAL property '" + propertyName + "' on type '" + documentType.getName()
@@ -1897,7 +1908,7 @@ public class BinarySerializer {
       // arcadedb.externalPropertyBucketPath) and the database was reopened with that config unset or
       // pointing elsewhere, so FileManager's secondary scan never picked the file up. The schema still
       // references the old bucket id, but the file isn't loaded -> we'd otherwise NPE on getRecord.
-      throw new SerializationException(
+      throw new ExternalBucketNotFoundException(
           "Cannot " + operation + " EXTERNAL property: external bucket id=" + externalBucketId + " is not loaded. "
               + "If the bucket was tiered to a secondary path, set 'arcadedb.externalPropertyBucketPath' "
               + "to the same value used at creation time and reopen the database.");
