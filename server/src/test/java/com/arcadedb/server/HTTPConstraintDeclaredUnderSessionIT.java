@@ -51,7 +51,7 @@ class HTTPConstraintDeclaredUnderSessionIT extends BaseGraphServerTest {
     assertThat(command(session, "INSERT INTO Held SET n = 5").statusCode()).isEqualTo(200);
     assertThat(command(null, "ALTER PROPERTY Held.n MAX 8").statusCode()).isEqualTo(200);
     assertThat(post("commit/" + getDatabaseName(), session, "").statusCode()).isEqualTo(204);
-    assertThat(getServerDatabase(0, getDatabaseName()).countType("Held", false)).isEqualTo(1);
+    assertThat(storedRecords()).isEqualTo(1);
   }
 
   private void checkCommitIsRefused(final String write, final String declaration) throws Exception {
@@ -62,7 +62,12 @@ class HTTPConstraintDeclaredUnderSessionIT extends BaseGraphServerTest {
     final HttpResponse<String> commit = post("commit/" + getDatabaseName(), session, "");
     assertThat(commit.statusCode()).as(commit.body()).isEqualTo(400);
     assertThat(commit.body()).contains("ValidationException");
-    assertThat(getServerDatabase(0, getDatabaseName()).countType("Held", false)).isZero();
+    assertThat(storedRecords()).isZero();
+  }
+
+  private long storedRecords() {
+    return getServerDatabase(0, getDatabaseName()).query("sql", "SELECT count(@rid) AS total FROM Held").next()
+        .<Number>getProperty("total").longValue();
   }
 
   private String begin() throws Exception {

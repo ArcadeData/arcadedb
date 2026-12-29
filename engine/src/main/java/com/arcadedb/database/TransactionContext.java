@@ -8133,8 +8133,14 @@ public class TransactionContext implements Transaction {
     validatesOutsideTheLock = true;
   }
 
-  /** The declaration sequence every record of this transaction in the bucket was validated at, or after (issue #14770). */
+  /**
+   * The declaration sequence every record of this transaction in the bucket was validated at, or after (issue #14770). The begin of the
+   * transaction once a reload of the schema declared something: a document read before it keeps its type as it was, and is validated
+   * against that one whenever it is saved.
+   */
   long getValidatedSince(final int bucketId) {
+    if (database.getTransactionManager().getLastReloadedDeclaration() > indexRegistrationSequenceAtBegin)
+      return indexRegistrationSequenceAtBegin;
     final long firstWrite =
         validatesOutsideTheLock || bucketFirstWriteSequences == null ? -1L : bucketFirstWriteSequences.get(bucketId, -1L);
     return firstWrite >= 0L ? firstWrite : indexRegistrationSequenceAtBegin;

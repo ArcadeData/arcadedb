@@ -32,12 +32,14 @@ import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.RWLockContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.Arrays;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
@@ -46,11 +48,11 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 
 /**
  * ALTER PROPERTY and CREATE PROPERTY check the records already committed, and cannot read the ones another transaction has written and
@@ -75,7 +77,7 @@ class ConstraintDeclaredUnderOpenTransactionTest extends TestHelper {
     sql("ALTER PROPERTY D.n " + constraint);
 
     checkCommitIsRefused(ValidationException.Kind.valueOf(kindOf(constraint)));
-    assertThat(database.countType("D", false)).isZero();
+    assertThat(storedRecords("D")).isZero();
   }
 
   @ParameterizedTest
@@ -163,8 +165,8 @@ class ConstraintDeclaredUnderOpenTransactionTest extends TestHelper {
     sql("CREATE PROPERTY D.x INTEGER");
 
     commitOnTheOtherThread();
-    assertThat(database.countType("D", false)).isEqualTo(3);
-    assertThat(database.countType("Other", false)).isEqualTo(1);
+    assertThat(storedRecords("D")).isEqualTo(3);
+    assertThat(storedRecords("Other")).isEqualTo(1);
   }
 
   /** A constraint taken away while the transaction was open refuses nothing, nor does a READONLY property the record was created with. */
@@ -178,7 +180,7 @@ class ConstraintDeclaredUnderOpenTransactionTest extends TestHelper {
     sql("ALTER PROPERTY D.s MAX 5");
 
     commitOnTheOtherThread();
-    assertThat(database.countType("D", false)).isEqualTo(1);
+    assertThat(storedRecords("D")).isEqualTo(1);
   }
 
   /** The transaction holds only the identity of its records when it does not read its own writes. */
@@ -228,7 +230,7 @@ class ConstraintDeclaredUnderOpenTransactionTest extends TestHelper {
       else
         checkCommitIsRefused(ValidationException.Kind.MAX);
     }
-    assertThat(database.countType("D", false)).isEqualTo(1);
+    assertThat(storedRecords("D")).isEqualTo(1);
   }
 
   /**
@@ -253,7 +255,7 @@ class ConstraintDeclaredUnderOpenTransactionTest extends TestHelper {
     });
     database.getSchema().getType("V").getProperty("n").setMax("10");
     commitOnTheOtherThread();
-    assertThat(database.countType("L", false)).isEqualTo(1);
+    assertThat(storedRecords("L")).isEqualTo(1);
 
     database.getSchema().getType("V").getProperty("n").setMax(null);
     beginOnTheOtherThread("UPDATE " + stored[0] + " SET other = 1");
@@ -287,7 +289,7 @@ class ConstraintDeclaredUnderOpenTransactionTest extends TestHelper {
       sql("CREATE PROPERTY D.x INTEGER (MIN 1)");
       sql("INSERT INTO D SET n = 6, x = 2");
     }, false, 1);
-    assertThat(database.countType("D", false)).isEqualTo(2);
+    assertThat(storedRecords("D")).isEqualTo(2);
   }
 
   /** No transaction commits between the check of the stored records and the declaration. */
@@ -301,7 +303,10 @@ class ConstraintDeclaredUnderOpenTransactionTest extends TestHelper {
     });
     final int lastBucket = database.getSchema().getType("D").getBucketIds(false).get(2);
     // In the first bucket, which the check has passed when it reads the last one
+    final Thread[] committer = new Thread[1];
+    final boolean[] blocked = new boolean[1];
     onTheOtherThread(() -> {
+      committer[0] = Thread.currentThread();
       database.begin();
       database.newDocument("D").set("n", 50).save(database.getSchema().getType("D").getBuckets(false).getFirst().getName());
       return null;
@@ -311,14 +316,9 @@ class ConstraintDeclaredUnderOpenTransactionTest extends TestHelper {
     final AfterRecordReadListener duringTheCheck = record -> {
       if (commit[0] == null && record.getIdentity().getBucketId() == lastBucket) {
         commit[0] = otherThread.submit(() -> database.commit());
-        try {
-          // It has to wait for the end of the statement
-          commit[0].get(1, TimeUnit.SECONDS);
-        } catch (final TimeoutException | ExecutionException e) {
-          // what is asserted below
-        } catch (final InterruptedException e) {
-          Thread.currentThread().interrupt();
-        }
+        // It is over if nothing excludes it, or it waits for the end of the statement: not known yet in any other state
+        await().atMost(60, TimeUnit.SECONDS).until(() -> commit[0].isDone() || waitsForTheDatabaseLock(committer[0]));
+        blocked[0] = !commit[0].isDone();
       }
       return record;
     };
@@ -330,8 +330,9 @@ class ConstraintDeclaredUnderOpenTransactionTest extends TestHelper {
     }
 
     assertThat(commit[0]).isNotNull();
+    assertThat(blocked[0]).as("the commit waited for the statement").isTrue();
     assertThatThrownBy(() -> commit[0].get(60, TimeUnit.SECONDS)).hasCauseInstanceOf(ValidationException.class);
-    assertThat(database.countType("D", false)).isEqualTo(3);
+    assertThat(storedRecords("D")).isEqualTo(3);
   }
 
   /** An update is validated before it takes the lock that excludes a schema change, and again when a declaration came in between. */
@@ -364,7 +365,7 @@ class ConstraintDeclaredUnderOpenTransactionTest extends TestHelper {
     assertThat(database.getSchema().getType("D").getProperty("n").getMax()).isNull();
 
     commitOnTheOtherThread();
-    assertThat(database.countType("D", false)).isEqualTo(2);
+    assertThat(storedRecords("D")).isEqualTo(2);
   }
 
   /** The asynchronous executor writes its updates to their pages at once, and validates without the lock. */
@@ -393,7 +394,7 @@ class ConstraintDeclaredUnderOpenTransactionTest extends TestHelper {
     sql("ALTER PROPERTY D.n MAX 8");
     database.async().waitCompletion();
     assertThat(errors.get()).isPositive();
-    assertThat(database.countType("D", false)).isEqualTo(1);
+    assertThat(storedRecords("D")).isEqualTo(1);
   }
 
   /** A replica receives the declaration by reading the schema again, which replaces every type and property. */
@@ -405,6 +406,29 @@ class ConstraintDeclaredUnderOpenTransactionTest extends TestHelper {
     reloadWith(incremental, new JSONObject().put("max", "10"));
     assertThat(database.getSchema().getType("D").getProperty("n").getMax()).isEqualTo("10");
     checkCommitIsRefused(ValidationException.Kind.MAX);
+  }
+
+  /** A document read before the reload keeps the type as it was, and is validated against that one when it is saved after it. */
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void aDocumentReadBeforeTheReloadIsSavedAfterIt(final boolean incremental) throws Exception {
+    createType();
+    final RID[] stored = new RID[1];
+    database.transaction(() -> stored[0] = database.newDocument("D").set("n", 5).save().getIdentity());
+    final MutableDocument[] read = new MutableDocument[1];
+    onTheOtherThread(() -> {
+      database.begin();
+      read[0] = stored[0].asDocument(true).modify();
+      return null;
+    });
+    reloadWith(incremental, new JSONObject().put("max", "10"));
+
+    onTheOtherThread(() -> {
+      read[0].set("n", 50).save();
+      return null;
+    });
+    checkCommitIsRefused(ValidationException.Kind.MAX);
+    assertThat(stored[0].asDocument().getInteger("n")).isEqualTo(5);
   }
 
   /** The reload for another change neither forgets what was declared before it nor holds the transactions to what was not. */
@@ -437,6 +461,15 @@ class ConstraintDeclaredUnderOpenTransactionTest extends TestHelper {
       assertThat(schema.loadIncremental(ComponentFile.MODE.READ_WRITE, Set.of(), Set.of())).isTrue();
     else
       schema.load(ComponentFile.MODE.READ_WRITE, true);
+  }
+
+  private static boolean waitsForTheDatabaseLock(final Thread thread) {
+    return thread.getState() == Thread.State.WAITING && Arrays.stream(thread.getStackTrace())
+        .anyMatch(frame -> frame.getClassName().equals(RWLockContext.class.getName()) && "readLock".equals(frame.getMethodName()));
+  }
+
+  private long storedRecords(final String typeName) {
+    return database.query("sql", "SELECT count(@rid) AS total FROM " + typeName).next().<Number>getProperty("total").longValue();
   }
 
   private void createType() {

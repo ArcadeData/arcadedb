@@ -1249,7 +1249,7 @@ public class LocalSchema implements Schema {
         final LocalProperty previous = previousType != null
             && previousType.getPropertyIfExists(local.getName()) instanceof LocalProperty replaced ? replaced : null;
         if (sequence == 0L && local.declaresOtherThan(previous))
-          sequence = database.getTransactionManager().constraintDeclared();
+          sequence = database.getTransactionManager().constraintDeclaredByReload();
         local.takeDeclarationSequences(previous, sequence);
       }
     }

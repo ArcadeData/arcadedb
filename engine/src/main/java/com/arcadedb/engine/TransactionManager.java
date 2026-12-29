@@ -138,6 +138,8 @@ public class TransactionManager {
   private volatile long                      lastPartitioningChange;
   // #14770: the sequence of the last constraint declared on a property, see constraintDeclared()
   private volatile long                      lastConstraintDeclaration;
+  // The last of them that came with a reload of the schema
+  private volatile long                      lastReloadedDeclaration;
   private final AtomicLong                   logFileCounter      = new AtomicLong();
   private final LockManager<Integer, Object> fileIdsLockManager  = new LockManager<>();
   private final AtomicLong                   statsPagesWritten   = new AtomicLong();
@@ -538,6 +540,18 @@ public class TransactionManager {
     final long sequence = indexRegistrationSequence.incrementAndGet();
     lastConstraintDeclaration = sequence;
     return sequence;
+  }
+
+  /** As {@link #constraintDeclared()}, for what a reload of the schema declared: it replaces the types, instead of changing them. */
+  public long constraintDeclaredByReload() {
+    final long sequence = constraintDeclared();
+    lastReloadedDeclaration = sequence;
+    return sequence;
+  }
+
+  /** The sequence of the last {@link #constraintDeclaredByReload()}, 0 when there was none since the database was opened. */
+  public long getLastReloadedDeclaration() {
+    return lastReloadedDeclaration;
   }
 
   /** The sequence of the last {@link #constraintDeclared()} of any property, 0 when there was none since the database was opened. */

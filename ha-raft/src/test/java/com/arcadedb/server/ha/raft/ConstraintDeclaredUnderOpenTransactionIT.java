@@ -81,8 +81,12 @@ class ConstraintDeclaredUnderOpenTransactionIT extends BaseRaftHATest {
     waitForReplicationIsCompleted(replicaIndex);
     replica.transaction(() -> replica.newDocument(TYPE_NAME).set("n", 7).save());
     waitForReplicationIsCompleted(replicaIndex);
-    assertThat(leader.countType(TYPE_NAME, false)).isEqualTo(3);
-    assertThat(replica.countType(TYPE_NAME, false)).isEqualTo(3);
+    assertThat(storedRecords(leader)).isEqualTo(3);
+    assertThat(storedRecords(replica)).isEqualTo(3);
     assertClusterConsistency();
+  }
+
+  private static long storedRecords(final Database database) {
+    return database.query("sql", "SELECT count(@rid) AS total FROM " + TYPE_NAME).next().<Number>getProperty("total").longValue();
   }
 }
