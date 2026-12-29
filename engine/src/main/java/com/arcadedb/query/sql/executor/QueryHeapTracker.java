@@ -26,7 +26,9 @@ import com.arcadedb.query.RunningQuery;
 import com.arcadedb.utility.FileUtils;
 
 import java.lang.ref.Cleaner;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -69,6 +71,9 @@ public final class QueryHeapTracker {
   private       Cleaner.Cleanable cleanable;
   // What the variables of a script hold charged, so that a new value of one takes the place of the previous one
   private       Map<String, Long> variables;
+  private       MeasuredSizes     measuredSizes;
+  // The list and map literals being built that are accounted, in the order they were started
+  private       List<ExpressionHeapLimit> literals;
 
   /**
    * What the tracker holds reserved from the budget, kept apart from the tracker so the {@link Cleaner} can give it back
@@ -119,9 +124,12 @@ public final class QueryHeapTracker {
   public void charge(final long bytes, final String operation) {
     if (bytes <= 0)
       return;
-    long missing;
+    long missing = tryCharge(bytes);
+    // WHAT THIS QUERY WAS CHARGED FOR TOO MUCH COMES BACK FIRST, BEFORE ANY CURSOR OF ANOTHER CLIENT IS CLOSED
+    if (missing > 0 && recountLiterals())
+      missing = tryCharge(bytes);
     // TRIED AGAIN ONLY WHEN THERE WAS ROOM A MOMENT AGO: ANOTHER QUERY MAY HAVE TAKEN IT, AND EVERY CURSOR CLOSED IS ONE LESS TO CLOSE
-    while ((missing = tryCharge(bytes)) > 0) {
+    while (missing > 0) {
       final long limit = QueryHeapBudget.getLimitBytes();
       final long reserved = reservation.bytes;
       // OUTSIDE THE MONITOR: A CURSOR THAT IS CLOSED TO MAKE ROOM GIVES BACK ITS OWN RESERVATION, AND CLOSING IT TAKES A WHILE
@@ -129,6 +137,7 @@ public final class QueryHeapTracker {
         QueryHeapBudget.refused();
         throw refusal(missing, reserved, limit, operation);
       }
+      missing = tryCharge(bytes);
     }
   }
 
@@ -139,6 +148,29 @@ public final class QueryHeapTracker {
       return missing;
     used += bytes;
     return 0L;
+  }
+
+  /** A list or map literal starts to be accounted: until {@link #literalEnded}, it is counted again before a charge is refused. */
+  synchronized void literalStarted(final ExpressionHeapLimit literal) {
+    if (literals == null)
+      literals = new ArrayList<>();
+    literals.add(literal);
+  }
+
+  // Identity on purpose: the very same object was started
+  @SuppressWarnings("PMD.CompareObjectsWithEquals")
+  synchronized void literalEnded(final ExpressionHeapLimit literal) {
+    // The last one started is the first to end, but for the ones of other threads
+    for (int i = literals == null ? -1 : literals.size() - 1; i >= 0; i--)
+      if (literals.get(i) == literal) {
+        literals.remove(i);
+        return;
+      }
+  }
+
+  /** Gives back what the literals this thread is building were charged beyond what they hold, see {@link ExpressionHeapLimit#recount}. */
+  synchronized boolean recountLiterals() {
+    return literals != null && !literals.isEmpty() && ExpressionHeapLimit.recount(literals);
   }
 
   /**
@@ -156,6 +188,18 @@ public final class QueryHeapTracker {
     if (variables == null)
       variables = new HashMap<>();
     variables.put(name, bytes);
+  }
+
+  /** The sizes of the large containers the query measured last, for the values of a row that may hold one the previous row held too. */
+  synchronized MeasuredSizes measuredSizes() {
+    if (measuredSizes == null)
+      measuredSizes = new MeasuredSizes();
+    return measuredSizes;
+  }
+
+  /** The estimated heap {@code value} takes, see {@link HeapEstimator#estimate}: a large part another value held too is not walked again. */
+  public long sizeOf(final Object value) {
+    return HeapEstimator.isSmallScalar(value) ? HeapEstimator.estimate(value) : measuredSizes().sizeOf(value);
   }
 
   /** Gives back what the variables hold charged: their script is over. */

@@ -29,6 +29,7 @@ import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.DateUtils;
@@ -211,7 +212,7 @@ public class ContinuousAggregateRefresher {
         // Execute and insert results
         long maxBucketTs = watermark;
         boolean maxBucketSeen = watermarkSet && !cleanRebuild;
-        try (final ResultSet rs = database.query("sql", filteredQuery)) {
+        try (final ResultSet rs = StatementLengthLimit.query(database, "sql", filteredQuery, null)) {
           while (rs.hasNext()) {
             final Result result = rs.next();
 
@@ -586,7 +587,7 @@ public class ContinuousAggregateRefresher {
     final String bucketColumn = ca.getBucketColumn();
     final ReplacedRows replaced = ReplacedRows.select(database, ca, bucketRangeSelect(ca), new Date(first), new Date(last));
 
-    try (final ResultSet rs = database.query("sql", buildRangeQuery(ca, first, end))) {
+    try (final ResultSet rs = StatementLengthLimit.query(database, "sql", buildRangeQuery(ca, first, end), null)) {
       while (rs.hasNext()) {
         final Result result = rs.next();
         final Object bucketVal = result.getProperty(bucketColumn);

@@ -32,9 +32,10 @@ import java.util.Deque;
 /**
  * Returns the long-running maintenance operations (CHECK DATABASE, ...) currently in progress on this server
  * for one database, with their step-by-step progress (issue #5372). Polled by the console and Studio to render
- * a progress bar while a synchronous command runs. Deliberately reads only the lock-free
- * {@link OperationProgressRegistry} snapshot: no database access, no transaction, so polling is safe at any
- * frequency and cannot interfere with the operation being watched.
+ * a progress bar while a synchronous command runs. Reads the lock-free
+ * {@link OperationProgressRegistry} snapshot and, for a user other than the server administrator, the grants on the
+ * database's types ({@link ServerControlPlane#getProgress}): no database is opened and no transaction is started, so
+ * polling is safe at any frequency and cannot interfere with the operation being watched.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -62,7 +63,7 @@ public class GetProgressHandler extends AbstractServerHttpHandler {
     checkAuthorizationOnDatabase(user, databaseName);
 
     final JSONArray operations = new JSONArray();
-    for (final OperationProgress op : controlPlane.getProgress(databaseName))
+    for (final OperationProgress op : controlPlane.getProgress(databaseName, user))
       operations.put(op.toJSON());
 
     final JSONObject response = new JSONObject();

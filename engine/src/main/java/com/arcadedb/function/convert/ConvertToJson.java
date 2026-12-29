@@ -244,7 +244,7 @@ public class ConvertToJson extends AbstractConvertFunction {
    * it is.
    */
   private static void writeString(final String text, final StringBuilder json, final TextGrowth growth) {
-    growth.check((long) json.length() + text.length());
+    growth.checkJsonText(json.length(), text);
     json.append('"');
     for (int i = 0; i < text.length(); i++) {
       final char c = text.charAt(i);

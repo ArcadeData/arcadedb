@@ -28,6 +28,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
+import java.net.MalformedURLException;
 import java.net.Proxy;
 import java.net.ProxySelector;
 import java.net.URI;
@@ -166,12 +167,23 @@ public class SafeHttpFetcher {
     return configured >= 0 ? configured : fallback;
   }
 
+  /** The exception names no URL and carries no cause: the one the JDK raises quotes the whole text it was given. */
+  private static URL parse(final String url, final String context) throws MalformedURLException {
+    try {
+      return URI.create(url).toURL();
+    } catch (final IllegalArgumentException e) {
+      throw new IllegalArgumentException(context + ": the URL cannot be parsed");
+    } catch (final MalformedURLException e) {
+      throw new MalformedURLException(context + ": the URL cannot be parsed");
+    }
+  }
+
   public static HttpURLConnection open(final String url, final Predicate<InetAddress> blocked, final String context,
       final int maxRedirects, final int connectTimeoutMs, final int readTimeoutMs) throws IOException {
 
     String current = url;
     for (int hop = 0; hop <= maxRedirects; hop++) {
-      final URL netUrl = URI.create(current).toURL();
+      final URL netUrl = parse(current, context);
 
       final String protocol = netUrl.getProtocol().toLowerCase(Locale.ROOT);
       if (!protocol.equals("http") && !protocol.equals("https"))
@@ -197,7 +209,7 @@ public class SafeHttpFetcher {
         final URLConnection rawConnection =
             validated != null ? new DirectHttpConnection(netUrl, validated) : netUrl.openConnection();
         if (!(rawConnection instanceof final HttpURLConnection httpConnection))
-          throw new SecurityException(context + ": blocked non-HTTP connection for URL: " + current);
+          throw new SecurityException(context + ": blocked non-HTTP connection for URL: " + UrlRedaction.redact(current));
         connection = httpConnection;
 
         // The whole point: do NOT let the JDK follow the redirect for us, or the target is never revalidated.
@@ -230,7 +242,7 @@ public class SafeHttpFetcher {
         final String location = connection.getHeaderField("Location");
         connection.disconnect();
         if (location == null || location.isEmpty())
-          throw new IOException(context + ": received a redirect with no Location header from: " + current);
+          throw new IOException(context + ": received a redirect with no Location header from: " + UrlRedaction.redact(current));
         // Resolve a relative Location against the current URL; the next iteration revalidates scheme and addresses.
         current = new URL(netUrl, location).toString();
         continue;
@@ -238,7 +250,7 @@ public class SafeHttpFetcher {
 
       if (status >= 400) {
         connection.disconnect();
-        throw new IOException(context + ": received HTTP " + status + " fetching: " + current);
+        throw new IOException(context + ": received HTTP " + status + " fetching: " + UrlRedaction.redact(current));
       }
 
       return connection;
@@ -445,7 +457,7 @@ public class SafeHttpFetcher {
         connectTimeoutMs + "ms to connect / " + readTimeoutMs + "ms to read";
 
     final SocketTimeoutException described = new SocketTimeoutException(
-        context + ": the remote source '" + url + "' did not answer within " + bound + " and the fetch timed out."
+        context + ": the remote source '" + UrlRedaction.redact(url) + "' did not answer within " + bound + " and the fetch timed out."
             + " Raise '" + GlobalConfiguration.NETWORK_REMOTE_FETCH_READ_TIMEOUT.getKey() + "' or '"
             + GlobalConfiguration.NETWORK_REMOTE_FETCH_CONNECT_TIMEOUT.getKey()
             + "' (milliseconds, 0 = wait forever) if the origin is legitimately this slow");
@@ -491,7 +503,7 @@ public class SafeHttpFetcher {
         // A SocketTimeoutException AND NOT A PLAIN IOException, SO A CALLER THAT ALREADY DISTINGUISHES A STALLED
         // SOURCE FROM A BROKEN ONE KEEPS DOING SO. THE MESSAGE IS WHAT CHANGES
         final SocketTimeoutException described = new SocketTimeoutException(
-            context + ": the remote source '" + url + "' sent nothing for " + readTimeoutMs
+            context + ": the remote source '" + UrlRedaction.redact(url) + "' sent nothing for " + readTimeoutMs
                 + "ms and the read timed out. Raise '" + GlobalConfiguration.NETWORK_REMOTE_FETCH_READ_TIMEOUT.getKey()
                 + "' (milliseconds, 0 = wait forever) if the origin is legitimately this slow");
         described.initCause(e);

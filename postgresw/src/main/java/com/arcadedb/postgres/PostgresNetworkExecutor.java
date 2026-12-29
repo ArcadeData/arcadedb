@@ -56,6 +56,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ChannelBinaryServer;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -1730,6 +1731,7 @@ public class PostgresNetworkExecutor extends Thread {
 
       query = getLanguageAndQuery(queryText);
       profile.addDeserializationNanos(System.nanoTime() - deserStart);
+      checkStatementLength(query);
       if (DEBUG)
         LogManager.instance().log(this, Level.INFO, "PSQL: query -> %s ", query);
       // Read before the statement runs: a DISCARD ALL or RESET in this very statement changes the timeout from the next one on
@@ -4812,6 +4814,7 @@ public class PostgresNetworkExecutor extends Thread {
       if (refuseLiveNamedStatement(portalName))
         return;
       dropPreparedStatement(portalName);
+      checkStatementLength(query);
 
       if (highestPlaceholder > MAX_STATEMENT_PARAMETERS) {
         // No Bind can carry that many values (its count is an int16), so the statement could never run: refused here rather
@@ -4999,6 +5002,20 @@ public class PostgresNetworkExecutor extends Thread {
       setExtendedProtocolError();
       writeError(ERROR_SEVERITY.ERROR,
           statementErrorMessage("parsing", e, query != null ? query.language : null, query != null ? query.query : null), sqlStateFor(e));
+    }
+  }
+
+  /**
+   * Refuses a statement over the maximum length before anything here reads it: the catalog queries and the session commands are
+   * answered without the engine, which asks the same of the statements it runs. The languages the engine does not parse have no limit.
+   */
+  private void checkStatementLength(final Query query) {
+    switch (query.language.toLowerCase(Locale.ENGLISH)) {
+    case "sql", "sqlscript" -> StatementLengthLimit.checkSql(database, query.query);
+    case "cypher", "opencypher" -> StatementLengthLimit.checkCypher(database, query.query);
+    default -> {
+      // not parsed by the engine
+    }
     }
   }
 

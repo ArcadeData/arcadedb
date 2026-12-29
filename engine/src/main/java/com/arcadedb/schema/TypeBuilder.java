@@ -331,7 +331,10 @@ public class TypeBuilder<T> {
           schema.updateSecurity();
 
         return t;
-      });
+      }, () -> sizeOfBuckets(buckets - t.buckets.size()) + LocalDocumentType.sizeOfIndexesOn(t, Math.max(0, buckets - t.buckets.size()))
+          + sizeOfSuperTypes(toLink, Math.max(buckets, t.getBuckets(true).size())) + (toLink.isEmpty() ?
+          0L :
+          t.sizeOfMissingExternalBuckets()));
     }
 
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
@@ -421,7 +424,23 @@ public class TypeBuilder<T> {
       }
 
       return c;
-    });
+    }, () -> SchemaDocumentSize.TYPE_SIZE + 2L * SchemaValueSize.of(typeName) + sizeOfBuckets(Math.max(buckets, bucketInstances.size()))
+        + sizeOfSuperTypes(superTypes != null ? superTypes : List.of(), Math.max(buckets, bucketInstances.size())));
+  }
+
+  /** What the definitions of new buckets add to the schema document, the paired and the UNIQUE index ones included. */
+  private long sizeOfBuckets(final int newBuckets) {
+    return Math.max(0, newBuckets) * (SchemaDocumentSize.PROPERTY_SIZE + 4L * SchemaValueSize.of(typeName) + (edgeUnique ?
+        SchemaDocumentSize.INDEX_SIZE + 4L * SchemaValueSize.of(typeName) :
+        0L));
+  }
+
+  /** What the links to {@code linked} add to the schema document: their names, and their indexes on every bucket of the type. */
+  private static long sizeOfSuperTypes(final List<LocalDocumentType> linked, final int buckets) {
+    long size = 0L;
+    for (final LocalDocumentType superType : linked)
+      size += SchemaValueSize.of(superType.getName()) + LocalDocumentType.sizeOfIndexesOn(superType, buckets);
+    return size;
   }
 
   /**

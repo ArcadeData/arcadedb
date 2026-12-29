@@ -20,12 +20,16 @@ package com.arcadedb.server.http.ws;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.exception.DatabaseOperationException;
+import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.executor.QueryHeapTracker;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ErrorConcealment;
 import com.arcadedb.server.http.HttpServer;
+import com.arcadedb.server.http.JsonHeapReservation;
+import com.arcadedb.server.http.RequestBodyTooLargeException;
 import com.arcadedb.server.http.ws.insert.WebSocketInsertProtocol;
 import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
@@ -176,8 +180,12 @@ public class WebSocketReceiveListener extends AbstractReceiveListener {
 
   @Override
   protected void onFullTextMessage(final WebSocketChannel channel, final BufferedTextMessage textMessage) throws IOException {
+    // Held for a large frame while its parsed form is in use
+    QueryHeapTracker heap = null;
     try {
-      final var message = new JSONObject(textMessage.getData());
+      final String data = textMessage.getData();
+      heap = JsonHeapReservation.reserve(data);
+      final var message = new JSONObject(data);
       final var rawAction = message.getString("action", "");
 
       // The duplex insert-session frames (issue #7382) run off this I/O thread: they touch the database, and a
@@ -187,7 +195,9 @@ public class WebSocketReceiveListener extends AbstractReceiveListener {
         // The frame-size budget is decided by the protocol, from the session registry and the count of 'start'
         // frames still in flight, rather than raised and lowered from the action string here: see
         // getMaxTextBufferSize() and WebSocketInsertProtocol.hasInsertFrameBudget (issue #7909).
-        insertProtocol.dispatch(channel, insertAction, message);
+        // The frame is applied later: the reservation goes with it
+        insertProtocol.dispatch(channel, insertAction, message, heap);
+        heap = null;
         return;
       }
 
@@ -247,6 +257,8 @@ public class WebSocketReceiveListener extends AbstractReceiveListener {
       // is not a string used to be accepted, a changeTypes that is not an array to come out as "Unable to parse JSON").
       // The exception is not carried: the message IS the diagnosis
       sendError(channel, "Message error", e.getMessage(), null);
+    } catch (final RequestBodyTooLargeException | QueryHeapBudgetExceededException e) {
+      sendError(channel, "Message too large", e.getMessage(), e);
     } catch (final DatabaseOperationException e) {
       // Engine text, which production mode conceals like every other surface does (issue #8749)
       sendError(channel, "Database error",
@@ -256,6 +268,9 @@ public class WebSocketReceiveListener extends AbstractReceiveListener {
       // Outside development the entry above is FINE, which no operator sees: the concealed answer writes its own
       sendError(channel, "Internal error",
           ErrorConcealment.clientMessage(ErrorConcealment.isConcealing(httpServer.getServer()), this, "/ws", e.getMessage(), e), e);
+    } finally {
+      if (heap != null)
+        heap.close();
     }
   }
 

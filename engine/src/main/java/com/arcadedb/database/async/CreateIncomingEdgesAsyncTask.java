@@ -68,8 +68,10 @@ class CreateIncomingEdgesAsyncTask extends DatabaseAsyncAbstractTask {
 
   private final List<IncomingEdge> edges;
 
+  /** @param edges all of one user, whom the task runs as: it is not scheduled as the others are, which would take the user from the thread */
   CreateIncomingEdgesAsyncTask(final List<IncomingEdge> edges) {
     this.edges = edges;
+    setSubmitter(edges.getFirst().submitter);
     // OWED TO EVERY WAIT THAT IS OWED ANY OF THESE EDGES (#11201)
     long rootEpoch = Long.MAX_VALUE;
     for (final IncomingEdge incoming : edges)

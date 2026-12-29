@@ -23,6 +23,7 @@ import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.function.FunctionDefinition;
 import com.arcadedb.function.FunctionMemberWithCreator;
 import com.arcadedb.query.OperationType;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
@@ -123,7 +124,8 @@ public class SQLFunctionDefinition extends FunctionMemberWithCreator implements 
     Statement[] result = body;
     if (result == null) {
       try {
-        final List<Statement> statements = new SQLAntlrParser(database).parseScript(implementation);
+        final List<Statement> statements = StatementLengthLimit.allowing(implementation,
+            () -> new SQLAntlrParser(database).parseScript(implementation));
         result = statements == null ? NO_STATEMENTS : statements.toArray(NO_STATEMENTS);
       } catch (final CommandSQLParsingException e) {
         result = NO_STATEMENTS;
@@ -146,10 +148,13 @@ public class SQLFunctionDefinition extends FunctionMemberWithCreator implements 
     // The rows of the body are held in a list, so they are under the element cap like any other sub-plan materialised (issue #10080)
     final List<Result> rows;
     final int outerNesting = UserCodeNesting.enter(database, "SQL function", functionName);
+    // for the whole execution: the statements of the body are parsed on the way, see StatementLengthLimit.allow
+    final long outerLength = StatementLengthLimit.allow(implementation.length());
     try {
       rows = OperationHeapLimit.of(database, "SQL function '" + functionName + "'")
           .materialize(database.command("sqlscript", implementation, paramMap));
     } finally {
+      StatementLengthLimit.restore(outerLength);
       UserCodeNesting.exit(outerNesting);
     }
 

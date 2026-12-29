@@ -33,6 +33,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.CommandTimeoutOverride;
+import com.arcadedb.query.sql.executor.QueryHeapTracker;
 import com.arcadedb.schema.trigger.TriggerExecutionException;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
@@ -55,6 +56,8 @@ import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.HttpSessionException;
 import com.arcadedb.server.http.HttpSessionManager;
 import com.arcadedb.server.http.IdempotencyCache;
+import com.arcadedb.server.http.JsonHeapReservation;
+import com.arcadedb.server.http.RequestBodyTooSlowException;
 import com.arcadedb.server.http.RequestRefusedBeforeExecutionException;
 import com.arcadedb.server.http.RequestStillInFlightException;
 import com.arcadedb.server.http.RequestBodyTooLargeException;
@@ -204,6 +207,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   // header (the logout handler, the leader forwarder, the gRPC interceptor, the snapshot endpoint) matches them one way
   public static final String AUTHORIZATION_BASIC  = "Basic";
   public static final String AUTHORIZATION_BEARER = "Bearer";
+  /** The error of the 401 a node answers a peer that names a user it does not know. The peer recognizes it by this text. */
+  public static final String UNKNOWN_FORWARDED_USER = "Unknown forwarded user";
   // The importer's wrapper (the integration module is reached by name, as ServerControlPlane reaches the importer)
   private static final String IMPORTER_WRAPPER_CLASS = "com.arcadedb.integration.importer.ImportException";
   // How many levels of a cause chain classifyError follows: no failure the engine builds is wrapped that deep, and a chain
@@ -552,7 +557,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   protected String parseRequestPayload(final HttpServerExchange e) {
     if (!e.isInIoThread() && !e.isBlocking())
-      e.startBlocking();
+      RequestBodyBlockingExchange.start(e);
 
     if (!mustExecuteOnWorkerThread())
       LogManager.instance()
@@ -618,6 +623,9 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * the server was built, while this one is re-read per request - so it is left off entirely and this is the
    * enforcement, not a second line behind one. See the note in {@code HttpServer.buildUndertowServer}.
    *
+   * <p>
+   * The body has to arrive at the minimum rate of {@link RequestBodyTransferRate}.
+   *
    * @return the body, or {@code null} when it could not be read and a 500 has already been sent
    *
    * @throws UncheckedIOException wrapping a {@link RequestTooBigException} when the body exceeds the cap;
@@ -629,15 +637,18 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
 
     // Re-read per request, so a change through SET SERVER SETTING takes effect on the next request rather than
     // at the next restart - the behaviour the declared-length check has always had.
-    final long maxBodySize = httpServer.getServer().getConfiguration()
-        .getValueAsLong(GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE);
+    final ContextConfiguration configuration = httpServer.getServer().getConfiguration();
+    final long maxBodySize = configuration.getValueAsLong(GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE);
 
     try {
-      return readBody(e.getInputStream(), e.getRequestContentLength(), maxBodySize);
+      final RequestBodyTransferRate rate = new RequestBodyTransferRate(e, RequestBodyTransferRate.graceNanos(configuration));
+      return readBody(rate.check(e.getInputStream()), e.getRequestContentLength(), maxBodySize);
+    } catch (final RequestBodyTooSlowException err) {
+      throw new UncheckedIOException(err);
     } catch (final IOException err) {
       LogManager.instance().log(this, Level.SEVERE, "Error on reading the request body: %s", err, err.getMessage());
       e.setStatusCode(StatusCodes.INTERNAL_SERVER_ERROR);
-      e.getResponseSender().send("Invalid Request");
+      WriteBoundedOutputStream.send(e, "Invalid Request", streamingWriteTimeout());
       return null;
     }
   }
@@ -817,6 +828,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     IdempotencyCache.Reservation clientKeyReservation   = null;
     // The read timeout of the HTTP/2 connection, lifted while this request is served and put back by the finally block
     Http2ReadTimeoutLift         http2ReadTimeoutLift   = null;
+    // What the parsed form of a large JSON payload holds reserved, given back by the finally block
+    QueryHeapTracker             payloadHeap            = null;
 
     try {
       observationScope = observation.openScope();
@@ -836,7 +849,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
       if (!isOriginAccepted(exchange)) {
         exchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/json");
         new ExecutionResponse(403,
-            error2json(RequestOriginPolicy.REFUSAL, RequestOriginPolicy.REFUSAL_DETAIL, null, null, null)).send(exchange);
+            error2json(RequestOriginPolicy.REFUSAL, RequestOriginPolicy.REFUSAL_DETAIL, null, null, null)).send(exchange, streamingWriteTimeout());
         return;
       }
       // A retry that was told about another server process: the entry of the write it repeats died with that process, and running it
@@ -845,7 +858,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
       if (replayInstance != null && !replayInstance.equals(IdempotencyCache.PROCESS_ID)) {
         new ExecutionResponse(412, error2json("The server restarted since the request was first sent",
             "The write may already have been applied and its answer is no longer available: it is not run again", null, null, null))
-            .send(exchange);
+            .send(exchange, streamingWriteTimeout());
         return;
       }
       // The query-tag header is part of every request's envelope, so it is refused here, before any route runs and before
@@ -1113,6 +1126,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
           exchange.putAttachment(RAW_PAYLOAD, payloadAsString);
         if (requiresJsonPayload() && payloadAsString != null && !payloadAsString.isBlank()) {
           final String trimmedPayload = payloadAsString.trim();
+          // Outside the try: a refusal of the reservation is not a malformed payload
+          payloadHeap = JsonHeapReservation.reserve(trimmedPayload);
           try {
             // The body of a JSON request is legitimately either an object or a top-level array (issue #5415).
             // The kind is decided from the first character so the body is parsed exactly once: the previous
@@ -1241,7 +1256,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
         response = execute(exchange, user, payload);
 
       if (response != null)
-        response.send(exchange);
+        response.send(exchange, streamingWriteTimeout());
       settleReservation(exchange, idempotencyKey, idempotencyReservation, response, user);
       idempotencyReservation = null;
       settleReservation(exchange, clientKey, clientKeyReservation, response, user);
@@ -1255,6 +1270,9 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
       // of its streams is still being served
       if (http2ReadTimeoutLift != null)
         http2ReadTimeoutLift.release();
+
+      if (payloadHeap != null)
+        payloadHeap.close();
 
       // Drop any principal this request bound onto the thread's DatabaseContext in
       // checkAuthorizationOnDatabase (GHSA-c23x-pqcj-7hfm). This runs on a pooled worker thread, so a
@@ -1418,6 +1436,11 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
           wireBodyTooLarge, String.valueOf(maxBodySize), ErrorLogKind.USER);
     }
 
+    // 408: the body arrived below the minimum transfer rate, on either of the two readers of a body
+    final RequestBodyTooSlowException tooSlow = firstOf(e, cause, RequestBodyTooSlowException.class);
+    if (tooSlow != null)
+      return new ErrorClassification(408, "Request body received too slowly", tooSlow, null, ErrorLogKind.USER);
+
     // 413 Content Too Large: the response the caller asked for exceeds the hard row ceiling
     // (arcadedb.server.httpQueryMaxResultRows). Independent of every other arm - nothing extends it and it
     // extends nothing but ServerException - so its position here is only for readability. A 4xx and not a 5xx:
@@ -1439,9 +1462,10 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // written, and the caller fixes it by sending less or by compressing less.
     final RequestBodyTooLargeException bodyTooLarge = firstOf(e, cause, RequestBodyTooLargeException.class);
     if (bodyTooLarge != null) {
+      final GlobalConfiguration setting = bodyTooLarge.getSetting();
       return new ErrorClassification(413,
-          "Request body too large once decoded (" + GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_DECOMPRESSED_MAX_SIZE.getKey()
-              + ")", bodyTooLarge, String.valueOf(bodyTooLarge.getMaxSize()), ErrorLogKind.USER);
+          "Request body too large once " + (setting == GlobalConfiguration.QUERY_MAX_HEAP_RAM ? "parsed" : "decoded") + " ("
+              + setting.getKey() + ")", bodyTooLarge, String.valueOf(bodyTooLarge.getMaxSize()), ErrorLogKind.USER);
     }
 
     // 415 Unsupported Media Type: the body declared a Content-Encoding the route does not decode (issue #11509),
@@ -1994,7 +2018,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // A body refused mid-stream is discarded for a bounded budget at most, then cut off (issue #8081)
     sendErrorResponse(exchange, classification.status(), classification.message(), classification.reported(),
         classification.exceptionArgs(),
-        classification.reported() instanceof RequestTooBigException ? DISCARD_REFUSED_BODY_THEN_END_EXCHANGE : null);
+        classification.reported() instanceof RequestTooBigException
+            || classification.reported() instanceof RequestBodyTooSlowException ? DISCARD_REFUSED_BODY_THEN_END_EXCHANGE : null);
   }
 
   /**
@@ -2020,22 +2045,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   private static final IoCallback DISCARD_REFUSED_BODY_THEN_END_EXCHANGE = new IoCallback() {
     @Override
     public void onComplete(final HttpServerExchange completed, final Sender sender) {
-      if (!discardRestOfRequestBody(completed)) {
-        if (Protocols.HTTP_2_0.equals(completed.getProtocol()))
-          Http2StreamReset.resetWithNoError(completed);
-        else
-          IoUtils.safeClose(completed.getConnection());
-        try {
-          // Nothing more will be read: closing the stream now records that, where the close at the end of the exchange
-          // would wait for the end of the body
-          completed.getInputStream().close();
-        } catch (final IOException e) {
-          // The stream or the connection was ended under it, which is the point
-          LogManager.instance().log(AbstractServerHttpHandler.class, Level.FINE, "Refused request body closed: %s",
-              e.getMessage());
-        }
-        Connectors.terminateRequest(completed);
-      }
+      discardOrCutOffRequestBody(completed);
       IoCallback.END_EXCHANGE.onComplete(completed, sender);
     }
 
@@ -2046,13 +2056,36 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   };
 
   /**
+   * Ends the request side of an exchange whose response is complete while its body may not be: what is left of it is read and
+   * discarded for a bounded budget ({@link #discardRestOfRequestBody}), past which the request is cut off.
+   */
+  static void discardOrCutOffRequestBody(final HttpServerExchange exchange) {
+    if (discardRestOfRequestBody(exchange))
+      return;
+    if (Protocols.HTTP_2_0.equals(exchange.getProtocol()))
+      Http2StreamReset.resetWithNoError(exchange);
+    else
+      IoUtils.safeClose(exchange.getConnection());
+    try {
+      // Nothing more will be read: closing the stream now records that, where the close at the end of the exchange
+      // would wait for the end of the body
+      if (exchange.isBlocking())
+        exchange.getInputStream().close();
+    } catch (final IOException e) {
+      // The stream or the connection was ended under it, which is the point
+      LogManager.instance().log(AbstractServerHttpHandler.class, Level.FINE, "Refused request body closed: %s", e.getMessage());
+    }
+    Connectors.terminateRequest(exchange);
+  }
+
+  /**
    * Reads and discards the rest of the request body, up to {@link #REFUSED_BODY_DISCARD_BUDGET} bytes and
    * {@link #REFUSED_BODY_DISCARD_MAX_NANOS}, whichever comes first.
    *
    * @return true when the body ended within the budget
    */
   static boolean discardRestOfRequestBody(final HttpServerExchange exchange) {
-    if (!exchange.isBlocking())
+    if (!exchange.isBlocking() || RequestBodyTransferRate.isRefused(exchange))
       return false;
     final byte[] scratch = new byte[REQUEST_BODY_READ_BUFFER_SIZE];
     final long deadline = System.nanoTime() + REFUSED_BODY_DISCARD_MAX_NANOS;
@@ -2426,7 +2459,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   private void sendReplayUnavailable(final HttpServerExchange exchange) {
     new ExecutionResponse(412, error2json("The answer to the request is no longer available",
         "The earlier attempt may have been applied and its answer was not kept: the request is not run again", null, null, null))
-        .send(exchange);
+        .send(exchange, streamingWriteTimeout());
   }
 
   /**
@@ -2517,15 +2550,15 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // is a stream of its terminal event, in the encoding the retry asked for (issue #8331)
     if (cached.eventStream != null && isEventStreamRequested(exchange)) {
       setEventStreamHeaders(exchange);
-      exchange.getResponseSender().send(cached.eventStream);
+      WriteBoundedOutputStream.send(exchange, cached.eventStream, streamingWriteTimeout());
       return true;
     }
     // Replay a binary body faithfully; falling back to the string body would send an empty response for a
     // cached binary export/backup and silently lose data.
     if (cached.binary != null)
-      exchange.getResponseSender().send(ByteBuffer.wrap(cached.binary));
+      WriteBoundedOutputStream.send(exchange, cached.binary, streamingWriteTimeout());
     else
-      exchange.getResponseSender().send(cached.body != null ? cached.body : "");
+      WriteBoundedOutputStream.send(exchange, cached.body != null ? cached.body : "", streamingWriteTimeout());
     return true;
   }
 
@@ -2768,7 +2801,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final ServerSecurityUser forwardedUser = httpServer.getServer().getSecurity().getUser(userName);
     if (forwardedUser == null) {
       exchange.setStatusCode(401);
-      sendErrorResponse(exchange, 401, "Unknown forwarded user", null, null);
+      sendErrorResponse(exchange, 401, UNKNOWN_FORWARDED_USER, null, null);
       return null;
     }
     return forwardedUser;
@@ -3451,7 +3484,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final String body = buildErrorBody(isVerbose(exchange, e), errorMessage, e, exceptionArgs, correlationId);
 
     if (afterResponse == null) {
-      exchange.getResponseSender().send(body);
+      WriteBoundedOutputStream.send(exchange, body, streamingWriteTimeout());
       return;
     }
 
@@ -3460,7 +3493,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
     if (!exchange.isResponseStarted())
       exchange.setResponseContentLength(bytes.length);
-    exchange.getResponseSender().send(ByteBuffer.wrap(bytes), afterResponse);
+    WriteBoundedOutputStream.send(exchange, bytes, streamingWriteTimeout(), afterResponse);
   }
 
   /**

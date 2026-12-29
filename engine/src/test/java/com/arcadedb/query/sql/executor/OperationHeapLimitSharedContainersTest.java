@@ -92,7 +92,7 @@ class OperationHeapLimitSharedContainersTest {
 
   @Test
   void aTopKHeapReplacingADistinctContainerKeepsItsChargeAndForgetsTheOneThatLeft() {
-    final OperationHeapLimit limit = OperationHeapLimit.of(new BasicCommandContext(), "ORDER BY").estimateEachElement();
+    final OperationHeapLimit limit = OperationHeapLimit.of(new BasicCommandContext(), "ORDER BY");
     List<Object> held = nulls(2_000);
     limit.add(1, held);
     final long oneList = limit.getChargedBytes();
@@ -115,7 +115,7 @@ class OperationHeapLimitSharedContainersTest {
 
   @Test
   void aTopKHeapGivesASharedContainerBackWithTheLastRowThatHeldIt() {
-    final OperationHeapLimit limit = OperationHeapLimit.of(new BasicCommandContext(), "ORDER BY").estimateEachElement();
+    final OperationHeapLimit limit = OperationHeapLimit.of(new BasicCommandContext(), "ORDER BY");
     final List<Object> shared = nulls(2_000);
     final ResultInternal a = row("l", shared, "i", 1);
     final ResultInternal b = row("l", shared, "i", 2);
@@ -153,62 +153,44 @@ class OperationHeapLimitSharedContainersTest {
   }
 
   /**
-   * Each row holds a large container of its own, and those containers all hold one large child: the child is charged once,
-   * not once more for every sample. Met first inside another container, it is part of the first sampled row's estimate until
-   * a later sample shares it, and must leave the average the rows not estimated are charged then, as a child held directly
-   * does.
+   * Each row holds a large container of its own, and those containers all hold one large child: the child is charged once, wherever
+   * in the container it is.
    */
   @Test
   void rowsWithContainersOfTheirOwnSharingALargeChildAreChargedForTheChildOnce() {
     final List<Object> child = nulls(20_000);
     final int rows = 2_000;
-    final OperationHeapLimit sampled = OperationHeapLimit.of(new BasicCommandContext(), "ORDER BY");
-    final OperationHeapLimit exact = OperationHeapLimit.of(new BasicCommandContext(), "ORDER BY").estimateEachElement();
+    final OperationHeapLimit limit = OperationHeapLimit.of(new BasicCommandContext(), "ORDER BY");
+    long expected = 0L;
     for (int i = 1; i <= rows; i++) {
-      final List<Object> own = nulls(HeapEstimator.SAMPLED_ELEMENTS + 1);
-      own.set(0, child);
-      final ResultInternal row = row("l", own, "i", i);
-      sampled.add(i, row);
-      exact.add(i, row);
+      final List<Object> own = nulls(HeapEstimator.SMALL_ELEMENTS + 1);
+      expected += HeapEstimator.estimate(row("l", own, "i", i)) + REFERENCE_BYTES;
+      own.set(i % own.size(), child);
+      limit.add(i, row("l", own, "i", i));
     }
 
-    // The first row's own list holds the child among the elements an estimate looks at, and extrapolates it to the one it does not
-    // (17 elements, 16 looked at): about one more child, which the average spreads over the rows not estimated. The estimate errs
-    // high, never low, and by less than a second child: a child charged again by every row, or by every sampled one, is a multiple
-    // of its size, and one charged once more is more than the extrapolation of the first
-    final long childBytes = HeapEstimator.estimate(child);
-    final long exactBytes = exact.getChargedBytes();
-    assertThat(sampled.getChargedBytes()).as("the child is charged once, as when every row is estimated")
-        .isBetween(exactBytes - rows, exactBytes + childBytes + childBytes / 2);
-    sampled.release();
-    exact.release();
+    // The child as every row but the first refers to it: REFERENCE_BYTES each
+    assertThat(limit.getChargedBytes()).isEqualTo(expected + HeapEstimator.estimate(child) + (rows - 1L) * REFERENCE_BYTES);
+    limit.release();
   }
 
   /**
    * The first row meets a large child by one path and then again inside a container another path leads to, {@code [[child], parent]},
-   * and the rows after it hold that container only: the child is shared with them through it, and leaves what the first row holds
-   * on its own together with the container. Left in, its bytes are spread over every row not estimated, a multiple of its size.
+   * and the rows after it hold that container only: the child is charged once.
    */
   @Test
-  void aChildMetBeforeItsContainerInTheSameRowLeavesTheSampledAverageWithThatContainer() {
+  void aChildMetBeforeItsContainerInTheSameRowIsChargedOnce() {
     final List<Object> child = nulls(100_000);
-    final List<Object> parent = nulls(HeapEstimator.SAMPLED_ELEMENTS + 1);
+    final List<Object> parent = nulls(HeapEstimator.SMALL_ELEMENTS + 1);
     parent.set(0, child);
     final int rows = 1_000;
-    final OperationHeapLimit sampled = OperationHeapLimit.of(new BasicCommandContext(), "ORDER BY");
-    final OperationHeapLimit exact = OperationHeapLimit.of(new BasicCommandContext(), "ORDER BY").estimateEachElement();
-    for (int i = 1; i <= rows; i++) {
-      final ResultInternal row = row("l", i == 1 ? List.of(List.of(child), parent) : List.of(List.of(), parent), "i", i);
-      sampled.add(i, row);
-      exact.add(i, row);
-    }
+    final OperationHeapLimit limit = OperationHeapLimit.of(new BasicCommandContext(), "ORDER BY");
+    for (int i = 1; i <= rows; i++)
+      limit.add(i, row("l", i == 1 ? List.of(List.of(child), parent) : List.of(List.of(), parent), "i", i));
 
     final long childBytes = HeapEstimator.estimate(child);
-    final long exactBytes = exact.getChargedBytes();
-    assertThat(sampled.getChargedBytes()).as("the child is charged once, as when every row is estimated")
-        .isBetween(exactBytes - childBytes / 4, exactBytes + childBytes / 4);
-    sampled.release();
-    exact.release();
+    assertThat(limit.getChargedBytes()).isBetween(childBytes, childBytes + rows * 1_000L);
+    limit.release();
   }
 
   /** A vector every row of a query carries (an UNWIND over a parameter) is in memory once, whatever its element type. */
@@ -239,13 +221,9 @@ class OperationHeapLimitSharedContainersTest {
     limit.release();
   }
 
-  /**
-   * What a walk counts of a container depends on how deep it starts: the first elements of what it holds down to the fourth level,
-   * one a level below. A list met three levels down by one row is charged for what that walk finds, which must not stand for the
-   * same list held directly by another row: each sighting is charged for the arrays it holds, and gives back what it was charged.
-   */
+  /** A list met three levels down by one row and held directly by another one is one list: charged once, and given back with the last. */
   @Test
-  void aContainerMetDeepIsNotWhatARowHoldingItDirectlyIsChargedAsAReferenceTo() {
+  void aContainerIsChargedOnceAtWhateverDepthTheRowsHoldIt() {
     final List<Object> vectors = new ArrayList<>();
     for (int i = 0; i < 20; i++)
       vectors.add(new float[1_024]);
@@ -259,12 +237,11 @@ class OperationHeapLimitSharedContainersTest {
     assertThat(deep).as("the arrays three levels down are charged for their size").isGreaterThanOrEqualTo(HeapEstimator.estimate(vectors));
 
     limit.add(2, directRow);
-    assertThat(limit.getChargedBytes() - deep).as("held directly, the list is charged for what it holds")
-        .isGreaterThanOrEqualTo(HeapEstimator.estimate(vectors));
+    assertThat(limit.getChargedBytes() - deep).as("held directly, the list is charged already").isLessThan(1_000L);
 
-    // and each of the two sightings gives back what it was charged: the rows leave for empty ones
     final ResultInternal empty = new ResultInternal();
     limit.replace(deepRow, empty);
+    assertThat(limit.getChargedBytes()).as("a row holds the list still").isGreaterThanOrEqualTo(HeapEstimator.estimate(vectors));
     limit.replace(directRow, empty);
     assertThat(limit.sharedContainers()).isZero();
     assertThat(limit.getChargedBytes()).isEqualTo(2L * (HeapEstimator.estimate(empty) + REFERENCE_BYTES));
@@ -303,7 +280,7 @@ class OperationHeapLimitSharedContainersTest {
   void aTopKHeapGivesBackExactlyWhatItChargedWhateverTheRowsShare() {
     final Random random = new Random(11812L);
     final List<Object> pool = sharedContainers(random);
-    final OperationHeapLimit limit = OperationHeapLimit.of(new BasicCommandContext(), "ORDER BY").estimateEachElement();
+    final OperationHeapLimit limit = OperationHeapLimit.of(new BasicCommandContext(), "ORDER BY");
     final int heapSize = 24;
     final ResultInternal[] held = new ResultInternal[heapSize];
     for (int i = 0; i < heapSize; i++) {
@@ -332,12 +309,12 @@ class OperationHeapLimitSharedContainersTest {
     final List<Object> pool = new ArrayList<>();
     final List<Object> leaves = new ArrayList<>();
     for (int i = 0; i < 5; i++)
-      leaves.add(nulls(HeapEstimator.SAMPLED_ELEMENTS + 4 + random.nextInt(10)));
+      leaves.add(nulls(HeapEstimator.SMALL_ELEMENTS + 4 + random.nextInt(10)));
     pool.addAll(leaves);
 
     final List<Object> middles = new ArrayList<>();
     for (int i = 0; i < 5; i++) {
-      final List<Object> middle = nulls(HeapEstimator.SAMPLED_ELEMENTS + 4);
+      final List<Object> middle = nulls(HeapEstimator.SMALL_ELEMENTS + 4);
       holdSome(random, middle, leaves);
       middles.add(middle);
     }
@@ -350,20 +327,20 @@ class OperationHeapLimitSharedContainersTest {
     lower.addAll(List.of(primitives));
     pool.addAll(List.of(primitives));
     for (int i = 0; i < 4; i++) {
-      final List<Object> top = nulls(HeapEstimator.SAMPLED_ELEMENTS + 4);
+      final List<Object> top = nulls(HeapEstimator.SMALL_ELEMENTS + 4);
       holdSome(random, top, lower);
       pool.add(top);
     }
     for (int i = 0; i < 3; i++) {
       final Map<String, Object> map = new LinkedHashMap<>();
-      for (int k = 0; k < HeapEstimator.SAMPLED_ELEMENTS + 4; k++)
+      for (int k = 0; k < HeapEstimator.SMALL_ELEMENTS + 4; k++)
         map.put("k" + k, null);
       map.put("k0", lower.get(random.nextInt(lower.size())));
       map.put("k1", lower.get(random.nextInt(lower.size())));
       pool.add(map);
     }
     for (int i = 0; i < 3; i++) {
-      final Object[] array = new Object[HeapEstimator.SAMPLED_ELEMENTS + 4];
+      final Object[] array = new Object[HeapEstimator.SMALL_ELEMENTS + 4];
       array[0] = lower.get(random.nextInt(lower.size()));
       array[1] = lower.get(random.nextInt(lower.size()));
       pool.add(array);
@@ -385,8 +362,8 @@ class OperationHeapLimitSharedContainersTest {
         case 0, 1, 2 -> pool.get(random.nextInt(pool.size()));
         case 3 -> {
           // A container of the row's own that holds a shared one
-          final List<Object> own = nulls(HeapEstimator.SAMPLED_ELEMENTS + 4);
-          own.set(random.nextInt(HeapEstimator.SAMPLED_ELEMENTS), pool.get(random.nextInt(pool.size())));
+          final List<Object> own = nulls(HeapEstimator.SMALL_ELEMENTS + 4);
+          own.set(random.nextInt(HeapEstimator.SMALL_ELEMENTS), pool.get(random.nextInt(pool.size())));
           yield own;
         }
         case 4 -> nulls(3);

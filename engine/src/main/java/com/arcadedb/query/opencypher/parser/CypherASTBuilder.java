@@ -297,7 +297,7 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
     for (final Cypher25Parser.ClauseContext clauseCtx : ctx.clause())
       dispatcher.dispatch(clauseCtx, builder, this);
 
-    final CypherStatement statement = builder.build();
+    final CypherStatement statement = builder.build().withTextLength(textLength(ctx));
 
     // NOTE: AST rewriting infrastructure is in place (AST_REWRITER defined above)
     // Full integration would require walking the statement tree and rewriting all expressions.
@@ -1605,6 +1605,13 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
    */
   static String stripBackticks(final String name) {
     return ParserUtils.stripBackticks(name);
+  }
+
+  /** The length of the original text of a parse tree context, without building it. */
+  static int textLength(final ParserRuleContext ctx) {
+    return ctx.getStart() == null || ctx.getStop() == null ?
+        0 :
+        Math.max(0, ctx.getStop().getStopIndex() - ctx.getStart().getStartIndex() + 1);
   }
 
   /**

@@ -161,7 +161,7 @@ public class GraphQLSchema {
    * declaring types at the same time both land: each builds on what the other published, none on a registry already replaced.
    */
   private synchronized GraphQLTypeRegistry declare(final List<ObjectTypeDefinition> definitions) {
-    final GraphQLTypeRegistry next = registry.with(definitions);
+    final GraphQLTypeRegistry next = registry.with(definitions, GraphQLDeclarer.current(database));
     registry = next;
     return next;
   }
@@ -283,7 +283,7 @@ public class GraphQLSchema {
           boundParameters.isEmpty() ? database.query("sql", query) : database.query("sql", query, boundParameters);
 
       return new GraphQLResultSet(this, registry, resultSet, projection != null ? projection.getSelections() : null, returnType,
-          variables, fragments);
+          variables, fragments, null);
 
     } catch (final CommandParsingException | CommandExecutionException | TimeoutException | QueryTerminatedException e) {
       // The stop of a query that exceeded its timeout or was terminated is no failure of the document either.
@@ -727,11 +727,23 @@ public class GraphQLSchema {
     if (statement == null)
       throw new CommandParsingException(language.toUpperCase(Locale.ROOT) + " directive has no `statement` argument");
 
-    final ResultSet resultSet =
-        arguments != null && !arguments.isEmpty() ? database.query(language, statement, arguments) : database.query(language, statement);
+    // THE STATEMENT IS OF THE USER WHO DECLARED THE FIELD: IT RUNS WITH WHAT BOTH THAT USER AND THE CURRENT ONE MAY DO, HERE AND WHILE
+    // THE ROWS ARE READ
+    final GraphQLDeclarer declarer = registry.getQueryDeclarer();
+    final DatabaseInternal db = (DatabaseInternal) database;
+    final SecurityDatabaseUser limitedUser = declarer != null ? declarer.limitCurrentUser(db, field.getName()) : null;
 
-    return new GraphQLResultSet(this, registry, resultSet, projection != null ? projection.getSelections() : null, returnType, variables,
-        fragments);
+    final SecurityDatabaseUser previous = limitedUser != null ? GraphQLDeclarer.bind(db, limitedUser) : null;
+    try {
+      final ResultSet resultSet =
+          arguments != null && !arguments.isEmpty() ? database.query(language, statement, arguments) : database.query(language, statement);
+
+      return new GraphQLResultSet(this, registry, resultSet, projection != null ? projection.getSelections() : null, returnType,
+          variables, fragments, limitedUser);
+    } finally {
+      if (limitedUser != null)
+        GraphQLDeclarer.restore(db, previous);
+    }
   }
 
   /** The Java value of a declared default: a scalar, or a list of them, or {@link #UNSUPPORTED_DEFAULT} for an object. */

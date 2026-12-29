@@ -87,6 +87,15 @@ public final class MCPScopedDatabaseUser implements SecurityDatabaseUser {
     return allowAdmin && delegate.isServerAdministrator();
   }
 
+  /**
+   * Whether the MCP configuration holds back a permission the user has: a replica then runs the writes of the principal itself, in the
+   * transaction of the tool.
+   */
+  @Override
+  public boolean isNarrowed() {
+    return !allowSchemaChange || (!allowAdmin && delegate.isServerAdministrator()) || delegate.isNarrowed();
+  }
+
   /** Database links are followed by a principal that may change the schema, narrowed there as it is here. */
   @Override
   public SecurityDatabaseUser onDatabase(final Database database) {

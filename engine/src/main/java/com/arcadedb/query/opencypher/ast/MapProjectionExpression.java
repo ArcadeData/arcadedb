@@ -23,6 +23,7 @@ import com.arcadedb.function.geo.CypherPointFunction;
 import com.arcadedb.query.opencypher.executor.DeletedEntityMarker;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 
 import java.util.LinkedHashMap;
@@ -135,16 +136,24 @@ public class MapProjectionExpression implements Expression {
     if (includeAllProperties)
       addAllProperties(variable, projectedMap);
 
-    for (final ProjectionElement element : elements) {
-      if (element.isPropertySelector()) {
-        // Add single property: .propertyName
-        final Object value = getProperty(variable, element.getPropertyName());
-        projectedMap.put(element.getPropertyName(), value);
-      } else if (element.isKeyExpression()) {
-        // Add computed value: key: expression
-        final Object value = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(element.getExpression(), result, context);
-        projectedMap.put(element.getKey(), value);
+    ExpressionHeapLimit limit = null;
+    try {
+      for (final ProjectionElement element : elements) {
+        if (element.isPropertySelector()) {
+          // Add single property: .propertyName
+          final Object value = getProperty(variable, element.getPropertyName());
+          projectedMap.put(element.getPropertyName(), value);
+          limit = ExpressionHeapLimit.addToLiteral(limit, context, "map projection", elements.size(), projectedMap, value);
+        } else if (element.isKeyExpression()) {
+          // Add computed value: key: expression
+          final Object value = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(element.getExpression(), result, context);
+          projectedMap.put(element.getKey(), value);
+          limit = ExpressionHeapLimit.addToLiteral(limit, context, "map projection", elements.size(), projectedMap, value);
+        }
       }
+    } finally {
+      if (limit != null)
+        limit.release();
     }
 
     return projectedMap;

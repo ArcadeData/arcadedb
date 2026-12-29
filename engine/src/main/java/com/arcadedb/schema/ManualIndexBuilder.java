@@ -160,7 +160,7 @@ public class ManualIndexBuilder extends IndexBuilder<Index> {
       });
 
       return result.get();
-    });
+    }, () -> SchemaDocumentSize.INDEX_SIZE + 2L * SchemaValueSize.of(indexName));
   }
 
   /**
