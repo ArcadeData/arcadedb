@@ -46,7 +46,7 @@ import java.util.function.BiFunction;
  * <li>The variables stay in the heap until they are removed or the database is closed, so what they hold is bounded: every name is
  * charged the estimated size of itself and of its value, every element of a collection counted, and a write that would take the
  * total past {@link #MAX_BYTES} is refused and leaves the variable as it was. A removal, or a value that takes no more than the one it
- * replaces, is always accepted.</li>
+ * replaces, is always accepted. The bound is that of one database, not of the server.</li>
  * </ul>
  * Reads are those of a {@link ConcurrentHashMap}. The views are read-only.
  *
@@ -89,7 +89,7 @@ public final class GlobalVariableStore extends AbstractMap<String, Object> imple
       return;
 
     final Object state = user.getAccessState();
-    if (state != null && state == writerState)
+    if (state != null && state == writerState) // NOPMD: by identity, the same instance is what keeps the same answer
       return;
 
     final String last = grantingType;
