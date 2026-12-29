@@ -4316,16 +4316,25 @@ body.col-resizing * {
   font-size: 0.85rem;
 }
 
-#quickStartOverlay {
+#quickStartOverlay,
+#importDatasetOverlay {
   display: none;
   position: absolute;
   inset: 0;
-  background: var(--bg-page, rgba(255, 255, 255, 0.97));
   z-index: 10;
   align-items: center;
   justify-content: center;
   flex-direction: column;
   text-align: center;
+}
+
+#quickStartOverlay {
+  background: var(--bg-page, rgba(255, 255, 255, 0.97));
+}
+
+#importDatasetOverlay {
+  background: var(--modal-bg);
+  border-radius: 8px;
 }
 
 /* Ultra-compact: even smaller at very short heights */
