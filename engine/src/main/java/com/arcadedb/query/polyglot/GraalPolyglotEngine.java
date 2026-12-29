@@ -503,8 +503,9 @@ public class GraalPolyglotEngine implements AutoCloseable {
 
     final DeadlineInterrupt interrupt = new DeadlineInterrupt(deadline);
     ScriptDeadlineWatch.add(interrupt);
+    final T result;
     try {
-      return runTerminable(query, what, work);
+      result = runTerminable(query, what, work);
     } catch (final QueryTerminatedException e) {
       throw e;
     } catch (final Exception e) {
@@ -520,6 +521,9 @@ public class GraalPolyglotEngine implements AutoCloseable {
       if (interrupt.sent)
         Thread.interrupted();
     }
+    // Work that ended in host code, where the interrupt may stop nothing, is as late as the work it stopped
+    guard.check();
+    return result;
   }
 
   /** Work run on the context, see {@link #runTerminable}. */

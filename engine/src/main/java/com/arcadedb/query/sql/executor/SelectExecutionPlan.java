@@ -163,8 +163,15 @@ public class SelectExecutionPlan implements InternalExecutionPlan {
   @Override
   public FacetResults getFacets() {
     for (final ExecutionStepInternal step : steps)
-      if (step instanceof FacetCollectStep collect)
-        return collect.facets();
+      if (step instanceof FacetCollectStep collect) {
+        // The drain reads records outside any pull of the plan
+        final StatementDeadlineScope.Scope outer = StatementDeadlineScope.enter(context);
+        try {
+          return collect.facets();
+        } finally {
+          StatementDeadlineScope.exit(outer);
+        }
+      }
     return null;
   }
 

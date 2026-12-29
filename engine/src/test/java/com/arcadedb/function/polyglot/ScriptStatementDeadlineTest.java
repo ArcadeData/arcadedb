@@ -136,7 +136,13 @@ class ScriptStatementDeadlineTest extends TestHelper {
 
   @Test
   void theTimeoutIsReportedAsTheOneOfTheStatement() {
+    database.command("sql", "CREATE TRIGGER onCreate BEFORE CREATE ON TYPE Item EXECUTE JAVASCRIPT \"" + BUSY_ON_LARGE + "\"");
+    database.command("sql",
+        "DEFINE FUNCTION wrap3.write \"database.command('sql', 'INSERT INTO Item SET ms = ' + ms); return ms;\" PARAMETERS [ms] LANGUAGE js");
     setCommandTimeout();
+    // Also when the script of a function runs the statement that is stopped, or the one whose trigger is
+    assertEnded(() -> database.query("sql", "SELECT `wrap3.injs`(" + LONG_MS + ") AS r").next(), BY_SETTING);
+    assertEnded(() -> write("SELECT `wrap3.write`(" + LONG_MS + ") AS r"), BY_SETTING);
     assertEnded(() -> database.query("sql", "SELECT `lib.work`(" + LONG_MS + ") AS r").next(), BY_SETTING);
     assertEndedCypher(() -> database.command("opencypher", "RETURN lib.work(" + LONG_MS + ") AS r").next(), BY_SETTING);
     assertEndedCypher(() -> database.command("opencypher", "CALL lib.work(" + LONG_MS + ") YIELD r RETURN r").next(), BY_SETTING);
@@ -237,10 +243,19 @@ class ScriptStatementDeadlineTest extends TestHelper {
   @Test
   void aCallInHostCodeWhenTheDeadlinePassesEndsInTheScript() {
     database.command("sql",
-        "DEFINE FUNCTION lib.hostthenwork \"try { database.query('sqlscript', 'SLEEP 1200;'); } catch (e) { } " + BUSY
+        "DEFINE FUNCTION lib.hostthenwork \"try { database.command('sqlscript', 'SLEEP 1200;'); } catch (e) { } " + BUSY
             + " return ms;\" PARAMETERS [ms] LANGUAGE js");
-    assertThatEnds(() -> database.query("sql", "SELECT `lib.hostthenwork`(" + LONG_MS + ") AS r TIMEOUT " + DEADLINE_MS)
+    assertThatEnds(() -> database.command("sql", "SELECT `lib.hostthenwork`(" + LONG_MS + ") AS r TIMEOUT " + DEADLINE_MS)
         .next()).hasStackTraceContaining(BY_CLAUSE);
+    assertStillUsable();
+  }
+
+  /** Nothing of the script is left to stop when the host call returns, and its statement is late all the same. */
+  @Test
+  void aCallThatReturnsAfterTheDeadlineIsLate() {
+    database.command("sql",
+        "DEFINE FUNCTION lib.host \"try { database.command('sqlscript', 'SLEEP 1200;'); } catch (e) { } return 1;\" LANGUAGE js");
+    assertEnded(() -> database.command("sql", "SELECT `lib.host`() AS r TIMEOUT " + DEADLINE_MS).next(), BY_CLAUSE);
     assertStillUsable();
   }
 
@@ -311,6 +326,17 @@ class ScriptStatementDeadlineTest extends TestHelper {
     database.command("sql", "CREATE TRIGGER onRead AFTER READ ON TYPE Scanned EXECUTE JAVASCRIPT \"" + BUSY_ON_LARGE + "\"");
     setCommandTimeout();
     assertThatEnds(() -> database.query("sql", select).stream().toList()).hasStackTraceContaining(BY_SETTING);
+    assertStillUsable();
+  }
+
+  /** The facets of a statement that forwards no row read the records when they are asked for, after the last pull. */
+  @Test
+  void aReadTriggerEndsWithTheStatementWhoseFacetsAreRead() {
+    write("INSERT INTO Item SET id = 1, ms = " + LONG_MS);
+    database.command("sql", "CREATE TRIGGER onRead AFTER READ ON TYPE Item EXECUTE JAVASCRIPT \"" + BUSY_ON_LARGE + "\"");
+    setCommandTimeout();
+    assertThatEnds(() -> database.query("sql", "SELECT FROM Item FACETS i: id TERMS LIMIT 0").getFacets()).hasStackTraceContaining(
+        BY_SETTING);
     assertStillUsable();
   }
 
