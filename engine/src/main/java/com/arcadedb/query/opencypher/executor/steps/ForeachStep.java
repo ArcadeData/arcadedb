@@ -37,6 +37,7 @@ import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.DeletedReferences;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.executor.LabelReplacements;
+import com.arcadedb.query.opencypher.executor.MatchedContent;
 import com.arcadedb.query.opencypher.executor.RowAliases;
 import com.arcadedb.query.opencypher.executor.SelectionPredicates;
 import com.arcadedb.query.opencypher.executor.WrittenCopy;
@@ -545,6 +546,7 @@ public class ForeachStep extends AbstractExecutionStep {
     if (clauses.isEmpty())
       return written;
 
+    MatchedContent.of(context).bodyRuns(clauses);
     // Source step that provides the iteration row as the single input to the chain.
     AbstractExecutionStep tail = new AbstractExecutionStep(context) {
       private boolean consumed = false;

@@ -58,6 +58,7 @@ import com.arcadedb.query.opencypher.executor.CypherVertexReload;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.executor.HeldCollectionRefresher;
 import com.arcadedb.query.opencypher.executor.LabelReplacements;
+import com.arcadedb.query.opencypher.executor.MatchedContent;
 import com.arcadedb.query.opencypher.executor.SelectionPredicates;
 import com.arcadedb.query.opencypher.executor.WrittenCopy;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
@@ -414,6 +415,7 @@ public class MergeStep extends AbstractExecutionStep {
         else
           results = mergePathAll(pathPattern, baseResult);
 
+        MatchedContent.of(context).merged(selection);
         // Apply ON CREATE SET or ON MATCH SET to each result
         for (final Result r : results) {
           matchStep();
