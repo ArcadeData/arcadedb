@@ -40,6 +40,7 @@ import com.arcadedb.utility.RidHashSet;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Set;
@@ -117,6 +118,13 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
   static final int            MAX_TRACKED_RIDS_PER_KEY = 1 << 18;
   // The served set of the previous key is cleared for the next one up to this size, and replaced past it
   private static final int    MAX_REUSED_SERVED_SET    = 64;
+  /**
+   * How many times one ordered read reopens the index after the last key served (issue #16020). Each time costs what opening the search
+   * costs, and is owed to a record a commit moved to another key of the search while it was being read, so the bound only matters for a
+   * search rewritten faster than it can be read. Past it an entry whose record holds another key is dropped and counted as unsettled:
+   * the rows stay in order and none comes twice, the record may be missed.
+   */
+  static final int            MAX_RESUMES          = 64;
   // The entries a SKIP asks the index step for at once, see skipUnloaded()
   private static final int    SKIP_BATCH               = 1_000;
 
@@ -124,6 +132,8 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
   private final ScanFallback      scanFallback;
   // The record ids other indexes name for the same AND block, which an entry must be among to have its record loaded (#13289)
   private final IndexIntersection intersection;
+  // The statement has an ORDER BY and no sort step: the rows are served in the order of the entries, or not at all (#16020)
+  private final boolean           indexSuppliesOrder;
 
   // runtime: plain fields, unlike the per-thread state of Cypher's NodeIndexRangeScan, because a cached SQL plan is
   // copied for every execution (ExecutionPlanCache.get()) while a cached Cypher operator is shared by all of them
@@ -139,7 +149,8 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
   // The streaming path of a point lookup (#9902). Kept on the step, not on the page of rows syncPull() returns: a page ends
   // where the consumer stops pulling, not where a key does, and what was served of a key must outlive it
   private Object                      streamKey      = NO_KEY;
-  // The records served for the key: so a read of the key again serves only what was not served yet
+  // The records served for the key: so a read of the key again serves only what was not served yet. An ordered read (#16020) keeps the
+  // ones it served of every key: a commit can move any of them ahead, where a read resumed on the current pages meets it again
   private RidHashSet                  servedOfKey;
   // Past MAX_TRACKED_RIDS_PER_KEY: servedOfKey no longer holds every record served of the key
   private boolean                     servedOverflow;
@@ -155,6 +166,21 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
   // The entries the key holds now that were not served yet, and the publication sequence they were read at
   private ArrayDeque<RID>             rereadCandidates;
   private long                        rereadSequence;
+  // An ordered read that can be resumed (#16020), decided at its first entry
+  private Boolean                     orderedRead;
+  // The key of the last row it served, null before the first: where it is resumed
+  private Object[]                    lastServedKey;
+  private int                         resumes;
+  // The records an ordered read served before the first commit that overlapped it, in the order served: only appended to, and put in
+  // servedOfKey the first time a record is looked for there, so a read no commit overlaps never fills a hash set
+  private int[]                       servedBuckets;
+  private long[]                      servedPositions;
+  private int                         servedCount;
+  // MAX_RESUMES, lowered by tests
+  int                                 maxResumes     = MAX_RESUMES;
+  // Under REPEATABLE_READ: the records the read was resumed for although their page was pinned before. The index is as new as their
+  // page from then on, so another key on them means that the page is the older of the two, which no read of the index changes
+  private RidHashSet                  resumedFor;
   // What reconciling cost, for PROFILE and the tests
   private long                        verifiedRows;
   private long                        lostEntries;
@@ -218,10 +244,30 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
    */
   public GetValueFromIndexEntryStep(final CommandContext context, final List<Integer> filterBucketIds,
       final ScanFallback scanFallback, final IndexIntersection intersection) {
+    this(context, filterBucketIds, scanFallback, intersection, false);
+  }
+
+  /**
+   * @param indexSuppliesOrder whether the statement relies on the order of the index for its ORDER BY, no sort step following. Such a read
+   *                           serves a record at the position of the key it holds only (issue #16020, see {@link #orderedRow})
+   */
+  public GetValueFromIndexEntryStep(final CommandContext context, final List<Integer> filterBucketIds,
+      final ScanFallback scanFallback, final IndexIntersection intersection, final boolean indexSuppliesOrder) {
     super(context);
     this.filterBucketIds = filterBucketIds;
     this.scanFallback = scanFallback;
     this.intersection = intersection;
+    this.indexSuppliesOrder = indexSuppliesOrder;
+  }
+
+  /** Whether the plan relies on the order this step serves the rows in. Surfaced for tests. */
+  boolean isIndexSuppliesOrder() {
+    return indexSuppliesOrder;
+  }
+
+  /** How many times an ordered read reopened the index after the last key it served (issue #16020). Surfaced for tests. */
+  int getResumes() {
+    return resumes;
   }
 
   /** The intersection that filters the entries, or null. Surfaced for tests. */
@@ -503,9 +549,17 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
 
             if (prevStep instanceof FetchFromIndexStep indexStep && finalVal instanceof RID rid) {
               final Object key = val.getProperty("key");
-              if (restartOnStaleIndex(context, indexStep, rid, key))
+              if (isOrderedRead(indexStep, key)) {
+                if (keyLostEntries && !FetchFromIndexStep.sameKey(key, streamKey)) {
+                  // The entries of the key ran out with some lost to a commit: what replaced them comes before the next key
+                  pendingEntries.addFirst(val);
+                  startReread(context, indexStep, guard);
+                  continue;
+                }
+                nextItem = orderedRow(context, indexStep, rid, (Object[]) key, guard);
+              } else if (restartOnStaleIndex(context, indexStep, rid, key))
                 continue;
-              if (indexStep.isPointLookup()) {
+              else if (indexStep.isPointLookup()) {
                 if (!FetchFromIndexStep.isEntryOf(key, streamKey)) {
                   if (keyLostEntries) {
                     // The entries of the key ran out with some lost to a commit: settle them before moving to the next key
@@ -581,6 +635,8 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
         final Object value = entry.getProperty("rid");
         if (!passesFilters(value))
           continue;
+        final Object key = entry.getProperty("key");
+        final boolean ordered = isOrderedRead(indexStep, key);
         IndexEntrySkip.Verdict verdict = value instanceof RID rid ? judge.verdict(rid) : IndexEntrySkip.Verdict.LOAD;
         // Once a commit published since the scan began, an entry may name a record that commit moved out of the range (issue
         // #11790): only its record can tell, so it is loaded and held to the range as the rows are. Asked AFTER the slot was read,
@@ -592,8 +648,12 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
           pendingEntries.addFirst(entry);
           break;
         }
-        if (verdict == IndexEntrySkip.Verdict.ROW)
+        if (verdict == IndexEntrySkip.Verdict.ROW) {
           ++skipped;
+          if (ordered)
+            // a row passed over is one served: it must not count again if a commit moves it ahead
+            servedInOrder(null, (RID) value, (Object[]) key);
+        }
       }
       streamStarted |= skipped > 0;
       return skipped;
@@ -693,6 +753,167 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
     return row;
   }
 
+  /**
+   * Whether the rows are served in the order of the ORDER BY from entries whose key can be checked on the record (issue #16020). Decided
+   * once: the entries of one search all have the same shape.
+   */
+  private boolean isOrderedRead(final FetchFromIndexStep indexStep, final Object key) {
+    if (orderedRead == null)
+      orderedRead = indexSuppliesOrder && indexStep.canResumeAfter(key);
+    return orderedRead;
+  }
+
+  /**
+   * The row of an entry of a read whose order is the ORDER BY of the statement (issue #16020), or null when there is none to serve now.
+   * Served as loaded when no commit published since the entries were read. When one did, the record is a row at this position only if it
+   * holds the WHOLE key of the entry: the commit may have moved it to another key, or given the slot of a deleted record to a new one.
+   * Then:
+   * <ul>
+   *   <li>a record that is gone, or that the search no longer finds, is an entry its key lost: the key is read again once its entries run
+   *   out, before the next key, and serves the record that replaced it (#9902);</li>
+   *   <li>a record the search finds under another key has its place elsewhere: the index is reopened after the last key served, see
+   *   {@link #resumeOrDrop}.</li>
+   * </ul>
+   * A record is served once, also when a commit moves it ahead of the read after that. One a commit moves behind the last key served
+   * before the read reached it is not served: its place has passed.
+   */
+  private Result orderedRow(final CommandContext context, final FetchFromIndexStep indexStep, final RID rid, final Object[] key,
+      final WorkGuard guard) {
+    // A read resumed from the last key served meets the entries of that key again
+    if (resumes > 0 && wasServedInOrder(rid))
+      return null;
+    final DatabaseInternal database = (DatabaseInternal) context.getDatabase();
+    final TransactionContext tx = database.getTransactionIfExists();
+    // The page this load pins may be older than the index while a commit publishes: known apart from the ones earlier reads pinned
+    final int mark = tx != null && tx.isRepeatableRead() && !isOneState(database, indexStep) ?
+        tx.beginPinRecording() :
+        TransactionContext.NOT_RECORDING;
+    try {
+      final Result row = toResult(rid, context, false);
+      if (isOneState(database, indexStep)) {
+        if (row != null)
+          return servedInOrder(row, rid, key);
+        if (!isRepeatableRead(database)) {
+          LogManager.instance().log(this, Level.WARNING, "Record %s not found. Skip it from the result set", null, rid);
+          return null;
+        }
+      }
+      if (wasServedInOrder(rid))
+        return null;
+      if (row == null) {
+        startOrderedKey(key);
+        loseEntry(database, rid);
+        return null;
+      }
+      return checkedOrderedRow(database, indexStep, row, rid, key, tx, mark, guard);
+    } finally {
+      if (tx != null)
+        tx.endPinRecording(mark);
+    }
+  }
+
+  /** The row when its record holds the whole key of the entry. Otherwise null, the entry being settled as {@link #orderedRow} tells. */
+  private Result checkedOrderedRow(final DatabaseInternal database, final FetchFromIndexStep indexStep, final Result row, final RID rid,
+      final Object[] key, final TransactionContext tx, final int mark, final WorkGuard guard) {
+    ++verifiedRows;
+    final Document record = row.getElement().orElse(null);
+    if (record == null || indexStep.mayHoldEntryKey(record, key))
+      return servedInOrder(row, rid, key);
+
+    // Only a page this very load pinned: the others may hold what an earlier statement read (#14558)
+    final boolean pageReleased = tx != null && tx.releasePinsSince(mark) > 0;
+    if (indexStep.isFoundBySearch(record, key))
+      resumeOrDrop(database, indexStep, rid, pageReleased, guard);
+    else {
+      startOrderedKey(key);
+      loseReplacedEntry();
+    }
+    return null;
+  }
+
+  /** Notes a row of an ordered read as served, and its key as the place to resume the read from. */
+  private Result servedInOrder(final Result row, final RID rid, final Object[] key) {
+    lastServedKey = key;
+    if (servedOfKey != null)
+      return served(row, rid);
+    if (servedCount >= trackedRidsPerKey)
+      servedOverflow = true;
+    else {
+      if (servedBuckets == null) {
+        servedBuckets = new int[256];
+        servedPositions = new long[256];
+      } else if (servedCount == servedBuckets.length) {
+        servedBuckets = Arrays.copyOf(servedBuckets, servedCount * 2);
+        servedPositions = Arrays.copyOf(servedPositions, servedCount * 2);
+      }
+      servedBuckets[servedCount] = rid.getBucketId();
+      servedPositions[servedCount++] = rid.getPosition();
+    }
+    return row;
+  }
+
+  /** Whether an ordered read served the record already, under whatever key. */
+  private boolean wasServedInOrder(final RID rid) {
+    if (servedOfKey == null) {
+      servedOfKey = new RidHashSet(servedCount * 2);
+      for (int i = 0; i < servedCount; i++)
+        servedOfKey.add(servedBuckets[i], servedPositions[i]);
+      servedBuckets = null;
+      servedPositions = null;
+      servedCount = 0;
+    }
+    return servedOfKey.contains(rid);
+  }
+
+  /** The key the entries lost from now on belong to: {@link #startKey} for an ordered read, which keeps the records served so far. */
+  private void startOrderedKey(final Object[] key) {
+    if (FetchFromIndexStep.sameKey(key, streamKey))
+      return;
+    streamKey = key;
+    rereadsOfKey = 0;
+  }
+
+  /**
+   * Reopens the index of an ordered read after the last key served, on the current pages, for a record that the search finds under
+   * another key than the one of its entry (issue #16020): the read goes on in the direction of the scan and meets the record at its own
+   * place, if that is still ahead. The entries of the last key come again and the ones served are passed over.
+   * <p>
+   * The entry is dropped instead, counted as unsettled, when the read was resumed {@link #MAX_RESUMES} times already, when it served more
+   * records than are remembered ({@link #MAX_TRACKED_RIDS_PER_KEY}: one of them could come twice), and when the page of the record is
+   * one a REPEATABLE_READ transaction pinned before the index was read: a read of the index again would only find the same.
+   */
+  private void resumeOrDrop(final DatabaseInternal database, final FetchFromIndexStep indexStep, final RID rid, final boolean pageReleased,
+      final WorkGuard guard) {
+    if (resumes >= maxResumes || servedOverflow || isRepeatableRead(database) && !pageReleased && !firstResumeFor(rid)) {
+      ++lostEntries;
+      if (unsettledEntries++ == 0)
+        LogManager.instance().log(this, Level.WARNING, "Ordered read of index '%s' dropped record %s, which a concurrent commit moved to "
+                + "another key (index reopened %d times, %d records served): the answer is in order but may miss records written during "
+                + "the query (logged once per execution, PROFILE counts every such entry)", null, indexStep.indexName, rid, resumes,
+            servedOfKey.size());
+      return;
+    }
+    ++resumes;
+    guard.check();
+    // the commit may still be publishing the pages of the index
+    awaitPublicationBeforeReread(database.getPageManager(), guard);
+    unpinStale(database, indexStep);
+    unpinIndex(database, indexStep);
+    restartLookup(indexStep);
+    indexStep.resumeFrom(lastServedKey);
+    // the entries lost and not looked for yet are of the last key served or after it: the resumed read meets what replaced them
+    rereadCandidates = null;
+    keyLostEntries = false;
+    replacedOfKey = false;
+    pendingLosses = 0;
+  }
+
+  private boolean firstResumeFor(final RID rid) {
+    if (resumedFor == null)
+      resumedFor = new RidHashSet(16);
+    return resumedFor.add(rid);
+  }
+
   private boolean holdsKey(final FetchFromIndexStep indexStep, final Result row, final Object key) {
     ++verifiedRows;
     return row.getElement().map(record -> indexStep.isKeyOf(record, key)).orElse(false);
@@ -782,7 +1003,9 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
    */
   private boolean startReread(final CommandContext context, final FetchFromIndexStep indexStep, final WorkGuard guard) {
     keyLostEntries = false;
-    if (rereadsOfKey >= MAX_REREADS_PER_KEY || servedOverflow) {
+    // One entry at most under a whole unique key: read again also when not every record served is remembered
+    final boolean tooManyServed = servedOverflow && !(Boolean.TRUE.equals(orderedRead) && indexStep.isIndexUnique());
+    if (rereadsOfKey >= MAX_REREADS_PER_KEY || tooManyServed) {
       LogManager.instance().log(this, Level.FINE, "Key %s of index '%s' lost %d entries to commits while it was read and is not read "
               + "again (read again %d times, %d records served): the records that replaced them are not looked for", null, streamKey,
           indexStep.indexName, pendingLosses, rereadsOfKey, servedOfKey.size());
@@ -854,6 +1077,12 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
     while ((rid = rereadCandidates.pollFirst()) != null) {
       // a record load each, I/O: checked on every one (#9893)
       guard.check();
+      if (Boolean.TRUE.equals(orderedRead)) {
+        final Result row = orderedRereadRow(context, database, indexStep, rid, guard);
+        if (row != null || rereadCandidates == null)
+          return row;
+        continue;
+      }
       final Result row = toResult(rid, context, false);
       if (noCommitSince(database, rereadSequence)) {
         if (row != null) {
@@ -869,6 +1098,34 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
         loseEntry(database, rid);
     }
     return null;
+  }
+
+  /**
+   * {@link #nextRereadRow} for one entry of an ordered read (issue #16020), whose key is a whole one: a record that holds another key is
+   * settled as in {@link #orderedRow}. No {@link #rereadCandidates} are left when that resumed the read.
+   */
+  private Result orderedRereadRow(final CommandContext context, final DatabaseInternal database, final FetchFromIndexStep indexStep,
+      final RID rid, final WorkGuard guard) {
+    final TransactionContext tx = database.getTransactionIfExists();
+    final int mark = tx != null ? tx.beginPinRecording() : TransactionContext.NOT_RECORDING;
+    try {
+      Result row = toResult(rid, context, false);
+      if (row == null && isRepeatableRead(database)) {
+        // the key now names a record created after this transaction pinned the page it is on (#13159): that page is read again
+        tx.unpinPageOf(rid.getBucketId(), rid.getPosition());
+        row = toResult(rid, context, false);
+      }
+      if (row != null)
+        return checkedOrderedRow(database, indexStep, row, rid, (Object[]) streamKey, tx, mark, guard);
+      if (!noCommitSince(database, rereadSequence))
+        loseEntry(database, rid);
+      else
+        LogManager.instance().log(this, Level.WARNING, "Record %s not found. Skip it from the result set", null, rid);
+      return null;
+    } finally {
+      if (tx != null)
+        tx.endPinRecording(mark);
+    }
   }
 
   /** True when no commit published since {@code sequence} was sampled, nor was publishing then. */
@@ -1527,6 +1784,13 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
     streamStarted = false;
     streamRestarted = false;
     replacedOfKey = false;
+    orderedRead = null;
+    lastServedKey = null;
+    resumes = 0;
+    resumedFor = null;
+    servedBuckets = null;
+    servedPositions = null;
+    servedCount = 0;
     if (intersection != null)
       intersection.reset();
     releaseRuntimeSteps();
@@ -1569,11 +1833,13 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
       result.append("]");
     }
 
-    if (context.isProfiling() && (verifiedRows > 0 || keyRereads > 0 || unsettledEntries > 0)) {
+    if (context.isProfiling() && (verifiedRows > 0 || keyRereads > 0 || resumes > 0 || unsettledEntries > 0)) {
       result.append("\n").append(spaces).append("  ").append(verifiedRows).append(" rows checked against their key after a commit, ")
           .append(lostEntries).append(" entries lost");
       if (keyRereads > 0)
         result.append(", key read again ").append(keyRereads).append(" times (").append(rereadEntries).append(" entries)");
+      if (resumes > 0)
+        result.append(", index reopened ").append(resumes).append(" times after the last key served");
       if (unsettledEntries > 0)
         result.append(", ").append(unsettledEntries).append(" lost entries not looked for again");
     }
@@ -1618,6 +1884,6 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
   @Override
   public ExecutionStep copy(final CommandContext context) {
     return new GetValueFromIndexEntryStep(context, this.filterBucketIds, scanFallback == null ? null : scanFallback.copy(),
-        intersection == null ? null : intersection.copy(context));
+        intersection == null ? null : intersection.copy(context), indexSuppliesOrder);
   }
 }

@@ -172,6 +172,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   private         KeyMatcher                                     keyMatcher;
   /** What {@link #isStillInRange} asks for a full-text index, for the key of the last entry it checked. */
   private         FullTextKeyCheck                               fullTextCheck;
+  /** The key the next run of the step starts from, see {@link #resumeFrom}: null for a run that reads the whole search. */
+  private         Object[]                                       resumeKey;
   /** Package-private for the same reason as {@link #nextCursors}. */
   IndexCursor                                                    cursor;
   private         MultiIterator<Map.Entry<Object, Identifiable>> customIterator;
@@ -375,6 +377,66 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     // only the search of a property index hands out keys made of the values of the properties, see canVerifyKeys()
     return !(condition instanceof AndBlock) || IndexKeyCheck.mayBeIndexedUnder((DatabaseInternal) context.getDatabase(), index, record,
         key instanceof Object[] array ? array : new Object[] { key });
+  }
+
+  /**
+   * Whether an ordered read of this step can be resumed after the key of an entry it returned (issue #16020): the entries come in the
+   * order of keys that can be checked on the records. Not a lookup of whole keys: its entries of one key have no order among them, and
+   * what a commit took from a key is looked for before the next one is served (#9902). Nor a range on an index whose keys are not the
+   * property values, whose records are not checked against the range either ({@link #canVerifyKeys}).
+   */
+  boolean canResumeAfter(final Object entryKey) {
+    if (!(entryKey instanceof Object[] key))
+      return false;
+    if (condition == null)
+      return true;
+    return isPointLookup() ? condition instanceof AndBlock and && key.length > and.getSubBlocks().size() : canVerifyKeys();
+  }
+
+  /** Whether the record is indexed under the whole key of an entry, true as well when that cannot be checked ({@link IndexKeyCheck}). */
+  boolean mayHoldEntryKey(final Document record, final Object[] entryKey) {
+    return isKeyOf(record, entryKey) || IndexKeyCheck.mayBeIndexedUnder((DatabaseInternal) context.getDatabase(), index, record,
+        entryKey);
+  }
+
+  /** Whether a record that does not hold the key of an entry is still one this search finds, under another key (issue #16020). */
+  boolean isFoundBySearch(final Document record, final Object[] entryKey) {
+    if (condition == null)
+      return true;
+    return isPointLookup() ? mayHoldEntryKey(record, (Object[]) lookupKeyOf(entryKey))
+        : new SeekCheck(condition, additionalRangeCondition).matches(record, context);
+  }
+
+  /**
+   * Restarts the step ({@link #reset}) to read only what the search holds from {@code entryKey} on, in the direction of the scan and
+   * the entries of that key included (issue #16020). Null reads the whole search again.
+   */
+  void resumeFrom(final Object[] entryKey) {
+    reset();
+    resumeKey = entryKey;
+  }
+
+  /**
+   * Cuts the bounds of one seek, given in the direction of the scan, for a run resumed from {@link #resumeKey}: the seeks come in the
+   * order of the keys, so those that end before it were read whole, the one that holds it starts there, the ones after it are untouched.
+   *
+   * @return negative when the seek is behind the key, 0 when it starts from the key, positive when it is ahead of it
+   */
+  private int placeOfSeek(final Object[] start, final boolean startIncluded, final Object[] end) {
+    if (end != null && compareWithResumeKey(end) < 0)
+      return -1;
+    if (start == null)
+      return 0;
+    final int place = compareWithResumeKey(start);
+    return place < 0 || place == 0 && startIncluded ? 0 : 1;
+  }
+
+  /** The place of a bound, or of the leading columns it holds, in the direction of the scan: negative before the key resumed from. */
+  private int compareWithResumeKey(final Object[] bound) {
+    final IndexInternal internal = (IndexInternal) index;
+    final int cmp = LSMTreeIndexAbstract.compareKeys(((DatabaseInternal) context.getDatabase()).getSerializer().getComparator(),
+        internal.getBinaryKeyTypes(), internal.convertLookupKeys(bound), internal.convertLookupKeys(resumeKey));
+    return orderAsc ? cmp : -cmp;
   }
 
   /**
@@ -987,7 +1049,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
    * removed (#5662).
    */
   private void processFlatIteration() {
-    cursor = index.iterator(isOrderAsc());
+    cursor = resumeKey == null ? index.iterator(isOrderAsc()) : index.iterator(isOrderAsc(), resumeKey, true);
 
     if (cursor != null) {
       fetchNextEntry();
@@ -1088,9 +1150,9 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
 
     for (final Object[][] seek : seeks) {
       Object[] convertedFrom = seek[0];
-      final Object[] convertedTo = seek[1];
+      Object[] convertedTo = seek[1];
       boolean fromIncluded = (Boolean) seek[2][0];
-      final boolean toIncluded = (Boolean) seek[2][1];
+      boolean toIncluded = (Boolean) seek[2][1];
       final IndexCursor cursor;
 
       // Null keys sort lowest: start past them, a comparison with null is never true (issue #8833). A NULL_STRATEGY SKIP index
@@ -1102,6 +1164,22 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
           System.arraycopy(convertedFrom, 0, extended, 0, prefix);
         convertedFrom = extended;
         fromIncluded = false;
+      }
+
+      if (resumeKey != null) {
+        final int place = orderAsc ? placeOfSeek(convertedFrom, fromIncluded, convertedTo) :
+            placeOfSeek(convertedTo, toIncluded, convertedFrom);
+        if (place < 0)
+          continue;
+        if (place == 0) {
+          if (orderAsc) {
+            convertedFrom = resumeKey;
+            fromIncluded = true;
+          } else {
+            convertedTo = resumeKey;
+            toIncluded = true;
+          }
+        }
       }
 
       if (Arrays.equals(convertedFrom, convertedTo) && fromIncluded && toIncluded
@@ -2284,6 +2362,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     customIterator = null;
     nextEntry = null;
     nextEntryScore = 0f;
+    resumeKey = null;
   }
 
   @Override
