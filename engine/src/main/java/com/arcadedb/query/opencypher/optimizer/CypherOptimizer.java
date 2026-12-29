@@ -1973,14 +1973,14 @@ public class CypherOptimizer {
       return anchor;
 
     final Set<String> elsewhere = nodesOfLinkedDatabases(logicalPlan, relationships, componentVariables);
-    if (!elsewhere.contains(anchor.getVariable()) && anchorReachesAllNodes(anchor.getVariable(), relationships, componentVariables))
+    if (!elsewhere.contains(anchor.getVariable()) && anchorReachesAllNodes(anchor.getVariable(), relationships, componentVariables, Set.of()))
       return anchor;
 
     AnchorSelection best = null;
     double lowestCost = Double.MAX_VALUE;
     for (final String variable : componentVariables) {
       final LogicalNode node = logicalPlan.getPatternNode(variable);
-      if (node == null || elsewhere.contains(variable) || !anchorReachesAllNodes(variable, relationships, componentVariables))
+      if (node == null || elsewhere.contains(variable) || !anchorReachesAllNodes(variable, relationships, componentVariables, Set.of()))
         continue;
       final AnchorSelection candidate = anchorSelector.evaluateNodeDirect(node, logicalPlan);
       if (node.getLabels().isEmpty() && !AnchorSelector.isBoundedByAnIndex(candidate)
@@ -1991,12 +1991,15 @@ public class CypherOptimizer {
         best = candidate;
       }
     }
-    if (best != null || !elsewhere.contains(anchor.getVariable()))
+    if (best != null || elsewhere.isEmpty())
       return best != null ? best : anchor;
-    // NO NODE IS KNOWN TO REACH THE OTHERS, BUT THIS ONE HAS NO VERTEX HERE
-    for (final String variable : componentVariables) {
+    // NO NODE IS KNOWN TO REACH THE OTHERS, BUT SOME HAVE NO VERTEX HERE OR LEAVE OUT THE EDGES INTO A LINKED DATABASE
+    final List<String> starts = nodesNextToLinkedDatabases(relationships, componentVariables, elsewhere);
+    if (starts.contains(anchor.getVariable()))
+      return anchor;
+    for (final String variable : starts) {
       final LogicalNode node = logicalPlan.getPatternNode(variable);
-      if (node == null || elsewhere.contains(variable))
+      if (node == null)
         continue;
       final AnchorSelection candidate = anchorSelector.evaluateNodeDirect(node, logicalPlan);
       if (candidate.getEstimatedCost() < lowestCost) {
@@ -2075,10 +2078,35 @@ public class CypherOptimizer {
       return part.nodes();
     final Set<String> variables = new LinkedHashSet<>(part.nodes());
     final List<String> here = new ArrayList<>(part.nodes());
-    here.removeAll(nodesOfLinkedDatabases(logicalPlan, part.relationships(), variables));
+    final Set<String> elsewhere = nodesOfLinkedDatabases(logicalPlan, part.relationships(), variables);
+    here.removeAll(elsewhere);
     final List<String> reaching = new ArrayList<>(here);
-    reaching.removeIf(node -> !anchorReachesAllNodes(node, part.relationships(), variables));
-    return reaching.isEmpty() ? here : reaching;
+    reaching.removeIf(node -> !anchorReachesAllNodes(node, part.relationships(), variables, Set.of()));
+    if (!reaching.isEmpty())
+      return reaching;
+    return elsewhere.isEmpty() ? here : nodesNextToLinkedDatabases(part.relationships(), variables, elsewhere);
+  }
+
+  /**
+   * The nodes to start from when none is known to reach all the others and some are in a linked database: the neighbours of those, which know
+   * the edges a linked database has into them, and the ones that reach the others over such edges and over the ones that leave from here. The
+   * rest would be walked to over an edge that can end in a linked database, which leaves no trace there. All the nodes that are here when
+   * there is none of them.
+   */
+  private List<String> nodesNextToLinkedDatabases(final List<LogicalRelationship> relationships, final Set<String> componentVariables,
+      final Set<String> elsewhere) {
+    final Set<String> neighbours = new HashSet<>();
+    for (final LogicalRelationship rel : relationships) {
+      if (elsewhere.contains(rel.getSourceVariable()))
+        neighbours.add(rel.getTargetVariable());
+      if (elsewhere.contains(rel.getTargetVariable()))
+        neighbours.add(rel.getSourceVariable());
+    }
+    final List<String> here = new ArrayList<>(componentVariables);
+    here.removeAll(elsewhere);
+    final List<String> result = new ArrayList<>(here);
+    result.removeIf(node -> !neighbours.contains(node) && !anchorReachesAllNodes(node, relationships, componentVariables, elsewhere));
+    return result.isEmpty() ? here : result;
   }
 
   private static List<String> labelsOf(final LogicalPlan logicalPlan, final String variable) {
@@ -2090,9 +2118,11 @@ public class CypherOptimizer {
    * Breadth-first reachability from {@code anchorVar} over the pattern graph, honoring edge
    * direction for unidirectional edges (source→target only) and allowing both directions for
    * bidirectional ones. Returns true when every pattern node is reachable.
+   *
+   * @param linkedNodes nodes in a linked database (issue #15819), which are reached over the edges they have into this one
    */
-  private boolean anchorReachesAllNodes(final String anchorVar,
-      final List<LogicalRelationship> relationships, final Set<String> componentVariables) {
+  private boolean anchorReachesAllNodes(final String anchorVar, final List<LogicalRelationship> relationships,
+      final Set<String> componentVariables, final Set<String> linkedNodes) {
     final var schema = database.getSchema();
     final boolean linked = DatabaseLinks.hasLinks(schema);
     final Set<String> visited = new HashSet<>();
@@ -2128,7 +2158,7 @@ public class CypherOptimizer {
           forwardTo = target;
         }
 
-        final boolean reverseTraversable = bidirectional;
+        final boolean reverseTraversable = bidirectional || linkedNodes.contains(forwardFrom);
 
         if (current.equals(forwardFrom) && visited.add(forwardTo))
           queue.add(forwardTo);

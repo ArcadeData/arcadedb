@@ -33,6 +33,8 @@ import org.junit.jupiter.api.Test;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -184,6 +186,121 @@ class CrossDatabaseLinkPatternsTest {
         });
       });
     }
+  }
+
+  /** Issue #16237: both databases have the edge type, so the edges into a vertex of this one can be stored in either. */
+  @Test
+  void theEdgesOfATypeBothDatabasesHaveAreMatchedFromEitherEnd() {
+    shareTheOrder(true);
+
+    final List<String> wrong = new ArrayList<>();
+    for (final String query : new String[] { //
+        "MATCH (o:Order)<-[:Shares]-(x) RETURN x.name AS n", //
+        "MATCH (x)-[:Shares]->(o:Order) RETURN x.name AS n", //
+        "MATCH (x)-[r:Shares]->(o:Order) RETURN x.name AS n", //
+        "MATCH (x)-[:Shares]->(o:Order {name: 'order'}) RETURN x.name AS n", //
+        "MATCH (x)-[:Shares]->(o:Order) WHERE o.name = 'order' RETURN x.name AS n", //
+        "MATCH (x)-[:Shares|Owns]->(o:Order) WHERE x.name <> 'owner' RETURN DISTINCT x.name AS n", //
+        "MATCH (o:Order)-[:Shares]-(x) RETURN x.name AS n", //
+        "MATCH (x)-[:Shares]-(o:Order) RETURN x.name AS n", //
+        "MATCH p = (x)-[:Shares]->(o:Order) RETURN nodes(p)[0].name AS n", //
+        "MATCH (x)-[:Shares*1..1]->(o:Order) RETURN x.name AS n", //
+        "MATCH (x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) RETURN x.name AS n", //
+        "MATCH (x)-[:Shares]->(o:Order)<-[:Owns]-(s:Shop) RETURN x.name AS n", //
+        "UNWIND [1] AS i MATCH (x)-[:Shares]->(o:Order) RETURN x.name AS n", //
+        "MATCH (s:Shop) OPTIONAL MATCH (x)-[:Shares]->(o:Order) RETURN x.name AS n", //
+        "MATCH (s:Shop) RETURN [(x)-[:Shares]->(o:Order) | x.name] AS n", //
+        "MATCH (s:Shop) WITH s MATCH (x)-[:Shares]->(o:Order) RETURN x.name AS n" }) {
+      final List<String> names = names(query);
+      if (!names.equals(List.of("bike", "shop")))
+        wrong.add(query + " -> " + names);
+    }
+    assertThat(wrong).isEmpty();
+    assertThat(count("MATCH (x)-[:Shares]->(o:Order) RETURN count(*) AS c")).isEqualTo(2);
+    assertThat(count("MATCH (x)-[:Shares]->(o:Order) RETURN count(DISTINCT x) AS c")).isEqualTo(2);
+    assertThat(names("MATCH (x)-[:Shares]->(o:Order) WHERE id(x) = '" + bike + "' RETURN x.name AS n")).containsExactly("bike");
+    assertThat(names("MATCH (x:Shop)-[:Shares]->(o:Order) RETURN x.name AS n")).containsExactly("shop");
+    assertThat(names("MATCH (x)<-[:Holds]-(o:Order) RETURN x.name AS n")).containsExactly("bike", "order", "prototype");
+  }
+
+  /** A unidirectional type leaves no trace on the vertex its edges end in: the ones stored here are still found from there (issue #16237). */
+  @Test
+  void theEdgesOfAUnidirectionalTypeOfThisDatabaseAreStillMatched() {
+    shareTheOrder(false);
+
+    assertThat(names("MATCH (x)-[:Shares]->(o:Order) RETURN x.name AS n")).containsExactly("bike", "shop");
+    assertThat(names("MATCH (o:Order)<-[:Shares]-(x) RETURN x.name AS n")).containsExactly("bike", "shop");
+  }
+
+  /**
+   * The bike the order holds is in the linked database whether or not this one has a type Bike too, so a chain that ends in it is walked from
+   * the order. A path and a comprehension cannot be, and find at least what starts here.
+   */
+  @Test
+  void aChainThatCanEndInTheLinkedDatabaseIsWalkedFromItsMiddle() {
+    shareTheOrder(true);
+
+    final List<String> wrong = new ArrayList<>();
+    for (final boolean bikesHereToo : new boolean[] { false, true }) {
+      if (bikesHereToo)
+        orders.getSchema().createVertexType("Bike");
+      for (final String query : new String[] { //
+          "MATCH (x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) RETURN x.name AS n", //
+          "MATCH (x)-[r:Shares]->(o:Order)-[h:Holds]->(b:Bike) RETURN x.name AS n", //
+          "MATCH (x)-[:Shares]->(:Order)-[:Holds]->(b:Bike) RETURN x.name AS n", //
+          "MATCH (x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) WHERE b.name = 'bike' RETURN x.name AS n", //
+          "MATCH (x)-[:Shares]->(o:Order)-[:Holds]->(b {name: 'bike'}) RETURN x.name AS n", //
+          "MATCH (x)-[:Shares]->(o:Order)-[:Holds*1..1]->(b:Bike) RETURN x.name AS n", //
+          "MATCH (x)-[:Shares]->(o:Order)-[:Holds]-(b:Bike) RETURN x.name AS n", //
+          "MATCH (x)-->(o:Order)-[:Holds]->(b:Bike) WHERE x.name <> 'order' RETURN DISTINCT x.name AS n", //
+          "UNWIND [1] AS i MATCH (x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) RETURN x.name AS n", //
+          "MATCH (s:Shop) OPTIONAL MATCH (x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) RETURN x.name AS n" })
+        check(query, List.of("bike", "shop"), bikesHereToo, wrong);
+      for (final String query : new String[] { //
+          "MATCH p = (x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) RETURN nodes(p)[0].name AS n", //
+          "MATCH (s:Shop) RETURN [(x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) | x.name] AS n" }) {
+        final List<String> names = names(query);
+        if (!names.contains("shop"))
+          wrong.add(query + " -> " + names + ", a type Bike here: " + bikesHereToo);
+      }
+      // A LABEL ONLY THE LINKED DATABASE HAS
+      check("MATCH (x:Product)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) RETURN x.name AS n", List.of("bike"), bikesHereToo, wrong);
+    }
+    assertThat(wrong).isEmpty();
+  }
+
+  private void check(final String query, final List<String> expected, final boolean bikesHereToo, final List<String> wrong) {
+    final List<String> names = names(query);
+    if (!names.equals(expected))
+      wrong.add(query + " -> " + names + ", a type Bike here: " + bikesHereToo);
+  }
+
+  /** Two edges of a type both databases have into the order: one from the shop, here, and one the other database stores, from the bike. */
+  private void shareTheOrder(final boolean bidirectionalHere) {
+    orders.getSchema().buildEdgeType().withName("Shares").withBidirectional(bidirectionalHere).create();
+    products.getSchema().createEdgeType("Shares");
+    orders.transaction(() -> orders.query("sql", "SELECT FROM Shop").next().getVertex().orElseThrow().newEdge("Shares", order));
+    products.transaction(() -> products.query("sql", "SELECT FROM Bike").next().getVertex().orElseThrow()
+        .newEdge("Shares", DatabaseLinks.newRID(products, "orders", order)));
+  }
+
+  /** The names in the column {@code n}, a list of them included, sorted. */
+  private List<String> names(final String query) {
+    final List<String> names = new ArrayList<>();
+    orders.transaction(() -> {
+      names.clear();
+      try (final ResultSet result = orders.query("opencypher", query)) {
+        while (result.hasNext()) {
+          final Object value = result.next().getProperty("n");
+          if (value instanceof Collection<?> list)
+            list.forEach(name -> names.add((String) name));
+          else
+            names.add((String) value);
+        }
+      }
+    });
+    names.sort(Comparator.nullsFirst(Comparator.naturalOrder()));
+    return names;
   }
 
   private long count(final String query) {
