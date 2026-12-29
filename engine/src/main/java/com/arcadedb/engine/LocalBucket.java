@@ -1381,8 +1381,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
               }
 
             } catch (final Exception e) {
-              // A SCAN THAT GOES ON WITHOUT THE RECORDS WHOSE EXTERNAL VALUES ARE NOT THERE WOULD PASS FOR COMPLETE: A REBUILD WOULD THEN
-              // GIVE UP THE BUCKET (ISSUE #16270)
+              // A SCAN THAT GOES ON WITHOUT THE RECORDS WHOSE EXTERNAL VALUES ARE NOT THERE WOULD PASS FOR COMPLETE, A REBUILD
+              // FOR DONE (ISSUE #16270)
               final boolean reThrowException =
                   e instanceof DatabaseIsReadOnlyException || errorRecordCallback == null && e instanceof ExternalBucketNotFoundException;
 

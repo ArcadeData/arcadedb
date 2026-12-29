@@ -21,13 +21,16 @@ package com.arcadedb.schema;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.exception.ExternalBucketNotFoundException;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FileUtils;
 
@@ -295,6 +298,140 @@ class TieredExternalBucketTest {
 
     reopen(root.toString(), ComponentFile.MODE.READ_WRITE);
     assertThat(database.lookupByRID(rid, true).asDocument().getString("blob")).isEqualTo(VALUE);
+  }
+
+  /** The scan of the rebuild goes on past a record its user may not update, which still points to the bucket. */
+  @Test
+  void aRebuildThatSkipsARecordKeepsTheDeclarationOfItsMissingBucket() {
+    database.close();
+    GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.setValue("");
+    database = new DatabaseFactory(DATABASE_PATH).setSecurity(db -> {
+    }).open();
+    final LocalDocumentType type = (LocalDocumentType) database.getSchema().getType("Doc");
+    type.getProperty("blob").setExternal(false);
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(((DatabaseInternal) database).getDatabasePath());
+    context.setCurrentUser(userWhoCannotUpdate(rid.getBucketId()));
+    try {
+      database.command("sql", "REBUILD TYPE Doc").close();
+    } finally {
+      context.setCurrentUser(null);
+    }
+    assertThat(type.getMissingExternalBuckets()).hasSize(1);
+
+    reopen(root.toString(), ComponentFile.MODE.READ_WRITE);
+    assertThat(database.lookupByRID(rid, true).asDocument().getString("blob")).isEqualTo(VALUE);
+  }
+
+  /** The scan of the rebuild does not reach a bucket detached from the type. */
+  @Test
+  void aRebuildKeepsTheDeclarationOfTheMissingBucketOfADetachedOne() {
+    reopen("", ComponentFile.MODE.READ_WRITE);
+    final LocalDocumentType type = (LocalDocumentType) database.getSchema().getType("Doc");
+    final Bucket populated = type.getBuckets(false).getFirst();
+    type.getProperty("blob").setExternal(false);
+    type.addBucket(database.getSchema().createBucket("Doc_empty"));
+    type.removeBucket(populated);
+    database.command("sql", "REBUILD TYPE Doc").close();
+    assertThat(type.getMissingExternalBuckets()).hasSize(1);
+  }
+
+  /** The way out when the other volume is lost: once no record points to the bucket, its declaration goes. */
+  @Test
+  void aRebuildGivesUpAMissingBucketNoRecordPointsTo() {
+    reopen("", ComponentFile.MODE.READ_WRITE);
+    final LocalDocumentType type = (LocalDocumentType) database.getSchema().getType("Doc");
+    type.getProperty("blob").setExternal(false);
+    database.transaction(() -> database.command("sql", "TRUNCATE TYPE Doc UNSAFE").close());
+    assertThat(database.countType("Doc", false)).isZero();
+    database.command("sql", "REBUILD TYPE Doc").close();
+    assertThat(type.getMissingExternalBuckets()).isEmpty();
+  }
+
+  /** The setting is changed to the directory of another database with the same name and layout, and this one is opened with it. */
+  @Test
+  void anOpenThatFindsTheFilesOfAnotherDatabaseDoesNotMakeThemItsOwn() throws IOException {
+    database.close();
+    final Path otherRoot = Files.createTempDirectory("arcadedb-tier-other-");
+    try {
+      final Path other = Files.createDirectories(otherRoot.resolve(tierDirectory().getName())).resolve(tieredFiles()[0].getName());
+      Files.copy(tieredFiles()[0].toPath(), other);
+
+      reopen(otherRoot.toString(), ComponentFile.MODE.READ_WRITE);
+      changeTheSchema();
+      database.close();
+      assertThat(ExternalBucketFiles.delete(new File(DATABASE_PATH))).isEmpty();
+      assertThat(other).exists();
+      assertThat(tieredFiles()).hasSize(1);
+
+      // NOR DOES A DROP OF THE OPEN DATABASE TAKE THEM
+      reopen(otherRoot.toString(), ComponentFile.MODE.READ_WRITE);
+      database.drop();
+      assertThat(other).exists();
+      assertThat(tieredFiles()).hasSize(1);
+    } finally {
+      FileUtils.deleteRecursively(otherRoot.toFile());
+    }
+  }
+
+  /** The files moved to another tier with the setting: nothing is left where they were, so they are the same ones. */
+  @Test
+  void theFilesMovedToAnotherPathWithTheSettingAreStillTheDatabaseOwn() throws IOException {
+    database.close();
+    final Path otherRoot = Files.createTempDirectory("arcadedb-tier-other-");
+    try {
+      Files.move(tierDirectory().toPath(), otherRoot.resolve(tierDirectory().getName()));
+      reopen(otherRoot.toString(), ComponentFile.MODE.READ_WRITE);
+      assertValueIsReadAndWritten();
+      database.close();
+      assertThat(ExternalBucketFiles.list(new File(DATABASE_PATH))).hasSize(1);
+      reopen(otherRoot.toString(), ComponentFile.MODE.READ_WRITE);
+      database.drop();
+      assertThat(otherRoot.toFile().list()).isEmpty();
+    } finally {
+      FileUtils.deleteRecursively(otherRoot.toFile());
+    }
+  }
+
+  @Test
+  void theSameDirectoryWrittenInAnotherWayIsStillTheDatabaseOwn() {
+    reopen(root.resolve("..").resolve(root.getFileName()).toString(), ComponentFile.MODE.READ_WRITE);
+    assertValueIsReadAndWritten();
+    database.drop();
+    assertThat(root.toFile().list()).isEmpty();
+  }
+
+  private static SecurityDatabaseUser userWhoCannotUpdate(final int bucketId) {
+    return new SecurityDatabaseUser() {
+      @Override
+      public String getName() {
+        return "limited";
+      }
+
+      @Override
+      public boolean requestAccessOnDatabase(final DATABASE_ACCESS access) {
+        return true;
+      }
+
+      @Override
+      public boolean requestAccessOnFile(final int fileId, final ACCESS access) {
+        return fileId != bucketId || access != ACCESS.UPDATE_RECORD;
+      }
+
+      @Override
+      public boolean requestAccessOnType(final String typeName, final ACCESS access) {
+        return true;
+      }
+
+      @Override
+      public long getResultSetLimit() {
+        return -1L;
+      }
+
+      @Override
+      public long getReadTimeout() {
+        return -1L;
+      }
+    };
   }
 
   private void assertValueIsReadAndWritten() {

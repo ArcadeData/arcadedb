@@ -135,12 +135,78 @@ public final class ExternalBucketFiles {
 
   /** As {@link #rename(List, String)}, for a database whose directory has already been renamed to {@code renamedDirectory}. */
   public static List<File> rename(final List<File> files, final File renamedDirectory) throws IOException {
-    final Set<File> directories = new TreeSet<>();
-    for (final File file : files)
+    return rename(files, renamedDirectory, new TreeSet<>());
+  }
+
+  /** @param directories where files of the database already are under the new name */
+  private static List<File> rename(final List<File> files, final File renamedDirectory, final Set<File> directories) throws IOException {
+    final Set<File> both = new TreeSet<>(directories);
+    for (final File file : files) {
       directories.add(renamedDirectoryOf(file, renamedDirectory.getName()));
-    // FIRST: THE OLD NAME IS FREE FOR ANOTHER DATABASE ONCE THE FILES ARE MOVED, AND THE RECORD MUST NOT NAME IT ANY MORE
+      both.add(file.getAbsoluteFile().getParentFile());
+    }
+    both.addAll(directories);
+    // WHILE THE FILES MOVE THE RECORD NAMES BOTH PLACES, FOR completeRename() TO FIND THE ONES A CRASH LEFT BEHIND
+    record(renamedDirectory, both);
+    final List<File> moved = rename(files, renamedDirectory.getName());
     record(renamedDirectory, directories);
-    return rename(files, renamedDirectory.getName());
+    return moved;
+  }
+
+  /**
+   * Finishes a {@link #rename(List, File)} the process did not live to finish: moves the files still under the former name of the
+   * database in {@code renamedDirectory}, a directory renamed by this code and not by hand. They are left when a database has that name
+   * again, since they may be its own.
+   */
+  public static void completeRename(final File renamedDirectory) throws IOException {
+    final Set<File> recorded = recordedDirectories(renamedDirectory);
+    if (recorded == null)
+      return;
+    final Set<File> directories = new TreeSet<>();
+    final List<File> files = new ArrayList<>();
+    final Set<String> declared = declaredBuckets(renamedDirectory);
+    for (final File file : bucketFiles(renamedDirectory))
+      declared.remove(componentName(file));
+    for (final File directory : recorded)
+      if (directory.getName().equals(renamedDirectory.getName()))
+        directories.add(directory);
+      else if (directory.isDirectory() && isAllowed(directory, renamedDirectory)) {
+        final List<File> left = declaredFiles(directory, declared);
+        if (left.isEmpty())
+          continue;
+        if (new File(renamedDirectory.getAbsoluteFile().getParentFile(), directory.getName()).exists())
+          LogManager.instance().log(ExternalBucketFiles.class, Level.WARNING,
+              "The files %s may be external buckets of the removed database '%s', but there is a database with that name again: they are left where they are",
+              null, left, renamedDirectory);
+        else
+          files.addAll(left);
+      }
+    if (!files.isEmpty())
+      rename(files, renamedDirectory, directories);
+  }
+
+  /**
+   * Whether {@code file}, an external bucket an open has found, may be of another database with the same name: the database had its
+   * files in {@code recorded}, not there, and they were not moved, since one is still in its place or the place cannot be looked at.
+   */
+  static boolean isContested(final File file, final Set<File> recorded) {
+    final File found = file.getAbsoluteFile().getParentFile();
+    for (final File directory : recorded)
+      if (isSameDirectory(directory, found))
+        return false;
+    for (final File directory : recorded)
+      if (!directory.getParentFile().isDirectory() || !declaredFiles(directory, Set.of(componentName(file))).isEmpty())
+        return true;
+    return false;
+  }
+
+  /** Also when the paths differ, one through a link for example. */
+  private static boolean isSameDirectory(final File first, final File second) {
+    try {
+      return first.equals(second) || first.isDirectory() && Files.isSameFile(first.toPath(), second.toPath());
+    } catch (final IOException e) {
+      return false;
+    }
   }
 
   private static File renamedDirectoryOf(final File file, final String newName) {

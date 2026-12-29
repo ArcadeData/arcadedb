@@ -187,6 +187,14 @@ class DeferredDatabaseDeleter implements AutoCloseable {
   void sweepOrphanedStagingDirectories(final Path databasesDirectory) {
     for (final Path orphan : listStagingDirectories(databasesDirectory)) {
       LogManager.instance().log(this, Level.INFO, "Resuming deferred deletion of dropped database directory '%s'", orphan);
+      try {
+        // HERE AND NOT IN THE BACKGROUND: NO DATABASE CAN BE CREATED UNDER THE FORMER NAME MEANWHILE
+        ExternalBucketFiles.completeRename(orphan.toFile());
+      } catch (final IOException e) {
+        LogManager.instance().log(this, Level.WARNING,
+            "Cannot stage the external buckets of dropped database directory '%s': it will be retried on the next restart", e, orphan);
+        continue;
+      }
       submitDeletion(orphan);
     }
   }
@@ -303,7 +311,12 @@ class DeferredDatabaseDeleter implements AutoCloseable {
   private static void delete(final Path staged) {
     try {
       // First: the files in the directory say which these are
-      ExternalBucketFiles.delete(staged.toFile());
+      if (!ExternalBucketFiles.delete(staged.toFile()).isEmpty()) {
+        LogManager.instance().log(DeferredDatabaseDeleter.class, Level.WARNING,
+            "Dropped database directory '%s' is kept until its external buckets can be deleted: it will be retried on the next restart",
+            staged);
+        return;
+      }
       FileUtils.deleteRecursively(staged.toFile());
       LogManager.instance().log(DeferredDatabaseDeleter.class, Level.FINE,
           "Deleted dropped database directory '%s'", staged);

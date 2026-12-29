@@ -569,6 +569,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       for (final LocalBucket bucket : localType.getExternalBuckets()) {
         final File file = bucket.getOSFile();
         if (!ExternalBucketFiles.isInDirectory(file, databasePath)
+            && !schema.isExternalBucketDirectoryContested(file.getAbsoluteFile().getParentFile())
             && ExternalBucketFiles.isAllowed(file.getAbsoluteFile().getParentFile(), databaseDirectory))
           result.add(file);
       }

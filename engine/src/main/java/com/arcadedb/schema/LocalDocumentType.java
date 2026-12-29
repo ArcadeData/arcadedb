@@ -4255,17 +4255,6 @@ public class LocalDocumentType implements DocumentType {
    * for the duration of the count-then-drop sequence.
    */
   public void reclaimEmptyExternalBuckets() {
-    reclaimEmptyExternalBuckets(false);
-  }
-
-  /**
-   * As {@link #reclaimEmptyExternalBuckets()}.
-   *
-   * @param everyRecordRewritten the caller has just written every record of the type again, with its values inline. The value of a bucket
-   *                             that was not found refuses it, so no record points to such a bucket any more and its declaration is
-   *                             given up too. Without it the declaration stays (issue #16270)
-   */
-  public void reclaimEmptyExternalBuckets(final boolean everyRecordRewritten) {
     // Fail-fast on precondition #1 from the javadoc. A no-op return would silently mask the bug; throwing
     // surfaces it during development AND production. The cost is one O(1) atomic read on a hot path that
     // only runs after schema mutations and REBUILD TYPE, so it is negligible.
@@ -4289,8 +4278,11 @@ public class LocalDocumentType implements DocumentType {
               + schema.getDatabase().getName() + "'. Queued record updates have not flushed yet, so the"
               + " count() check could miss records about to land in the bucket and we'd drop it under them."
               + " Commit (or rollback) the active transaction before calling reclaimEmptyExternalBuckets().");
-    if (everyRecordRewritten)
-      missingExternalBucketByPrimaryBucketId.clear();
+    // A BUCKET THAT WAS NOT FOUND IS GIVEN UP ONLY WHEN NO RECORD POINTS TO IT ANY MORE (ISSUE #16270). THE RECORDS ARE ASKED, NOT THE
+    // REBUILD: IT DOES NOT REACH A DETACHED BUCKET, AND GOES ON PAST A RECORD IT COULD NOT WRITE
+    for (final Integer primaryBucketId : missingExternalBucketByPrimaryBucketId.keySet())
+      if (!hasUnreadableExternalValues(primaryBucketId))
+        missingExternalBucketByPrimaryBucketId.remove(primaryBucketId);
     final List<Integer> toDrop = new ArrayList<>();
     for (final Map.Entry<Integer, Integer> entry : externalBucketIdByPrimaryBucketId.entrySet()) {
       final LocalBucket extBucket = schema.getBucketById(entry.getValue(), false);
@@ -4319,6 +4311,31 @@ public class LocalDocumentType implements DocumentType {
       }
       return null;
     });
+  }
+
+  /** Whether a record of the bucket cannot be read whole, as one with a value in an external bucket that was not found cannot. */
+  private boolean hasUnreadableExternalValues(final int primaryBucketId) {
+    final LocalBucket primary = schema.getBucketById(primaryBucketId, false);
+    if (primary == null)
+      return false;
+    final DatabaseInternal database = (DatabaseInternal) schema.getDatabase();
+    final AtomicBoolean unreadable = new AtomicBoolean();
+    database.begin();
+    try {
+      primary.scan((rid, view) -> {
+        ((Document) database.getRecordFactory().newImmutableRecord(database, this, rid, view, null)).toMap();
+        return true;
+      }, (rid, exception) -> {
+        unreadable.set(true);
+        return false;
+      });
+    } catch (final SecurityException e) {
+      // NOT ALLOWED TO LOOK
+      return true;
+    } finally {
+      database.rollback();
+    }
+    return unreadable.get();
   }
 
   /**

@@ -8417,6 +8417,15 @@ public class LocalSchema implements Schema {
   /** What {@link #recordExternalBucketDirectories()} wrote last, null before the first time. */
   private Set<File> recordedExternalBucketDirectories;
 
+  /** The directories an open found external buckets in that may be of another database, null before the first look. */
+  private volatile Set<File> contestedExternalBucketDirectories;
+
+  /** Whether the external buckets in {@code directory} may be of another database: they are used, but not moved or deleted. */
+  public boolean isExternalBucketDirectoryContested(final File directory) {
+    final Set<File> contested = contestedExternalBucketDirectories;
+    return contested != null && contested.contains(directory.getAbsoluteFile());
+  }
+
   /**
    * Writes down where the external buckets of this database are when it is not in its directory, for whoever deletes or replaces the
    * database once it is closed (issue #16272). A failure is only reported: the files are then left where they are.
@@ -8425,12 +8434,16 @@ public class LocalSchema implements Schema {
     if (database.getMode() == ComponentFile.MODE.READ_ONLY)
       return;
     final File databaseDirectory = new File(databasePath);
+    if (contestedExternalBucketDirectories == null)
+      contestedExternalBucketDirectories = findContestedExternalBucketDirectories(databaseDirectory);
     final Set<File> directories = new TreeSet<>();
-    boolean missing = false;
+    // THE RECORD OF AN EARLIER OPEN STANDS UNTIL IT IS KNOWN WHOSE FILES THESE ARE
+    boolean missing = !contestedExternalBucketDirectories.isEmpty();
     for (final LocalDocumentType type : typeMap().values()) {
       missing |= !type.getMissingExternalBuckets().isEmpty();
       for (final LocalBucket bucket : type.getExternalBuckets())
-        if (!ExternalBucketFiles.isInDirectory(bucket.getOSFile(), databasePath))
+        if (!ExternalBucketFiles.isInDirectory(bucket.getOSFile(), databasePath)
+            && !isExternalBucketDirectoryContested(bucket.getOSFile().getAbsoluteFile().getParentFile()))
           directories.add(bucket.getOSFile().getAbsoluteFile().getParentFile());
     }
     if (missing) {
@@ -8451,6 +8464,25 @@ public class LocalSchema implements Schema {
           "Cannot record where the external buckets of database '%s' are: their files will be left there when it is replaced or deleted while closed",
           e, database.getName());
     }
+  }
+
+  /** The setting can name the directory of another database with the same name by now, with files this one loads as its own. */
+  private Set<File> findContestedExternalBucketDirectories(final File databaseDirectory) {
+    final Set<File> recorded = ExternalBucketFiles.recordedDirectories(databaseDirectory);
+    if (recorded == null)
+      return Set.of();
+    final Set<File> contested = new TreeSet<>();
+    for (final LocalDocumentType type : typeMap().values())
+      for (final LocalBucket bucket : type.getExternalBuckets())
+        if (!ExternalBucketFiles.isInDirectory(bucket.getOSFile(), databasePath) && ExternalBucketFiles.isContested(bucket.getOSFile(), recorded))
+          contested.add(bucket.getOSFile().getAbsoluteFile().getParentFile());
+    if (!contested.isEmpty())
+      LogManager.instance().log(this, Level.SEVERE,
+          "Database '%s' kept its external buckets in %s, and now loads the ones in %s, which can be those of another database with the same "
+              + "name: check '%s'. They will not be deleted with this database. If they are its own, moved or copied there, delete '%s' in its "
+              + "directory while it is closed", null, database.getName(), recorded, contested,
+          GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.getKey(), ExternalBucketFiles.RECORD_FILE_NAME);
+    return contested;
   }
 
   /**
