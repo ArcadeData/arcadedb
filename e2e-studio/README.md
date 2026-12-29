@@ -48,6 +48,7 @@ npm test
 ## Test Files
 
 - `tests/create-database.spec.ts` - Tests database creation functionality
+- `tests/login-layout.spec.ts` - Checks that users can scroll to Sign In on short screens
 - `tests/query-beer-database.spec.ts` - Tests Beer database querying and graph visualization
 
 ## Configuration

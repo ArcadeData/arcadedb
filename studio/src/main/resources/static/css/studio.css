@@ -3584,10 +3584,14 @@ body.col-resizing * {
 
 /* ===== Login Page ===== */
 
+#loginPage {
+  height: 100%;
+  overflow-y: auto;
+}
+
 .login-page {
   display: flex;
-  width: 100vw;
-  height: 100vh;
+  min-height: 100%;
   overflow: hidden;
 }
 
@@ -3997,8 +4001,7 @@ body.col-resizing * {
 
   .login-brand-panel {
     flex: none;
-    height: 240px;
-    min-height: 200px;
+    min-height: 240px;
   }
 
   .login-brand-content {
