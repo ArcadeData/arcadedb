@@ -445,15 +445,18 @@ class CypherChainedCallStreamingTest extends TestHelper {
   void theHeapOfTheBarrierAheadOfARefusedWriteCallIsGivenBack() {
     database.command("opencypher", "UNWIND range(1, 1500) AS i CREATE (:Node {id: i})").close();
     QueryHeapBudgetTestSupport.awaitNoReservationLeft();
-    final String statement = "MATCH (n:Node) CALL probe15808.write() YIELD made RETURN count(made) AS c";
-    assertThat(explain(statement)).contains("EAGER");
     GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1L);
 
-    for (final String prefix : new String[] { "", "PROFILE " }) {
-      writeProbe.calls = 0;
-      assertRefusedByTheBudget(() -> database.command("opencypher", prefix + statement).close());
-      assertThat(writeProbe.calls).as("the barrier fits the budget: the rows of the calls do not").isPositive();
-      assertThat(database.countType("Made", true)).isZero();
+    // A CALL that ends the statement is refused by its very first pull, before there is any result set to close
+    for (final String statement : new String[] { "MATCH (n:Node) CALL probe15808.write() YIELD made RETURN count(made) AS c",
+        "MATCH (n:Node) CALL probe15808.write()" }) {
+      assertThat(explain(statement)).contains("EAGER");
+      for (final String prefix : new String[] { "", "PROFILE " }) {
+        writeProbe.calls = 0;
+        assertRefusedByTheBudget(() -> database.command("opencypher", prefix + statement).close());
+        assertThat(writeProbe.calls).as("the barrier fits the budget: the rows of the calls do not").isPositive();
+        assertThat(database.countType("Made", true)).isZero();
+      }
     }
   }
 

@@ -490,6 +490,13 @@ public class CallStep extends AbstractExecutionStep {
       for (final ProcedureRows rows : openRows)
         if (openRows.remove(rows))
           closeAfterFailure(rows.stream, e);
+      // A CALL that ends the statement fails while it is first pulled: there is no result set yet whose close reaches the steps
+      // before it, and an eager barrier among them holds the heap of the rows not read
+      try {
+        super.close();
+      } catch (final RuntimeException closing) {
+        e.addSuppressed(closing);
+      }
       throw e;
     }
 
