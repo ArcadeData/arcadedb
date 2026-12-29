@@ -23,6 +23,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.TransactionException;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.graph.GraphBatch;
 import com.arcadedb.graph.MutableVertex;
@@ -38,6 +39,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.SplittableRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -494,6 +496,39 @@ class TransactionSizeBudgetTest extends TestHelper {
     assertThat(database.countType("Links", false)).isEqualTo(edges * 3L);
     assertThat(count("SELECT sum(out('Links').size()) AS total FROM Notes")).isEqualTo(edges * 3L);
     assertThat(count("SELECT sum(in('Links').size()) AS total FROM Notes")).isEqualTo(edges * 3L);
+  }
+
+  /** Many small transactions fill the pages one after the other: each one used to leave its last page almost empty. */
+  @Test
+  void aGraphBatchCutInSmallTransactionsWritesNoMorePages() {
+    database.getSchema().createVertexType("Whole", 1);
+    database.getSchema().createVertexType("Cut", 1);
+    database.getSchema().buildEdgeType().withName("Links").withLightweight(true).create();
+    database.async().setParallelLevel(4);
+
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(0L);
+    final int whole = edgePagesOfALoad("Whole", false);
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(64L);
+    final int cut = edgePagesOfALoad("Cut", true);
+
+    assertThat(whole).isPositive();
+    assertThat(cut).as("pages of the edge lists, %d in one transaction per flush", whole).isLessThan(whole * 2);
+  }
+
+  private int edgePagesOfALoad(final String typeName, final boolean parallel) {
+    final int vertices = 10_000;
+    final SplittableRandom random = new SplittableRandom(42);
+    try (final GraphBatch batch = ((DatabaseInternal) database).batch().withLightEdges(true).withParallelFlush(parallel)
+        .withBatchSize(100_000).build()) {
+      final RID[] rids = batch.createVertices(typeName, vertices);
+      for (int i = 0; i < 400_000; i++)
+        batch.newEdge(rids[random.nextInt(vertices)], "Links", rids[random.nextInt(vertices)]);
+    }
+    int pages = 0;
+    for (final Bucket bucket : database.getSchema().getBuckets())
+      if (bucket.getName().startsWith(typeName) && bucket.getName().endsWith("_edges"))
+        pages += ((LocalBucket) bucket).getTotalPages();
+    return pages;
   }
 
   private long count(final String query) {

@@ -367,6 +367,11 @@ public class TransactionContext implements Transaction {
    */
   private       boolean                              appendOnlyInserts;
   /**
+   * With {@link #appendOnlyInserts}: the last page added by the transactions that share this array, as {file id, page number}, so
+   * that each one fills the page the one before it left. Null when the transaction shares it with none.
+   */
+  private       int[]                                lastAppendedPage;
+  /**
    * Milliseconds this transaction's commit waits for its file locks, overriding
    * {@link GlobalConfiguration#COMMIT_LOCK_TIMEOUT} when set; {@code null} to use the configured value.
    * <p>
@@ -1920,6 +1925,31 @@ public class TransactionContext implements Transaction {
    */
   public void setAppendOnlyInserts(final boolean appendOnlyInserts) {
     this.appendOnlyInserts = appendOnlyInserts;
+    this.lastAppendedPage = null;
+  }
+
+  /**
+   * As {@link #setAppendOnlyInserts(boolean)}, for a transaction that is one of a sequence: many small ones would each leave a page
+   * almost empty.
+   *
+   * @param lastAppendedPage the {file id, page number} the transactions of the sequence hand to each other, -1 at the start. They
+   *                         run one after the other, never two at once
+   */
+  public void setAppendOnlyInserts(final int[] lastAppendedPage) {
+    this.appendOnlyInserts = true;
+    this.lastAppendedPage = lastAppendedPage;
+  }
+
+  /** @return the last page the sequence of transactions added to the file, -1 if none: see {@link #setAppendOnlyInserts(int[])} */
+  public int getLastAppendedPage(final int fileId) {
+    return lastAppendedPage != null && lastAppendedPage[0] == fileId ? lastAppendedPage[1] : -1;
+  }
+
+  public void setLastAppendedPage(final int fileId, final int pageNumber) {
+    if (lastAppendedPage != null) {
+      lastAppendedPage[0] = fileId;
+      lastAppendedPage[1] = pageNumber;
+    }
   }
 
   /** @return whether the space this transaction allocates in a bucket is appended, see {@link #setAppendOnlyInserts(boolean)} */
@@ -5333,6 +5363,7 @@ public class TransactionContext implements Transaction {
     commitLockTimeout = null;
     useWALOverride = null;
     appendOnlyInserts = false;
+    lastAppendedPage = null;
   }
 
   /**
@@ -6735,6 +6766,7 @@ public class TransactionContext implements Transaction {
     commitLockTimeout = null;
     useWALOverride = null;
     appendOnlyInserts = false;
+    lastAppendedPage = null;
     txId = -1;
     // The records are published, or never will be: a repartition of their types that waited for them can scan (#16118)
     if (misplacedIn != null) {

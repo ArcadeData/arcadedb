@@ -2985,6 +2985,7 @@ public class GraphBatch implements AutoCloseable {
       inEdgesTaskRanges = planConnectTasks(inSortIndex, inDstPositions, maxBucket, parallelLevel, Vertex.DIRECTION.IN);
     final int[] tasks = inEdgesTaskRanges;
     final int taskCount = tasks.length / 2;
+    final int[][] lastAppendedPages = newLastAppendedPages(parallelLevel);
 
     // One local (non-concurrent) head-pointer map pair per scheduled task, keyed by task index.
     // Each task's vertexKeys are disjoint from every other task's (a task is a run of whole destination
@@ -3033,7 +3034,7 @@ public class GraphBatch implements AutoCloseable {
             localDeferredInHead.clear();
             localInChunkCache.clear();
             if (sharesBucket)
-              database.getTransaction().setAppendOnlyInserts(true);
+              database.getTransaction().setAppendOnlyInserts(lastAppendedPages[slot]);
             connectIncomingEdgesRangeLocal(inSortIndex, from, to, localDeferredInHead, localInChunkCache);
           },
           3, () -> completedIncomingTasks.add(taskId), e -> error.compareAndSet(null, e), slot);
@@ -4068,6 +4069,7 @@ public class GraphBatch implements AutoCloseable {
     // A source vertex's group never straddles two tasks, see planConnectTasks (issue #10547).
     final int[] tasks = planConnectTasks(sortIndex, edgeSrcPositions, maxBucket, parallelLevel, Vertex.DIRECTION.OUT);
     final int taskCount = tasks.length / 2;
+    final int[][] lastAppendedPages = newLastAppendedPages(parallelLevel);
 
     // One local head-pointer map pair per scheduled task, merged into the class-level maps only for
     // tasks that durably committed - structurally identical to connectIncomingEdgesParallel (issue
@@ -4103,7 +4105,7 @@ public class GraphBatch implements AutoCloseable {
             localDeferredOutHead.clear();
             localOutChunkCache.clear();
             if (sharesBucket)
-              database.getTransaction().setAppendOnlyInserts(true);
+              database.getTransaction().setAppendOnlyInserts(lastAppendedPages[slot]);
             connectOutEdgesRangeLocal(edgeRIDs, from, to, localDeferredOutHead, localOutChunkCache);
           },
           3, () -> completedOutgoingTasks.add(taskId), e -> error.compareAndSet(null, e), slot);
@@ -4169,7 +4171,7 @@ public class GraphBatch implements AutoCloseable {
    * {@link GlobalConfiguration#TX_PAGE_SLOT_MERGE} reconciles at commit, and a conflict it cannot is retried by the async
    * transaction like any other.
    * <p>
-   * What appending trades: each task of a shared bucket leaves at most its last page partly filled per flush, which a
+   * What appending trades: each async slot of a shared bucket leaves at most its last page partly filled per flush, which a
    * free-space search would have filled. The pages still update the statistics, so a later searching transaction can reuse
    * that room. Measured on 4M edges into one bucket over 8 tasks and 8 flushes: 1,761 edge-list pages, against 1,746 with
    * one task per bucket.
@@ -4250,6 +4252,14 @@ public class GraphBatch implements AutoCloseable {
       }
     final long edges = QueryHeapBudget.getLimitBytes() / (4L * parallelLevel * pageSize);
     return (int) Math.max(1, Math.max(Math.min(MIN_EDGES_PER_CONNECT_TASK, edges * 2), Math.min(MAX_EDGES_PER_CONNECT_TASK, edges)));
+  }
+
+  /** The page the tasks of each async slot, which run one after the other, hand to the next one to fill. */
+  private static int[][] newLastAppendedPages(final int parallelLevel) {
+    final int[][] pages = new int[parallelLevel][];
+    for (int i = 0; i < parallelLevel; i++)
+      pages[i] = new int[] { -1, -1 };
+    return pages;
   }
 
   /**
