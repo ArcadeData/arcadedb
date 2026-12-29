@@ -23,6 +23,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.async.AsyncResultsetCallback;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.ResultRowCapScope;
 import com.arcadedb.query.facet.FacetResults;
@@ -609,6 +610,11 @@ public class PostCommandHandler extends AbstractQueryHandler {
 
       @Override
       public void onError(final Exception exception) {
+        if (exception instanceof QueryTerminatedException) {
+          LogManager.instance().log(this, Level.INFO, "Async command in database \"%s\" stopped: %s", null, database.getName(),
+              exception.getMessage());
+          return;
+        }
         LogManager.instance().log(this, Level.SEVERE, "Async command in database \"%s\" failed.", null, database.getName());
         LogManager.instance().log(this, Level.SEVERE, "", exception);
       }
