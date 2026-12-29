@@ -52,7 +52,6 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -1691,10 +1690,12 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    * @param metrics           optional counters, may be {@code null}. A block answered from its directory entry is
    *                          counted as a SKIPPED block, because it is not decompressed; a block that had to be
    *                          read counts as a slow-path block plus its rows
+   * @param account           checked block by block, may be {@code null}
+   * @param kept              where the values added to {@code out} are charged, may be {@code null}
    */
   void collectDistinctTagValues(final int schemaColumnIndex, final int nonTsColumnIndex, final long fromTs,
-      final long toTs, final Set<String> out, final AggregationMetrics metrics, final TimeSeriesReadBounds.Account account)
-      throws IOException {
+      final long toTs, final Set<String> out, final AggregationMetrics metrics, final TimeSeriesReadBounds.Account account,
+      final TimeSeriesReadBounds.Account kept) throws IOException {
     directoryLock.readLock().lock();
     try {
       final boolean declarationIsExact = declaredDistinctValuesAreExact(columns.get(schemaColumnIndex));
@@ -1722,7 +1723,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
 
         if (declared != null) {
           // The whole point of issue #7660: O(cardinality) off the directory entry, with no file read and no decode.
-          Collections.addAll(out, declared);
+          for (final String value : declared)
+            TimeSeriesShard.addDistinct(value, out, kept);
           if (metrics != null)
             metrics.addSkippedBlock();
           continue;
@@ -1751,7 +1753,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
         for (int i = from; i < to; i++) {
           final Object value = decompressed[0][i];
           if (value != null)
-            out.add(value.toString());
+            TimeSeriesShard.addDistinct(value.toString(), out, kept);
         }
         if (metrics != null) {
           metrics.addSlowPathBlock();

@@ -698,7 +698,10 @@ public class TimeSeriesEngine implements AutoCloseable {
     collectDistinctTagValues(tagColumnName, fromTs, toTs, out, metrics, null);
   }
 
-  /** Same as above, held to {@code bounds}, which may be {@code null} (see {@link TimeSeriesReadBounds}). */
+  /**
+   * Same as above, held to {@code bounds}, which may be {@code null} (see {@link TimeSeriesReadBounds}): the values added to
+   * {@code out} stay charged until they are closed.
+   */
   public void collectDistinctTagValues(final String tagColumnName, final long fromTs, final long toTs, final Set<String> out,
       final AggregationMetrics metrics, final TimeSeriesReadBounds bounds) throws IOException {
     int schemaColumnIndex = -1;
@@ -721,8 +724,9 @@ public class TimeSeriesEngine implements AutoCloseable {
       throw new IllegalArgumentException(
           "TimeSeries type '" + typeName + "' declares no TAG column named '" + tagColumnName + "'");
 
+    final TimeSeriesReadBounds.Account kept = bounds != null ? bounds.open() : null;
     for (final TimeSeriesShard shard : shards)
-      shard.collectDistinctTagValues(schemaColumnIndex, nonTsColumnIndex, fromTs, toTs, out, metrics, bounds);
+      shard.collectDistinctTagValues(schemaColumnIndex, nonTsColumnIndex, fromTs, toTs, out, metrics, bounds, kept);
   }
 
   /**

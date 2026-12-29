@@ -193,6 +193,19 @@ class TimeSeriesGroupLimitsIT extends BaseGraphServerTest {
     for (final TimeSeries series : ReadResponse.decode(Snappy.uncompress(response.body())).getResults().getFirst().getTimeSeries())
       series.getSamples().forEach(sample -> timestamps.add(sample.timestampMs()));
     assertThat(timestamps).containsExactlyInAnyOrderElementsOf(oldest(LIMIT));
+    // the message has no member that says it was cut
+    assertThat(response.headers().firstValue("X-ArcadeDB-Truncated")).hasValue("true");
+  }
+
+  @Test
+  void aRemoteReadThatIsNotCutSaysNothing() throws Exception {
+    createType("cpu_few", LIMIT);
+    useGroup(new JSONObject().put("resultSetLimit", LIMIT));
+
+    final HttpResponse<byte[]> response = promRead("cpu_few");
+    assertThat(response.statusCode()).isEqualTo(200);
+    assertThat(ReadResponse.decode(Snappy.uncompress(response.body())).getResults().getFirst().getTimeSeries()).isNotEmpty();
+    assertThat(response.headers().firstValue("X-ArcadeDB-Truncated")).isEmpty();
   }
 
   @Test
@@ -328,8 +341,12 @@ class TimeSeriesGroupLimitsIT extends BaseGraphServerTest {
   }
 
   private HttpResponse<byte[]> promRead() throws Exception {
+    return promRead("cpu_usage");
+  }
+
+  private HttpResponse<byte[]> promRead(final String metric) throws Exception {
     final ReadRequest request = new ReadRequest(
-        List.of(new Query(0, TOTAL_ROWS * 1000L, List.of(new LabelMatcher(MatchType.EQ, "__name__", "cpu_usage")))));
+        List.of(new Query(0, TOTAL_ROWS * 1000L, List.of(new LabelMatcher(MatchType.EQ, "__name__", metric)))));
     return client.send(request("prom/read").header("Content-Type", "application/x-protobuf")
         .POST(HttpRequest.BodyPublishers.ofByteArray(Snappy.compress(request.encode()))).build(), BodyHandlers.ofByteArray());
   }

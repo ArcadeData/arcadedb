@@ -132,13 +132,15 @@ public class GetPromQLLabelValuesHandler extends AbstractObservabilityHandler {
     if ("__name__".equals(labelName)) {
       // Return the TimeSeries type names, which are the metric names. A metric the caller cannot read must not be named
       // back to it.
-      for (final DocumentType type : SecurityHelper.readableTypes(database))
+      for (final DocumentType type : SecurityHelper.readableTypes(database)) {
+        bounds.check();
         if (type instanceof LocalTimeSeriesType tsType && tsType.getEngine() != null
             // A metric with no sample in the window is not a metric the range carries. Asked only when a bound
             // was actually sent: an unscoped request must keep naming every type, a type holding no sample at
             // all included, which is what it answered before the bounds existed.
             && (!rangeRequested || hasSamplesInRange(database, tsType, startMs, endMs, bounds)))
           values.add(type.getName());
+      }
     } else {
       // Scan types that have this TAG column, query distinct values: the same filter, since the scan reads the samples
       for (final DocumentType type : SecurityHelper.readableTypes(database)) {

@@ -152,6 +152,15 @@ public abstract class TimeSeriesReadBounds implements AutoCloseable {
       heap.chargeElement(element, MAP_ENTRY_BYTES);
     }
 
+    /** {@code added} is held in place of {@code removed}, a row held already: refused when it is larger and there is no room for it. */
+    public void replace(final Object[] removed, final Object[] added) {
+      final long more = heap.sizeOf(added) - heap.sizeOf(removed);
+      if (more > 0)
+        heap.charge(more);
+      else
+        heap.release(-more);
+    }
+
     /** {@code count} of the rows held were let go of: the share they had of what the rows are charged is given back. */
     void drop(final int count) {
       if (count <= 0 || rows <= 0)

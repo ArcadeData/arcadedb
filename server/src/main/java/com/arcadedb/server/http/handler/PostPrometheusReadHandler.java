@@ -80,7 +80,9 @@ import java.util.logging.Level;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class PostPrometheusReadHandler extends AbstractBinaryHttpHandler {
-  private static final String METRIC_NAME_LABEL = "__name__";
+  private static final String     METRIC_NAME_LABEL = "__name__";
+  /** Says that the {@code resultSetLimit} of the groups of the user cut the response. */
+  private static final HttpString TRUNCATED_HEADER  = new HttpString("X-ArcadeDB-Truncated");
 
   public PostPrometheusReadHandler(final HttpServer httpServer) {
     super(httpServer);
@@ -163,7 +165,7 @@ public class PostPrometheusReadHandler extends AbstractBinaryHttpHandler {
 
     try {
       for (final Query query : readRequest.getQueries())
-        queryResults.add(new QueryResult(readSeries(database, query, matcherEvaluator, budget, bounds)));
+        queryResults.add(new QueryResult(readSeries(exchange, database, query, matcherEvaluator, budget, bounds)));
     } catch (final IllegalArgumentException e) {
       // A malformed or ReDoS-shaped =~/!~ is a rejected request, not an empty answer: an empty answer is how a metric that
       // does not exist reads (issue #9803)
@@ -201,10 +203,11 @@ public class PostPrometheusReadHandler extends AbstractBinaryHttpHandler {
    * The rows are visited shard by shard and put in timestamp order per series afterwards, as the evaluator's range selector
    * does. The budget is charged per row that passes the matchers, so the response is refused, never truncated, at the first
    * row past {@code arcadedb.server.maxResultRows}, and holds at most that many rows meanwhile (issue #7663). Where the
-   * {@code resultSetLimit} of the user's groups is tighter, the response carries the oldest rows of each metric up to it instead.
+   * {@code resultSetLimit} of the user's groups is tighter, the response carries the oldest rows of each metric up to it instead,
+   * and the {@link #TRUNCATED_HEADER} header.
    */
-  private List<TimeSeries> readSeries(final DatabaseInternal database, final Query query, final PromQLEvaluator matcherEvaluator,
-      final TimeSeriesHandlerUtils.RowBudget budget, final TimeSeriesReadBounds bounds) throws IOException {
+  private List<TimeSeries> readSeries(final HttpServerExchange exchange, final DatabaseInternal database, final Query query,
+      final PromQLEvaluator matcherEvaluator, final TimeSeriesHandlerUtils.RowBudget budget, final TimeSeriesReadBounds bounds) throws IOException {
     final List<PromQLExpr.LabelMatcher> matchers = toEngineMatchers(query.getMatchers());
     final List<TimeSeries> seriesList = new ArrayList<>();
 
@@ -247,6 +250,7 @@ public class PostPrometheusReadHandler extends AbstractBinaryHttpHandler {
           if (limit == 0)
             return false;
           if ((long) row[0] < (long) oldest.peek()[0]) {
+            held.replace(oldest.peek(), row);
             oldest.poll();
             oldest.add(row);
           }
@@ -269,11 +273,13 @@ public class PostPrometheusReadHandler extends AbstractBinaryHttpHandler {
         for (final Object[] row : oldest)
           grouped.computeIfAbsent(buildLabelKey(columns, row), k -> new ArrayList<>()).add(row);
       }
-      if (truncated[0])
-        // The remote-read message has no member that could say it, so an operator must be able to find it in the log
+      if (truncated[0]) {
+        // The remote-read message has no member that could say it: the client is told in a header, and the operator in the log
+        exchange.getResponseHeaders().put(TRUNCATED_HEADER, "true");
         LogManager.instance().log(this, Level.WARNING,
             "Remote read of metric '%s' returned more samples than the resultSetLimit of the groups of the user: the response has been "
                 + "truncated to it", metricName);
+      }
 
       final int valueRowIndex = findFieldRowIndex(columns, "value");
       final List<TimeSeries> metricSeries = new ArrayList<>(grouped.size());
