@@ -36,16 +36,13 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Predicate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
@@ -55,8 +52,8 @@ import static org.awaitility.Awaitility.await;
  * rules of the document and of the two modes are {@code SecurityExportImportTest}'s and {@code SecurityExportImportIT}'s, on one
  * server: here is where a request runs, and that what it changes reaches every node.
  * <p>
- * An import replaces the whole security of the cluster, so every test starts from the security it found and
- * {@link #restoreTheSecurity()} puts it back. An import that loses its quorum moves the leadership, so it has a cluster of its
+ * An import replaces the whole security of the cluster, so {@link #restoreTheSecurity()} puts back after every test the
+ * one the cluster started with. An import that loses its quorum moves the leadership, so it has a cluster of its
  * own: {@link HaSecurityImportIsolationIT}.
  *
  * @author Roberto Franchini (r.franchini@arcadedata.com)
@@ -66,7 +63,7 @@ class HaSecurityExportImportIT extends SharedClusterRaftHATest {
   private static final String EXPORT   = "/api/v1/server/security/export";
   private static final String IMPORT   = "/api/v1/server/security/import";
   private static final String PASSWORD = "issue15716password";
-  private static final String ROOT     = basic("root", DEFAULT_PASSWORD_FOR_TESTS);
+  private static final String ROOT     = basicAuthorization("root", DEFAULT_PASSWORD_FOR_TESTS);
 
   /** #7559's fingerprint, any will do. */
   private static final String FINGERPRINT = "7f".repeat(32);
@@ -84,11 +81,20 @@ class HaSecurityExportImportIT extends SharedClusterRaftHATest {
     return 3;
   }
 
-  @BeforeEach
-  void rememberTheSecurity() {
+  /** Once for each boot, and not before every test, which would take what a failed restore left for the original. */
+  @Override
+  protected void onSharedClusterStarted() {
+    waitForAllServers();
     final ServerSecurity security = getServer(requireLeaderIndex()).getSecurity();
     original = security.exportSecurity();
     originalState = stateOf(security);
+    awaitOnEveryServer(s -> stateOf(s).equals(originalState), "the same security on every node");
+  }
+
+  @BeforeEach
+  void theSecurityIsTheOriginal() {
+    assertThat(stateOfEveryNode()).as("a test before this one did not restore the security")
+        .allSatisfy(state -> assertThat(state).isEqualTo(originalState));
   }
 
   @AfterEach
@@ -239,7 +245,7 @@ class HaSecurityExportImportIT extends SharedClusterRaftHATest {
     assertThat(statusOf(other, "Bearer " + removedSession)).isEqualTo(401);
     for (int i = 0; i < getServerCount(); i++) {
       // One failed login for each node: they are rate limited
-      assertThat(statusOf(i, basic(removed.user(), PASSWORD))).as("login of the removed user on server %d", i).isEqualTo(401);
+      assertThat(statusOf(i, basicAuthorization(removed.user(), PASSWORD))).as("login of the removed user on server %d", i).isEqualTo(401);
       assertThat(statusOf(i, ROOT)).as("root on server %d", i).isEqualTo(200);
     }
     assertThat(statusOf(other, "Bearer " + keptSession)).as("the session of a user the document holds").isEqualTo(200);
@@ -285,14 +291,14 @@ class HaSecurityExportImportIT extends SharedClusterRaftHATest {
   private void assertUsableOnEveryNode(final Principals principals) throws Exception {
     awaitOnEveryServer(s -> holds(s, principals), "the imported principals present");
     for (int i = 0; i < getServerCount(); i++) {
-      assertThat(statusOf(i, basic(principals.user(), PASSWORD))).as("password login on server %d", i).isEqualTo(200);
+      assertThat(statusOf(i, basicAuthorization(principals.user(), PASSWORD))).as("password login on server %d", i).isEqualTo(200);
       assertThat(statusOf(i, "Bearer " + principals.token())).as("API token on server %d", i).isEqualTo(200);
     }
   }
 
   private void resetTheSecurity(final int leader) {
     getServer(leader).getSecurity().importSecurityClusterWide(original, SecurityImportMode.REPLACE, true);
-    awaitOnEveryServer(s -> stateOf(s).equals(originalState), "the security this test found in force again");
+    awaitOnEveryServer(s -> stateOf(s).equals(originalState), "the original security in force again");
   }
 
   /** The three documents a node holds, without the order of their entries. */
@@ -311,15 +317,6 @@ class HaSecurityExportImportIT extends SharedClusterRaftHATest {
     for (int i = 0; i < getServerCount(); i++)
       states.add(stateOf(getServer(i).getSecurity()));
     return states;
-  }
-
-  private void awaitOnEveryServer(final Predicate<ServerSecurity> condition, final String what) {
-    await().alias(what).atMost(30, TimeUnit.SECONDS).until(() -> {
-      for (int i = 0; i < getServerCount(); i++)
-        if (!condition.test(getServer(i).getSecurity()))
-          return false;
-      return true;
-    });
   }
 
   /** Waits until {@code serverIndex} sends the precondition of a security entry, or until it withholds it. */
@@ -351,7 +348,7 @@ class HaSecurityExportImportIT extends SharedClusterRaftHATest {
   }
 
   private String logIn(final int serverIndex, final String user) throws Exception {
-    final HttpResponse<String> login = send(serverIndex, "POST", "/api/v1/login", null, "Authorization", basic(user, PASSWORD));
+    final HttpResponse<String> login = send(serverIndex, "POST", "/api/v1/login", null, "Authorization", basicAuthorization(user, PASSWORD));
     assertThat(login.statusCode()).as(login.body()).isEqualTo(200);
     return new JSONObject(login.body()).getString("token");
   }
@@ -376,9 +373,5 @@ class HaSecurityExportImportIT extends SharedClusterRaftHATest {
         .headers(headers)
         .method(method, body != null ? HttpRequest.BodyPublishers.ofString(body) : HttpRequest.BodyPublishers.noBody());
     return HTTP.send(request.build(), HttpResponse.BodyHandlers.ofString());
-  }
-
-  private static String basic(final String user, final String password) {
-    return "Basic " + Base64.getEncoder().encodeToString((user + ":" + password).getBytes(StandardCharsets.UTF_8));
   }
 }

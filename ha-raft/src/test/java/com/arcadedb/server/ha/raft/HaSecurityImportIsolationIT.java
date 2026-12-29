@@ -24,6 +24,7 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.security.ApiTokenConfiguration;
 import com.arcadedb.server.security.SecurityImportIncompleteException;
 import com.arcadedb.server.security.ServerSecurity;
+import org.apache.ratis.proto.RaftProtos.LogEntryProto;
 import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Tag;
@@ -34,9 +35,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
@@ -60,7 +59,7 @@ class HaSecurityImportIsolationIT extends BaseRaftHATest {
   private static final String GROUP    = "issue15716group";
   private static final String PASSWORD = "issue15716password";
   private static final String TOKEN    = "at-issue15716-token";
-  private static final String ROOT     = basic("root", DEFAULT_PASSWORD_FOR_TESTS);
+  private static final String ROOT     = basicAuthorization("root", DEFAULT_PASSWORD_FOR_TESTS);
 
   private RaftNetworkPartition partition;
 
@@ -91,6 +90,8 @@ class HaSecurityImportIsolationIT extends BaseRaftHATest {
     final int oldLeader = requireLeaderIndex();
     waitForAllServers();
     final String document = documentWithNewPrincipals(getServer(oldLeader).getSecurity());
+    final RaftHAServer oldLeaderRaft = getRaftPlugin(oldLeader).getRaftHAServer();
+    final long baseline = lastRaftLogIndex(oldLeaderRaft);
 
     partition = RaftNetworkPartition.isolateWhenAppending(peerIdForIndex(oldLeader), HaSecurityImportIsolationIT::isUsersEntry);
     final HttpResponse<String> incomplete = importOn(oldLeader, document);
@@ -106,16 +107,22 @@ class HaSecurityImportIsolationIT extends BaseRaftHATest {
     assertThat(hasGroup(cutOff)).isTrue();
     assertThat(cutOff.existsUser(USER)).as("the users never reached a quorum").isFalse();
     assertThat(hasToken(cutOff)).isFalse();
+    final String inFlight = securityEntriesInLogAfter(oldLeaderRaft, baseline).getLast();
+    assertThat(inFlight).as("the last security entry the old leader appended").endsWith(":SECURITY_USERS_ENTRY");
+    final LogEntryProto appended = oldLeaderRaft.getRaftDivision().getRaftLog()
+        .get(Long.parseLong(inFlight.substring(0, inFlight.indexOf(':'))));
 
-    // The other two nodes are a majority and elect a leader. The Raft client of the old one sends the entry there again after the
-    // import gave up: healed before that is refused, the users could still commit
+    // The other two nodes are a majority and elect a leader. The Raft client of the old one sends the entry there after the import
+    // gave up, and again after each refusal, so its requests stay refused while the nodes reconnect
     await().atMost(60, TimeUnit.SECONDS).until(() -> leaderOtherThan(oldLeader) >= 0 && partition.droppedClientRequests() > 0);
-    partition.close();
-    await().atMost(60, TimeUnit.SECONDS).until(() -> !getRaftPlugin(oldLeader).isLeader() && leaderOtherThan(oldLeader) >= 0);
+    partition.healServerTraffic();
+    await().atMost(60, TimeUnit.SECONDS).until(() -> isTruncated(oldLeaderRaft, appended) && leaderOtherThan(oldLeader) >= 0);
     waitForAllServers();
     for (int i = 0; i < getServerCount(); i++)
       assertThat(getServer(i).getSecurity().existsUser(USER)).as("user on server %d before the second import", i).isFalse();
 
+    // From here a late retry is harmless: it carries the users that the second import installs
+    partition.close();
     final HttpResponse<String> completed = importOn(leaderOtherThan(oldLeader), document);
 
     assertThat(completed.statusCode()).as(completed.body()).isEqualTo(200);
@@ -128,7 +135,7 @@ class HaSecurityImportIsolationIT extends BaseRaftHATest {
       return true;
     });
     for (int i = 0; i < getServerCount(); i++) {
-      assertThat(statusOf(i, basic(USER, PASSWORD))).as("password login on server %d", i).isEqualTo(200);
+      assertThat(statusOf(i, basicAuthorization(USER, PASSWORD))).as("password login on server %d", i).isEqualTo(200);
       assertThat(statusOf(i, "Bearer " + TOKEN)).as("API token on server %d", i).isEqualTo(200);
     }
   }
@@ -178,9 +185,5 @@ class HaSecurityImportIsolationIT extends BaseRaftHATest {
       return client.send(HttpRequest.newBuilder(URI.create(getServerHttpUrl(serverIndex, path))).timeout(Duration.ofSeconds(60))
           .header("Authorization", authorization).method(method, body).build(), HttpResponse.BodyHandlers.ofString());
     }
-  }
-
-  private static String basic(final String user, final String password) {
-    return "Basic " + Base64.getEncoder().encodeToString((user + ":" + password).getBytes(StandardCharsets.UTF_8));
   }
 }
