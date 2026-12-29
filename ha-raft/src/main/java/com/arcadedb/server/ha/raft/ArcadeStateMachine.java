@@ -3603,6 +3603,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
     HALog.log(this, HALog.DETAILED, "Applying tx %d to database '%s' (pages=%d)",
         walTx.txId, decoded.databaseName(), walTx.pages.length);
 
+    // What it throws is what quarantines the database (see applyWithRetry)
     refusePagesOfAFileNeverSeen(db, decoded.databaseName(), walTx, entryIndex);
 
     try {

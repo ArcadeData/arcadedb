@@ -32,6 +32,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -878,23 +879,38 @@ final class AppliedIndexFile {
     if (file == null)
       return;
     removeStrayAppliedIndexTempFiles(file);
-    JSONObject boundaries = null;
+    CreatedIndexes boundaries = null;
     try {
       final String content = Files.exists(file) ? Files.readString(file).trim() : "";
       if (!content.isEmpty())
-        boundaries = new JSONObject(content);
+        boundaries = CreatedIndexes.of(new JSONObject(content));
     } catch (final Exception e) {
       LogManager.instance().log(sm, Level.WARNING, "Could not read %s: %s", file, e.getMessage());
     }
     // The copy is there when a write of the file failed. A file with no generation is of a build that kept no copy
-    if (copyBesideThePositions != null && (boundaries == null
-        || copyBesideThePositions.getLong(CREATED_INDEX_GENERATION, 0L) > boundaries.getLong(CREATED_INDEX_GENERATION, 0L))) {
-      boundaries = copyBesideThePositions;
-      createdIndexFilePending = true;
-    }
+    if (copyBesideThePositions != null)
+      try {
+        final CreatedIndexes copy = CreatedIndexes.of(copyBesideThePositions);
+        if (boundaries == null || copy.generation > boundaries.generation) {
+          boundaries = copy;
+          createdIndexFilePending = true;
+        }
+      } catch (final Exception e) {
+        LogManager.instance().log(sm, Level.WARNING, "Could not read the copy of %s in the applied-index file: %s", file,
+            e.getMessage());
+      }
     if (boundaries != null) {
-      createdIndexGeneration = boundaries.getLong(CREATED_INDEX_GENERATION, 0L);
-      restoreCreatedIndexes(boundaries, createdIndexByDb);
+      createdIndexGeneration = boundaries.generation;
+      createdIndexByDb.putAll(boundaries.byDatabase);
+    }
+  }
+
+  /** One of the two copies of the boundaries as read from disk. An invalid value fails the whole copy, so the other is used. */
+  private record CreatedIndexes(long generation, Map<String, Long> byDatabase) {
+    static CreatedIndexes of(final JSONObject json) {
+      final Map<String, Long> byDatabase = new HashMap<>();
+      restoreCreatedIndexes(json, byDatabase);
+      return new CreatedIndexes(json.getLong(CREATED_INDEX_GENERATION, 0L), byDatabase);
     }
   }
 

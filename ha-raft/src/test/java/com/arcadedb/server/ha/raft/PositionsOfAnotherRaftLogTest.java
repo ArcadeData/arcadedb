@@ -23,6 +23,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.BasePage;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.utility.FileUtils;
 import org.apache.ratis.proto.RaftProtos.LogEntryProto;
@@ -342,6 +343,34 @@ class PositionsOfAnotherRaftLogTest {
     assertThat(again.appliedIndexes.createdIndex(DB)).isEqualTo(SECOND);
     assertThat(again.appliedIndexes.createdIndex("first")).isEqualTo(20L);
     assertThat(again.appliedIndexes.createdIndex("second")).isEqualTo(21L);
+  }
+
+  @Test
+  void aDamagedCopyOfTheBoundariesNeitherStopsTheStartNorHidesTheOther() throws Exception {
+    final ArcadeStateMachine sm = applyHistory();
+    final Path createdIndex = serverDir.resolve(".raft").resolve("created-index");
+    final Path appliedIndex = serverDir.resolve(".raft").resolve("applied-index");
+    final String valid = Files.readString(createdIndex);
+
+    // The file alone, damaged: the start goes on without the boundary, as it always did
+    Files.writeString(createdIndex, "{\"" + DB + "\":true}");
+    final ArcadeStateMachine withoutIt = newStateMachine();
+    withoutIt.appliedIndexes.raftStorageFormatted();
+    assertThat(newStateMachine().appliedIndexes.createdIndex(DB)).isNull();
+    Files.writeString(createdIndex, "{\"" + DB + "\":13,\"/generation\":true}");
+    assertThat(newStateMachine().appliedIndexes.createdIndex(DB)).isNull();
+
+    // Damaged, with a good copy beside the positions
+    final JSONObject positions = new JSONObject().put("global", SECOND);
+    Files.writeString(appliedIndex, positions.put("createdIndex", new JSONObject(valid)).toString());
+    assertThat(newStateMachine().appliedIndexes.createdIndex(DB)).isEqualTo(SECOND);
+
+    // And the other way round
+    Files.writeString(createdIndex, valid);
+    Files.writeString(appliedIndex,
+        positions.put("createdIndex", new JSONObject().put(DB, true).put("/generation", 1000L)).toString());
+    assertThat(newStateMachine().appliedIndexes.createdIndex(DB)).isEqualTo(SECOND);
+    assertThat(sm.appliedIndexes.createdIndex(DB)).isEqualTo(SECOND);
   }
 
   @Test
