@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
@@ -99,6 +100,9 @@ public class ExecutionPlanCache {
    * @return a statement executor from the cache
    */
   public ExecutionPlan get(final String statement, final CommandContext context) {
+    if (isBypassed())
+      return null;
+
     final InternalExecutionPlan cached;
     InternalExecutionPlan result = null;
     synchronized (this) {
@@ -140,7 +144,13 @@ public class ExecutionPlanCache {
    *                      of cached if a concurrent DDL invalidated the cache since, as the plan may have been built
    *                      against stale schema/index state
    */
-  public synchronized void put(final String statement, final ExecutionPlan plan, final long planningEpoch) {
+  public void put(final String statement, final ExecutionPlan plan, final long planningEpoch) {
+    // asked outside the lock: it reads the schema, whose lock a DDL can hold while it invalidates this cache
+    if (!isBypassed())
+      store(statement, plan, planningEpoch);
+  }
+
+  private synchronized void store(final String statement, final ExecutionPlan plan, final long planningEpoch) {
     if (statement.length() > LiteralParameterizer.MAX_CACHED_TEXT_LENGTH
         || statement.length() > LiteralParameterizer.MAX_CACHED_TEXT_TOTAL)
       // a plan grows with its statement: one of a long statement is built for its execution only
@@ -160,6 +170,15 @@ public class ExecutionPlanCache {
       textTotal -= eldest.next().length();
       eldest.remove();
     }
+  }
+
+  /**
+   * Whether the transaction of the calling thread neither takes plans from the cache nor leaves any there: an index is hidden from it
+   * (issue #14689), which the plans of the others can read and its own do not.
+   */
+  public boolean isBypassed() {
+    final TransactionContext tx = db.getTransactionIfExists();
+    return tx != null && tx.hidesAnyIndex();
   }
 
   /** How many times a plan was taken from the cache since it was created. */

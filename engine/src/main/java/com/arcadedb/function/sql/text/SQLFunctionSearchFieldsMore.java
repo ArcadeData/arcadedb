@@ -138,15 +138,13 @@ public class SQLFunctionSearchFieldsMore extends SQLFunctionAbstract {
 
       // Find full-text index matching the fields. A Cypher TEXT index is a FULL_TEXT index over trigrams, not words: the terms of
       // the source records would be their trigrams, so it is never chosen (issue #13934)
-      TypeIndex matchingIndex = null;
-      for (final TypeIndex typeIndex : TypeIndex.filterReadyForQueries(type.getAllIndexes(true))) {
-        if (typeIndex.getType() == Schema.INDEX_TYPE.FULL_TEXT && !TextTrigramAnalyzer.isTextIndex(typeIndex)) {
-          final List<String> indexFields = typeIndex.getPropertyNames();
-          if (indexFields.containsAll(fieldNames)) {
-            matchingIndex = typeIndex;
-            break;
-          }
-        }
+      final Collection<TypeIndex> indexes = type.getAllIndexes(true);
+      TypeIndex matchingIndex = matchingIndex(TypeIndex.filterReadyForQueries(indexes), fieldNames);
+      if (matchingIndex == null) {
+        // Only an index can answer: one created after this transaction wrote to the type is refused, not reported as missing (#14689)
+        matchingIndex = matchingIndex(TypeIndex.filterHiddenFromTransaction(indexes), fieldNames);
+        if (matchingIndex != null)
+          matchingIndex.requireVisibleToTransaction();
       }
 
       if (matchingIndex == null)
@@ -157,6 +155,14 @@ public class SQLFunctionSearchFieldsMore extends SQLFunctionAbstract {
     }
 
     return search.evaluate(iCurrentRecord, iContext);
+  }
+
+  private static TypeIndex matchingIndex(final List<TypeIndex> indexes, final List<String> fieldNames) {
+    for (final TypeIndex typeIndex : indexes)
+      if (typeIndex.getType() == Schema.INDEX_TYPE.FULL_TEXT && !TextTrigramAnalyzer.isTextIndex(typeIndex)
+          && typeIndex.getPropertyNames().containsAll(fieldNames))
+        return typeIndex;
+    return null;
   }
 
   private List<String> parseFieldNames(final Object fieldsParam) {

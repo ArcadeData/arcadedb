@@ -27,6 +27,7 @@ import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.TransactionIndexContext;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.PaginatedComponent;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.fulltext.FullTextSearch;
@@ -121,7 +122,7 @@ public class TypeIndex implements RangeIndex, IndexInternal {
 
   @Override
   public IndexCursor iterator(final boolean ascendingOrder) {
-    checkIsValid();
+    checkIsReadable();
     if (!supportsOrderedIterations())
       throw new UnsupportedOperationException("Index '" + getName() + "' does not support ordered iterations");
 
@@ -130,7 +131,7 @@ public class TypeIndex implements RangeIndex, IndexInternal {
 
   @Override
   public IndexCursor iterator(final boolean ascendingOrder, final Object[] fromKeys, final boolean inclusive) {
-    checkIsValid();
+    checkIsReadable();
     if (!supportsOrderedIterations())
       throw new UnsupportedOperationException("Index '" + getName() + "' does not support ordered iterations");
 
@@ -154,7 +155,7 @@ public class TypeIndex implements RangeIndex, IndexInternal {
   @Override
   public IndexCursor range(final boolean ascending, final Object[] beginKeys, final boolean beginKeysInclusive,
       final Object[] endKeys, final boolean endKeysInclusive) {
-    checkIsValid();
+    checkIsReadable();
     if (!supportsOrderedIterations())
       throw new UnsupportedOperationException("Index '" + getName() + "' does not support ordered iterations");
 
@@ -303,7 +304,8 @@ public class TypeIndex implements RangeIndex, IndexInternal {
     if ((changesBefore & 1) != 0)
       throw new StaleIndexException("Index '" + getName() + "' is being changed by a concurrent DDL");
     if (!isReadyForQueries())
-      throw new StaleIndexException("Index '" + getName() + "' is not ready for queries: it is being built, rebuilt or dropped");
+      throw new StaleIndexException("Index '" + getName() + "' is not ready for queries: it is being built, rebuilt or dropped,"
+          + " or was created after this transaction wrote to its type");
     return changesBefore;
   }
 
@@ -334,7 +336,7 @@ public class TypeIndex implements RangeIndex, IndexInternal {
 
   @Override
   public IndexCursor get(final Object[] keys) {
-    checkIsValid();
+    checkIsReadable();
 
     // Check if this is a full-text index to preserve scores
     final IndexInternal first = firstOrNull();
@@ -464,7 +466,7 @@ public class TypeIndex implements RangeIndex, IndexInternal {
 
   @Override
   public IndexCursor get(final Object[] keys, final int limit) {
-    checkIsValid();
+    checkIsReadable();
 
     // Check if this is a full-text index to preserve scores
     final IndexInternal first = firstOrNull();
@@ -513,7 +515,7 @@ public class TypeIndex implements RangeIndex, IndexInternal {
    * entries it names, as {@link #get(Object[], int)} does.
    */
   public IndexCursor get(final Object[] keys, final int limit, final WorkGuard guard) {
-    checkIsValid();
+    checkIsReadable();
 
     final IndexInternal first = firstOrNull();
     if (first != null && first.getType() == Schema.INDEX_TYPE.FULL_TEXT)
@@ -1351,7 +1353,7 @@ public class TypeIndex implements RangeIndex, IndexInternal {
       if (first == null || first.getType() == null)
         return false;
       if (first.getType().isPlannable())
-        return isReadyForQueries();
+        return isBuiltForQueries();
       // cached on the type's copy-on-write bucket list and the sub-index change counter (#11303)
       if (!isComplete())
         return false;
@@ -1378,8 +1380,16 @@ public class TypeIndex implements RangeIndex, IndexInternal {
    * lookup through it would answer short with no error, and the planner reads the type instead. The answer is for the planners and
    * lookups: writes, uniqueness checks and index maintenance do not consult it. Nor is an index of a type that is not
    * {@link Schema.INDEX_TYPE#isPlannable() plannable}, whatever its state.
+   * <p>
+   * Nor is one that is {@link #isHiddenFromTransaction() hidden} from the transaction of the calling thread (issue #14689): the answer
+   * is for that transaction, not for the others.
    */
   public boolean isReadyForQueries() {
+    return isBuiltForQueries() && !isHiddenFromTransaction();
+  }
+
+  /** {@link #isReadyForQueries()} whatever the transaction of the calling thread: for a lookup another thread is going to make. */
+  public boolean isBuiltForQueries() {
     if (!valid || dropping)
       return false;
     try {
@@ -1396,6 +1406,43 @@ public class TypeIndex implements RangeIndex, IndexInternal {
       LogManager.instance().log(this, Level.FINE, "Index '%s' is not ready for queries: %s", null, getName(), e.getMessage());
       return false;
     }
+  }
+
+  /**
+   * Whether this index misses what the transaction of the calling thread wrote (issue #14689): one of its bucket indexes was bound
+   * after the transaction first wrote to the bucket, and only the commit queues the entries it owes. The transaction reads the records
+   * instead, or is refused by {@link #requireVisibleToTransaction()} where nothing but the index can answer. One volatile read for a
+   * transaction no index was created under.
+   */
+  public boolean isHiddenFromTransaction() {
+    if (type == null)
+      return false;
+    final TransactionContext tx = ((DatabaseInternal) type.getSchema().getEmbedded().getDatabase()).getTransactionIfExists();
+    if (tx == null || !tx.mayHideIndexes())
+      return false;
+    for (final IndexInternal index : indexesOnBuckets)
+      if (tx.isIndexHidden(index))
+        return true;
+    return false;
+  }
+
+  /**
+   * Refuses a read that has no other way to answer than this index while it is {@link #isHiddenFromTransaction() hidden}.
+   *
+   * @throws ConcurrentModificationException the retryable conflict: the index is there from the first write of the retry
+   */
+  public void requireVisibleToTransaction() {
+    if (isHiddenFromTransaction())
+      throw new ConcurrentModificationException("The index '" + getName() + "' was created on type '" + getTypeName()
+          + "' after this transaction wrote to it and does not hold its changes. Please retry the transaction");
+  }
+
+  /** {@link #requireVisibleToTransaction()} for an index a statement names: a type index, or the index of one of its buckets. */
+  public static void requireVisibleToTransaction(final Index index) {
+    final TypeIndex typeIndex = index instanceof TypeIndex named ? named :
+        index instanceof IndexInternal onBucket ? onBucket.getTypeIndex() : null;
+    if (typeIndex != null)
+      typeIndex.requireVisibleToTransaction();
   }
 
   /**
@@ -1474,6 +1521,22 @@ public class TypeIndex implements RangeIndex, IndexInternal {
   }
 
   /**
+   * The indexes of {@code indexes} a query could use but for the transaction of the calling thread, which they are
+   * {@link #isHiddenFromTransaction() hidden} from: what a reader with no scan to fall back on looks for before it reports that there
+   * is no index.
+   */
+  public static List<TypeIndex> filterHiddenFromTransaction(final Collection<TypeIndex> indexes) {
+    List<TypeIndex> result = null;
+    for (final TypeIndex index : indexes)
+      if (index.isHiddenFromTransaction() && index.isBuiltForQueries()) {
+        if (result == null)
+          result = new ArrayList<>(2);
+        result.add(index);
+      }
+    return result != null ? result : List.of();
+  }
+
+  /**
    * The property names of this index when it can answer an exact key lookup (not a FULL_TEXT, vector or geospatial one, which
    * answer by token or similarity), null when it cannot, when it is still being populated, or when it went away while being
    * read: a concurrent DDL can drop or rebuild an index right after {@link #isReadyForQueries()} said yes (issue #8918).
@@ -1490,6 +1553,12 @@ public class TypeIndex implements RangeIndex, IndexInternal {
   private void checkIsValid() {
     if (!valid)
       throw new StaleIndexException("Index '" + getName() + "' is not valid. Probably has been drop or rebuilt");
+  }
+
+  /** {@link #checkIsValid()} for a raw read: the transaction of the calling thread must see its own changes in the answer. */
+  private void checkIsReadable() {
+    checkIsValid();
+    requireVisibleToTransaction();
   }
 
   private IndexInternal getFirstUnderlyingIndex() {

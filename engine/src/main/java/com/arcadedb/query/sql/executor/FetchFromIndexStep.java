@@ -786,6 +786,9 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   private void init(final BooleanExpression condition, final Database db) {
     final long begin = context.isProfiling() ? System.nanoTime() : 0;
     resolveIndex(db);
+    // Planned before the index was dropped and created again by another session (issue #14689): planned again, the records are read
+    if (index instanceof TypeIndex typeIndex && typeIndex.isHiddenFromTransaction())
+      throw new StaleIndexException("Index '" + indexName + "' was created after this transaction wrote to its type");
     // This cursor answers straight from the index, without loading each record through its bucket, so apply the
     // same per-type read check a normal record load would go through.
     checkReadAccess((DatabaseInternal) db);

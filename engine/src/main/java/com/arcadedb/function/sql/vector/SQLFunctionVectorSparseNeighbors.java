@@ -189,6 +189,9 @@ public class SQLFunctionVectorSparseNeighbors extends SQLFunctionVectorAbstract 
 
   private List<LSMSparseVectorIndex> collectSparseIndexes(final String indexSpec, final TypeIndex typeIndex,
       final CommandContext context) {
+    // no scan answers a vector search (issue #14689)
+    typeIndex.requireVisibleToTransaction();
+
     IntHashSet allowedBucketIds = new IntHashSet();
     String specifiedTypeName = null;
     final int bracketStart = indexSpec.indexOf('[');
