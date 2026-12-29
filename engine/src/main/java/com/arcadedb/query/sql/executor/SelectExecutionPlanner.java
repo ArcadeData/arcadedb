@@ -511,7 +511,9 @@ public class SelectExecutionPlanner {
       final DmlSourcePlanKey keyHolder, final CommandContext context) {
     final DatabaseInternal db = context.getDatabase();
     final long epoch = db.getExecutionPlanCache().getInvalidationEpoch();
-    final String key = context.isProfiling() ? null : keyHolder.resolve(target, whereClause, timeout, epoch);
+    // bypassed: not asked, or the statement would count a plan that is not stored for this transaction as one that never is
+    final String key = context.isProfiling() || db.getExecutionPlanCache().isBypassed() ? null :
+        keyHolder.resolve(target, whereClause, timeout, epoch);
     if (key == null)
       return new SelectExecutionPlanner(DmlSourcePlanKey.newSource(target, whereClause, timeout, null)).createExecutionPlan(context,
           false);
@@ -2696,6 +2698,8 @@ public class SelectExecutionPlanner {
     final Index index = context.getDatabase().getSchema().getIndexByName(indexName);
     if (index == null)
       throw new SchemaException("Index not found: " + indexName);
+    // The statement reads the index itself: there is no scan to answer instead (issue #14689)
+    TypeIndex.requireVisibleToTransaction(index);
     if (index instanceof RangeIndex rangeIndex)
       return rangeIndex;
     throw new CommandSemanticException("Index " + indexName + " cannot be used as a target: it does not allow iteration");

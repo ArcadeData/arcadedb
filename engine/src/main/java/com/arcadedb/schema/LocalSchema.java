@@ -5163,6 +5163,16 @@ public class LocalSchema implements Schema {
       IndexBuildCallerChanges.apply(database, tx, index, null, 0L);
   }
 
+  /** Whether one of the indexes bound after {@code sequence} is hidden from the transaction, see {@link TransactionContext#isIndexHidden}. */
+  public boolean isAnyIndexHiddenFrom(final TransactionContext tx, final long sequence) {
+    for (final String indexName : database.getTransactionManager().getIndexesRegisteredSince(sequence).keySet()) {
+      final IndexInternal index = lookupIndex(indexName);
+      if (index != null && tx.isIndexHidden(index))
+        return true;
+    }
+    return false;
+  }
+
   /**
    * Hands every REFRESH INCREMENTAL materialized view whose listeners were registered after the committing transaction wrote to one
    * of its source types the pass that reads what it wrote (issue #15582): the records it saved before the registration reached no

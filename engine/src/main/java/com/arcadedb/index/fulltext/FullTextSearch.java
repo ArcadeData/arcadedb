@@ -575,6 +575,8 @@ public class FullTextSearch {
    * bucket holds.
    */
   static List<LSMTreeFullTextIndex> getBucketIndexes(final TypeIndex typeIndex) {
+    // No scan answers a search, whose terms and scores are the index's (issue #14689)
+    typeIndex.requireVisibleToTransaction();
     final List<LSMTreeFullTextIndex> indexes = new ArrayList<>();
     for (final Index bucketIndex : typeIndex.getIndexesOnBuckets())
       if (bucketIndex instanceof final LSMTreeFullTextIndex ftIndex && ftIndex.isBucketReadable())

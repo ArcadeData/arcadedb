@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.query;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.SimpleCypherStatement;
@@ -112,7 +113,7 @@ public class CypherPlanCache {
    * @return the cached PhysicalPlan, or null if not in cache
    */
   public PhysicalPlan get(final String query) {
-    return cache.get(query);
+    return isBypassed() ? null : cache.get(query);
   }
 
   /**
@@ -122,7 +123,7 @@ public class CypherPlanCache {
    * @return the cached PhysicalPlan, or null if not in cache
    */
   public PhysicalPlan getWithoutViews(final String query) {
-    return cache.get(new WithoutViews(query));
+    return isBypassed() ? null : cache.get(new WithoutViews(query));
   }
 
   /**
@@ -155,13 +156,22 @@ public class CypherPlanCache {
   /** The plan cached for a subquery body started from a row of these names, or null. */
   public PhysicalPlan getBody(final CypherStatement body, final Set<String> seedNames, final boolean seedsGlobal,
       final boolean withoutViews) {
-    return cache.get(new Body(body, seedNames, seedsGlobal, withoutViews));
+    return isBypassed() ? null : cache.get(new Body(body, seedNames, seedsGlobal, withoutViews));
   }
 
   /** As {@link #put}, for the plan of a subquery body: only {@link #getBody} returns it. */
   public void putBody(final CypherStatement body, final Set<String> seedNames, final boolean seedsGlobal, final boolean withoutViews,
       final PhysicalPlan plan, final long planningEpoch) {
     putPlan(new Body(body, Set.copyOf(seedNames), seedsGlobal, withoutViews), plan, planningEpoch);
+  }
+
+  /**
+   * Whether the transaction of the calling thread neither takes plans from the cache nor leaves any there: an index is hidden from it
+   * (issue #14689), which the plans of the others can read and its own do not.
+   */
+  private boolean isBypassed() {
+    final TransactionContext tx = database.getTransactionIfExists();
+    return tx != null && tx.hidesAnyIndex();
   }
 
   /** The characters of the text a plan is of, by its key. */
@@ -184,10 +194,15 @@ public class CypherPlanCache {
     return length;
   }
 
-  private synchronized void putPlan(final Object key, final PhysicalPlan plan, final long planningEpoch) {
-    if (invalidationEpoch != planningEpoch)
+  private void putPlan(final Object key, final PhysicalPlan plan, final long planningEpoch) {
+    // asked outside the lock: it reads the schema, whose lock a DDL can hold while it invalidates this cache
+    if (isBypassed())
       return;
-    cache.put(key, plan);
+    synchronized (this) {
+      if (invalidationEpoch != planningEpoch)
+        return;
+      cache.put(key, plan);
+    }
   }
 
   /**

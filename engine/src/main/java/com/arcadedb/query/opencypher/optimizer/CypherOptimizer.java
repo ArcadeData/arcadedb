@@ -1096,8 +1096,8 @@ public class CypherOptimizer {
       return null;
     final TypeIndex index = type.getPolymorphicIndexByProperties(property);
     // not on the last attempt of a statement whose index kept going away, which reads no key index (issue #15397)
-    if (!(index instanceof RangeIndex) || WithoutKeyIndexes.isWithheld(index) || !index.supportsOrderedIterations()
-        || index.getType() != Schema.INDEX_TYPE.LSM_TREE
+    if (!(index instanceof RangeIndex) || !index.isReadyForQueries() || WithoutKeyIndexes.isWithheld(index)
+        || !index.supportsOrderedIterations() || index.getType() != Schema.INDEX_TYPE.LSM_TREE
         || index.getPropertyNames().size() != 1
         || SelectExecutionPlanner.keysOrderOtherThanValues(index)
         || holdsMostlyNodesWithoutAllTheLabels(logicalPlan, variable, type, index))

@@ -7862,6 +7862,34 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * Whether an index can be hidden from this transaction (issue #14689): it wrote to a bucket, and an index was bound to a type since
+   * it began. False for nearly every transaction, at the cost of one volatile read, so it is asked before {@link #isIndexHidden}.
+   */
+  public boolean mayHideIndexes() {
+    return bucketFirstWriteSequences != null
+        && database.getTransactionManager().getIndexRegistrationSequence() != indexRegistrationSequenceAtBegin;
+  }
+
+  /**
+   * Whether the bucket index misses what this transaction wrote (issue #14689): it was bound to its type after the transaction first
+   * wrote to its bucket, and the entries the transaction owes it are queued by the commit only. A read of this transaction through it
+   * would answer by the committed values, so it must not be used until then.
+   */
+  public boolean isIndexHidden(final IndexInternal index) {
+    return mayHideIndexes()
+        && wroteToBucketBefore(index.getAssociatedBucketId(), database.getTransactionManager().getIndexRegisteredAt(index.getName()))
+        && !isIndexReconciled(index.getName());
+  }
+
+  /**
+   * Whether any index is hidden from this transaction, see {@link #isIndexHidden}: its plans are then its own, neither taken from the
+   * plan caches of the database, whose plans can read the index, nor left there, where they would keep the others from reading it.
+   */
+  public boolean hidesAnyIndex() {
+    return mayHideIndexes() && database.getSchema().getEmbedded().isAnyIndexHiddenFrom(this, indexRegistrationSequenceAtBegin);
+  }
+
+  /**
    * Whether this transaction has queued an entry for the index with the given component files: it wrote to the bucket after the
    * index was bound to its type (issue #10588). Costs one pass over the indexes the transaction queued entries for, so it is meant
    * for the commit of a transaction an index was created under, not for a hot path.

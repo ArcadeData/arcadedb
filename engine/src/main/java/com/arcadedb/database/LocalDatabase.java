@@ -1598,9 +1598,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (idx == null)
       throw new IllegalArgumentException(
           "No index has been created on type '" + type.getName() + "' properties " + Arrays.toString(keyNames));
-    // An index a concurrent DDL has taken away, or is still populating, is no index yet (#9331): isReadyForQueries() is
+    // An index a concurrent DDL has taken away, or is still populating, is no index yet (#9331): isBuiltForQueries() is
     // false for both and getType() of the former is null, which a bare dereference would turn into a NullPointerException
-    final Schema.INDEX_TYPE indexType = idx.isReadyForQueries() ? idx.getType() : null;
+    // the transaction of this thread is not asked: the lookup can be another thread's
+    final Schema.INDEX_TYPE indexType = idx.isBuiltForQueries() ? idx.getType() : null;
     if (indexType == null && !idx.isDropped() && !idx.isComplete())
       // there is no scan to fall back on here: an index missing a bucket's sub-index would answer short (#11303)
       throw new IllegalArgumentException(
@@ -1634,6 +1635,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       final DocumentType t = schema.getType(type);
 
       final TypeIndex idx = requireKeyIndex(t, keyNames);
+      // nor is there a scan when the index misses what this transaction wrote (#14689)
+      idx.requireVisibleToTransaction();
 
       // the entries and their records are read against one committed state: a commit that deletes and re-creates the key
       // cannot make it vanish, appear twice or name a record that is gone by the time the caller loads it (#9397). And the
