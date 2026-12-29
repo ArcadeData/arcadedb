@@ -825,8 +825,8 @@ public class BoltNetworkExecutor extends Thread {
       return true;
     final RuntimeException failure = stream.closedFailure(stream.materialized && !explicitTransaction);
     // The text of a stream closed for its room is this protocol's own: it names nothing a concealing server keeps to itself
-    sendFailure(classifyExecutionError(failure, BoltErrorCodes.DATABASE_ERROR),
-        stream.wasTerminated() ? clientMessage(failure.getMessage(), failure) : failure.getMessage());
+    sendExecutionFailure(classifyExecutionError(failure, BoltErrorCodes.DATABASE_ERROR),
+        stream.wasTerminated() ? clientMessage(failure.getMessage(), failure) : failure.getMessage(), failure);
     closeStream(stream, "refused read");
     state = State.FAILED;
     return false;
